@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 crema-core.workspace = true
+rayon.workspace = true
 
 [lints]
 workspace = true
