@@ -1,6 +1,7 @@
 mod asset;
 mod edit;
 mod history;
+mod image;
 mod meta;
 mod query;
 mod rating;
@@ -11,6 +12,7 @@ pub use edit::{
     Hsl, HslBand, Levels, Module, Rotation, SplitToning, Tone, Vignette, WhiteBalance,
 };
 pub use history::History;
+pub use image::LinearImage;
 pub use meta::{AssetMeta, CameraInfo, CaptureTime, ExposureInfo, Metadata};
 pub use query::{Direction, Query, RatingFilter, SortKey, select};
 pub use rating::{Flag, Rating};
