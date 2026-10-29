@@ -1,0 +1,13 @@
+[package]
+name = "crema-library"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+crema-core.workspace = true
+crema-io.workspace = true
+
+[lints]
+workspace = true

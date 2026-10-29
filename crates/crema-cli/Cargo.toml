@@ -1,0 +1,18 @@
+[package]
+name = "crema-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "crema"
+path = "src/main.rs"
+
+[dependencies]
+crema-io.workspace = true
+crema-pipeline.workspace = true
+crema-library.workspace = true
+
+[lints]
+workspace = true

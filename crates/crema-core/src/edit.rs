@@ -1,0 +1,364 @@
+use serde::{Deserialize, Serialize};
+
+/// The whole non-destructive edit of one asset, one module per panel section. The default
+/// is the identity: every module disabled, every parameter neutral. Missing fields
+/// deserialize to their defaults, so documents written by older versions still load.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EditParams {
+    pub geometry: Module<Geometry>,
+    pub white_balance: Module<WhiteBalance>,
+    pub tone: Module<Tone>,
+    pub enhance: Module<Enhance>,
+    pub detail: Module<Detail>,
+    pub levels: Module<Levels>,
+    pub curves: Module<Curves>,
+    pub hsl: Module<Hsl>,
+    pub black_white: Module<BlackWhite>,
+    pub split_toning: Module<SplitToning>,
+    pub vignette: Module<Vignette>,
+}
+
+/// A panel section with its enable checkbox. Disabling keeps the parameters.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Module<T> {
+    pub enabled: bool,
+    pub params: T,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Geometry {
+    pub rotation: Rotation,
+    pub straighten_deg: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crop: Option<CropRect>,
+    pub aspect: Aspect,
+}
+
+/// Clockwise quarter turns.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Rotation {
+    #[default]
+    Deg0,
+    Deg90,
+    Deg180,
+    Deg270,
+}
+
+/// A crop in fractions of the rotated image's width and height.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CropRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Aspect {
+    #[default]
+    Free,
+    Original,
+    Fixed {
+        width: u16,
+        height: u16,
+    },
+}
+
+/// A chromatic adaptation on top of the as-shot white balance. 6500 K with no tint is the
+/// working space's own white point, so the default changes nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WhiteBalance {
+    pub temperature_k: f32,
+    pub tint: f32,
+}
+
+impl Default for WhiteBalance {
+    fn default() -> WhiteBalance {
+        WhiteBalance {
+            temperature_k: 6500.0,
+            tint: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Tone {
+    pub exposure_ev: f32,
+    pub highlights: f32,
+    pub shadows: f32,
+    pub midtones: f32,
+    pub recovery: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Enhance {
+    pub deepen: f32,
+    pub lighten: f32,
+    pub contrast: f32,
+    pub saturation: f32,
+    pub vibrancy: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Detail {
+    pub clarity: f32,
+    pub sharpen: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Levels {
+    pub black: f32,
+    pub white: f32,
+    pub gamma: f32,
+}
+
+impl Default for Levels {
+    fn default() -> Levels {
+        Levels {
+            black: 0.0,
+            white: 1.0,
+            gamma: 1.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Curves {
+    pub rgb: Curve,
+    pub red: Curve,
+    pub green: Curve,
+    pub blue: Curve,
+}
+
+/// Control points for a monotone cubic, in 0..=1 on both axes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Curve {
+    pub points: Vec<CurvePoint>,
+}
+
+impl Default for Curve {
+    fn default() -> Curve {
+        Curve {
+            points: vec![CurvePoint { x: 0.0, y: 0.0 }, CurvePoint { x: 1.0, y: 1.0 }],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CurvePoint {
+    pub x: f32,
+    pub y: f32,
+}
+
+/// Bands in hue order: red, orange, yellow, green, aqua, blue, purple, magenta.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Hsl {
+    pub bands: [HslBand; 8],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HslBand {
+    pub hue: f32,
+    pub saturation: f32,
+    pub luminance: f32,
+    pub range: f32,
+}
+
+impl Default for HslBand {
+    fn default() -> HslBand {
+        HslBand {
+            hue: 0.0,
+            saturation: 0.0,
+            luminance: 0.0,
+            range: 1.0,
+        }
+    }
+}
+
+/// Per-hue weights for the grey mix, in the same band order as `Hsl`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BlackWhite {
+    pub mix: [f32; 8],
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SplitToning {
+    pub highlight_hue: f32,
+    pub highlight_saturation: f32,
+    pub shadow_hue: f32,
+    pub shadow_saturation: f32,
+    pub balance: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Vignette {
+    pub amount: f32,
+    pub midpoint: f32,
+    pub roundness: f32,
+    pub feather: f32,
+}
+
+impl Default for Vignette {
+    fn default() -> Vignette {
+        Vignette {
+            amount: 0.0,
+            midpoint: 0.5,
+            roundness: 0.0,
+            feather: 0.5,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn enabled_flags(edits: &EditParams) -> [bool; 11] {
+        [
+            edits.geometry.enabled,
+            edits.white_balance.enabled,
+            edits.tone.enabled,
+            edits.enhance.enabled,
+            edits.detail.enabled,
+            edits.levels.enabled,
+            edits.curves.enabled,
+            edits.hsl.enabled,
+            edits.black_white.enabled,
+            edits.split_toning.enabled,
+            edits.vignette.enabled,
+        ]
+    }
+
+    fn edited() -> EditParams {
+        let mut edits = EditParams {
+            geometry: Module {
+                enabled: true,
+                params: Geometry {
+                    rotation: Rotation::Deg270,
+                    straighten_deg: -1.5,
+                    crop: Some(CropRect {
+                        x: 0.1,
+                        y: 0.2,
+                        width: 0.5,
+                        height: 0.25,
+                    }),
+                    aspect: Aspect::Fixed {
+                        width: 3,
+                        height: 2,
+                    },
+                },
+            },
+            tone: Module {
+                enabled: true,
+                params: Tone {
+                    exposure_ev: 0.7,
+                    ..Tone::default()
+                },
+            },
+            ..EditParams::default()
+        };
+        edits.white_balance.params.temperature_k = 5200.0;
+        edits
+            .curves
+            .params
+            .red
+            .points
+            .insert(1, CurvePoint { x: 0.5, y: 0.6 });
+        edits.hsl.params.bands[5].saturation = -0.4;
+        edits.black_white.enabled = true;
+        edits.black_white.params.mix[0] = 0.3;
+        edits.vignette.params.amount = -0.2;
+        edits
+    }
+
+    #[test]
+    fn default_disables_every_module() {
+        assert_eq!(enabled_flags(&EditParams::default()), [false; 11]);
+    }
+
+    #[test]
+    fn default_parameters_are_neutral() {
+        let edits = EditParams::default();
+        assert_eq!(edits.geometry.params.rotation, Rotation::Deg0);
+        assert_eq!(edits.geometry.params.straighten_deg, 0.0);
+        assert_eq!(edits.geometry.params.crop, None);
+        assert_eq!(
+            edits.white_balance.params,
+            WhiteBalance {
+                temperature_k: 6500.0,
+                tint: 0.0
+            }
+        );
+        assert_eq!(edits.tone.params.exposure_ev, 0.0);
+        assert_eq!(
+            edits.levels.params,
+            Levels {
+                black: 0.0,
+                white: 1.0,
+                gamma: 1.0
+            }
+        );
+        for curve in [&edits.curves.params.rgb, &edits.curves.params.red] {
+            assert_eq!(
+                curve.points,
+                vec![CurvePoint { x: 0.0, y: 0.0 }, CurvePoint { x: 1.0, y: 1.0 }]
+            );
+        }
+        assert!(
+            edits
+                .hsl
+                .params
+                .bands
+                .iter()
+                .all(|b| b.hue == 0.0 && b.saturation == 0.0 && b.luminance == 0.0)
+        );
+        assert_eq!(edits.vignette.params.amount, 0.0);
+    }
+
+    #[test]
+    fn default_round_trips_through_toml() {
+        let text = toml::to_string(&EditParams::default()).unwrap();
+        assert_eq!(
+            toml::from_str::<EditParams>(&text).unwrap(),
+            EditParams::default()
+        );
+    }
+
+    #[test]
+    fn edits_round_trip_through_toml() {
+        let edits = edited();
+        let text = toml::to_string(&edits).unwrap();
+        assert_eq!(toml::from_str::<EditParams>(&text).unwrap(), edits);
+    }
+
+    #[test]
+    fn missing_fields_take_defaults() {
+        assert_eq!(
+            toml::from_str::<EditParams>("").unwrap(),
+            EditParams::default()
+        );
+
+        let partial: EditParams =
+            toml::from_str("[tone]\nenabled = true\n[tone.params]\nexposure_ev = 1.0\n").unwrap();
+        let mut expected = EditParams::default();
+        expected.tone.enabled = true;
+        expected.tone.params.exposure_ev = 1.0;
+        assert_eq!(partial, expected);
+    }
+}

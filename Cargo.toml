@@ -1,0 +1,46 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[workspace.dependencies]
+crema-core = { path = "crates/crema-core" }
+crema-pipeline = { path = "crates/crema-pipeline" }
+crema-io = { path = "crates/crema-io" }
+crema-library = { path = "crates/crema-library" }
+
+iced = "0.14"
+rawler = "0.8"
+image = "0.25"
+kamadak-exif = "0.6"
+quick-xml = "0.42"
+rayon = "1.12"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+directories = "6"
+toml = "1.1"
+trash = "5.2"
+blake3 = "1.8"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_qualifications = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# Decoding a 61 MP RAW in an unoptimized build takes seconds; optimize dependencies even in dev.
+[profile.dev.package."*"]
+opt-level = 3

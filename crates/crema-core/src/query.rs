@@ -1,0 +1,459 @@
+use std::cmp::Ordering;
+use std::path::Path;
+use std::time::SystemTime;
+
+use crate::{Asset, AssetId, CaptureTime, Flag, Metadata, Rating};
+
+/// The rating half of the filter menu. "Unrated or Better" is `AtLeast(Rating::UNRATED)`,
+/// which keeps everything, and "★★★★★" is `AtLeast(Rating::MAX)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RatingFilter {
+    Unrated,
+    AtLeast(Rating),
+}
+
+impl Default for RatingFilter {
+    fn default() -> RatingFilter {
+        RatingFilter::AtLeast(Rating::UNRATED)
+    }
+}
+
+impl RatingFilter {
+    fn matches(self, rating: Rating) -> bool {
+        match self {
+            RatingFilter::Unrated => rating == Rating::UNRATED,
+            RatingFilter::AtLeast(min) => rating >= min,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SortKey {
+    #[default]
+    Name,
+    Captured,
+    Modified,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Direction {
+    #[default]
+    Ascending,
+    Descending,
+}
+
+impl Direction {
+    fn apply(self, ordering: Ordering) -> Ordering {
+        match self {
+            Direction::Ascending => ordering,
+            Direction::Descending => ordering.reverse(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Query {
+    pub rating: RatingFilter,
+    /// `None` keeps every flag state.
+    pub flag: Option<Flag>,
+    /// Matches the start of a file name, ignoring case. Empty keeps everything.
+    pub name_prefix: String,
+    pub sort: SortKey,
+    pub dir: Direction,
+}
+
+struct Row<'a> {
+    id: AssetId,
+    name: String,
+    path: &'a Path,
+    captured: Option<CaptureTime>,
+    modified: Option<SystemTime>,
+}
+
+/// Filters and sorts `assets`. An asset with no entry in `metadata` counts as unrated,
+/// unflagged, and undated. Undated assets sort last in either direction. Ties fall back to
+/// name, then path, both ascending, so the order is total.
+pub fn select(assets: &[Asset], metadata: &Metadata, query: &Query) -> Vec<AssetId> {
+    let prefix = query.name_prefix.to_lowercase();
+    let mut rows: Vec<Row> = assets
+        .iter()
+        .filter_map(|asset| {
+            let id = asset.id();
+            let meta = metadata.get(&id);
+            let rating = meta.map_or(Rating::UNRATED, |m| m.rating);
+            let flag = meta.map_or(Flag::None, |m| m.flag);
+            let named = asset.files().any(|f| {
+                f.name()
+                    .to_string_lossy()
+                    .to_lowercase()
+                    .starts_with(&prefix)
+            });
+            let keep = query.rating.matches(rating)
+                && query.flag.is_none_or(|wanted| wanted == flag)
+                && named;
+            keep.then(|| Row {
+                id,
+                name: asset.primary().name().to_string_lossy().to_lowercase(),
+                path: asset.primary().path(),
+                captured: meta.and_then(|m| m.captured),
+                modified: meta.map(|m| m.modified),
+            })
+        })
+        .collect();
+
+    rows.sort_by(|a, b| {
+        let primary = match query.sort {
+            SortKey::Name => query.dir.apply(a.name.cmp(&b.name)),
+            SortKey::Captured => dated(a.captured, b.captured, query.dir),
+            SortKey::Modified => dated(a.modified, b.modified, query.dir),
+        };
+        primary
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.path.cmp(b.path))
+    });
+    rows.into_iter().map(|row| row.id).collect()
+}
+
+fn dated<T: Ord>(a: Option<T>, b: Option<T>, dir: Direction) -> Ordering {
+    match (a, b) {
+        (Some(a), Some(b)) => dir.apply(a.cmp(&b)),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::{AssetMeta, EditParams, File};
+
+    struct Library {
+        assets: Vec<Asset>,
+        metadata: Metadata,
+    }
+
+    impl Library {
+        fn new() -> Library {
+            Library {
+                assets: Vec::new(),
+                metadata: Metadata::new(),
+            }
+        }
+
+        fn add(&mut self, asset: Asset, meta: Option<AssetMeta>) {
+            if let Some(meta) = meta {
+                self.metadata.insert(asset.id(), meta);
+            }
+            self.assets.push(asset);
+        }
+
+        fn names(&self, query: &Query) -> Vec<String> {
+            select(&self.assets, &self.metadata, query)
+                .into_iter()
+                .map(|id| {
+                    let asset = self.assets.iter().find(|a| a.id() == id).unwrap();
+                    asset.primary().name().to_string_lossy().into_owned()
+                })
+                .collect()
+        }
+    }
+
+    fn single(name: &str) -> Asset {
+        Asset::Single(File::new(PathBuf::from("/p").join(name)).unwrap())
+    }
+
+    fn meta(stars: u8, flag: Flag) -> AssetMeta {
+        AssetMeta {
+            rating: Rating::new(stars).unwrap(),
+            flag,
+            edits: EditParams::default(),
+            captured: None,
+            modified: SystemTime::UNIX_EPOCH,
+            camera: None,
+            exposure: None,
+        }
+    }
+
+    fn rated_library() -> Library {
+        let mut library = Library::new();
+        for (name, stars, flag) in [
+            ("A0.jpg", 0, Flag::None),
+            ("A1.jpg", 1, Flag::None),
+            ("A2.jpg", 2, Flag::Picked),
+            ("A3.jpg", 3, Flag::None),
+            ("A4.jpg", 4, Flag::Rejected),
+            ("A5.jpg", 5, Flag::Picked),
+            ("R0.jpg", 0, Flag::Rejected),
+        ] {
+            library.add(single(name), Some(meta(stars, flag)));
+        }
+        library.add(single("N.jpg"), None);
+        library
+    }
+
+    fn at_least(stars: u8) -> RatingFilter {
+        RatingFilter::AtLeast(Rating::new(stars).unwrap())
+    }
+
+    #[test]
+    fn every_filter_menu_item() {
+        let library = rated_library();
+        let all = [
+            "A0.jpg", "A1.jpg", "A2.jpg", "A3.jpg", "A4.jpg", "A5.jpg", "N.jpg", "R0.jpg",
+        ];
+        let cases: [(&str, RatingFilter, Option<Flag>, &[&str]); 9] = [
+            (
+                "Unrated",
+                RatingFilter::Unrated,
+                None,
+                &["A0.jpg", "N.jpg", "R0.jpg"],
+            ),
+            ("Unrated or Better", at_least(0), None, &all),
+            (
+                "★ or Better",
+                at_least(1),
+                None,
+                &["A1.jpg", "A2.jpg", "A3.jpg", "A4.jpg", "A5.jpg"],
+            ),
+            (
+                "★★ or Better",
+                at_least(2),
+                None,
+                &["A2.jpg", "A3.jpg", "A4.jpg", "A5.jpg"],
+            ),
+            (
+                "★★★ or Better",
+                at_least(3),
+                None,
+                &["A3.jpg", "A4.jpg", "A5.jpg"],
+            ),
+            ("★★★★ or Better", at_least(4), None, &["A4.jpg", "A5.jpg"]),
+            ("★★★★★", at_least(5), None, &["A5.jpg"]),
+            (
+                "Flagged",
+                at_least(0),
+                Some(Flag::Picked),
+                &["A2.jpg", "A5.jpg"],
+            ),
+            (
+                "Rejected",
+                at_least(0),
+                Some(Flag::Rejected),
+                &["A4.jpg", "R0.jpg"],
+            ),
+        ];
+        for (label, rating, flag, expected) in cases {
+            let query = Query {
+                rating,
+                flag,
+                ..Query::default()
+            };
+            assert_eq!(library.names(&query), expected, "{label}");
+        }
+    }
+
+    #[test]
+    fn default_query_keeps_everything_sorted_by_name() {
+        let library = rated_library();
+        assert_eq!(
+            library.names(&Query::default()),
+            [
+                "A0.jpg", "A1.jpg", "A2.jpg", "A3.jpg", "A4.jpg", "A5.jpg", "N.jpg", "R0.jpg"
+            ]
+        );
+    }
+
+    #[test]
+    fn unflagged_filter_includes_assets_without_metadata() {
+        let library = rated_library();
+        let query = Query {
+            flag: Some(Flag::None),
+            ..Query::default()
+        };
+        assert_eq!(
+            library.names(&query),
+            ["A0.jpg", "A1.jpg", "A3.jpg", "N.jpg"]
+        );
+    }
+
+    #[test]
+    fn rating_and_flag_filters_combine() {
+        let library = rated_library();
+        let query = Query {
+            rating: at_least(3),
+            flag: Some(Flag::Picked),
+            ..Query::default()
+        };
+        assert_eq!(library.names(&query), ["A5.jpg"]);
+        let query = Query {
+            rating: RatingFilter::Unrated,
+            flag: Some(Flag::Rejected),
+            ..Query::default()
+        };
+        assert_eq!(library.names(&query), ["R0.jpg"]);
+    }
+
+    #[test]
+    fn name_prefix_matches_the_start_ignoring_case() {
+        let mut library = Library::new();
+        for name in ["IMG_1234.jpg", "img_2000.ORF", "P1234.jpg", "XIMG.jpg"] {
+            library.add(single(name), None);
+        }
+        let by_prefix = |prefix: &str| {
+            library.names(&Query {
+                name_prefix: prefix.to_string(),
+                ..Query::default()
+            })
+        };
+        assert_eq!(by_prefix("IMG"), ["IMG_1234.jpg", "img_2000.ORF"]);
+        assert_eq!(by_prefix("img"), ["IMG_1234.jpg", "img_2000.ORF"]);
+        assert_eq!(by_prefix("Img_2"), ["img_2000.ORF"]);
+        assert!(
+            by_prefix("1234").is_empty(),
+            "matches the start, not a substring"
+        );
+        assert!(by_prefix("IMG_1234.jpgx").is_empty());
+        assert_eq!(by_prefix("").len(), 4);
+    }
+
+    #[test]
+    fn name_prefix_matches_either_file_of_a_pair() {
+        let mut library = Library::new();
+        let pair = Asset::Pair {
+            raw: File::new(PathBuf::from("/p/X.ORF")).unwrap(),
+            jpeg: File::new(PathBuf::from("/p/X.jpg")).unwrap(),
+        };
+        library.add(pair, None);
+        for prefix in ["x", "X.O", "x.j", "X.JPG"] {
+            let query = Query {
+                name_prefix: prefix.to_string(),
+                ..Query::default()
+            };
+            assert_eq!(library.names(&query), ["X.ORF"], "{prefix}");
+        }
+        let query = Query {
+            name_prefix: "X.t".to_string(),
+            ..Query::default()
+        };
+        assert!(library.names(&query).is_empty());
+    }
+
+    #[test]
+    fn sorts_by_name_both_directions_ignoring_case() {
+        let mut library = Library::new();
+        for name in ["b.jpg", "C.jpg", "A.jpg"] {
+            library.add(single(name), None);
+        }
+        let sorted = |dir| {
+            library.names(&Query {
+                sort: SortKey::Name,
+                dir,
+                ..Query::default()
+            })
+        };
+        assert_eq!(sorted(Direction::Ascending), ["A.jpg", "b.jpg", "C.jpg"]);
+        assert_eq!(sorted(Direction::Descending), ["C.jpg", "b.jpg", "A.jpg"]);
+    }
+
+    fn time(seconds: i64) -> Option<CaptureTime> {
+        let day = u8::try_from(seconds / 86_400 + 1).unwrap();
+        let rest = seconds % 86_400;
+        CaptureTime::from_civil(
+            2026,
+            9,
+            day,
+            u8::try_from(rest / 3_600).unwrap(),
+            u8::try_from(rest % 3_600 / 60).unwrap(),
+            u8::try_from(rest % 60).unwrap(),
+        )
+    }
+
+    fn dated_library() -> Library {
+        let mut library = Library::new();
+        for (name, captured, modified) in [
+            ("b.jpg", Some(200), Some(10)),
+            ("a.jpg", Some(300), Some(30)),
+            ("d.jpg", None, Some(20)),
+            ("c.jpg", Some(100), Some(40)),
+            ("e.jpg", Some(200), Some(30)),
+        ] {
+            let mut meta = meta(0, Flag::None);
+            meta.captured = captured.and_then(time);
+            meta.modified = SystemTime::UNIX_EPOCH + Duration::from_secs(modified.unwrap());
+            library.add(single(name), Some(meta));
+        }
+        library.add(single("z.jpg"), None);
+        library
+    }
+
+    #[test]
+    fn sorts_by_capture_date_both_directions_with_undated_last() {
+        let library = dated_library();
+        let sorted = |dir| {
+            library.names(&Query {
+                sort: SortKey::Captured,
+                dir,
+                ..Query::default()
+            })
+        };
+        assert_eq!(
+            sorted(Direction::Ascending),
+            ["c.jpg", "b.jpg", "e.jpg", "a.jpg", "d.jpg", "z.jpg"]
+        );
+        assert_eq!(
+            sorted(Direction::Descending),
+            ["a.jpg", "b.jpg", "e.jpg", "c.jpg", "d.jpg", "z.jpg"],
+            "ties and undated keep ascending name order"
+        );
+    }
+
+    #[test]
+    fn sorts_by_modified_date_both_directions_with_undated_last() {
+        let library = dated_library();
+        let sorted = |dir| {
+            library.names(&Query {
+                sort: SortKey::Modified,
+                dir,
+                ..Query::default()
+            })
+        };
+        assert_eq!(
+            sorted(Direction::Ascending),
+            ["b.jpg", "d.jpg", "a.jpg", "e.jpg", "c.jpg", "z.jpg"]
+        );
+        assert_eq!(
+            sorted(Direction::Descending),
+            ["c.jpg", "a.jpg", "e.jpg", "d.jpg", "b.jpg", "z.jpg"]
+        );
+    }
+
+    #[test]
+    fn same_name_in_two_folders_orders_by_path() {
+        let mut library = Library::new();
+        library.add(
+            Asset::Single(File::new(PathBuf::from("/b/X.jpg")).unwrap()),
+            None,
+        );
+        library.add(
+            Asset::Single(File::new(PathBuf::from("/a/X.jpg")).unwrap()),
+            None,
+        );
+        let ids = select(&library.assets, &library.metadata, &Query::default());
+        assert_eq!(ids, [library.assets[1].id(), library.assets[0].id()]);
+        let query = Query {
+            dir: Direction::Descending,
+            ..Query::default()
+        };
+        let ids = select(&library.assets, &library.metadata, &query);
+        assert_eq!(ids, [library.assets[1].id(), library.assets[0].id()]);
+    }
+
+    #[test]
+    fn empty_input_gives_empty_output() {
+        assert!(select(&[], &Metadata::new(), &Query::default()).is_empty());
+    }
+}
