@@ -396,6 +396,7 @@ pub(crate) fn parse_exif_datetime(text: &str) -> Option<CaptureTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixture;
 
     #[test]
     fn iso_reads_the_long_tags_only_when_the_short_one_is_saturated() {
@@ -410,18 +411,6 @@ mod tests {
         assert_eq!(iso(None, Some(102_400), Some(80_000)), Some(102_400));
         assert_eq!(iso(None, None, Some(80_000)), Some(80_000));
         assert_eq!(iso(None, None, None), None);
-    }
-
-    fn fixture(name: &str) -> PathBuf {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../fixtures/raw")
-            .join(name);
-        assert!(
-            path.is_file(),
-            "missing {}: run scripts/fetch-fixtures.sh",
-            path.display()
-        );
-        path
     }
 
     const RAWS: [&str; 5] = [

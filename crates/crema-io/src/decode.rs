@@ -36,7 +36,7 @@ pub enum DecodeError {
     },
     #[error("{}: rawler developed an image with no RGB channels", .0.display())]
     NotRgb(PathBuf),
-    #[error("{}: rawler crashed reading it: {message}", path.display())]
+    #[error("{}: the decoder crashed reading it: {message}", path.display())]
     Panicked { path: PathBuf, message: String },
 }
 
@@ -57,7 +57,7 @@ pub struct Decoded {
 pub fn decode(path: &Path) -> Result<Decoded, DecodeError> {
     match classify(path)? {
         Format::Raw(_) => contain(path, || decode_raw(path)),
-        Format::Jpeg | Format::Png | Format::Tiff => decode_encoded(path),
+        Format::Jpeg | Format::Png | Format::Tiff => contain(path, || decode_encoded(path)),
         format @ Format::Heic => Err(DecodeError::Unsupported {
             path: path.to_path_buf(),
             format,
@@ -139,8 +139,9 @@ fn preview_from_head(path: &Path, len: u64) -> Option<Preview> {
     })
 }
 
-/// Runs rawler on `path`, turning a panic into `DecodeError::Panicked`. rawler indexes
-/// unchecked and has `todo!` paths that a damaged file reaches: a truncated ARW panics.
+/// Runs a decoder on `path`, turning a panic into `DecodeError::Panicked`. rawler indexes
+/// unchecked and has `todo!` paths that a damaged file reaches (a truncated ARW panics), and
+/// the `image` and `tiff` crates have panicked on malformed input before.
 pub(crate) fn contain<T>(
     path: &Path,
     read: impl FnOnce() -> Result<T, DecodeError>,
@@ -357,6 +358,7 @@ fn box_downsample(src: &LinearImage, factor: u32) -> LinearImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixture;
 
     #[test]
     fn srgb_eotf_matches_reference_points() {
@@ -390,18 +392,6 @@ mod tests {
         assert!((r - srgb_eotf(32768.0 / 65535.0)).abs() < 1e-7);
         assert_eq!(g, (1.0 / 65535.0) / 12.92, "one code value survives");
         assert_eq!(b, 1.0);
-    }
-
-    fn fixture(name: &str) -> PathBuf {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../fixtures/raw")
-            .join(name);
-        assert!(
-            path.is_file(),
-            "missing {}: run scripts/fetch-fixtures.sh",
-            path.display()
-        );
-        path
     }
 
     #[test]

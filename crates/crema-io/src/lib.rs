@@ -16,3 +16,17 @@ pub use export::{
 };
 pub use image::RgbImage;
 pub use xmp::write_atomically;
+
+/// A file in `fixtures/raw/`, which `scripts/fetch-fixtures.sh` copies from the photo library.
+#[cfg(test)]
+pub(crate) fn fixture(name: &str) -> std::path::PathBuf {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/raw")
+        .join(name);
+    assert!(
+        path.is_file(),
+        "missing {}: run scripts/fetch-fixtures.sh",
+        path.display()
+    );
+    path
+}
