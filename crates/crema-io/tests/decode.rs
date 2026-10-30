@@ -118,6 +118,22 @@ fn scaled_decode_bounds_the_long_edge_and_keeps_the_mean() {
 }
 
 #[test]
+fn raw_extensions_are_exactly_what_rawler_decodes() {
+    let mut ours: Vec<String> = Format::raw_extensions().map(str::to_uppercase).collect();
+    let mut rawlers: Vec<String> = rawler::decoders::supported_extensions()
+        .iter()
+        .map(|e| e.to_uppercase())
+        .collect();
+    ours.sort();
+    rawlers.sort();
+    assert_eq!(ours, rawlers);
+    for ext in &rawlers {
+        let format = Format::from_extension(std::ffi::OsStr::new(ext));
+        assert!(format.is_some_and(Format::is_raw), "{ext} classifies as RAW");
+    }
+}
+
+#[test]
 fn heic_is_listed_but_not_decoded() {
     match decode(&raw_fixture("IMG_3324.HEIC")) {
         Err(DecodeError::Unsupported { format, .. }) => assert_eq!(format, Format::Heic),

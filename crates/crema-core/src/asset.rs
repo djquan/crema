@@ -20,13 +20,17 @@ impl AssetId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RawKind {
     ThreeFr,
+    Ari,
     Arw,
     Cr2,
     Cr3,
+    Crm,
     Crw,
     Dcr,
+    Dcs,
     Dng,
     Erf,
+    Fff,
     Iiq,
     Kdc,
     Mef,
@@ -35,11 +39,15 @@ pub enum RawKind {
     Nef,
     Nrw,
     Orf,
+    Ori,
     Pef,
+    Qtk,
     Raf,
+    Raw,
     Rw2,
     Rwl,
     Srw,
+    X3f,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -51,15 +59,20 @@ pub enum Format {
     Heic,
 }
 
+/// The RAW half matches `rawler::decoders::supported_extensions()`; a crema-io test holds it there.
 const EXTENSIONS: &[(&str, Format)] = &[
     ("3fr", Format::Raw(RawKind::ThreeFr)),
+    ("ari", Format::Raw(RawKind::Ari)),
     ("arw", Format::Raw(RawKind::Arw)),
     ("cr2", Format::Raw(RawKind::Cr2)),
     ("cr3", Format::Raw(RawKind::Cr3)),
+    ("crm", Format::Raw(RawKind::Crm)),
     ("crw", Format::Raw(RawKind::Crw)),
     ("dcr", Format::Raw(RawKind::Dcr)),
+    ("dcs", Format::Raw(RawKind::Dcs)),
     ("dng", Format::Raw(RawKind::Dng)),
     ("erf", Format::Raw(RawKind::Erf)),
+    ("fff", Format::Raw(RawKind::Fff)),
     ("iiq", Format::Raw(RawKind::Iiq)),
     ("kdc", Format::Raw(RawKind::Kdc)),
     ("mef", Format::Raw(RawKind::Mef)),
@@ -68,11 +81,15 @@ const EXTENSIONS: &[(&str, Format)] = &[
     ("nef", Format::Raw(RawKind::Nef)),
     ("nrw", Format::Raw(RawKind::Nrw)),
     ("orf", Format::Raw(RawKind::Orf)),
+    ("ori", Format::Raw(RawKind::Ori)),
     ("pef", Format::Raw(RawKind::Pef)),
+    ("qtk", Format::Raw(RawKind::Qtk)),
     ("raf", Format::Raw(RawKind::Raf)),
+    ("raw", Format::Raw(RawKind::Raw)),
     ("rw2", Format::Raw(RawKind::Rw2)),
     ("rwl", Format::Raw(RawKind::Rwl)),
     ("srw", Format::Raw(RawKind::Srw)),
+    ("x3f", Format::Raw(RawKind::X3f)),
     ("jpg", Format::Jpeg),
     ("jpeg", Format::Jpeg),
     ("png", Format::Png),
@@ -93,6 +110,14 @@ impl Format {
 
     pub fn is_raw(self) -> bool {
         matches!(self, Format::Raw(_))
+    }
+
+    /// Every extension classified as RAW, lowercase.
+    pub fn raw_extensions() -> impl Iterator<Item = &'static str> {
+        EXTENSIONS
+            .iter()
+            .filter(|(_, format)| format.is_raw())
+            .map(|&(ext, _)| ext)
     }
 }
 
