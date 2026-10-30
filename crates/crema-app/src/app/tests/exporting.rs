@@ -2,11 +2,13 @@
 
 use std::num::NonZeroU32;
 
-use crema_io::{ExportFormat, JpegQuality, KeptMetadata};
-use crema_library::{AfterExport, ExportKind, MetadataPolicy, NamePattern, PatternError};
+use crema_io::{Copyright, Dpi, ExportFormat, JpegQuality, KeptMetadata, Tags};
+use crema_library::{
+    AfterExport, Border, BorderWidth, ExportKind, MetadataPolicy, NamePattern, PatternError, Srgb8,
+};
 
 use super::*;
-use crate::export::{FormError, Phase};
+use crate::export::{BorderColor, FormError, Phase};
 use crate::keymap::Scope;
 use crate::panel::Knob;
 use crate::testing::TempDir;
@@ -153,6 +155,20 @@ fn every_field_edits_and_validates() {
         sheet(&h).form.validate().unwrap().long_edge,
         NonZeroU32::new(1200)
     );
+    check(&mut h, FormEdit::BorderColor(BorderColor::Custom), Ok(()));
+    check(&mut h, FormEdit::BorderHex("#zzzzzz".into()), Ok(()));
+    check(
+        &mut h,
+        FormEdit::Bordered(true),
+        Err(FormError::BorderColor),
+    );
+    check(&mut h, FormEdit::BorderHex("#0a0b0c".into()), Ok(()));
+    check(
+        &mut h,
+        FormEdit::Copyright("line one\nline two".into()),
+        Err(FormError::Copyright(crema_io::CopyrightError::Control)),
+    );
+    check(&mut h, FormEdit::Copyright(String::new()), Ok(()));
     check(
         &mut h,
         FormEdit::Folder("  ".into()),
@@ -201,11 +217,24 @@ fn starting_saves_the_defaults_and_names_each_item_by_the_pattern() {
     edit(&mut h, FormEdit::Pattern("{rating}_{name}_{n}".into()));
     edit(&mut h, FormEdit::Resize(true));
     edit(&mut h, FormEdit::LongEdge("640".into()));
+    edit(&mut h, FormEdit::Bordered(true));
+    edit(&mut h, FormEdit::BorderWidth(BorderWidth::new(30).unwrap()));
+    edit(&mut h, FormEdit::BorderColor(BorderColor::Gray));
+    edit(&mut h, FormEdit::Dpi(Dpi::new(96).unwrap()));
+    edit(&mut h, FormEdit::Copyright(" © Dan ".into()));
     h.key("Enter");
 
     let saved = h.saved.last().unwrap();
     assert_eq!(saved.export.folder, Some(out.clone()));
     assert_eq!(saved.export.long_edge, NonZeroU32::new(640));
+    let border = Border {
+        width: BorderWidth::new(30).unwrap(),
+        color: Srgb8::GRAY,
+    };
+    assert_eq!((saved.export.bordered, saved.export.border), (true, border));
+    assert_eq!(saved.export.dpi, Dpi::new(96).unwrap());
+    let copyright = Copyright::new("© Dan").unwrap();
+    assert_eq!(saved.export.copyright, Some(copyright.clone()));
     assert_eq!(saved.export.name_pattern.to_string(), "{rating}_{name}_{n}");
     assert_eq!(h.app.config.export, saved.export);
 
@@ -227,6 +256,9 @@ fn starting_saves_the_defaults_and_names_each_item_by_the_pattern() {
         ExportSettings {
             format: ExportFormat::Jpeg(JpegQuality::new(90).unwrap()),
             long_edge: NonZeroU32::new(640),
+            border: Some(border),
+            dpi: Dpi::new(96).unwrap(),
+            copyright: Some(copyright),
             folder: out.clone(),
         }
     );
@@ -418,9 +450,63 @@ fn an_export_through_the_app_matches_the_cli_render_of_the_same_sidecar() {
     let cli = crema_io::encode(
         &image,
         ExportFormat::Jpeg(JpegQuality::new(90).unwrap()),
-        &crema_io::Tags::default(),
+        &Tags::default(),
     )
     .unwrap();
+    assert!(exported == cli, "the app and the CLI write the same bytes");
+}
+
+#[test]
+fn a_framed_tiff_with_a_copyright_matches_the_cli_render() {
+    let mut h = Harness::fixtures();
+    let out = h.dir.path().join("out");
+    open_over(&mut h, &[2], &out);
+    for change in [
+        FormEdit::Kind(ExportKind::Tiff16),
+        FormEdit::Resize(true),
+        FormEdit::LongEdge("500".into()),
+        FormEdit::Bordered(true),
+        FormEdit::BorderWidth(BorderWidth::new(45).unwrap()),
+        FormEdit::BorderColor(BorderColor::Custom),
+        FormEdit::BorderHex("#336699".into()),
+        FormEdit::Dpi(Dpi::new(360).unwrap()),
+        FormEdit::Metadata(MetadataPolicy::Strip),
+        FormEdit::Copyright("© 2026 Crema".into()),
+    ] {
+        edit(&mut h, change);
+    }
+    h.key("Enter");
+    h.run_exports();
+    let Phase::Finished { progress, .. } = phase(&h) else {
+        panic!("finished");
+    };
+    assert_eq!(progress.failed, Vec::<String>::new());
+    let exported = fs::read(&progress.written[0]).unwrap();
+
+    let border = Border {
+        width: BorderWidth::new(45).unwrap(),
+        color: Srgb8([0x33, 0x66, 0x99]),
+    };
+    let edge = NonZeroU32::new(500);
+    let image = crema_library::develop(
+        &h.path("IMG_4002.JPG"),
+        &EditParams::default(),
+        edge,
+        Some(border),
+    )
+    .unwrap();
+    assert_eq!(
+        image.width().max(image.height()),
+        500 + 2 * 23,
+        "4.5% of 500 is 22.5, rounded up, on each side"
+    );
+    let copyright = Copyright::new("© 2026 Crema").unwrap();
+    let tags = Tags {
+        dpi: Dpi::new(360).unwrap(),
+        copyright: Some(&copyright),
+        kept: None,
+    };
+    let cli = crema_io::encode(&image, ExportFormat::Tiff16, &tags).unwrap();
     assert!(exported == cli, "the app and the CLI write the same bytes");
 }
 

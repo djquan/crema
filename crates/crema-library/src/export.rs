@@ -12,7 +12,9 @@ use std::sync::mpsc;
 use std::thread;
 
 use crema_core::{CaptureTime, EditParams, Rating};
-use crema_io::{DecodeError, ExportFormat, KeptMetadata, Rgb16Image, Tags, decode, encode};
+use crema_io::{
+    Copyright, DecodeError, Dpi, ExportFormat, KeptMetadata, Rgb16Image, Tags, decode, encode,
+};
 use crema_pipeline::{OutputSpec, orient, render16};
 
 use crate::border::{Border, add_border};
@@ -236,6 +238,10 @@ pub struct ExportItem {
 pub struct ExportSettings {
     pub format: ExportFormat,
     pub long_edge: Option<NonZeroU32>,
+    pub border: Option<Border>,
+    pub dpi: Dpi,
+    /// Written whether or not an item keeps its source's metadata.
+    pub copyright: Option<Copyright>,
     pub folder: PathBuf,
 }
 
@@ -273,8 +279,13 @@ pub fn export_batch(
 
 fn render(item: &ExportItem, settings: &ExportSettings) -> Result<Rgb16Image, String> {
     contained(item, || {
-        develop(&item.source, &item.edits, settings.long_edge, None)
-            .map_err(|e| format!("{}: {e}", item.source.display()))
+        develop(
+            &item.source,
+            &item.edits,
+            settings.long_edge,
+            settings.border,
+        )
+        .map_err(|e| format!("{}: {e}", item.source.display()))
     })
 }
 
@@ -286,8 +297,9 @@ fn write(
 ) -> Result<PathBuf, String> {
     let label = |e: &dyn fmt::Display| format!("{}: {e}", item.source.display());
     let tags = Tags {
+        dpi: settings.dpi,
+        copyright: settings.copyright.as_ref(),
         kept: item.metadata.as_ref(),
-        ..Tags::default()
     };
     let bytes = encode(image, settings.format, &tags).map_err(|e| label(&e))?;
     fs::create_dir_all(&settings.folder).map_err(|e| label(&e))?;

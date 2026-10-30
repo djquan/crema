@@ -4,9 +4,10 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use crema_core::Query;
-use crema_io::{ExportFormat, JpegQuality, write_atomically};
+use crema_io::{Copyright, Dpi, ExportFormat, JpegQuality, write_atomically};
 use serde::{Deserialize, Serialize};
 
+use crate::border::Border;
 use crate::export::NamePattern;
 use crate::scan::Root;
 
@@ -98,7 +99,13 @@ pub struct ExportDefaults {
     pub jpeg_quality: JpegQuality,
     /// `None` exports at full size.
     pub long_edge: Option<NonZeroU32>,
+    pub bordered: bool,
+    /// Kept while borders are off, so turning them on restores it.
+    pub border: Border,
+    pub dpi: Dpi,
     pub metadata: MetadataPolicy,
+    /// Written whatever `metadata` says: an explicit copyright is always wanted.
+    pub copyright: Option<Copyright>,
     /// `None` until an export picks one; `default_export_folder` stands in.
     pub folder: Option<PathBuf>,
     pub name_pattern: NamePattern,
@@ -111,7 +118,11 @@ impl Default for ExportDefaults {
             format: ExportKind::Jpeg,
             jpeg_quality: JpegQuality::new(90).expect("90 is a valid quality"),
             long_edge: None,
+            bordered: false,
+            border: Border::default(),
+            dpi: Dpi::default(),
             metadata: MetadataPolicy::default(),
+            copyright: None,
             folder: None,
             name_pattern: NamePattern::default(),
             after: AfterExport::default(),
@@ -154,6 +165,11 @@ impl ExportDefaults {
             ExportKind::Png => ExportFormat::Png,
             ExportKind::Tiff16 => ExportFormat::Tiff16,
         }
+    }
+
+    /// The border exports get, if any.
+    pub fn chosen_border(&self) -> Option<Border> {
+        self.bordered.then_some(self.border)
     }
 }
 

@@ -1,15 +1,16 @@
 //! The export sheet and the keyboard help overlay, both drawn as cards over the window.
 
-use crema_library::{AfterExport, ExportKind, MetadataPolicy};
+use crema_io::Dpi;
+use crema_library::{AfterExport, BorderWidth, ExportKind, MetadataPolicy};
 use iced::widget::text::Wrapping;
 use iced::widget::{
-    Column, Row, Space, button, checkbox, column, container, progress_bar, row, scrollable, slider,
-    text, text_input,
+    Column, Row, Space, button, checkbox, column, container, pick_list, progress_bar, row,
+    scrollable, slider, text, text_input,
 };
 use iced::{Alignment, Element, Fill};
 
 use crate::app::{App, Message};
-use crate::export::{self, ExportSheet, FormEdit, Phase, Progress};
+use crate::export::{self, BorderColor, ExportSheet, FormEdit, Phase, Progress};
 use crate::keymap::{self, Action, HelpSection};
 use crate::style;
 
@@ -92,14 +93,77 @@ impl App {
             form.metadata,
             |m| edit(FormEdit::Metadata(m)),
         );
-        let metadata: Element<'a, Message> =
-            if form.kind == ExportKind::Tiff16 && form.metadata == MetadataPolicy::Keep {
-                column![metadata, muted("TIFF exports carry no metadata yet")]
-                    .spacing(4)
-                    .into()
-            } else {
-                metadata
-            };
+        let mut border = Column::new().spacing(6).push(
+            row![
+                checkbox(form.bordered)
+                    .label("Add")
+                    .on_toggle(|on| edit(FormEdit::Bordered(on)))
+                    .size(13)
+                    .text_size(12),
+                slider(
+                    BorderWidth::MIN.permille()..=BorderWidth::MAX.permille(),
+                    form.border_width.permille(),
+                    |permille| edit(FormEdit::BorderWidth(
+                        BorderWidth::new(permille).expect("the slider stays in range")
+                    )),
+                )
+                .width(Fill),
+                text(form.border_width.to_string()).size(12).width(40),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        );
+        if form.bordered {
+            let mut colors = row![segments(
+                &[
+                    (BorderColor::Black, "Black"),
+                    (BorderColor::White, "White"),
+                    (BorderColor::Gray, "Gray"),
+                    (BorderColor::Custom, "Custom"),
+                ],
+                form.border_color,
+                |c| edit(FormEdit::BorderColor(c)),
+            )]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            if form.border_color == BorderColor::Custom {
+                colors = colors.push(
+                    text_input("#rrggbb", &form.border_hex)
+                        .on_input(|t| edit(FormEdit::BorderHex(t)))
+                        .on_submit(Message::Action(Action::Confirm))
+                        .size(12)
+                        .padding([3, 6])
+                        .width(76)
+                        .style(style::search),
+                );
+            }
+            border = border.push(colors);
+        }
+        let border = column![
+            border,
+            muted("Added outside the image, as a share of its long edge")
+        ]
+        .spacing(4);
+        let dpi = row![
+            pick_list(&Dpi::PRESETS[..], Some(form.dpi), |d| edit(FormEdit::Dpi(
+                d
+            )))
+            .text_size(12)
+            .padding([3, 8]),
+            muted("Recorded in the file for printing; pixels are unchanged"),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        let copyright = column![
+            text_input("© 2026 Your Name", &form.copyright)
+                .on_input(|t| edit(FormEdit::Copyright(t)))
+                .on_submit(Message::Action(Action::Confirm))
+                .size(12)
+                .padding([4, 6])
+                .style(style::search),
+            muted("Written to EXIF and XMP, even with Strip All. Empty adds none."),
+        ]
+        .spacing(4);
         let after = segments(
             &[
                 (AfterExport::Nothing, "Do Nothing"),
@@ -143,8 +207,11 @@ impl App {
             field("Format", format),
             field("Quality", quality),
             field("Size", size.into()),
+            field("Border", border.into()),
+            field("Resolution", dpi.into()),
             field("Color", text("sRGB").size(12).into()),
             field("Metadata", metadata),
+            field("Copyright", copyright.into()),
             field(
                 "Folder",
                 text_input("~/Pictures/Exports", &form.folder)

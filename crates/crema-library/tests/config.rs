@@ -6,10 +6,10 @@ use std::path::PathBuf;
 
 use common::TempDir;
 use crema_core::{Direction, Flag, Query, Rating, RatingFilter, SortKey};
-use crema_io::{ExportFormat, JpegQuality};
+use crema_io::{Copyright, Dpi, ExportFormat, JpegQuality};
 use crema_library::{
-    AfterExport, Config, ConfigError, Dirs, ExportDefaults, ExportKind, MetadataPolicy,
-    NamePattern, Root, WindowPlacement, default_export_folder,
+    AfterExport, Border, BorderWidth, Config, ConfigError, Dirs, ExportDefaults, ExportKind,
+    MetadataPolicy, NamePattern, Root, Srgb8, WindowPlacement, default_export_folder,
 };
 
 fn dirs(base: &TempDir) -> Dirs {
@@ -50,7 +50,14 @@ fn customized() -> Config {
             format: ExportKind::Tiff16,
             jpeg_quality: JpegQuality::new(77).unwrap(),
             long_edge: NonZeroU32::new(2048),
+            bordered: true,
+            border: Border {
+                width: BorderWidth::new(35).unwrap(),
+                color: Srgb8([0x33, 0x66, 0x99]),
+            },
+            dpi: Dpi::new(240).unwrap(),
             metadata: MetadataPolicy::Strip,
+            copyright: Some(Copyright::new("© 2026 Dan Quan").unwrap()),
             folder: Some(PathBuf::from("/exports/web")),
             name_pattern: NamePattern::parse("{date}-{name}").unwrap(),
             after: AfterExport::Reveal,
@@ -81,6 +88,17 @@ fn defaults_are_what_the_app_starts_with() {
     );
     assert_eq!(config.export.long_edge, None);
     assert_eq!(config.export.metadata, MetadataPolicy::Keep);
+    assert_eq!(config.export.chosen_border(), None);
+    assert_eq!(
+        config.export.border,
+        Border {
+            width: BorderWidth::new(20).unwrap(),
+            color: Srgb8::WHITE,
+        },
+        "a 2% white border once borders are turned on"
+    );
+    assert_eq!(config.export.dpi, Dpi::new(300).unwrap());
+    assert_eq!(config.export.copyright, None);
     assert_eq!(config.export.folder, None);
     assert_eq!(config.export.name_pattern.to_string(), "{name}");
     assert_eq!(config.export.after, AfterExport::Nothing);
@@ -135,6 +153,12 @@ fn the_file_is_plain_toml_a_person_can_edit() {
         "folder = \"/exports/web\"",
         "name_pattern = \"{date}-{name}\"",
         "after = \"reveal\"",
+        "bordered = true",
+        "dpi = 240",
+        "copyright = \"© 2026 Dan Quan\"",
+        "[export.border]",
+        "width = 35",
+        "color = \"#336699\"",
     ] {
         assert!(text.contains(expected), "{expected:?} missing from\n{text}");
     }
@@ -175,6 +199,10 @@ fn invalid_values_are_parse_errors_naming_the_file() {
         "[export]\nlong_edge = 0\n",
         "[export]\nname_pattern = \"{size}\"\n",
         "[export]\nmetadata = \"some\"\n",
+        "[export]\ndpi = 0\n",
+        "[export]\ncopyright = \"  \"\n",
+        "[export.border]\nwidth = 101\n",
+        "[export.border]\ncolor = \"red\"\n",
         "[window]\nwidth = 800.0\n",
         "[last_query]\nrating = { at_least = 9 }\n",
         "thumbnail_size = \"big\"\n",

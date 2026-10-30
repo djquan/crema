@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use common::TempDir;
 use crema_core::{EditParams, Rating};
-use crema_io::{ExportFormat, JpegQuality, KeptMetadata, read_exif};
+use crema_io::{Copyright, Dpi, ExportFormat, JpegQuality, KeptMetadata, read_exif};
 use crema_library::{
     Border, BorderWidth, ExportItem, ExportSettings, Srgb8, add_border, develop, export_batch,
     write_new,
@@ -183,6 +183,9 @@ fn a_batch_renders_each_item_with_its_edits_and_lists_failures() {
     let settings = ExportSettings {
         format: ExportFormat::Png,
         long_edge: NonZeroU32::new(400),
+        border: None,
+        dpi: Dpi::default(),
+        copyright: None,
         folder: out.clone(),
     };
     let item = |stem: &str, edits: EditParams, source: PathBuf| ExportItem {
@@ -246,6 +249,9 @@ fn cancelling_stops_before_the_next_item() {
     let settings = ExportSettings {
         format: ExportFormat::Jpeg(JpegQuality::new(80).unwrap()),
         long_edge: NonZeroU32::new(200),
+        border: None,
+        dpi: Dpi::default(),
+        copyright: None,
         folder: dir.path().join("out"),
     };
     let items: Vec<ExportItem> = (0..3)
@@ -275,6 +281,9 @@ fn a_batch_cancelled_before_it_starts_writes_nothing() {
     let settings = ExportSettings {
         format: ExportFormat::Jpeg(JpegQuality::new(80).unwrap()),
         long_edge: NonZeroU32::new(200),
+        border: None,
+        dpi: Dpi::default(),
+        copyright: None,
         folder: dir.path().join("out"),
     };
     let items: Vec<ExportItem> = (0..2)
@@ -297,13 +306,19 @@ fn a_batch_cancelled_before_it_starts_writes_nothing() {
 }
 
 #[test]
-fn kept_metadata_reaches_the_file() {
+fn kept_metadata_border_resolution_and_copyright_reach_the_file() {
     let dir = TempDir::new("batch-meta");
     let source = dir.copy_fixture("P8050110.JPG", "P8050110.JPG");
     let summary = read_exif(&source).unwrap();
     let settings = ExportSettings {
         format: ExportFormat::Jpeg(JpegQuality::new(80).unwrap()),
         long_edge: NonZeroU32::new(300),
+        border: Some(Border {
+            width: BorderWidth::new(20).unwrap(),
+            color: Srgb8::GRAY,
+        }),
+        dpi: Dpi::new(240).unwrap(),
+        copyright: Some(Copyright::new("© Crema").unwrap()),
         folder: dir.path().join("out"),
     };
     let items = [ExportItem {
@@ -321,8 +336,23 @@ fn kept_metadata_reaches_the_file() {
     export_batch(&items, &settings, &AtomicBool::new(false), |_, r| {
         written = Some(r.unwrap())
     });
-    let exported = read_exif(&written.unwrap()).unwrap();
+    let written = written.unwrap();
+    let exported = read_exif(&written).unwrap();
     assert_eq!(exported.camera, summary.camera);
     assert_eq!(exported.captured, summary.captured);
-    assert!(exported.dimensions.is_some_and(|(w, h)| w.max(h) == 300));
+    assert!(
+        exported.dimensions.is_some_and(|(w, h)| w.max(h) == 312),
+        "a 300 pixel long edge and a 2% border on each side: {:?}",
+        exported.dimensions
+    );
+    let tags = std::process::Command::new("exiftool")
+        .args(["-s3", "-f", "-n", "-JFIF:XResolution", "-EXIF:XResolution"])
+        .args(["-EXIF:Copyright", "-XMP-dc:Rights", "-XMP-xmp:Rating"])
+        .arg(&written)
+        .output()
+        .expect("exiftool must be installed for the interoperability tests");
+    assert_eq!(
+        String::from_utf8(tags.stdout).unwrap(),
+        "240\n240\n© Crema\n© Crema\n5\n"
+    );
 }

@@ -476,6 +476,9 @@ mod tests {
         let settings = ExportSettings {
             format: ExportFormat::Jpeg(JpegQuality::new(90).unwrap()),
             long_edge: None,
+            border: None,
+            dpi: crema_io::Dpi::default(),
+            copyright: None,
             folder: dir.path().join("out"),
         };
         for batch in [1, 2] {

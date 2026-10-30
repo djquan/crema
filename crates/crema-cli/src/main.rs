@@ -69,7 +69,12 @@ fn parse(args: &[String]) -> Result<Command, String> {
                         options.copyright =
                             Some(Copyright::new(text).map_err(|e| format!("--copyright: {e}"))?)
                     }
-                    ["--border", percent] => border_width = Some(border_percent(percent)?),
+                    ["--border", percent] => border_width =
+                        Some(BorderWidth::parse_percent(percent).ok_or_else(|| {
+                            format!(
+                                "--border wants a percent from 0.5 to 10 in tenths, not {percent}"
+                            )
+                        })?),
                     ["--border-color", hex] => {
                         border_color =
                             Some(Srgb8::parse(hex).ok_or_else(|| {
@@ -142,15 +147,6 @@ fn parse(args: &[String]) -> Result<Command, String> {
         }
         _ => Err("unknown command".into()),
     }
-}
-
-/// A border width in percent of the long edge, to a tenth of a percent: `2` or `2.5`.
-fn border_percent(text: &str) -> Result<BorderWidth, String> {
-    let tenths = text.parse::<f64>().ok().map(|p| p * 10.0);
-    tenths
-        .filter(|t| (t - t.round()).abs() < 1e-9 && (0.0..=f64::from(u16::MAX)).contains(t))
-        .and_then(|t| BorderWidth::new(t.round() as u16))
-        .ok_or_else(|| format!("--border wants a percent from 0.5 to 10 in tenths, not {text}"))
 }
 
 fn main() -> ExitCode {

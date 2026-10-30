@@ -19,6 +19,15 @@ impl BorderWidth {
             .then_some(BorderWidth(permille))
     }
 
+    /// A percent to a tenth, like `2` or `2.5`.
+    pub fn parse_percent(text: &str) -> Option<BorderWidth> {
+        let tenths = text.trim().parse::<f64>().ok()? * 10.0;
+        let whole = (tenths - tenths.round()).abs() < 1e-9;
+        (whole && (0.0..=f64::from(u16::MAX)).contains(&tenths))
+            .then(|| BorderWidth::new(tenths.round() as u16))
+            .flatten()
+    }
+
     pub fn permille(self) -> u16 {
         self.0
     }
@@ -102,6 +111,7 @@ impl From<Srgb8> for String {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Border {
     pub width: BorderWidth,
     pub color: Srgb8,
@@ -226,6 +236,22 @@ mod tests {
         assert_eq!(BorderWidth::new(5), Some(BorderWidth::MIN));
         assert_eq!(BorderWidth::new(100), Some(BorderWidth::MAX));
         assert_eq!(BorderWidth::new(101), None);
+        for (text, permille) in [
+            ("0.5", 5),
+            ("2", 20),
+            (" 7.3 ", 73),
+            ("10", 100),
+            ("10.0", 100),
+        ] {
+            assert_eq!(
+                BorderWidth::parse_percent(text),
+                Some(width(permille)),
+                "{text}"
+            );
+        }
+        for bad in ["", "0.4", "10.1", "2.55", "-1", "wide", "NaN", "inf", "1e9"] {
+            assert_eq!(BorderWidth::parse_percent(bad), None, "{bad:?}");
+        }
         assert_eq!(width(5).to_string(), "0.5%");
         assert_eq!(width(20).to_string(), "2.0%");
         assert_eq!(width(100).to_string(), "10.0%");
@@ -254,6 +280,14 @@ mod tests {
         let text = toml::to_string(&border).unwrap();
         assert_eq!(text, "width = 35\ncolor = \"#0102ff\"\n");
         assert_eq!(toml::from_str::<Border>(&text).unwrap(), border);
+        assert_eq!(
+            toml::from_str::<Border>("width = 35").unwrap(),
+            Border {
+                width: width(35),
+                ..Border::default()
+            },
+            "a missing field takes its default"
+        );
         for bad in [
             "width = 4\ncolor = \"#000000\"",
             "width = 101\ncolor = \"#000000\"",

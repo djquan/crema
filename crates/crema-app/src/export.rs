@@ -5,10 +5,10 @@ use std::num::NonZeroU32;
 use std::path::PathBuf;
 
 use crema_core::{Asset, AssetId, AssetMeta};
-use crema_io::{JpegQuality, KeptMetadata};
+use crema_io::{Copyright, CopyrightError, Dpi, JpegQuality, KeptMetadata};
 use crema_library::{
-    AfterExport, ExportDefaults, ExportItem, ExportKind, ExportSettings, MetadataPolicy,
-    NameFields, NamePattern, PatternError, default_export_folder, extension,
+    AfterExport, Border, BorderWidth, ExportDefaults, ExportItem, ExportKind, ExportSettings,
+    MetadataPolicy, NameFields, NamePattern, PatternError, Srgb8, default_export_folder, extension,
 };
 
 /// A change to one field of the form.
@@ -18,7 +18,13 @@ pub enum FormEdit {
     Quality(u8),
     Resize(bool),
     LongEdge(String),
+    Bordered(bool),
+    BorderWidth(BorderWidth),
+    BorderColor(BorderColor),
+    BorderHex(String),
+    Dpi(Dpi),
     Metadata(MetadataPolicy),
+    Copyright(String),
     Folder(String),
     Pattern(String),
     After(AfterExport),
@@ -31,7 +37,14 @@ pub struct ExportForm {
     pub quality: u8,
     pub resize: bool,
     pub long_edge: String,
+    pub bordered: bool,
+    pub border_width: BorderWidth,
+    pub border_color: BorderColor,
+    /// The custom color as typed, `#rrggbb`.
+    pub border_hex: String,
+    pub dpi: Dpi,
     pub metadata: MetadataPolicy,
+    pub copyright: String,
     pub folder: String,
     pub pattern: String,
     pub after: AfterExport,
@@ -43,7 +56,29 @@ pub enum FormError {
     NoFolder,
     RelativeFolder,
     LongEdge,
+    BorderColor,
+    Copyright(CopyrightError),
     Pattern(PatternError),
+}
+
+/// The border colors the sheet names, and one typed as hex.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BorderColor {
+    Black,
+    White,
+    Gray,
+    Custom,
+}
+
+impl BorderColor {
+    fn of(color: Srgb8) -> BorderColor {
+        match color {
+            Srgb8::BLACK => BorderColor::Black,
+            Srgb8::WHITE => BorderColor::White,
+            Srgb8::GRAY => BorderColor::Gray,
+            _ => BorderColor::Custom,
+        }
+    }
 }
 
 impl fmt::Display for FormError {
@@ -54,6 +89,8 @@ impl fmt::Display for FormError {
                 f.write_str("The destination must be a full path, like ~/Pictures/Exports")
             }
             FormError::LongEdge => f.write_str("The long edge is a whole number of pixels"),
+            FormError::BorderColor => f.write_str("The border color is a hex color, like #1a2b3c"),
+            FormError::Copyright(e) => write!(f, "Copyright: {e}"),
             FormError::Pattern(e) => write!(f, "File name: {e}"),
         }
     }
@@ -72,7 +109,17 @@ impl ExportForm {
             quality: defaults.jpeg_quality.get(),
             resize: defaults.long_edge.is_some(),
             long_edge: defaults.long_edge.map_or(2048, NonZeroU32::get).to_string(),
+            bordered: defaults.bordered,
+            border_width: defaults.border.width,
+            border_color: BorderColor::of(defaults.border.color),
+            border_hex: defaults.border.color.to_string(),
+            dpi: defaults.dpi,
             metadata: defaults.metadata,
+            copyright: defaults
+                .copyright
+                .as_ref()
+                .map(|c| c.as_str().to_owned())
+                .unwrap_or_default(),
             folder,
             pattern: defaults.name_pattern.to_string(),
             after: defaults.after,
@@ -85,7 +132,13 @@ impl ExportForm {
             FormEdit::Quality(quality) => self.quality = quality.clamp(1, 100),
             FormEdit::Resize(on) => self.resize = on,
             FormEdit::LongEdge(text) => self.long_edge = text,
+            FormEdit::Bordered(on) => self.bordered = on,
+            FormEdit::BorderWidth(width) => self.border_width = width,
+            FormEdit::BorderColor(color) => self.border_color = color,
+            FormEdit::BorderHex(text) => self.border_hex = text,
+            FormEdit::Dpi(dpi) => self.dpi = dpi,
             FormEdit::Metadata(policy) => self.metadata = policy,
+            FormEdit::Copyright(text) => self.copyright = text,
             FormEdit::Folder(text) => self.folder = text,
             FormEdit::Pattern(text) => self.pattern = text,
             FormEdit::After(after) => self.after = after,
@@ -109,11 +162,34 @@ impl ExportForm {
         } else {
             None
         };
+        let color = match self.border_color {
+            BorderColor::Black => Some(Srgb8::BLACK),
+            BorderColor::White => Some(Srgb8::WHITE),
+            BorderColor::Gray => Some(Srgb8::GRAY),
+            BorderColor::Custom => Srgb8::parse(&self.border_hex),
+        };
+        let color = match color {
+            Some(color) => color,
+            None if self.bordered => return Err(FormError::BorderColor),
+            None => Border::default().color,
+        };
+        let copyright = match Copyright::new(&self.copyright) {
+            Ok(copyright) => Some(copyright),
+            Err(CopyrightError::Blank) => None,
+            Err(e) => return Err(FormError::Copyright(e)),
+        };
         Ok(ExportDefaults {
             format: self.kind,
             jpeg_quality: JpegQuality::new(self.quality).expect("edit clamps the quality"),
             long_edge,
+            bordered: self.bordered,
+            border: Border {
+                width: self.border_width,
+                color,
+            },
+            dpi: self.dpi,
             metadata: self.metadata,
+            copyright,
             folder: Some(folder),
             name_pattern: NamePattern::parse(&self.pattern).map_err(FormError::Pattern)?,
             after: self.after,
@@ -201,11 +277,14 @@ pub fn items<'a>(
         .collect()
 }
 
-/// The folder, format, and size every item is written with.
+/// The folder, format, size, border, resolution, and copyright every item is written with.
 pub fn settings(defaults: &ExportDefaults) -> ExportSettings {
     ExportSettings {
         format: defaults.format(),
         long_edge: defaults.long_edge,
+        border: defaults.chosen_border(),
+        dpi: defaults.dpi,
+        copyright: defaults.copyright.clone(),
         folder: defaults
             .folder
             .clone()
@@ -228,7 +307,14 @@ mod tests {
             format: ExportKind::Png,
             jpeg_quality: JpegQuality::new(64).unwrap(),
             long_edge: NonZeroU32::new(3000),
+            bordered: true,
+            border: Border {
+                width: BorderWidth::new(45).unwrap(),
+                color: Srgb8([0x12, 0xab, 0xef]),
+            },
+            dpi: Dpi::new(150).unwrap(),
             metadata: MetadataPolicy::Strip,
+            copyright: Some(Copyright::new("© Dan").unwrap()),
             folder: Some(PathBuf::from("/exports/print")),
             name_pattern: NamePattern::parse("{date}_{n}").unwrap(),
             after: AfterExport::Reveal,
@@ -245,5 +331,114 @@ mod tests {
             "a full-size export offers 2048 once resizing is ticked"
         );
         assert_eq!(form.validate(), Ok(full));
+    }
+
+    fn valid_form() -> ExportForm {
+        ExportForm::new(&ExportDefaults {
+            folder: Some(PathBuf::from("/exports")),
+            ..ExportDefaults::default()
+        })
+    }
+
+    #[test]
+    fn named_colors_open_as_their_names_and_others_as_custom_hex() {
+        for (color, choice) in [
+            (Srgb8::BLACK, BorderColor::Black),
+            (Srgb8::WHITE, BorderColor::White),
+            (Srgb8::GRAY, BorderColor::Gray),
+            (Srgb8([0x80, 0x80, 0x81]), BorderColor::Custom),
+        ] {
+            let form = ExportForm::new(&ExportDefaults {
+                border: Border {
+                    color,
+                    ..Border::default()
+                },
+                ..ExportDefaults::default()
+            });
+            assert_eq!(form.border_color, choice, "{color}");
+            assert_eq!(form.border_hex, color.to_string());
+        }
+    }
+
+    #[test]
+    fn a_named_color_wins_over_the_hex_field() {
+        let mut form = valid_form();
+        form.edit(FormEdit::Bordered(true));
+        form.edit(FormEdit::BorderHex("#123456".into()));
+        for (choice, color) in [
+            (BorderColor::Black, Srgb8::BLACK),
+            (BorderColor::White, Srgb8::WHITE),
+            (BorderColor::Gray, Srgb8::GRAY),
+            (BorderColor::Custom, Srgb8([0x12, 0x34, 0x56])),
+        ] {
+            form.edit(FormEdit::BorderColor(choice));
+            let defaults = form.validate().unwrap();
+            assert_eq!(defaults.chosen_border().map(|b| b.color), Some(color));
+        }
+    }
+
+    #[test]
+    fn a_bad_custom_color_blocks_only_a_bordered_export() {
+        let mut form = valid_form();
+        form.edit(FormEdit::BorderColor(BorderColor::Custom));
+        form.edit(FormEdit::BorderHex("#12345".into()));
+        let off = form.validate().expect("the hidden color does not block");
+        assert_eq!(off.chosen_border(), None);
+        form.edit(FormEdit::Bordered(true));
+        assert_eq!(form.validate(), Err(FormError::BorderColor));
+        form.edit(FormEdit::BorderHex(" 12AB9f ".into()));
+        assert_eq!(
+            form.validate().unwrap().chosen_border(),
+            Some(Border {
+                width: Border::default().width,
+                color: Srgb8([0x12, 0xab, 0x9f]),
+            })
+        );
+    }
+
+    #[test]
+    fn a_blank_copyright_is_none_and_a_multiline_one_is_refused() {
+        let mut form = valid_form();
+        for blank in ["", "   "] {
+            form.edit(FormEdit::Copyright(blank.into()));
+            assert_eq!(form.validate().unwrap().copyright, None, "{blank:?}");
+        }
+        form.edit(FormEdit::Copyright("  © 2026 Dan  ".into()));
+        assert_eq!(
+            form.validate().unwrap().copyright,
+            Some(Copyright::new("© 2026 Dan").unwrap())
+        );
+        form.edit(FormEdit::Copyright("a\nb".into()));
+        assert_eq!(
+            form.validate(),
+            Err(FormError::Copyright(CopyrightError::Control))
+        );
+        assert!(
+            FormError::Copyright(CopyrightError::Control)
+                .to_string()
+                .starts_with("Copyright: ")
+        );
+    }
+
+    #[test]
+    fn settings_carry_the_border_only_when_it_is_on() {
+        let mut form = valid_form();
+        form.edit(FormEdit::Dpi(Dpi::new(72).unwrap()));
+        form.edit(FormEdit::BorderWidth(BorderWidth::new(100).unwrap()));
+        form.edit(FormEdit::BorderColor(BorderColor::Black));
+        form.edit(FormEdit::Copyright("Dan".into()));
+        let off = settings(&form.validate().unwrap());
+        assert_eq!(off.border, None);
+        assert_eq!(off.dpi, Dpi::new(72).unwrap());
+        assert_eq!(off.copyright, Some(Copyright::new("Dan").unwrap()));
+        form.edit(FormEdit::Bordered(true));
+        let on = settings(&form.validate().unwrap());
+        assert_eq!(
+            on.border,
+            Some(Border {
+                width: BorderWidth::MAX,
+                color: Srgb8::BLACK,
+            })
+        );
     }
 }

@@ -2,7 +2,10 @@
 # Milestone 7's check, driven through the real app on a copy of the 61 MP fixture ARW: edit
 # it, export it full size from the export sheet, and confirm the JPEG is byte-identical to
 # what `crema render` writes from the same sidecar. A second export keeps metadata, which
-# exiftool must read back, and a third lands beside the first without replacing it.
+# exiftool must read back, and a third lands beside the first without replacing it. Then a
+# PNG, a TIFF, and a JPEG with a border, a resolution, and a copyright each match
+# `crema render` given the same flags, and exiftool reads the resolution and copyright back,
+# as it does the copyright of a last export that keeps metadata.
 #
 # usage: scripts/export-check.sh [screenshot-dir]
 set -euo pipefail
@@ -22,6 +25,7 @@ cp "$root/fixtures/raw/DSC00294.ARW" "$root/fixtures/raw/DSC00294.xmp" "$photos/
 original=$(shasum -a 256 "$photos/DSC00294.ARW")
 
 fail() { echo "export-check: FAIL: $*" >&2; exit 1; }
+copyright="©2026-Crema-Check"
 
 CREMA_CONFIG_DIR="$work/config" CREMA_CACHE_DIR="$work/cache" CREMA_WINDOW=1280x860 \
     CREMA_SCREENSHOT="$shots/export-check.png" CREMA_SCRIPT="
@@ -36,13 +40,25 @@ CREMA_CONFIG_DIR="$work/config" CREMA_CACHE_DIR="$work/cache" CREMA_WINDOW=1280x
         export:open export:metadata=keep export:name={name}-{rating}stars
         export:start wait-export key:Escape
         export:open export:metadata=strip export:name={name} export:start wait-export
+        key:Escape
+        export:open export:format=png export:size=1600 export:border=2.5
+        export:border-color=#336699 export:dpi=150 export:copyright=$copyright
+        export:name={name}-framed shot:$shots/export-sheet-framed.png
+        export:start wait-export key:Escape
+        export:open export:format=tiff export:size=1200 export:border=10
+        export:border-color=white export:dpi=240 export:start wait-export key:Escape
+        export:open export:format=jpeg export:size=2048 export:border=0.5
+        export:border-color=black export:dpi=72 export:start wait-export key:Escape
+        export:open export:metadata=keep export:border=none export:size=1024
+        export:name={name}-kept export:start wait-export
         key:Escape key:shift+? shot:$shots/help-overlay.png key:Escape" \
     "$app" "$photos" 2>&1 | tee "$work/log"
 
 grep -q 'crema:Edits' "$photos/DSC00294.xmp" || fail "the edits were not saved to the sidecar"
-[ "$(grep -c '^crema: export: 1 written, 0 failed$' "$work/log")" -eq 3 ] ||
-    fail "expected three single-file exports"
-for name in DSC00294.jpg DSC00294-4stars.jpg DSC00294-1.jpg; do
+[ "$(grep -c '^crema: export: 1 written, 0 failed$' "$work/log")" -eq 7 ] ||
+    fail "expected seven single-file exports"
+for name in DSC00294.jpg DSC00294-4stars.jpg DSC00294-1.jpg DSC00294-framed.png \
+    DSC00294-framed.tif DSC00294-framed.jpg DSC00294-kept.jpg; do
     [ -f "$out/$name" ] || fail "$name was not written"
 done
 
@@ -61,6 +77,42 @@ echo "$tags" | grep -qE '^Rating +: 4$' || fail "the kept export lost its rating
 echo "$tags" | grep -qiE '^Make +: sony$' || fail "the kept export lost its camera"
 echo "$tags" | grep -qE '^DateTimeOriginal' || fail "the kept export lost its capture time"
 [ -z "$(exiftool -s3 -Make -Rating "$out/DSC00294.jpg")" ] || fail "the stripped export has metadata"
+
+# ext, long edge, border percent, border color, dpi, the framed long edge, the native
+# resolution tags and what they read
+framed() {
+    local ext=$1 edge=$2 border=$3 color=$4 dpi=$5 long=$6 native=$7 expected=$8
+    local app="$out/DSC00294-framed.$ext"
+    "$cli" render "$photos/DSC00294.ARW" --out "$work/cli-framed.$ext" --long-edge "$edge" \
+        --border "$border" --border-color "$color" --dpi "$dpi" --copyright "$copyright" >/dev/null
+    cmp "$app" "$work/cli-framed.$ext" ||
+        fail "the app's framed $ext differs from crema render's"
+    local w h
+    w=$(exiftool -s3 -ImageWidth "$app") h=$(exiftool -s3 -ImageHeight "$app")
+    [ "$(( w > h ? w : h ))" -eq "$long" ] ||
+        fail "the framed $ext is ${w}x$h, not $long on the long edge"
+    local tags
+    tags=$(exiftool -s3 -n -f -EXIF:XResolution -EXIF:YResolution -EXIF:ResolutionUnit \
+        -EXIF:Copyright -XMP-dc:Rights -XMP-xmpRights:Marked -EXIF:Make "$app" | tr '\n' '|')
+    [ "$tags" = "$dpi|$dpi|2|$copyright|$copyright|True|-|" ] ||
+        fail "the framed $ext reads $tags"
+    # shellcheck disable=SC2086
+    [ "$(exiftool -s3 -n $native "$app" | tr '\n' ' ')" = "$expected" ] ||
+        fail "the framed $ext's own resolution reads $(exiftool -s3 -n $native "$app")"
+    echo "export: $ext ${w}x$h at $dpi dpi, $border% $color border, \"$copyright\", byte-identical to crema render"
+    exiftool -s -G1 -n -XResolution -YResolution -ResolutionUnit $native -Copyright -Rights -Marked "$app"
+}
+framed png 1600 2.5 '#336699' 150 1680 '-PixelsPerUnitX -PixelsPerUnitY -PixelUnits' '5906 5906 1 '
+framed tif 1200 10 '#ffffff' 240 1440 '-IFD0:XResolution -IFD0:ResolutionUnit' '240 2 '
+framed jpg 2048 0.5 '#000000' 72 2068 '-JFIF:XResolution -JFIF:YResolution -JFIF:ResolutionUnit' '72 72 1 '
+
+kept=$(exiftool -s3 -n -f -Make -Rating -Copyright -Rights -XResolution "$out/DSC00294-kept.jpg" |
+    tr '\n' '|')
+echo "export: kept with a copyright: $kept"
+case $kept in
+    [Ss][Oo][Nn][Yy]"|4|$copyright|$copyright|72|") ;;
+    *) fail "the kept export with a copyright reads $kept" ;;
+esac
 
 [ "$(shasum -a 256 "$photos/DSC00294.ARW")" = "$original" ] || fail "the ARW changed"
 echo "export-check: OK"

@@ -6,14 +6,15 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crema_library::{AfterExport, ExportKind, MetadataPolicy};
+use crema_io::Dpi;
+use crema_library::{AfterExport, BorderWidth, ExportKind, MetadataPolicy};
 
 use crema_pipeline::crop::Handle;
 
 use crate::app::{App, CropEdit, Message, Thumb};
 use crate::compare::Pane;
 use crate::crop::{Grip, Guides, Mapping, Preset};
-use crate::export::{FormEdit, Phase};
+use crate::export::{BorderColor, FormEdit, Phase};
 use crate::keymap::{self, Action, KeySpec, Mods};
 use crate::panel::{Knob, Section};
 use crate::viewer::{Panel, Pointer, Quality, ZoomTo};
@@ -221,7 +222,9 @@ fn parse_step(word: &str) -> Result<Step, String> {
 }
 
 /// `open`, `start`, or `FIELD=VALUE` for `format` (jpeg, png, tiff), `quality`, `size`
-/// (none or pixels), `metadata` (keep, strip), `folder`, `name`, and `after` (none, reveal).
+/// (none or pixels), `border` (none or a percent), `border-color` (black, white, gray, or
+/// `#rrggbb`), `dpi`, `metadata` (keep, strip), `copyright` (one word; empty for none),
+/// `folder`, `name`, and `after` (none, reveal).
 fn export_step(word: &str, arg: &str) -> Result<ExportStep, String> {
     let bad = || format!("{word}: unknown export step");
     match arg {
@@ -249,6 +252,28 @@ fn export_step(word: &str, arg: &str) -> Result<ExportStep, String> {
                 FormEdit::LongEdge(value.into()),
             ]))
         }
+        ("border", "none") => one(FormEdit::Bordered(false)),
+        ("border", _) => {
+            let width = BorderWidth::parse_percent(value)
+                .ok_or_else(|| format!("{word}: {value} is not a percent from 0.5 to 10"))?;
+            Ok(ExportStep::Edit(vec![
+                FormEdit::Bordered(true),
+                FormEdit::BorderWidth(width),
+            ]))
+        }
+        ("border-color", "black") => one(FormEdit::BorderColor(BorderColor::Black)),
+        ("border-color", "white") => one(FormEdit::BorderColor(BorderColor::White)),
+        ("border-color", "gray") => one(FormEdit::BorderColor(BorderColor::Gray)),
+        ("border-color", _) => Ok(ExportStep::Edit(vec![
+            FormEdit::BorderColor(BorderColor::Custom),
+            FormEdit::BorderHex(value.into()),
+        ])),
+        ("dpi", _) => {
+            let dpi = Dpi::new(number()?.try_into().unwrap_or(0))
+                .ok_or_else(|| format!("{word}: {value} is not a DPI from 1 to 65535"))?;
+            one(FormEdit::Dpi(dpi))
+        }
+        ("copyright", _) => one(FormEdit::Copyright(value.into())),
         ("metadata", "keep") => one(FormEdit::Metadata(MetadataPolicy::Keep)),
         ("metadata", "strip") => one(FormEdit::Metadata(MetadataPolicy::Strip)),
         ("folder", _) => one(FormEdit::Folder(value.into())),
@@ -990,7 +1015,10 @@ mod tests {
             "export:open export:format=png export:format=tiff export:format=jpeg \
              export:quality=85 export:size=none export:size=2048 export:metadata=strip \
              export:metadata=keep export:folder=/tmp/out export:name={name}-{n} \
-             export:after=reveal export:after=none export:start wait-export",
+             export:after=reveal export:after=none export:border=2.5 export:border=none \
+             export:border-color=black export:border-color=white export:border-color=gray \
+             export:border-color=#1a2b3c export:dpi=240 export:copyright=©Dan \
+             export:copyright= export:start wait-export",
         )
         .unwrap();
         let edit = |e| Step::Export(ExportStep::Edit(vec![e]));
@@ -1013,6 +1041,21 @@ mod tests {
                 edit(FormEdit::Pattern("{name}-{n}".into())),
                 edit(FormEdit::After(AfterExport::Reveal)),
                 edit(FormEdit::After(AfterExport::Nothing)),
+                Step::Export(ExportStep::Edit(vec![
+                    FormEdit::Bordered(true),
+                    FormEdit::BorderWidth(BorderWidth::new(25).unwrap())
+                ])),
+                edit(FormEdit::Bordered(false)),
+                edit(FormEdit::BorderColor(BorderColor::Black)),
+                edit(FormEdit::BorderColor(BorderColor::White)),
+                edit(FormEdit::BorderColor(BorderColor::Gray)),
+                Step::Export(ExportStep::Edit(vec![
+                    FormEdit::BorderColor(BorderColor::Custom),
+                    FormEdit::BorderHex("#1a2b3c".into())
+                ])),
+                edit(FormEdit::Dpi(Dpi::new(240).unwrap())),
+                edit(FormEdit::Copyright("©Dan".into())),
+                edit(FormEdit::Copyright(String::new())),
                 Step::Export(ExportStep::Start),
                 Step::WaitExport,
             ]
@@ -1102,6 +1145,11 @@ mod tests {
             "export:size=big",
             "export:metadata=some",
             "export:after=later",
+            "export:border=11",
+            "export:border=wide",
+            "export:dpi=0",
+            "export:dpi=70000",
+            "export:dpi=high",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
