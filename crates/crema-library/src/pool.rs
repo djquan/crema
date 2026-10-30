@@ -133,8 +133,12 @@ impl<J: Send + 'static> PriorityPool<J> {
     }
 
     /// Reorders waiting jobs by distance from `visible` and drops those further than one
-    /// screen (`visible.len()` positions) above or below it.
+    /// screen (`visible.len()` positions) above or below it. An empty `visible`, from a grid
+    /// not laid out yet, has no screen to measure by and leaves the queue as it is.
     pub fn reprioritize(&self, visible: Range<usize>) {
+        if visible.is_empty() {
+            return;
+        }
         let mut state = self.lock();
         let margin = visible.len();
         let visible = Some(visible);

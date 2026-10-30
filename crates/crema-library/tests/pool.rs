@@ -288,3 +288,31 @@ fn the_thumbnail_pool_delivers_each_asset_by_id() {
     ));
     assert_eq!(source(2).unwrap(), ThumbSource::Develop);
 }
+
+/// A grid that has not been laid out reports an empty viewport; that must not cost the queue.
+#[test]
+fn an_empty_viewport_leaves_the_queue_as_it_is() {
+    let (pool, results, gate) = parked(1);
+    for n in [5, 2, 9, 0, 7] {
+        pool.request(id(n), n, n);
+    }
+    pool.reprioritize(0..0);
+    pool.reprioritize(3..3);
+    let pending = pool.pending();
+    assert_eq!(drain(pool, results, &gate), vec![0, 2, 5, 7, 9]);
+    assert_eq!(pending, 5);
+
+    let (pool, results, gate) = parked(1);
+    pool.reprioritize(50..60);
+    for n in [0, 55, 61, 49, 100] {
+        pool.request(id(n), n, n);
+    }
+    pool.reprioritize(20..20);
+    let pending = pool.pending();
+    assert_eq!(
+        drain(pool, results, &gate),
+        vec![55, 49, 61, 100, 0],
+        "still ranked against the last real viewport"
+    );
+    assert_eq!(pending, 5);
+}
