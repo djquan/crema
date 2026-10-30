@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 
 use crema_core::KeywordPath;
+use crema_io::xmp::KeywordChange;
 
 use super::*;
 use crate::keymap::Scope;
@@ -30,12 +31,14 @@ fn on_disk(h: &Harness, name: &str) -> Vec<String> {
     shown(&xmp::read(asset).unwrap().keywords)
 }
 
+/// Leaves exactly `keywords` in `name`'s sidecar, as another app would.
 fn tag_on_disk(dir: &TempDir, name: &str, keywords: &[&str]) {
     let asset = crate::testing::asset_at(&dir.path().join(name));
+    let before = xmp::read(&asset).unwrap().keywords;
     xmp::write(
         &asset,
         &SidecarChange {
-            keywords: Some(set(keywords)),
+            keywords: KeywordChange::between(&before, &set(keywords)),
             ..SidecarChange::default()
         },
     )
@@ -59,14 +62,19 @@ fn suggestions(h: &Harness) -> Vec<String> {
         .collect()
 }
 
-fn keyword_writes(h: &Harness) -> Vec<(String, Vec<String>)> {
+/// Each keyword write as `(asset, added, removed)`.
+fn keyword_writes(h: &Harness) -> Vec<(String, Vec<String>, Vec<String>)> {
     h.writes
         .iter()
         .map(|effect| match effect {
-            Effect::Write { id, change, .. } => (
-                name(&h.app, *id),
-                shown(change.keywords.as_ref().expect("a keyword write")),
-            ),
+            Effect::Write { id, change, .. } => {
+                assert!(!change.keywords.is_empty(), "a keyword write");
+                (
+                    name(&h.app, *id),
+                    shown(&change.keywords.add),
+                    shown(&change.keywords.remove),
+                )
+            }
             other => panic!("not a write: {other:?}"),
         })
         .collect()
@@ -126,11 +134,13 @@ fn enter_in_the_add_field_adds_to_the_whole_selection_and_writes_it() {
         [
             (
                 "IMG_4002.JPG".to_string(),
-                vec!["Animals > Dog".to_string()]
+                vec!["Animals > Dog".to_string()],
+                Vec::new()
             ),
-            ("IMG_4095.DNG".into(), vec!["Animals > Dog".into()]),
-            ("IMG_4103.DNG".into(), vec!["Animals > Dog".into()]),
-        ]
+            ("IMG_4095.DNG".into(), vec!["Animals > Dog".into()], Vec::new()),
+            ("IMG_4103.DNG".into(), vec!["Animals > Dog".into()], Vec::new()),
+        ],
+        "each write adds the keyword and removes nothing"
     );
     assert_eq!(h.app.writes_pending(), 3);
     h.flush_writes();
@@ -301,8 +311,8 @@ fn a_keyword_typed_in_another_case_takes_the_library_spelling() {
     submit(&mut h, "beach > dog");
     assert_eq!(
         keywords_of(&h, "IMG_3324.HEIC"),
-        ["Animals > Dog", "beach > dog"],
-        "a new path keeps its own spelling"
+        ["Animals > Dog", "Beach > Dog"],
+        "a new path takes each level's known spelling"
     );
 }
 
@@ -324,10 +334,15 @@ fn the_sheet_counts_keywords_across_the_selection_and_adds_or_removes_for_all() 
     h.send(Message::Keyword(KeywordEdit::Add(path("Beach"))));
     assert_eq!(
         keyword_writes(&h),
-        [("IMG_3324.HEIC".to_string(), vec!["Beach".to_string()])]
+        [("IMG_3324.HEIC".to_string(), vec!["Beach".to_string()], Vec::new())]
     );
     h.send(Message::Keyword(KeywordEdit::Remove(path("Animals > Dog"))));
     assert_eq!(keywords_of(&h, "DSC00294.ARW"), ["Beach"]);
+    assert_eq!(
+        keyword_writes(&h).last().unwrap(),
+        &("DSC00294.ARW".to_string(), Vec::new(), vec!["Animals > Dog".to_string()]),
+        "a removal writes only the removal"
+    );
     assert!(
         h.app
             .keyword_sheet()

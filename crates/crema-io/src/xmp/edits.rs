@@ -2,7 +2,7 @@ use crema_core::EditParams;
 
 /// Why a `crema:Edits` value could not be read. Callers treat any of these as default edits;
 /// the stored value is left in the sidecar untouched until Crema writes new edits.
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum EditsError {
     #[error("crema:Edits holds markup, not text")]
     NotText,

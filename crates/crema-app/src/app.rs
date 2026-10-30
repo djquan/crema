@@ -17,6 +17,7 @@ use iced::widget::image::Handle;
 use iced::{Point, Size};
 
 use crate::compare::{Compare, Pane};
+use crate::disk::TrashFailure;
 use crate::crop::{Guides, Preset};
 use crate::export::{ExportSheet, FormEdit};
 use crate::grid::{self, Layout};
@@ -215,7 +216,7 @@ pub enum Message {
         generation: u64,
         rereads: Vec<Reread>,
     },
-    Trashed(Vec<(AssetId, Result<(), String>)>),
+    Trashed(Vec<(AssetId, Result<(), TrashFailure>)>),
     Failed(String),
     Key(KeySpec, Mods),
     Modifiers(Mods),
@@ -620,10 +621,11 @@ impl App {
             }
             Message::Trashed(results) => {
                 let mut gone = Vec::new();
+                let mut failures = Vec::new();
                 for (id, result) in results {
                     match result {
                         Ok(()) => gone.push(id),
-                        Err(reason) => self.notice = Some(reason),
+                        Err(failure) => failures.push(failure),
                     }
                 }
                 for id in &gone {
@@ -631,7 +633,20 @@ impl App {
                 }
                 self.saves.forget(&gone);
                 self.library.remove(&gone);
-                self.requery()
+                if let Some(first) = failures.first() {
+                    self.notice = Some(match failures.len() {
+                        1 => format!("Not moved to the Trash: {}", first.reason),
+                        n => format!(
+                            "{} items not moved to the Trash: {}",
+                            thousands(n),
+                            first.reason
+                        ),
+                    });
+                }
+                match self.folder {
+                    Some(index) if failures.iter().any(|f| f.partial) => self.open_folder(index),
+                    _ => self.requery(),
+                }
             }
             Message::Failed(reason) => {
                 self.notice = Some(reason);

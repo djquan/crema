@@ -21,7 +21,7 @@ photos="$work/photos"
 mkdir -p "$photos" "$work/before" "$work/config" "$work/cache" "$shots"
 cp "$root"/fixtures/raw/* "$photos/"
 cp "$photos/DSC00294.xmp" "$photos/P8050110.xmp" "$work/before/"
-exiftool -b -XMP "$photos/IMG_4002.JPG" >"$work/before/IMG_4002.xmp"
+exiftool -b -XMP "$photos/IMG_4002.JPG" >"$work/before/IMG_4002.JPG.xmp"
 originals() { (cd "$photos" && shasum -a 256 $(ls | grep -v '\.xmp$')); }
 originals >"$work/originals.sha"
 
@@ -45,7 +45,7 @@ expect_line "$work/culled.txt" "P8050110.ORF 0 Picked"
 expect_line "$work/culled.txt" "IMG_4002.JPG 0 Rejected"
 
 strip() { perl -0pe 's/\s+(?:xmlns:crema|crema:\w+|xmp:Rating)="[^"]*"//g' "$1"; }
-for sidecar in DSC00294.xmp P8050110.xmp IMG_4002.xmp; do
+for sidecar in DSC00294.xmp P8050110.xmp IMG_4002.JPG.xmp; do
     before="$work/before/$sidecar" after="$photos/$sidecar"
     [ -f "$after" ] || fail "$sidecar was not written"
     cmp -s "$before" "$after" && fail "$sidecar did not change"
@@ -105,7 +105,7 @@ expect_readback() {
     echo "exiftool $1: $got"
 }
 expect_readback DSC00294.xmp "Animals##Dog##Sunset Animals|Dog##Sunset"
-expect_readback IMG_3324.xmp "Animals##Dog##Sunset Animals|Dog##Sunset"
+expect_readback IMG_3324.HEIC.xmp "Animals##Dog##Sunset Animals|Dog##Sunset"
 expect_readback P8050110.xmp "Places##Italy Places|Italy"
 echo "keywords: only the keyword bags and their namespaces changed; exiftool reads them back"
 echo "sidecar-check: OK"

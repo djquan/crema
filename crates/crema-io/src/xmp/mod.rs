@@ -4,17 +4,20 @@
 mod edits;
 mod scan;
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crema_core::{Asset, EditParams, Flag, Keyword, KeywordPath, Rating};
 
 pub use edits::{EditsError, decode_edits, encode_edits};
 pub use scan::CREMA_NS;
-use scan::{Children, InsertionPoint, Prop, RDF_NS, Site, Value, indent_at};
+use scan::{Children, InsertionPoint, Item, Prop, RDF_NS, Site, Value, indent_at};
 
 use crate::embedded::embedded_xmp;
 
@@ -24,6 +27,8 @@ pub enum XmpError {
     Io { path: PathBuf, source: io::Error },
     #[error("{}: not UTF-8", .0.display())]
     NotUtf8(PathBuf),
+    #[error("{}: is empty; another program may be writing it, else delete it", .0.display())]
+    Empty(PathBuf),
     #[error("{}: not an image Crema reads", .0.display())]
     UnknownFormat(PathBuf),
     #[error("malformed XMP: {0}")]
@@ -35,7 +40,7 @@ pub enum XmpError {
 }
 
 /// What Crema reads from a sidecar. A missing property reads as its default.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Sidecar {
     pub rating: Rating,
     pub flag: Flag,
@@ -61,9 +66,66 @@ impl Default for Sidecar {
 pub struct SidecarChange {
     pub rating: Option<Rating>,
     pub flag: Option<Flag>,
-    /// The whole set, replacing the one stored.
-    pub keywords: Option<BTreeSet<KeywordPath>>,
+    pub keywords: KeywordChange,
     pub edits: Option<EditParams>,
+}
+
+impl SidecarChange {
+    /// This change followed by `later`, as one change: the later value of a property wins,
+    /// and keyword additions and removals fold together.
+    pub fn then(self, later: SidecarChange) -> SidecarChange {
+        SidecarChange {
+            rating: later.rating.or(self.rating),
+            flag: later.flag.or(self.flag),
+            keywords: self.keywords.then(later.keywords),
+            edits: later.edits.or(self.edits),
+        }
+    }
+}
+
+/// Keywords to add to and remove from the set stored, applied to what is on disk at write
+/// time, so keywords another app added meanwhile are kept. Removing a keyword that is not
+/// there and adding one that is are no-ops. Empty leaves the keywords as they are.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct KeywordChange {
+    pub add: BTreeSet<KeywordPath>,
+    pub remove: BTreeSet<KeywordPath>,
+}
+
+impl KeywordChange {
+    /// The change that takes `before` to `after`.
+    pub fn between(before: &BTreeSet<KeywordPath>, after: &BTreeSet<KeywordPath>) -> KeywordChange {
+        KeywordChange {
+            add: after.difference(before).cloned().collect(),
+            remove: before.difference(after).cloned().collect(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.add.is_empty() && self.remove.is_empty()
+    }
+
+    fn then(self, later: KeywordChange) -> KeywordChange {
+        let add = self
+            .add
+            .difference(&later.remove)
+            .chain(&later.add)
+            .cloned()
+            .collect();
+        let remove = self
+            .remove
+            .difference(&later.add)
+            .chain(&later.remove)
+            .cloned()
+            .collect();
+        KeywordChange { add, remove }
+    }
+
+    fn apply(&self, mut keywords: BTreeSet<KeywordPath>) -> BTreeSet<KeywordPath> {
+        keywords.retain(|k| !self.remove.contains(k));
+        keywords.extend(self.add.iter().cloned());
+        keywords
+    }
 }
 
 const CREMA_VERSION: &str = "1";
@@ -82,14 +144,10 @@ pub fn parse(doc: &str) -> Result<Sidecar, XmpError> {
         Some(Value::Text(text)) => Some(text.as_str()),
         _ => None,
     };
-    let items = |prop: Prop| match value(prop) {
-        Some(Value::Items(items)) => items.as_slice(),
-        _ => &[],
-    };
     Ok(Sidecar {
         rating: text(Prop::Rating).map_or(Rating::UNRATED, parse_rating),
         flag: text(Prop::Flag).map_or(Flag::None, parse_flag),
-        keywords: keywords(items(Prop::Subject), items(Prop::HierarchicalSubject)),
+        keywords: keywords(&scan),
         edits: match value(Prop::Edits) {
             None => Ok(EditParams::default()),
             Some(Value::Text(text)) => decode_edits(text),
@@ -98,27 +156,54 @@ pub fn parse(doc: &str) -> Result<Sidecar, XmpError> {
     })
 }
 
+/// The items of every bag found for `prop`, in document order.
+fn bag_items(scan: &scan::Scan, prop: Prop) -> impl Iterator<Item = &Item> {
+    scan.found
+        .iter()
+        .filter(move |f| f.prop == prop)
+        .filter_map(|f| match &f.value {
+            Value::Items(items) => Some(items.as_slice()),
+            _ => None,
+        })
+        .flatten()
+}
+
 /// Every path of `lr:hierarchicalSubject`, plus each `dc:subject` entry that is not a level
 /// of one of them. Lightroom lists every level of a path in `dc:subject` as well, so `Dog`
 /// beside `Animals|Dog` is the same keyword, while a `dc:subject` entry another app added on
 /// its own is a flat keyword. Entries that are not valid keywords are skipped.
-fn keywords(subject: &[String], hierarchical: &[String]) -> BTreeSet<KeywordPath> {
-    let mut paths: BTreeSet<KeywordPath> = hierarchical
-        .iter()
-        .filter_map(|text| KeywordPath::from_lightroom(text).ok())
+fn keywords(scan: &scan::Scan) -> BTreeSet<KeywordPath> {
+    let mut paths: BTreeSet<KeywordPath> = bag_items(scan, Prop::HierarchicalSubject)
+        .filter_map(|item| KeywordPath::from_lightroom(item.text.as_deref()?).ok())
         .collect();
     let levels: HashSet<String> = paths
         .iter()
         .flat_map(|path| path.levels().iter().map(|k| k.as_str().to_string()))
         .collect();
     paths.extend(
-        subject
-            .iter()
-            .filter_map(|text| Keyword::new(text).ok())
+        bag_items(scan, Prop::Subject)
+            .filter_map(|item| Keyword::new(item.text.as_deref()?).ok())
             .filter(|keyword| !levels.contains(keyword.as_str()))
             .map(KeywordPath::flat),
     );
     paths
+}
+
+/// Items of the bags found for `prop` that Crema does not read as keywords, which a patch
+/// carries through as they are: a name with a comma another app wrote, an item holding
+/// markup, a structure. Blank items are dropped.
+fn unread_items(scan: &scan::Scan, prop: Prop) -> Vec<String> {
+    let reads = |text: &str| match prop {
+        Prop::Subject => Keyword::new(text).is_ok(),
+        _ => KeywordPath::from_lightroom(text).is_ok(),
+    };
+    bag_items(scan, prop)
+        .filter(|item| match &item.text {
+            Some(text) => !text.trim().is_empty() && !reads(text),
+            None => true,
+        })
+        .map(|item| item.raw.clone())
+        .collect()
 }
 
 /// What `dc:subject` and `lr:hierarchicalSubject` hold for `keywords`. `dc:subject` lists
@@ -170,30 +255,39 @@ fn flag_value(flag: Flag) -> &'static str {
 
 enum NewValue {
     Text(String),
-    Items(Vec<String>),
+    /// A bag's items: keyword texts to escape, then items carried through as markup.
+    Items { texts: Vec<String>, raw: Vec<String> },
 }
 
 /// Applies `change` to `doc`, replacing each targeted property wherever it already is
 /// (attribute or element form) and inserting missing ones on the first top-level
-/// `rdf:Description`: text as attributes, bags as its first child elements. A bag found in
-/// attribute form, which cannot hold one, moves to element form. Every other byte is copied
-/// through.
+/// `rdf:Description`: text as attributes, bags as child elements after any bag already
+/// there, else first. A bag found in attribute form, which cannot hold one, moves to element
+/// form. Every other byte is copied through, and so are bag items Crema cannot read (see
+/// [`unread_items`]). The document's own line ending and indentation unit are used.
 pub fn patch(doc: &str, change: &SidecarChange) -> Result<String, XmpError> {
     let scan = scan::scan(doc)?;
+    let layout = Layout::of(doc);
     let edits = change.edits.as_ref().map(encode_edits).transpose()?;
     let touches_crema = change.flag.is_some() || edits.is_some();
     let has_hierarchical = scan
         .found
         .iter()
         .any(|f| f.prop == Prop::HierarchicalSubject);
-    let (subject, hierarchical) = match &change.keywords {
-        Some(keywords) => {
-            let (subject, hierarchical) = keyword_bags(keywords, has_hierarchical);
-            (Some(subject), hierarchical)
-        }
-        None => (None, None),
+    let (subject, hierarchical) = if change.keywords.is_empty() {
+        (None, None)
+    } else {
+        let (subject, hierarchical) =
+            keyword_bags(&change.keywords.apply(keywords(&scan)), has_hierarchical);
+        (Some(subject), hierarchical)
     };
     let new_value = |prop: Prop| -> Option<NewValue> {
+        let bag = |texts: Option<Vec<String>>| {
+            texts.map(|texts| NewValue::Items {
+                texts,
+                raw: unread_items(&scan, prop),
+            })
+        };
         match prop {
             Prop::Rating => change.rating.map(|r| NewValue::Text(r.stars().to_string())),
             Prop::Version => touches_crema.then(|| NewValue::Text(CREMA_VERSION.to_string())),
@@ -201,8 +295,8 @@ pub fn patch(doc: &str, change: &SidecarChange) -> Result<String, XmpError> {
                 .flag
                 .map(|f| NewValue::Text(flag_value(f).to_string())),
             Prop::Edits => edits.clone().map(NewValue::Text),
-            Prop::Subject => subject.clone().map(NewValue::Items),
-            Prop::HierarchicalSubject => hierarchical.clone().map(NewValue::Items),
+            Prop::Subject => bag(subject.clone()),
+            Prop::HierarchicalSubject => bag(hierarchical.clone()),
         }
     };
 
@@ -219,22 +313,22 @@ pub fn patch(doc: &str, change: &SidecarChange) -> Result<String, XmpError> {
                 (Site::Attribute { value: range, .. }, NewValue::Text(text)) => {
                     (range.clone(), escape_attribute(text))
                 }
-                (Site::Attribute { whole, .. }, NewValue::Items(_)) => {
+                (Site::Attribute { whole, .. }, NewValue::Items { .. }) => {
                     splices.push((whole.clone(), String::new()));
                     continue;
                 }
                 (Site::ElementContent(range), NewValue::Text(text)) => {
                     (range.clone(), escape_text(text))
                 }
-                (Site::ElementContent(range), NewValue::Items(items)) => (
+                (Site::ElementContent(range), NewValue::Items { texts, raw }) => (
                     range.clone(),
-                    bag_content(items, indent_at(doc, range.start), rdf),
+                    bag_content(texts, raw, indent_at(doc, range.start), rdf, &layout),
                 ),
                 (Site::EmptyElement { range, qname }, value) => {
                     let content = match value {
                         NewValue::Text(text) => escape_text(text),
-                        NewValue::Items(items) => {
-                            bag_content(items, indent_at(doc, range.start), rdf)
+                        NewValue::Items { texts, raw } => {
+                            bag_content(texts, raw, indent_at(doc, range.start), rdf, &layout)
                         }
                     };
                     (range.clone(), format!("<{qname}>{content}</{qname}>"))
@@ -254,7 +348,24 @@ pub fn patch(doc: &str, change: &SidecarChange) -> Result<String, XmpError> {
         let mut attributes = String::new();
         let mut elements = String::new();
         let mut declared: Vec<(String, &str)> = Vec::new();
-        let child_indent = format!("{} ", point.indent);
+        // New bags go after the last bag already in element form, so `lr:hierarchicalSubject`
+        // follows `dc:subject` as Lightroom orders them, else first among the children.
+        let after_bag = scan
+            .found
+            .iter()
+            .filter(|f| f.prop.is_bag() && f.after.is_some())
+            .max_by_key(|f| f.after)
+            .map(|f| {
+                let start = match &f.site {
+                    Site::ElementContent(range) | Site::EmptyElement { range, .. } => range.start,
+                    Site::Attribute { whole, .. } => whole.start,
+                };
+                (f.after.expect("filtered"), indent_at(doc, start).to_string())
+            });
+        let child_indent = match &after_bag {
+            Some((_, indent)) => indent.clone(),
+            None => format!("{}{}", point.indent, layout.unit),
+        };
         for (prop, value) in &missing {
             let namespace = prop.namespace();
             let bound = point.prefix_for(namespace).map(str::to_string).or_else(|| {
@@ -279,15 +390,19 @@ pub fn patch(doc: &str, change: &SidecarChange) -> Result<String, XmpError> {
                     point.separator,
                     escape_attribute(text)
                 )),
-                NewValue::Items(items) => elements.push_str(&format!(
-                    "\n{child_indent}<{name}>{}</{name}>",
-                    bag_content(items, &child_indent, point.prefix_for(RDF_NS))
+                NewValue::Items { texts, raw } => elements.push_str(&format!(
+                    "{}{child_indent}<{name}>{}</{name}>",
+                    layout.newline,
+                    bag_content(texts, raw, &child_indent, point.prefix_for(RDF_NS), &layout)
                 )),
             }
         }
         splices.push((point.at..point.at, declarations + &attributes));
         if !elements.is_empty() {
-            splices.push(insert_children(point, elements));
+            splices.push(match after_bag {
+                Some((at, _)) => (at..at, elements),
+                None => insert_children(point, elements, &layout),
+            });
         }
     }
 
@@ -304,34 +419,67 @@ pub fn patch(doc: &str, change: &SidecarChange) -> Result<String, XmpError> {
 }
 
 /// Where `elements` go to become the first children of the insertion point's description.
-fn insert_children(point: &InsertionPoint, elements: String) -> (std::ops::Range<usize>, String) {
+fn insert_children(
+    point: &InsertionPoint,
+    elements: String,
+    layout: &Layout,
+) -> (std::ops::Range<usize>, String) {
     match &point.children {
         Children::After(at) => (*at..*at, elements),
         Children::SelfClosing { close, qname } => (
             close.clone(),
-            format!(">{elements}\n{}</{qname}>", point.indent),
+            format!(">{elements}{}{}</{qname}>", layout.newline, point.indent),
         ),
     }
 }
 
+/// How the document breaks lines and steps indentation, so inserted text matches it.
+struct Layout {
+    newline: &'static str,
+    unit: &'static str,
+}
+
+impl Layout {
+    fn of(doc: &str) -> Layout {
+        let newline = if doc.contains("\r\n") { "\r\n" } else { "\n" };
+        let unit = if doc.lines().any(|line| line.starts_with('\t')) {
+            "\t"
+        } else {
+            " "
+        };
+        Layout { newline, unit }
+    }
+}
+
 /// The content of a bag property on a line indented by `indent`, in the Adobe XMP SDK's
-/// layout. Without an `rdf` prefix in scope the bag declares its own.
-fn bag_content(items: &[String], indent: &str, rdf: Option<&str>) -> String {
+/// layout: keyword `texts` escaped, then `raw` items as they were. Without an `rdf` prefix
+/// in scope the bag declares its own.
+fn bag_content(
+    texts: &[String],
+    raw: &[String],
+    indent: &str,
+    rdf: Option<&str>,
+    layout: &Layout,
+) -> String {
     let (rdf, declaration) = match rdf {
         Some(prefix) => (prefix, String::new()),
         None => ("rdf", format!(" xmlns:rdf=\"{RDF_NS}\"")),
     };
-    if items.is_empty() {
-        return format!("\n{indent} <{rdf}:Bag{declaration}/>\n{indent}");
+    let (nl, unit) = (layout.newline, layout.unit);
+    if texts.is_empty() && raw.is_empty() {
+        return format!("{nl}{indent}{unit}<{rdf}:Bag{declaration}/>{nl}{indent}");
     }
-    let mut out = format!("\n{indent} <{rdf}:Bag{declaration}>");
-    for item in items {
+    let mut out = format!("{nl}{indent}{unit}<{rdf}:Bag{declaration}>");
+    for text in texts {
         out.push_str(&format!(
-            "\n{indent}  <{rdf}:li>{}</{rdf}:li>",
-            escape_text(item)
+            "{nl}{indent}{unit}{unit}<{rdf}:li>{}</{rdf}:li>",
+            escape_text(text)
         ));
     }
-    out.push_str(&format!("\n{indent} </{rdf}:Bag>\n{indent}"));
+    for item in raw {
+        out.push_str(&format!("{nl}{indent}{unit}{unit}{item}"));
+    }
+    out.push_str(&format!("{nl}{indent}{unit}</{rdf}:Bag>{nl}{indent}"));
     out
 }
 
@@ -366,7 +514,8 @@ pub(crate) fn escape_text(value: &str) -> String {
     quick_xml::escape::partial_escape(value).into_owned()
 }
 
-/// The asset's sidecar if it exists, else the first embedded packet among its files, else
+/// The asset's sidecar if it exists, else the sidecar an earlier Crema named differently
+/// (see [`Asset::old_sidecar_path`]), else the first embedded packet among its files, else
 /// an empty sidecar.
 pub fn read(asset: &Asset) -> Result<Sidecar, XmpError> {
     match current_document(asset)? {
@@ -375,35 +524,119 @@ pub fn read(asset: &Asset) -> Result<Sidecar, XmpError> {
     }
 }
 
-/// Patches the asset's current document (see [`read`]) into its sidecar, starting from a
-/// minimal document when there is none. The write is atomic and skipped when the document
-/// would not change. Writers take turns on the sidecar's directory, so another process
-/// writing the same sidecar never loses this change or has its own lost. A symlinked sidecar
-/// stays a link, and the file it points to is replaced.
+/// Patches the asset's current document (see [`read`]) into its sidecar: a one-job
+/// [`write_batch`].
 pub fn write(asset: &Asset, change: &SidecarChange) -> Result<(), XmpError> {
+    write_batch(&[(asset, change)]).pop().expect("one job")?;
+    Ok(())
+}
+
+/// How long a writer waits for another process to finish with a directory before giving up.
+const LOCK_WAIT: Duration = Duration::from_secs(10);
+
+/// How long a writer waits for an empty sidecar to fill in before refusing to touch it.
+const EMPTY_WAIT: Duration = Duration::from_secs(1);
+
+/// Patches each job's change into its asset's sidecar, starting from a minimal document when
+/// there is none; an old sidecar under another name seeds the new one and stays as it was.
+/// Results come back in job order, and one job's failure never fails another.
+///
+/// Each write is atomic and skipped when the document would not change. Writers take turns
+/// on a sidecar's directory, so another process writing the same sidecar never loses this
+/// change or has its own lost; a directory's jobs share one turn and one directory fsync. A
+/// symlinked sidecar stays a link, and the file it points to is replaced.
+///
+/// A job is refused, leaving the sidecar as it was, when the directory stays locked by
+/// another process for [`LOCK_WAIT`], when the sidecar is empty and stays so for
+/// [`EMPTY_WAIT`] (another app may be rewriting it in place), or when the sidecar is
+/// read-only.
+pub fn write_batch(jobs: &[(&Asset, &SidecarChange)]) -> Vec<Result<Sidecar, XmpError>> {
+    let mut results: Vec<Option<Result<Sidecar, XmpError>>> = (0..jobs.len()).map(|_| None).collect();
+    let mut by_dir: BTreeMap<PathBuf, Vec<usize>> = BTreeMap::new();
+    for (index, (asset, _)) in jobs.iter().enumerate() {
+        let dir = parent_dir(&follow_links(&asset.sidecar_path())).to_path_buf();
+        by_dir.entry(dir).or_default().push(index);
+    }
+    for (dir, indices) in by_dir {
+        let turn = match lock_dir(&dir) {
+            Ok(turn) => turn,
+            Err(e) => {
+                for index in indices {
+                    results[index] = Some(Err(XmpError::Io {
+                        path: dir.clone(),
+                        source: io::Error::new(e.kind(), e.to_string()),
+                    }));
+                }
+                continue;
+            }
+        };
+        sweep_stale_temps(&dir);
+        let mut written = false;
+        for index in indices {
+            let (asset, change) = jobs[index];
+            results[index] = Some(write_one(asset, change, &mut written));
+        }
+        if written {
+            // A failed directory fsync is the only way the batch's renames could still be
+            // lost in a crash, and it is rare enough that it does not change the results.
+            let _ = fs::File::open(&dir).and_then(|d| d.sync_all());
+        }
+        drop(turn);
+    }
+    results.into_iter().map(|r| r.expect("every job ran")).collect()
+}
+
+/// One job of a batch, with the directory's turn already taken. Sets `written` when the
+/// sidecar was replaced and the directory needs an fsync.
+fn write_one(asset: &Asset, change: &SidecarChange, written: &mut bool) -> Result<Sidecar, XmpError> {
     let path = follow_links(&asset.sidecar_path());
     let io_error = |source| XmpError::Io {
         path: path.clone(),
         source,
     };
-    let _turn = lock_dir(parent_dir(&path)).map_err(io_error)?;
-    let current = current_document(asset)?;
+    let current = current_document_for_write(asset)?;
     let patched = patch(current.as_deref().unwrap_or(MINIMAL_DOCUMENT), change)?;
-    if current.as_deref() == Some(patched.as_str()) {
-        return Ok(());
+    if current.as_deref() != Some(patched.as_str()) {
+        replace_file(&path, patched.as_bytes()).map_err(io_error)?;
+        *written = true;
     }
-    write_atomically(&path, patched.as_bytes()).map_err(io_error)
+    parse(&patched)
 }
 
 /// An exclusive advisory lock on `dir`, held until the handle drops. `None` on a filesystem
-/// without locks, where writers fall back to racing as they did before.
+/// without locks, where writers fall back to racing as they did before. Waits up to
+/// [`LOCK_WAIT`] for another process to let go.
 fn lock_dir(dir: &Path) -> io::Result<Option<fs::File>> {
     let handle = fs::File::open(dir)?;
-    match handle.lock() {
-        Ok(()) => Ok(Some(handle)),
-        Err(e) if e.kind() == io::ErrorKind::Unsupported => Ok(None),
-        Err(e) => Err(e),
+    let deadline = Instant::now() + LOCK_WAIT;
+    loop {
+        match handle.try_lock() {
+            Ok(()) => return Ok(Some(handle)),
+            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!(
+                        "another program has held this folder's lock for {} seconds; try again once it is done",
+                        LOCK_WAIT.as_secs()
+                    ),
+                ));
+            }
+            Err(fs::TryLockError::Error(e)) if locks_unsupported(&e) => return Ok(None),
+            Err(fs::TryLockError::Error(e)) => return Err(e),
+        }
     }
+}
+
+/// Whether a lock error means the filesystem has no locks (NFS without lockd, some SMB
+/// mounts) rather than a failure to report. ENOLCK is 77 on macOS and the BSDs, 37 on Linux.
+fn locks_unsupported(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+    ) || e.raw_os_error() == Some(if cfg!(target_os = "linux") { 37 } else { 77 })
 }
 
 /// `path` with every symlink in its last component followed, so a write replaces the file a
@@ -428,21 +661,65 @@ fn parent_dir(path: &Path) -> &Path {
 }
 
 fn current_document(asset: &Asset) -> Result<Option<String>, XmpError> {
-    match read_sidecar(&asset.sidecar_path())? {
-        Some(doc) => Ok(Some(doc)),
-        None => embedded_document(asset),
+    if let Some(doc) = read_sidecar(&asset.sidecar_path())?.text() {
+        return Ok(Some(doc));
+    }
+    if let Some(old) = asset.old_sidecar_path()
+        && let Some(doc) = read_sidecar(&old)?.text()
+    {
+        return Ok(Some(doc));
+    }
+    embedded_document(asset)
+}
+
+/// [`current_document`] for a write, which must not take an empty sidecar for a missing one:
+/// another app may have truncated it to rewrite it in place, and patching a bare document
+/// over it would lose everything that app was about to write back. The write waits
+/// [`EMPTY_WAIT`] for the document to appear, then refuses.
+fn current_document_for_write(asset: &Asset) -> Result<Option<String>, XmpError> {
+    let path = asset.sidecar_path();
+    let deadline = Instant::now() + EMPTY_WAIT;
+    loop {
+        match read_sidecar(&path)? {
+            SidecarFile::Empty if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            SidecarFile::Empty => return Err(XmpError::Empty(path)),
+            SidecarFile::Text(doc) => return Ok(Some(doc)),
+            SidecarFile::Missing => break,
+        }
+    }
+    if let Some(old) = asset.old_sidecar_path()
+        && let Some(doc) = read_sidecar(&old)?.text()
+    {
+        return Ok(Some(doc));
+    }
+    embedded_document(asset)
+}
+
+enum SidecarFile {
+    Text(String),
+    /// Exists but holds nothing or only whitespace.
+    Empty,
+    Missing,
+}
+
+impl SidecarFile {
+    fn text(self) -> Option<String> {
+        match self {
+            SidecarFile::Text(doc) => Some(doc),
+            SidecarFile::Empty | SidecarFile::Missing => None,
+        }
     }
 }
 
-/// The sidecar's text, or `None` when there is no sidecar. An empty or blank file counts as
-/// none, since another app may have created it and crashed before writing a document.
-fn read_sidecar(path: &Path) -> Result<Option<String>, XmpError> {
+fn read_sidecar(path: &Path) -> Result<SidecarFile, XmpError> {
     match fs::read(path) {
-        Ok(bytes) if bytes.iter().all(u8::is_ascii_whitespace) => Ok(None),
+        Ok(bytes) if bytes.iter().all(u8::is_ascii_whitespace) => Ok(SidecarFile::Empty),
         Ok(bytes) => String::from_utf8(bytes)
-            .map(Some)
+            .map(SidecarFile::Text)
             .map_err(|_| XmpError::NotUtf8(path.to_path_buf())),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(SidecarFile::Missing),
         Err(source) => Err(XmpError::Io {
             path: path.to_path_buf(),
             source,
@@ -459,31 +736,91 @@ fn embedded_document(asset: &Asset) -> Result<Option<String>, XmpError> {
     Ok(None)
 }
 
-/// Writes to a temporary file beside `path`, fsyncs it, and renames it into place, so a crash
-/// leaves either the old file or the new one. An existing file's permissions carry over. When
-/// `path` is a symlink, the link stays and the file it points to is replaced, beside itself.
+/// Writes to a temporary file beside `path`, fsyncs it, renames it into place, and fsyncs
+/// the directory, so a crash leaves either the old file or the new one. An existing file
+/// keeps its permissions, and one that is read-only is left alone with an error. When `path`
+/// is a symlink, the link stays and the file it points to is replaced, beside itself.
 pub fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
     let path = &follow_links(path);
+    replace_file(path, bytes)?;
+    fs::File::open(parent_dir(path))?.sync_all()
+}
+
+/// The longest file name most filesystems take, in bytes.
+const NAME_MAX: usize = 255;
+
+/// The marker in a temporary file's name, `.NAME.crema-PID-N.tmp`, that lets a later writer
+/// tell Crema's leftovers from other hidden files.
+const TEMP_MARKER: &str = ".crema-";
+
+/// [`write_atomically`] without the directory fsync, for a batch that fsyncs once.
+fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
     let dir = parent_dir(path);
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let tmp = dir.join(format!(
-        ".{name}.{}.{}.tmp",
+    let existing = match fs::OpenOptions::new().write(true).open(path) {
+        Ok(_) => Some(fs::metadata(path)?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let suffix = format!(
+        "{TEMP_MARKER}{}-{}.tmp",
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
+    );
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let room = NAME_MAX - 1 - suffix.len();
+    let mut keep = name.len().min(room);
+    while !name.is_char_boundary(keep) {
+        keep -= 1;
+    }
+    let tmp = dir.join(format!(".{}{suffix}", &name[..keep]));
     let result = (|| {
         let mut file = fs::File::create(&tmp)?;
         file.write_all(bytes)?;
-        if let Ok(meta) = fs::metadata(path) {
+        if let Some(meta) = &existing {
             file.set_permissions(meta.permissions())?;
         }
         file.sync_all()?;
-        fs::rename(&tmp, path)?;
-        fs::File::open(dir)?.sync_all()
+        fs::rename(&tmp, path)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
     result
+}
+
+/// How old a temporary file must be before a later writer takes it for a leftover of a
+/// writer that was killed mid-write.
+const STALE_TEMP: Duration = Duration::from_secs(60);
+
+/// Removes temporary files left in `dir` by a writer killed mid-write, once per directory
+/// per process, so sync tools do not carry them around forever. Only Crema's own names are
+/// touched (see [`TEMP_MARKER`]), and only once they are [`STALE_TEMP`] old.
+fn sweep_stale_temps(dir: &Path) {
+    static SWEPT: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+    if !SWEPT.lock().unwrap_or_else(|e| e.into_inner()).insert(dir.to_path_buf()) {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.starts_with('.') || !name.ends_with(".tmp") || !name.contains(TEMP_MARKER) {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .ok()
+            .filter(|m| m.is_file())
+            .and_then(|m| m.modified().ok())
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= STALE_TEMP);
+        if stale {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }

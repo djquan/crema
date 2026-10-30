@@ -315,7 +315,7 @@ fn rate_creates_a_sidecar_for_a_single_and_writing_twice_is_stable() {
     let dir = TempDir::new("rate-single");
     let jpeg = dir.copy("IMG_4002.JPG");
     ok(&["rate", s(&jpeg), "5"]);
-    let sidecar = dir.path().join("IMG_4002.xmp");
+    let sidecar = dir.path().join("IMG_4002.JPG.xmp");
     let first = fs::read(&sidecar).unwrap();
     ok(&["rate", s(&jpeg), "5"]);
     assert_eq!(fs::read(&sidecar).unwrap(), first);
@@ -325,7 +325,7 @@ fn rate_creates_a_sidecar_for_a_single_and_writing_twice_is_stable() {
             .rating,
         Rating::MAX
     );
-    assert_eq!(dir.entries(), vec!["IMG_4002.JPG", "IMG_4002.xmp"]);
+    assert_eq!(dir.entries(), vec!["IMG_4002.JPG", "IMG_4002.JPG.xmp"]);
 }
 
 #[test]

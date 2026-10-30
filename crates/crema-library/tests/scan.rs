@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use common::TempDir;
 use crema_core::{Asset, AssetId, CaptureTime, EditParams, Flag, KeywordPath, Rating};
-use crema_io::xmp::{self, SidecarChange};
+use crema_io::xmp::{self, KeywordChange, SidecarChange};
 use crema_library::{DirBatch, Problem, Root, Scanned, scan, walk};
 
 fn keywords(texts: &[&str]) -> BTreeSet<KeywordPath> {
@@ -192,7 +192,10 @@ fn reads_sidecar_rating_flag_keywords_and_edits_with_exif_per_asset() {
         &SidecarChange {
             rating: Rating::new(4),
             flag: Some(Flag::Picked),
-            keywords: Some(keywords(&["Animals > Dog", "Sunset"])),
+            keywords: KeywordChange {
+                add: keywords(&["Animals > Dog", "Sunset"]),
+                remove: BTreeSet::new(),
+            },
             edits: Some(edits.clone()),
         },
     )
@@ -325,7 +328,7 @@ fn unreadable_edits_fall_back_to_default_with_a_warning() {
     let dir = TempDir::new("bad-edits");
     dir.copy_fixture("IMG_4002.JPG", "IMG_4002.JPG");
     dir.write(
-        "IMG_4002.xmp",
+        "IMG_4002.JPG.xmp",
         br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:crema="https://crema.photo/ns/1.0/" xmp:Rating="5" crema:Edits="[tone"/></rdf:RDF></x:xmpmeta>"#,
     );
     let batches = scan_all(&[root(dir.path(), false)]);
@@ -334,7 +337,7 @@ fn unreadable_edits_fall_back_to_default_with_a_warning() {
     assert_eq!(scanned.meta.edits, EditParams::default());
     let warnings = &batches[0].warnings;
     assert_eq!(warnings.len(), 1, "{warnings:?}");
-    assert_eq!(warnings[0].path, dir.path().join("IMG_4002.xmp"));
+    assert_eq!(warnings[0].path, dir.path().join("IMG_4002.JPG.xmp"));
     assert!(matches!(warnings[0].problem, Problem::Edits(_)));
 }
 
@@ -390,7 +393,7 @@ fn assets_sharing_a_stem_each_read_their_own_sidecar() {
     }
     dir.write(
         "X.xmp",
-        fs::read(dir.path().join("Y.xmp")).unwrap().as_slice(),
+        fs::read(dir.path().join("Y.JPG.xmp")).unwrap().as_slice(),
     );
 
     let batches = scan_all(&[root(dir.path(), false)]);
@@ -400,7 +403,7 @@ fn assets_sharing_a_stem_each_read_their_own_sidecar() {
     let sidecar = |name: &str| scanned[name].asset.sidecar_path();
     assert_eq!(sidecar("X.HEIC"), dir.path().join("X.HEIC.xmp"));
     assert_eq!(sidecar("X.JPG"), dir.path().join("X.JPG.xmp"));
-    assert_eq!(sidecar("Y.JPG"), dir.path().join("Y.xmp"));
+    assert_eq!(sidecar("Y.JPG"), dir.path().join("Y.JPG.xmp"));
     let rating = |name: &str| scanned[name].meta.rating;
     assert_eq!(rating("X.HEIC"), Rating::new(2).unwrap());
     assert_eq!(rating("X.JPG"), Rating::new(4).unwrap());
@@ -409,6 +412,49 @@ fn assets_sharing_a_stem_each_read_their_own_sidecar() {
         Rating::new(5).unwrap(),
         "X.xmp is no one's"
     );
+}
+
+/// The sidecar a JPEG reads never moves when a file of the same stem appears beside it:
+/// its rating, flag, and edits stay in view and new writes land in the same file.
+#[test]
+fn a_sibling_appearing_beside_a_jpeg_does_not_move_its_sidecar() {
+    let dir = TempDir::new("stable-sidecar");
+    let jpeg = dir.copy_fixture("IMG_4002.JPG", "A.JPG");
+    let asset = crema_library::asset_of(&jpeg).unwrap().unwrap();
+    xmp::write(
+        &asset,
+        &SidecarChange {
+            rating: Rating::new(4),
+            flag: Some(Flag::Picked),
+            ..SidecarChange::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(asset.sidecar_path(), dir.path().join("A.JPG.xmp"));
+    dir.write("A.png", b"not decoded here");
+    let scanned = by_name(&scan_all(&[root(dir.path(), false)]))["A.JPG"].clone();
+    assert_eq!(scanned.asset.sidecar_path(), dir.path().join("A.JPG.xmp"));
+    assert_eq!(
+        (scanned.meta.rating, scanned.meta.flag),
+        (Rating::new(4).unwrap(), Flag::Picked)
+    );
+}
+
+/// A lone JPEG whose sidecar an earlier Crema wrote as `STEM.xmp` scans with that
+/// sidecar's values and warns about nothing.
+#[test]
+fn a_lone_jpeg_scans_its_old_stem_sidecar() {
+    let dir = TempDir::new("old-stem-scan");
+    dir.copy_fixture("IMG_4002.JPG", "A.JPG");
+    dir.write(
+        "A.xmp",
+        br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="3"/></rdf:RDF></x:xmpmeta>"#,
+    );
+    let batches = scan_all(&[root(dir.path(), false)]);
+    assert!(batches[0].warnings.is_empty(), "{:?}", batches[0].warnings);
+    let scanned = by_name(&batches)["A.JPG"];
+    assert_eq!(scanned.meta.rating, Rating::new(3).unwrap());
+    assert_eq!(scanned.asset.sidecar_path(), dir.path().join("A.JPG.xmp"));
 }
 
 /// Writes a distinct rating and flag through each listed file's asset, then checks every

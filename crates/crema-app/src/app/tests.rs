@@ -767,7 +767,7 @@ fn rate_then_trash(h: &mut Harness, name: &str, sidecar: &str) {
 #[test]
 fn trashing_an_asset_drops_its_pending_jpeg_write() {
     let mut h = Harness::fixtures();
-    rate_then_trash(&mut h, "IMG_4002.JPG", "IMG_4002.xmp");
+    rate_then_trash(&mut h, "IMG_4002.JPG", "IMG_4002.JPG.xmp");
 }
 
 #[test]
@@ -833,12 +833,55 @@ fn delete_asks_first_and_trashes_the_selection_with_its_pairs() {
 
     h.send(Message::Trashed(vec![
         (single, Ok(())),
-        (pair, Err("permission denied".into())),
+        (
+            pair,
+            Err(TrashFailure {
+                reason: "P8050110.xmp is locked".into(),
+                partial: false,
+            }),
+        ),
     ]));
     assert_eq!(h.names().len(), 6);
     assert!(!h.names().contains(&"P8020007.ORF".to_string()));
-    assert_eq!(h.app.notice.as_deref(), Some("permission denied"));
+    assert_eq!(
+        h.app.notice.as_deref(),
+        Some("Not moved to the Trash: P8050110.xmp is locked")
+    );
     assert_eq!(h.focused().as_deref(), Some("P8050110.ORF"));
+}
+
+#[test]
+fn a_trash_that_moved_part_of_an_asset_rescans_the_folder() {
+    let mut h = Harness::fixtures();
+    let pair = h.id("P8050110.ORF");
+    let single = h.id("P8020007.ORF");
+    fs::remove_file(h.path("P8050110.ORF")).unwrap();
+    h.send(Message::Trashed(vec![
+        (
+            pair,
+            Err(TrashFailure {
+                reason: "P8050110.JPG: denied".into(),
+                partial: true,
+            }),
+        ),
+        (
+            single,
+            Err(TrashFailure {
+                reason: "P8020007.xmp is locked".into(),
+                partial: false,
+            }),
+        ),
+    ]));
+    assert_eq!(
+        h.app.notice.as_deref(),
+        Some("2 items not moved to the Trash: P8050110.JPG: denied")
+    );
+    assert!(
+        h.names().contains(&"P8050110.JPG".to_string()),
+        "the rescan shows what is left: {:?}",
+        h.names()
+    );
+    assert!(!h.names().contains(&"P8050110.ORF".to_string()), "no ghost");
 }
 
 #[test]
@@ -1320,7 +1363,7 @@ fn culling_changes_only_the_rating_and_crema_properties() {
     for (sidecar, before) in [
         ("DSC00294.xmp", &lightroom_raw),
         ("P8050110.xmp", &lightroom_pair),
-        ("IMG_4002.xmp", &embedded),
+        ("IMG_4002.JPG.xmp", &embedded),
     ] {
         let after = fs::read_to_string(h.path(sidecar)).unwrap();
         assert_ne!(&after, before, "{sidecar} changed");
@@ -1337,7 +1380,7 @@ fn culling_changes_only_the_rating_and_crema_properties() {
     );
     let pair = xmp::parse(&fs::read_to_string(h.path("P8050110.xmp")).unwrap()).unwrap();
     assert_eq!(pair.flag, Flag::Picked);
-    let jpeg = xmp::parse(&fs::read_to_string(h.path("IMG_4002.xmp")).unwrap()).unwrap();
+    let jpeg = xmp::parse(&fs::read_to_string(h.path("IMG_4002.JPG.xmp")).unwrap()).unwrap();
     assert_eq!(jpeg.flag, Flag::Rejected);
 }
 

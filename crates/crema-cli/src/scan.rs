@@ -30,6 +30,8 @@ pub struct Report {
     assets_with_sidecar: usize,
     orphan_sidecars: usize,
     full_name_sidecars: usize,
+    /// Assets still read from an old `STEM.xmp` that the next write migrates.
+    old_stem_sidecars: usize,
     unreadable: Vec<String>,
     library: LibraryScan,
 }
@@ -54,6 +56,7 @@ pub fn scan(root: &Path) -> io::Result<Report> {
         assets_with_sidecar: 0,
         orphan_sidecars: 0,
         full_name_sidecars: 0,
+        old_stem_sidecars: 0,
         unreadable: Vec::new(),
         library: LibraryScan::default(),
     };
@@ -93,7 +96,7 @@ fn library_scan(roots: &[Root]) -> LibraryScan {
 impl Report {
     fn add(&mut self, paths: &[PathBuf]) {
         let assets = group_into_assets(paths.iter().cloned());
-        let sidecars: HashSet<PathBuf> = assets.iter().map(Asset::sidecar_path).collect();
+        let mut sidecars: HashSet<PathBuf> = assets.iter().map(Asset::sidecar_path).collect();
         self.assets += assets.len();
         self.pairs += assets
             .iter()
@@ -101,11 +104,16 @@ impl Report {
             .count();
         self.full_name_sidecars += assets
             .iter()
-            .filter(|a| a.sidecar_name() == SidecarName::FileName)
+            .filter(|a| a.sidecar_name() != SidecarName::Stem)
             .count();
 
         for asset in &assets {
-            let has_sidecar = asset.sidecar_path().is_file();
+            let old = asset
+                .old_sidecar_path()
+                .filter(|old| old.is_file() && !asset.sidecar_path().is_file());
+            let has_sidecar = asset.sidecar_path().is_file() || old.is_some();
+            self.old_stem_sidecars += usize::from(old.is_some());
+            sidecars.extend(old);
             self.assets_with_sidecar += usize::from(has_sidecar);
             for file in asset.files() {
                 let row = self.formats.entry(label(file)).or_default();
@@ -180,8 +188,8 @@ impl fmt::Display for Report {
         writeln!(f, "sidecars with no asset: {}", self.orphan_sidecars)?;
         writeln!(
             f,
-            "assets sharing a stem, so named NAME.EXT.xmp: {}",
-            self.full_name_sidecars
+            "assets named NAME.EXT.xmp: {}, of which {} still read an old STEM.xmp",
+            self.full_name_sidecars, self.old_stem_sidecars
         )?;
         let library = &self.library;
         writeln!(
@@ -256,6 +264,8 @@ mod tests {
             ("Q.HEIC", b"heic"),
             ("Q.JPG", &[0xFF, 0xD8, 0xFF, 0xDA]),
             ("Q.JPG.xmp", b"<x:xmpmeta/>"),
+            ("R.JPG", &[0xFF, 0xD8, 0xFF, 0xDA]),
+            ("R.xmp", b"<x:xmpmeta/>"),
             ("sub/D.DNG", b"II*\0\x08\0\0\0\0\0\0\0\0\0"),
             ("sub/D.xmp", b"<x:xmpmeta/>"),
         ];
@@ -270,44 +280,45 @@ mod tests {
             with_embedded_xmp,
         };
         assert_eq!(report.formats["ORF"], row(2, 1, 0));
-        assert_eq!(report.formats["JPEG"], row(3, 2, 1));
+        assert_eq!(report.formats["JPEG"], row(4, 3, 1));
         assert_eq!(report.formats["HEIC"], row(2, 0, 0));
         assert_eq!(report.formats["DNG"], row(1, 1, 0));
         assert_eq!(report.formats.len(), 4);
         assert_eq!(
             report.others,
-            BTreeMap::from([("acr".into(), 1), ("mp4".into(), 1), ("xmp".into(), 4)])
+            BTreeMap::from([("acr".into(), 1), ("mp4".into(), 1), ("xmp".into(), 5)])
         );
-        assert_eq!((report.assets, report.pairs), (7, 1));
+        assert_eq!((report.assets, report.pairs), (8, 1));
         assert_eq!(
-            report.full_name_sidecars, 2,
-            "Q.HEIC and Q.JPG get Q.HEIC.xmp and Q.JPG.xmp"
+            report.full_name_sidecars, 5,
+            "every asset but the pair, the lone ORF, and the DNG"
         );
-        assert_eq!(report.assets_with_sidecar, 3);
-        assert_eq!(report.orphan_sidecars, 1);
+        assert_eq!(report.old_stem_sidecars, 1, "R.JPG still reads R.xmp");
+        assert_eq!(report.assets_with_sidecar, 4);
+        assert_eq!(report.orphan_sidecars, 1, "lonely.xmp; R.xmp is R.JPG's");
         assert!(report.unreadable.is_empty(), "{:?}", report.unreadable);
         assert_eq!(
-            report.library.assets, 7,
+            report.library.assets, 8,
             "the library lists what the inventory counts"
         );
         assert_eq!(
             report.library.warnings,
-            BTreeMap::from([("bad exif", 7), ("bad sidecar", 3)]),
-            "every image and each of the three asset sidecars is a stub"
+            BTreeMap::from([("bad exif", 8), ("bad sidecar", 4)]),
+            "every image and each of the four asset sidecars is a stub"
         );
 
         let text = report.to_string();
         assert!(
-            text.contains("assets 7 (1 RAW+JPEG pairs), 3 with a sidecar"),
+            text.contains("assets 8 (1 RAW+JPEG pairs), 4 with a sidecar"),
             "{text}"
         );
         assert!(text.contains("sidecars with no asset: 1"), "{text}");
         assert!(
-            text.contains("assets sharing a stem, so named NAME.EXT.xmp: 2"),
+            text.contains("assets named NAME.EXT.xmp: 5, of which 1 still read an old STEM.xmp"),
             "{text}"
         );
-        assert!(text.contains("library scan: 7 assets in "), "{text}");
-        assert!(text.contains("  bad exif               7\n"), "{text}");
+        assert!(text.contains("library scan: 8 assets in "), "{text}");
+        assert!(text.contains("  bad exif               8\n"), "{text}");
     }
 
     #[test]

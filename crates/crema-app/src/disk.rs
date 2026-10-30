@@ -168,27 +168,69 @@ pub fn reveal(paths: &[PathBuf]) -> Result<(), String> {
     }
 }
 
-/// An asset's files and its sidecar if it has one: everything that goes to the trash together.
+/// An asset's sidecar if it has one, then its files: everything that goes to the trash
+/// together, in the order it goes.
 pub fn trash_paths(asset: &Asset) -> Vec<PathBuf> {
-    let mut paths: Vec<PathBuf> = asset.files().map(|f| f.path().to_path_buf()).collect();
     let sidecar = asset.sidecar_path();
-    if sidecar.is_file() {
-        paths.push(sidecar);
-    }
-    paths
+    sidecar
+        .is_file()
+        .then_some(sidecar)
+        .into_iter()
+        .chain(asset.files().map(|f| f.path().to_path_buf()))
+        .collect()
 }
 
-pub fn trash(assets: Vec<(AssetId, Asset)>) -> Vec<(AssetId, Result<(), String>)> {
+/// Why an asset did not go to the trash whole.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrashFailure {
+    /// The file that stayed, and why.
+    pub reason: String,
+    /// Some of its files went before one failed, so the folder no longer matches the grid.
+    pub partial: bool,
+}
+
+/// Moves each asset's files and sidecar to the trash. Nothing of an asset moves when one of
+/// its files is locked. The sidecar goes first, so a picture never leaves while its sidecar
+/// stays behind as an orphan that a later file of the same name would pick up.
+pub fn trash(assets: Vec<(AssetId, Asset)>) -> Vec<(AssetId, Result<(), TrashFailure>)> {
     let context = trash_context();
     assets
         .into_iter()
-        .map(|(id, asset)| {
-            let result = context
-                .delete_all(trash_paths(&asset))
-                .map_err(|e| format!("{}: {e}", asset.primary().path().display()));
-            (id, result)
-        })
+        .map(|(id, asset)| (id, trash_one(&context, &trash_paths(&asset))))
         .collect()
+}
+
+fn trash_one(context: &trash::TrashContext, paths: &[PathBuf]) -> Result<(), TrashFailure> {
+    if let Some(path) = paths.iter().find(|p| locked(p)) {
+        return Err(TrashFailure {
+            reason: format!("{} is locked", path.display()),
+            partial: false,
+        });
+    }
+    for (moved, path) in paths.iter().enumerate() {
+        context.delete(path).map_err(|e| TrashFailure {
+            reason: format!("{}: {e}", path.display()),
+            partial: moved > 0,
+        })?;
+    }
+    Ok(())
+}
+
+/// Locked in Finder (`chflags uchg`) or by the system, which the trash refuses to move.
+#[cfg(target_os = "macos")]
+fn locked(path: &Path) -> bool {
+    use std::os::macos::fs::MetadataExt;
+    const UF_IMMUTABLE: u32 = 0x2;
+    const UF_APPEND: u32 = 0x4;
+    const SF_IMMUTABLE: u32 = 0x2_0000;
+    const SF_APPEND: u32 = 0x4_0000;
+    fs::symlink_metadata(path)
+        .is_ok_and(|m| m.st_flags() & (UF_IMMUTABLE | UF_APPEND | SF_IMMUTABLE | SF_APPEND) != 0)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn locked(_: &Path) -> bool {
+    false
 }
 
 /// On macOS, the file manager call rather than the crate's default of scripting Finder,
@@ -219,11 +261,13 @@ mod tests {
         let sidecar = dir.copy("P8050110.xmp");
         let asset = asset_at(&raw);
         assert!(matches!(asset, Asset::Pair { .. }));
-        let mut paths = trash_paths(&asset);
-        paths.sort();
-        let mut expected = vec![raw, jpeg, sidecar];
+        let paths = trash_paths(&asset);
+        assert_eq!(paths[0], sidecar, "the sidecar goes first");
+        let mut files = paths[1..].to_vec();
+        files.sort();
+        let mut expected = vec![jpeg, raw];
         expected.sort();
-        assert_eq!(paths, expected);
+        assert_eq!(files, expected);
     }
 
     #[test]
@@ -231,6 +275,42 @@ mod tests {
         let dir = TempDir::new("trash-single");
         let file = dir.copy("IMG_4002.JPG");
         assert_eq!(trash_paths(&asset_at(&file)), vec![file]);
+    }
+
+    /// A sidecar locked in Finder keeps its whole asset out of the trash and is named as
+    /// the reason; before, the picture went and the sidecar stayed, with the picture blamed.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_locked_sidecar_keeps_the_whole_asset_and_is_named() {
+        let dir = TempDir::new("trash-locked");
+        let raw = dir.copy("P8050110.ORF");
+        let jpeg = dir.copy("P8050110.JPG");
+        let sidecar = dir.copy("P8050110.xmp");
+        let chflags = |flag: &str| {
+            let status = std::process::Command::new("chflags")
+                .arg(flag)
+                .arg(&sidecar)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        chflags("uchg");
+        let asset = asset_at(&raw);
+        let results = trash(vec![(asset.id(), asset.clone())]);
+        chflags("nouchg");
+        assert_eq!(
+            results,
+            [(
+                asset.id(),
+                Err(TrashFailure {
+                    reason: format!("{} is locked", sidecar.display()),
+                    partial: false,
+                })
+            )]
+        );
+        for path in [&raw, &jpeg, &sidecar] {
+            assert!(path.exists(), "{} stays", path.display());
+        }
     }
 
     #[test]

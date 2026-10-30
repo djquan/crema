@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use crema_core::{AssetId, KeywordPath};
-use crema_io::xmp::SidecarChange;
+use crema_io::xmp::{KeywordChange, SidecarChange};
 
 use super::{App, Dialog, Effect};
 use crate::viewer::Panel;
@@ -133,16 +133,10 @@ impl App {
         }
     }
 
-    /// Adds `path` to the targets, spelled as the library already spells it when they
-    /// differ only in case, so `dog` does not become a second `Dog`.
+    /// Adds `path` to the targets, each level spelled as the library already spells it when
+    /// they differ only in case, so `dog` does not become a second `Dog`.
     fn add_keyword(&mut self, path: KeywordPath) -> Vec<Effect> {
-        let path = self
-            .library
-            .keywords()
-            .iter()
-            .find(|known| same_ignoring_case(known, &path))
-            .cloned()
-            .unwrap_or(path);
+        let path = path.respelled(self.library.keywords());
         if let Some(Dialog::Keywords(sheet)) = &mut self.dialog {
             sheet.listed.insert(path.clone());
         }
@@ -178,11 +172,11 @@ impl App {
             if meta.keywords == keywords {
                 continue;
             }
-            meta.keywords = keywords.clone();
             let change = SidecarChange {
-                keywords: Some(keywords),
+                keywords: KeywordChange::between(&meta.keywords, &keywords),
                 ..SidecarChange::default()
             };
+            meta.keywords = keywords;
             effects.extend(self.write(id, asset, change));
         }
         if !effects.is_empty() {
@@ -276,14 +270,6 @@ fn completes(path: &KeywordPath, typed: &str) -> bool {
     (0..levels.len()).any(|from| levels[from..].join(" > ").starts_with(typed))
 }
 
-fn same_ignoring_case(a: &KeywordPath, b: &KeywordPath) -> bool {
-    a.levels().len() == b.levels().len()
-        && a.levels()
-            .iter()
-            .zip(b.levels())
-            .all(|(x, y)| x.as_str().to_lowercase() == y.as_str().to_lowercase())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,21 +304,5 @@ mod tests {
         for typed in ["nimals", "og", "animals > p", "puppy > x", "animals dog"] {
             assert!(!completes(&puppy, &normalize(typed)), "{typed}");
         }
-    }
-
-    #[test]
-    fn case_only_differences_are_the_same_keyword() {
-        assert!(same_ignoring_case(
-            &path("animals > DOG"),
-            &path("Animals > Dog")
-        ));
-        assert!(!same_ignoring_case(
-            &path("Animals"),
-            &path("Animals > Dog")
-        ));
-        assert!(!same_ignoring_case(
-            &path("Animals > Cat"),
-            &path("Animals > Dog")
-        ));
     }
 }

@@ -97,12 +97,7 @@ impl Saves {
             failure: None,
         });
         unsaved.asset = asset.clone();
-        unsaved.change = SidecarChange {
-            rating: change.rating.or(unsaved.change.rating),
-            flag: change.flag.or(unsaved.change.flag),
-            keywords: change.keywords.clone().or(unsaved.change.keywords.take()),
-            edits: change.edits.clone().or(unsaved.change.edits.take()),
-        };
+        unsaved.change = std::mem::take(&mut unsaved.change).then(change.clone());
         unsaved.seq = seq;
         if self.folder_missing.is_some() {
             unsaved.failure = Some(folder_missing_reason());

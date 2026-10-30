@@ -154,11 +154,18 @@ impl File {
 /// How a sidecar is named beside its asset's files.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SidecarName {
-    /// `STEM.xmp`, the name Lightroom reads.
+    /// `STEM.xmp`, the name Lightroom reads: a RAW file, or a RAW+JPEG pair.
     Stem,
-    /// `NAME.EXT.xmp`, darktable's convention. Given to a file whose stem it shares with
-    /// another asset in its directory, so the two never write the same sidecar.
+    /// `NAME.EXT.xmp`, darktable's convention: every file that is not RAW, so a JPEG's
+    /// sidecar stays where it is when a PNG or HEIC of the same stem appears beside it. Also
+    /// a RAW that cannot have `STEM.xmp`, because another RAW shares the stem or another
+    /// file's full name is the stem.
     FileName,
+    /// `NAME.EXT.xmp` once written; until then `STEM.xmp` beside the file is read, because
+    /// an earlier Crema named a lone non-RAW file's sidecar that way. Only for a file whose
+    /// stem no other asset in the directory shares, so that old sidecar can be no one else's.
+    /// The first write seeds `NAME.EXT.xmp` from it and leaves it in place.
+    FileNameAfterStem,
 }
 
 /// One grid cell.
@@ -204,31 +211,43 @@ impl Asset {
         }
     }
 
-    /// The asset's one sidecar, beside its primary file.
+    /// The asset's one sidecar, beside its primary file: where writes go.
     pub fn sidecar_path(&self) -> PathBuf {
-        let path = self.primary().path();
         match self.sidecar_name() {
-            SidecarName::Stem => path.with_extension("xmp"),
-            SidecarName::FileName => {
-                let mut name = path.as_os_str().to_os_string();
+            SidecarName::Stem => self.stem_sidecar(),
+            SidecarName::FileName | SidecarName::FileNameAfterStem => {
+                let mut name = self.primary().path().as_os_str().to_os_string();
                 name.push(".xmp");
                 PathBuf::from(name)
             }
         }
     }
+
+    /// A sidecar an earlier Crema wrote for this asset under another name, read while
+    /// [`sidecar_path`](Self::sidecar_path) does not exist yet.
+    pub fn old_sidecar_path(&self) -> Option<PathBuf> {
+        match self.sidecar_name() {
+            SidecarName::FileNameAfterStem => Some(self.stem_sidecar()),
+            SidecarName::Stem | SidecarName::FileName => None,
+        }
+    }
+
+    fn stem_sidecar(&self) -> PathBuf {
+        self.primary().path().with_extension("xmp")
+    }
 }
 
-/// Classifies `paths` and groups them by directory and stem, ignoring case, the way APFS and
-/// NTFS compare names. A group with exactly one RAW and exactly one JPEG becomes a pair; every
-/// other file stands alone. Unclassified paths are dropped. The result is ordered by
-/// directory, then case-folded stem, then path.
+/// Classifies `paths` and groups them by directory and stem, ignoring case and Unicode
+/// normalization, the way APFS and NTFS compare names. A group with exactly one RAW and
+/// exactly one JPEG becomes a pair; every other file stands alone. Unclassified paths are
+/// dropped. The result is ordered by directory, then folded stem, then path.
 ///
-/// When a group holds several assets, the one containing the group's only RAW keeps
-/// `STEM.xmp` and the rest are named `NAME.EXT.xmp`. With no RAW, or several, every asset in
-/// the group is named `NAME.EXT.xmp`. So is every asset of a group whose stem is the full name
-/// of another file in the directory (`X.tif.jpg` beside `X.tif`), since its `STEM.xmp` could
-/// be that file's `NAME.EXT.xmp`. No two assets in a directory ever share a sidecar, even on a
-/// case-insensitive filesystem.
+/// A pair and a group's only RAW are named `STEM.xmp`. Every other asset is named
+/// `NAME.EXT.xmp`, with `STEM.xmp` read as an older spelling when the asset is alone under
+/// its stem (see [`SidecarName::FileNameAfterStem`]). An asset whose stem is the full name
+/// of another file in the directory (`X.tif.jpg` beside `X.tif`) never touches `STEM.xmp`,
+/// since that is the other file's `NAME.EXT.xmp`. No two assets in a directory ever share a
+/// sidecar, even on a case-insensitive filesystem.
 pub fn group_into_assets(paths: impl IntoIterator<Item = PathBuf>) -> Vec<Asset> {
     let files: Vec<File> = paths.into_iter().filter_map(File::new).collect();
     let dir_of = |file: &File| file.path.parent().unwrap_or(Path::new("")).to_path_buf();
@@ -244,34 +263,32 @@ pub fn group_into_assets(paths: impl IntoIterator<Item = PathBuf>) -> Vec<Asset>
 
     let mut assets = Vec::new();
     for (key, mut files) in groups {
-        let stem_is_a_name = names.contains(&key);
-        let stem_or_name = |stem_ok: bool| {
-            if stem_ok && !stem_is_a_name {
-                SidecarName::Stem
-            } else {
-                SidecarName::FileName
-            }
-        };
+        let stem_is_free = !names.contains(&key);
         files.sort_by(|a, b| a.path.cmp(&b.path));
         let raws = files.iter().filter(|f| f.format.is_raw()).count();
         let jpegs = files.iter().filter(|f| f.format == Format::Jpeg).count();
         let paired = raws == 1 && jpegs == 1;
+        let alone = files.len() == 1;
         if paired {
             let (two, rest): (Vec<File>, Vec<File>) = files
                 .into_iter()
                 .partition(|f| f.format.is_raw() || f.format == Format::Jpeg);
             let [a, b]: [File; 2] = two.try_into().expect("one RAW and one JPEG");
             let (raw, jpeg) = if a.format.is_raw() { (a, b) } else { (b, a) };
-            assets.push(Asset::Pair {
-                raw,
-                jpeg,
-                sidecar: stem_or_name(true),
-            });
+            let sidecar = if stem_is_free {
+                SidecarName::Stem
+            } else {
+                SidecarName::FileName
+            };
+            assets.push(Asset::Pair { raw, jpeg, sidecar });
             files = rest;
         }
-        let alone = !paired && files.len() == 1;
         assets.extend(files.into_iter().map(|file| {
-            let sidecar = stem_or_name(alone || (raws == 1 && file.format.is_raw()));
+            let sidecar = match (file.format.is_raw(), stem_is_free) {
+                (true, true) if raws == 1 => SidecarName::Stem,
+                (false, true) if alone => SidecarName::FileNameAfterStem,
+                _ => SidecarName::FileName,
+            };
             Asset::Single { file, sidecar }
         }));
     }
@@ -300,6 +317,7 @@ mod tests {
         File::new(PathBuf::from(path)).expect("classified")
     }
 
+    /// A lone RAW.
     fn single(path: &str) -> Asset {
         Asset::Single {
             file: file(path),
@@ -311,6 +329,14 @@ mod tests {
         Asset::Single {
             file: file(path),
             sidecar: SidecarName::FileName,
+        }
+    }
+
+    /// A lone non-RAW file.
+    fn migrating(path: &str) -> Asset {
+        Asset::Single {
+            file: file(path),
+            sidecar: SidecarName::FileNameAfterStem,
         }
     }
 
@@ -391,13 +417,13 @@ mod tests {
     #[test]
     fn does_not_pair_different_stems() {
         let assets = group_into_assets(paths(&["/p/X.ORF", "/p/Y.jpg"]));
-        assert_eq!(assets, vec![single("/p/X.ORF"), single("/p/Y.jpg")]);
+        assert_eq!(assets, vec![single("/p/X.ORF"), migrating("/p/Y.jpg")]);
     }
 
     #[test]
     fn does_not_pair_across_directories() {
         let assets = group_into_assets(paths(&["/a/X.ORF", "/b/X.jpg"]));
-        assert_eq!(assets, vec![single("/a/X.ORF"), single("/b/X.jpg")]);
+        assert_eq!(assets, vec![single("/a/X.ORF"), migrating("/b/X.jpg")]);
     }
 
     #[test]
@@ -495,9 +521,69 @@ mod tests {
     }
 
     #[test]
-    fn a_stem_named_like_a_file_elsewhere_keeps_stem_xmp() {
+    fn a_stem_named_like_a_file_elsewhere_may_read_stem_xmp() {
         let assets = group_into_assets(paths(&["/p/X.tif.jpg", "/q/X.tif"]));
-        assert_eq!(sidecars(&assets), paths(&["/p/X.tif.xmp", "/q/X.xmp"]));
+        assert_eq!(assets, vec![migrating("/p/X.tif.jpg"), migrating("/q/X.tif")]);
+        assert_eq!(
+            sidecars(&assets),
+            paths(&["/p/X.tif.jpg.xmp", "/q/X.tif.xmp"])
+        );
+    }
+
+    /// A file that is not RAW always writes `NAME.EXT.xmp`, so a PNG or HEIC appearing
+    /// beside a JPEG later never moves the JPEG's sidecar.
+    #[test]
+    fn non_raw_files_write_full_name_sidecars_whatever_appears_beside_them() {
+        let jpeg = "/p/A.JPG";
+        let alone = group_into_assets(paths(&[jpeg]));
+        assert_eq!(alone[0].sidecar_path(), PathBuf::from("/p/A.JPG.xmp"));
+        for other in ["/p/A.png", "/p/A.tif", "/p/A.HEIC", "/p/A.jpeg", "/p/a.PNG"] {
+            let assets = group_into_assets(paths(&[jpeg, other]));
+            let a = assets.iter().find(|a| a.primary().path() == Path::new(jpeg)).unwrap();
+            assert_eq!(a.sidecar_path(), PathBuf::from("/p/A.JPG.xmp"), "{other}");
+            assert_eq!(a.old_sidecar_path(), None, "{other}: A.xmp could be either's");
+        }
+    }
+
+    /// A lone non-RAW file reads an older `STEM.xmp` until `NAME.EXT.xmp` exists; nothing
+    /// else can own that name. A RAW or a pair owns `STEM.xmp` outright.
+    #[test]
+    fn only_a_lone_non_raw_file_reads_its_old_stem_sidecar() {
+        let lone = group_into_assets(paths(&["/p/A.JPG"]));
+        assert_eq!(lone[0].sidecar_name(), SidecarName::FileNameAfterStem);
+        assert_eq!(lone[0].old_sidecar_path(), Some(PathBuf::from("/p/A.xmp")));
+        assert_eq!(lone[0].sidecar_path(), PathBuf::from("/p/A.JPG.xmp"));
+        for (names, stem_owner) in [
+            (vec!["/p/A.ORF"], Some("/p/A.xmp")),
+            (vec!["/p/A.ORF", "/p/A.JPG"], Some("/p/A.xmp")),
+            (vec!["/p/A.ORF", "/p/A.png"], Some("/p/A.xmp")),
+            (vec!["/p/A.ORF", "/p/A.DNG"], None),
+            (vec!["/p/A.jpg", "/p/A.png"], None),
+        ] {
+            let assets = group_into_assets(paths(&names));
+            assert!(
+                assets.iter().all(|a| a.old_sidecar_path().is_none()),
+                "{names:?}: {assets:?}"
+            );
+            let stem: Vec<PathBuf> = assets
+                .iter()
+                .filter(|a| a.sidecar_name() == SidecarName::Stem)
+                .map(Asset::sidecar_path)
+                .collect();
+            assert_eq!(
+                stem,
+                stem_owner.map(PathBuf::from).into_iter().collect::<Vec<_>>(),
+                "{names:?}"
+            );
+        }
+        let other_dir = group_into_assets(paths(&["/p/A.JPG", "/q/A.ORF"]));
+        assert_eq!(other_dir[0].old_sidecar_path(), Some(PathBuf::from("/p/A.xmp")));
+        let raw_named_after_it = group_into_assets(paths(&["/p/A.jpg.ORF", "/p/A.jpg"]));
+        assert_eq!(
+            raw_named_after_it,
+            vec![migrating("/p/A.jpg"), by_name("/p/A.jpg.ORF")],
+            "A.jpg.ORF's STEM.xmp would be A.jpg.xmp, so A.xmp is still only A.jpg's"
+        );
     }
 
     /// Every subset of names that collide by stem, by case, or by a stem that is another
@@ -554,12 +640,9 @@ mod tests {
     #[test]
     fn raw_with_non_jpeg_does_not_pair() {
         for other in ["/p/X.tif", "/p/X.png", "/p/X.HEIC"] {
-            let assets = group_into_assets(paths(&["/p/X.ORF", other]));
-            assert_eq!(assets.len(), 2, "{other}");
-            assert!(
-                assets.iter().all(|a| matches!(a, Asset::Single { .. })),
-                "{other}"
-            );
+            let mut assets = group_into_assets(paths(&["/p/X.ORF", other]));
+            assets.sort_by_key(|a| a.primary().format().is_raw());
+            assert_eq!(assets, vec![by_name(other), single("/p/X.ORF")], "{other}");
         }
     }
 
@@ -625,15 +708,16 @@ mod tests {
     }
 
     #[test]
-    fn sidecar_of_a_single_is_stem_xmp_beside_it() {
+    fn sidecar_of_a_single_is_beside_it() {
         assert_eq!(
-            single("/p/P9021283.jpg").sidecar_path(),
-            PathBuf::from("/p/P9021283.xmp")
+            migrating("/p/P9021283.jpg").sidecar_path(),
+            PathBuf::from("/p/P9021283.jpg.xmp")
         );
         assert_eq!(
             single("/p/DO01000190.DNG").sidecar_path(),
             PathBuf::from("/p/DO01000190.xmp")
         );
+        assert_eq!(single("/p/DO01000190.DNG").old_sidecar_path(), None);
     }
 
     #[test]
@@ -703,16 +787,21 @@ mod tests {
     }
 
     #[test]
-    fn only_files_sharing_a_stem_change_their_sidecar_name() {
+    fn only_files_sharing_a_stem_lose_their_old_stem_sidecar() {
         let assets = group_into_assets(paths(&["/p/A.HEIC", "/p/A.jpg", "/p/B.HEIC", "/q/A.jpg"]));
         assert_eq!(
             sidecars(&assets),
-            paths(&["/p/A.HEIC.xmp", "/p/A.jpg.xmp", "/p/B.xmp", "/q/A.xmp"])
+            paths(&["/p/A.HEIC.xmp", "/p/A.jpg.xmp", "/p/B.HEIC.xmp", "/q/A.jpg.xmp"])
+        );
+        let old: Vec<Option<PathBuf>> = assets.iter().map(Asset::old_sidecar_path).collect();
+        assert_eq!(
+            old,
+            vec![None, None, Some("/p/B.xmp".into()), Some("/q/A.xmp".into())]
         );
     }
 
-    /// Every combination of formats under one stem: sidecars stay distinct, a lone file and
-    /// a pair always use `STEM.xmp`, and so does a group's only RAW.
+    /// Every combination of formats under one stem: sidecars stay distinct, a pair and a
+    /// group's only RAW use `STEM.xmp`, and everything else `NAME.EXT.xmp`.
     #[test]
     fn one_stem_group_names_its_sidecars() {
         let exts = ["ORF", "DNG", "jpg", "JPEG", "HEIC", "tif", "png"];
@@ -733,11 +822,13 @@ mod tests {
                 .iter()
                 .filter(|n| n.ends_with("ORF") || n.ends_with("DNG"));
             for asset in &assets {
-                let expected = if assets.len() == 1
-                    || matches!(asset, Asset::Pair { .. })
-                    || (raws.clone().count() == 1 && asset.primary().format().is_raw())
+                let is_raw = asset.primary().format().is_raw();
+                let expected = if matches!(asset, Asset::Pair { .. })
+                    || (raws.clone().count() == 1 && is_raw)
                 {
                     SidecarName::Stem
+                } else if assets.len() == 1 && !is_raw {
+                    SidecarName::FileNameAfterStem
                 } else {
                     SidecarName::FileName
                 };

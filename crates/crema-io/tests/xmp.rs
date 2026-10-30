@@ -4,11 +4,13 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
 use common::{TempDir, raw_fixture, xmp_fixture};
 use crema_core::{Asset, EditParams, File, Flag, KeywordPath, Rating, SidecarName};
 use crema_io::embedded_xmp;
-use crema_io::xmp::{self, EditsError, SidecarChange};
+use crema_io::xmp::{self, EditsError, KeywordChange, SidecarChange, XmpError};
 
 const LIGHTROOM: &str = "lightroom-attribute-form.xmp";
 
@@ -554,7 +556,7 @@ fn document_without_a_description_cannot_take_new_properties() {
     let doc = r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"></rdf:RDF>"#;
     assert!(matches!(
         xmp::patch(doc, &full_change()),
-        Err(xmp::XmpError::NoDescription)
+        Err(XmpError::NoDescription)
     ));
 }
 
@@ -680,22 +682,29 @@ fn a_damaged_original_still_takes_a_flag() {
     }
 }
 
+/// An empty sidecar reads as no sidecar, but a write must not take it for one: another app
+/// may have truncated it to rewrite it in place, and patching a bare document over it would
+/// lose everything that app was about to write back.
 #[test]
-fn an_empty_sidecar_reads_as_absent_and_takes_a_write() {
+fn an_empty_sidecar_reads_as_absent_but_refuses_a_write() {
     let dir = TempDir::new("empty-sidecar");
     for blank in ["", " \n\t\r\n"] {
         let raw = single(dir.copy_raw_fixture("P8020007.ORF"));
         fs::write(raw.sidecar_path(), blank).unwrap();
         assert_eq!(xmp::read(&raw).unwrap().rating, Rating::UNRATED);
-        xmp::write(
+        let started = Instant::now();
+        let refused = xmp::write(
             &raw,
             &SidecarChange {
                 rating: Some(rating(3)),
                 ..SidecarChange::default()
             },
         )
-        .unwrap();
-        assert_eq!(xmp::read(&raw).unwrap().rating, rating(3), "{blank:?}");
+        .unwrap_err();
+        assert!(matches!(&refused, XmpError::Empty(p) if *p == raw.sidecar_path()), "{refused}");
+        assert!(refused.to_string().contains("is empty"), "{refused}");
+        assert!(started.elapsed() >= Duration::from_millis(900), "waited for it to fill");
+        assert_eq!(fs::read_to_string(raw.sidecar_path()).unwrap(), blank, "{blank:?}: untouched");
 
         let jpeg = dir.copy_raw_fixture("IMG_4002.JPG");
         let asset = single(jpeg.clone());
@@ -704,18 +713,356 @@ fn an_empty_sidecar_reads_as_absent_and_takes_a_write() {
         assert_eq!(
             xmp::read(&asset).unwrap().rating,
             xmp::parse(&packet).unwrap().rating,
-            "an empty sidecar falls back to the embedded packet"
+            "an empty sidecar falls back to the embedded packet for reading"
         );
+    }
+}
+
+/// Another app rewrites a sidecar in place: truncate, pause, write it back. A Crema write
+/// landing in the pause waits for the document and patches it, so both apps' work lands.
+#[test]
+fn a_write_during_another_apps_in_place_rewrite_keeps_that_apps_document() {
+    let dir = TempDir::new("in-place-rewrite");
+    let asset = single(dir.copy_raw_fixture("DSC00294.ARW"));
+    let sidecar = dir.copy_raw_fixture("DSC00294.xmp");
+    let lightroom = fs::read_to_string(&sidecar).unwrap();
+    let crs_lines = lightroom.lines().filter(|l| l.contains("crs:")).count();
+    assert!(crs_lines > 100, "the fixture holds a full develop");
+
+    let other_app = {
+        let (sidecar, lightroom) = (sidecar.clone(), lightroom.clone());
+        thread::spawn(move || {
+            let mut file = fs::OpenOptions::new().write(true).truncate(true).open(&sidecar).unwrap();
+            thread::sleep(Duration::from_millis(400));
+            std::io::Write::write_all(&mut file, lightroom.as_bytes()).unwrap();
+        })
+    };
+    thread::sleep(Duration::from_millis(100));
+    let change = SidecarChange {
+        rating: Some(rating(5)),
+        ..SidecarChange::default()
+    };
+    let result = xmp::write(&asset, &change);
+    other_app.join().unwrap();
+    assert!(result.is_ok(), "{result:?}");
+
+    let after = fs::read_to_string(&sidecar).unwrap();
+    assert_eq!(after.lines().filter(|l| l.contains("crs:")).count(), crs_lines);
+    let read = xmp::read(&asset).unwrap();
+    assert_eq!(read.rating, rating(5));
+}
+
+/// A directory another process holds locked stalls a write only for a bounded time, with
+/// an error that says so; once released, the write goes through.
+#[test]
+fn a_locked_folder_stalls_a_write_only_until_released() {
+    let dir = TempDir::new("locked-folder");
+    let asset = single(dir.copy_raw_fixture("IMG_4002.JPG"));
+    let holder = fs::File::open(dir.path()).unwrap();
+    holder.lock().unwrap();
+    let released = Instant::now() + Duration::from_millis(600);
+    let unlocker = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(600));
+        drop(holder);
+    });
+    let change = SidecarChange {
+        rating: Some(rating(2)),
+        ..SidecarChange::default()
+    };
+    xmp::write(&asset, &change).unwrap();
+    assert!(Instant::now() >= released, "the write waited for the lock");
+    unlocker.join().unwrap();
+    assert_eq!(xmp::read(&asset).unwrap().rating, rating(2));
+}
+
+/// Slow (the writer's whole wait): a lock no one releases gives a clear error, and the
+/// sidecar stays as it was.
+#[test]
+fn a_folder_locked_for_good_fails_the_write_with_a_clear_error() {
+    let dir = TempDir::new("locked-forever");
+    let asset = single(dir.copy_raw_fixture("IMG_4002.JPG"));
+    let holder = fs::File::open(dir.path()).unwrap();
+    holder.lock().unwrap();
+    let started = Instant::now();
+    let refused = xmp::write(
+        &asset,
+        &SidecarChange {
+            rating: Some(rating(2)),
+            ..SidecarChange::default()
+        },
+    )
+    .unwrap_err();
+    assert!(started.elapsed() >= Duration::from_secs(10), "{:?}", started.elapsed());
+    assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
+    let text = refused.to_string();
+    assert!(text.contains("held this folder's lock"), "{text}");
+    assert!(text.starts_with(&dir.path().display().to_string()), "{text}");
+    assert_eq!(dir.entries(), ["IMG_4002.JPG"], "nothing written, no temp left");
+    drop(holder);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_read_only_sidecar_is_left_alone_with_an_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new("read-only");
+    let sidecar = dir.copy_raw_fixture("DSC00294.xmp");
+    let before = fs::read(&sidecar).unwrap();
+    fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o444)).unwrap();
+    let refused = xmp::write(&single(dir.path().join("DSC00294.ARW")), &full_change()).unwrap_err();
+    assert!(
+        matches!(&refused, XmpError::Io { path, source } if *path == sidecar && source.kind() == std::io::ErrorKind::PermissionDenied),
+        "{refused}"
+    );
+    assert_eq!(fs::read(&sidecar).unwrap(), before);
+    assert_eq!(fs::metadata(&sidecar).unwrap().permissions().mode() & 0o777, 0o444);
+    assert_eq!(dir.entries(), ["DSC00294.xmp"], "no temp left");
+    fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+/// The temporary file's name must fit NAME_MAX even when the sidecar's own name nearly does.
+#[test]
+fn a_sidecar_whose_name_nearly_fills_name_max_is_written() {
+    let dir = TempDir::new("long-name");
+    for stem_len in [236, 241, 247] {
+        let stem = "x".repeat(stem_len);
+        let raw = dir.path().join(format!("{stem}.ORF"));
+        fs::copy(raw_fixture("P8020007.ORF"), &raw).unwrap();
+        let asset = single(raw);
         xmp::write(
             &asset,
             &SidecarChange {
-                rating: Some(rating(2)),
+                rating: Some(rating(4)),
                 ..SidecarChange::default()
             },
         )
-        .unwrap();
-        let sidecar = fs::read_to_string(asset.sidecar_path()).unwrap();
-        assert_eq!(inserted_text(&packet, &sidecar), " xmp:Rating=\"2\"");
+        .unwrap_or_else(|e| panic!("stem of {stem_len}: {e}"));
+        assert_eq!(xmp::read(&asset).unwrap().rating, rating(4));
+    }
+    assert_eq!(dir.entries().len(), 6, "no temp files: {:?}", dir.entries());
+}
+
+/// Temporary files a killed writer left behind are removed by the next write in that folder
+/// once they are old; a fresh one, which may be another process mid-write, stays, and so
+/// does every hidden file that is not Crema's.
+#[test]
+fn stale_temp_files_of_a_killed_writer_are_swept_by_the_next_write() {
+    let dir = TempDir::new("stale-temps");
+    let asset = single(dir.copy_raw_fixture("IMG_4002.JPG"));
+    let old = dir.path().join(".IMG_4002.xmp.crema-12345-7.tmp");
+    let fresh = dir.path().join(".IMG_4002.xmp.crema-12345-8.tmp");
+    let foreign = dir.path().join(".other.tmp");
+    let ds_store = dir.path().join(".DS_Store");
+    for path in [&old, &fresh, &foreign, &ds_store] {
+        fs::write(path, b"leftover").unwrap();
+    }
+    let an_hour_ago = SystemTime::now() - Duration::from_secs(3600);
+    for path in [&old, &foreign, &ds_store] {
+        fs::File::options().write(true).open(path).unwrap().set_modified(an_hour_ago).unwrap();
+    }
+    xmp::write(
+        &asset,
+        &SidecarChange {
+            rating: Some(rating(1)),
+            ..SidecarChange::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        dir.entries(),
+        [
+            ".DS_Store",
+            ".IMG_4002.xmp.crema-12345-8.tmp",
+            ".other.tmp",
+            "IMG_4002.JPG",
+            "IMG_4002.xmp"
+        ]
+    );
+}
+
+/// A batch writes the same bytes one-by-one writes would, in job order; a job that cannot
+/// be written fails alone.
+#[test]
+fn a_batch_writes_each_job_like_a_lone_write_and_fails_jobs_on_their_own() {
+    let one_by_one = TempDir::new("batch-sequential");
+    let batched = TempDir::new("batch");
+    let setup = |dir: &TempDir| -> Vec<Asset> {
+        let a = single(dir.copy_raw_fixture("IMG_4002.JPG"));
+        let b = single(dir.copy_raw_fixture("P8020007.ORF"));
+        let c = single(dir.copy_raw_fixture("DSC00294.ARW"));
+        dir.copy_raw_fixture("DSC00294.xmp");
+        let sub = dir.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        let d = single(sub.join("IMG_4095.DNG"));
+        fs::copy(raw_fixture("IMG_4095.DNG"), d.primary().path()).unwrap();
+        fs::create_dir(b.sidecar_path()).unwrap();
+        vec![a, b, c, d]
+    };
+    let changes = [
+        SidecarChange {
+            rating: Some(rating(1)),
+            ..SidecarChange::default()
+        },
+        SidecarChange {
+            rating: Some(rating(2)),
+            ..SidecarChange::default()
+        },
+        full_change(),
+        SidecarChange {
+            flag: Some(Flag::Rejected),
+            ..SidecarChange::default()
+        },
+    ];
+
+    let assets = setup(&one_by_one);
+    let lone: Vec<Result<(), String>> = assets
+        .iter()
+        .zip(&changes)
+        .map(|(asset, change)| xmp::write(asset, change).map_err(|e| e.to_string()))
+        .collect();
+    let assets = setup(&batched);
+    let jobs: Vec<(&Asset, &SidecarChange)> = assets.iter().zip(&changes).collect();
+    let results = xmp::write_batch(&jobs);
+    assert_eq!(results.len(), 4);
+
+    for (i, (asset, result)) in assets.iter().zip(&results).enumerate() {
+        match (&lone[i], result) {
+            (Ok(()), Ok(sidecar)) => {
+                let rel = asset.sidecar_path().strip_prefix(batched.path()).unwrap().to_path_buf();
+                assert_eq!(
+                    fs::read(batched.path().join(&rel)).unwrap(),
+                    fs::read(one_by_one.path().join(&rel)).unwrap(),
+                    "job {i}: same bytes as a lone write"
+                );
+                assert_eq!(*sidecar, xmp::read(asset).unwrap(), "job {i}: result is what is on disk");
+            }
+            (Err(lone), Err(batched)) => {
+                let tail = |text: &str| text.rsplit_once('/').map(|(_, t)| t.to_string());
+                assert_eq!(tail(lone), tail(&batched.to_string()), "job {i}");
+            }
+            other => panic!("job {i}: lone and batched disagree: {other:?}"),
+        }
+    }
+    assert!(results[1].is_err(), "the sidecar that is a directory");
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 3);
+    assert_eq!(xmp::read(&assets[0]).unwrap().rating, rating(1));
+    assert_eq!(xmp::read(&assets[2]).unwrap().flag, Flag::Picked);
+    assert_eq!(xmp::read(&assets[3]).unwrap().flag, Flag::Rejected);
+    let mut entries = batched.entries();
+    entries.retain(|e| e.starts_with('.'));
+    assert!(entries.is_empty(), "no temp files: {entries:?}");
+}
+
+/// A batch takes each directory's turn once: a batch of many jobs in one folder finishes
+/// while a lone write to that folder waits behind it, instead of interleaving.
+#[test]
+fn a_batch_holds_the_folders_turn_until_its_last_job() {
+    let dir = TempDir::new("batch-turn");
+    let assets: Vec<Asset> = (0..6)
+        .map(|n| {
+            let path = dir.path().join(format!("IMG_{n}.JPG"));
+            fs::copy(raw_fixture("IMG_4002.JPG"), &path).unwrap();
+            single(path)
+        })
+        .collect();
+    let change = SidecarChange {
+        rating: Some(rating(3)),
+        ..SidecarChange::default()
+    };
+    let jobs: Vec<(&Asset, &SidecarChange)> = assets.iter().map(|a| (a, &change)).collect();
+    let holder = fs::File::open(dir.path()).unwrap();
+    holder.lock().unwrap();
+    let batch = thread::spawn({
+        let assets = assets.clone();
+        let change = change.clone();
+        move || {
+            let jobs: Vec<(&Asset, &SidecarChange)> = assets.iter().map(|a| (a, &change)).collect();
+            let started = Instant::now();
+            let results = xmp::write_batch(&jobs);
+            assert!(results.iter().all(Result::is_ok), "{results:?}");
+            started.elapsed()
+        }
+    });
+    thread::sleep(Duration::from_millis(300));
+    assert!(
+        assets.iter().all(|a| !a.sidecar_path().exists()),
+        "nothing written while the folder is held"
+    );
+    drop(holder);
+    let took = batch.join().unwrap();
+    assert!(took >= Duration::from_millis(300), "{took:?}");
+    assert_eq!(jobs.len(), 6);
+    for asset in &assets {
+        assert_eq!(xmp::read(asset).unwrap().rating, rating(3));
+    }
+}
+
+fn lone_jpeg(dir: &TempDir) -> Asset {
+    let jpeg = dir.copy_raw_fixture("IMG_4002.JPG");
+    let assets = crema_core::group_into_assets([jpeg]);
+    assert_eq!(assets[0].sidecar_name(), SidecarName::FileNameAfterStem);
+    assets.into_iter().next().unwrap()
+}
+
+/// An earlier Crema wrote a lone JPEG's sidecar as `STEM.xmp`. It is read until the first
+/// write, which seeds `NAME.EXT.xmp` from it; the old file is never changed or removed.
+#[test]
+fn an_old_stem_sidecar_of_a_lone_jpeg_is_read_then_migrated_by_the_first_write() {
+    let dir = TempDir::new("migrate-stem");
+    let asset = lone_jpeg(&dir);
+    let old = dir.path().join("IMG_4002.xmp");
+    let new = dir.path().join("IMG_4002.JPG.xmp");
+    assert_eq!((asset.old_sidecar_path().as_ref(), asset.sidecar_path()), (Some(&old), new.clone()));
+    let packet = embedded_xmp(&dir.path().join("IMG_4002.JPG")).unwrap().unwrap();
+    let legacy = xmp::patch(
+        &packet,
+        &SidecarChange {
+            rating: Some(rating(4)),
+            flag: Some(Flag::Picked),
+            edits: Some(sample_edits()),
+            ..SidecarChange::default()
+        },
+    )
+    .unwrap();
+    fs::write(&old, &legacy).unwrap();
+
+    let read = xmp::read(&asset).unwrap();
+    assert_eq!((read.rating, read.flag), (rating(4), Flag::Picked));
+    assert_eq!(read.edits.unwrap(), sample_edits());
+
+    xmp::write(
+        &asset,
+        &SidecarChange {
+            rating: Some(rating(2)),
+            ..SidecarChange::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(fs::read_to_string(&old).unwrap(), legacy, "the old sidecar is left alone");
+    let seeded = fs::read_to_string(&new).unwrap();
+    assert_eq!(changed_run(&legacy, &seeded), ("4", "2"), "seeded from the old one");
+    let read = xmp::read(&asset).unwrap();
+    assert_eq!((read.rating, read.flag), (rating(2), Flag::Picked));
+    assert_eq!(read.edits.unwrap(), sample_edits());
+
+    fs::write(&old, legacy.replace("xmp:Rating=\"4\"", "xmp:Rating=\"5\"")).unwrap();
+    assert_eq!(xmp::read(&asset).unwrap().rating, rating(2), "once migrated, the old one is not read");
+}
+
+/// A non-RAW file whose stem another asset shares never reads `STEM.xmp`: it could be the
+/// other's, or a RAW's that Lightroom keeps there.
+#[test]
+fn a_jpeg_sharing_its_stem_does_not_read_stem_xmp() {
+    let dir = TempDir::new("shared-stem-no-legacy");
+    let jpeg = dir.copy_raw_fixture("IMG_4002.JPG");
+    let png = dir.path().join("IMG_4002.png");
+    fs::write(&png, b"not decoded").unwrap();
+    let old = dir.path().join("IMG_4002.xmp");
+    fs::write(&old, xmp_fixture(LIGHTROOM).replace("rdf:about=\"\"", "rdf:about=\"\" xmp:Rating=\"5\"")).unwrap();
+    for asset in crema_core::group_into_assets([jpeg, png]) {
+        assert_eq!(asset.old_sidecar_path(), None, "{asset:?}");
+        assert_eq!(asset.sidecar_name(), SidecarName::FileName);
+        assert_ne!(xmp::read(&asset).unwrap().rating, rating(5), "{asset:?}");
     }
 }
 
@@ -783,7 +1130,7 @@ fn concurrent_writers_to_one_sidecar_keep_every_update() {
             },
         ];
         let barrier = std::sync::Barrier::new(changes.len());
-        std::thread::scope(|scope| {
+        thread::scope(|scope| {
             for change in &changes {
                 let (asset, barrier) = (&asset, &barrier);
                 scope.spawn(move || {
@@ -929,9 +1276,56 @@ fn paths(texts: &[&str]) -> BTreeSet<KeywordPath> {
         .collect()
 }
 
+/// Every keyword any document in these tests holds, so `keywords` can mean "exactly these".
+const UNIVERSE: &[&str] = &[
+    "Animals",
+    "Animals > Dog",
+    "Animals > Cat",
+    "Dog",
+    "Cat",
+    "Beach",
+    "Salt & Pepper",
+    "Sunset",
+    "Places > Italy > Rome",
+    "A > B > C",
+    "A > D",
+    "Loose",
+    "Embedded",
+    "Trips > Embedded",
+    "R&D > <Lab",
+];
+
+/// The change that leaves exactly `texts` stored: it adds them and removes every other
+/// keyword a test document can hold.
 fn keywords(texts: &[&str]) -> SidecarChange {
     SidecarChange {
-        keywords: Some(paths(texts)),
+        keywords: exactly(texts),
+        ..SidecarChange::default()
+    }
+}
+
+fn exactly(texts: &[&str]) -> KeywordChange {
+    let add = paths(texts);
+    let remove = paths(UNIVERSE).difference(&add).cloned().collect();
+    KeywordChange { add, remove }
+}
+
+fn add(texts: &[&str]) -> SidecarChange {
+    SidecarChange {
+        keywords: KeywordChange {
+            add: paths(texts),
+            remove: BTreeSet::new(),
+        },
+        ..SidecarChange::default()
+    }
+}
+
+fn remove(texts: &[&str]) -> SidecarChange {
+    SidecarChange {
+        keywords: KeywordChange {
+            add: BTreeSet::new(),
+            remove: paths(texts),
+        },
         ..SidecarChange::default()
     }
 }
@@ -1004,13 +1398,133 @@ fn without_a_hierarchy_every_subject_entry_is_a_flat_keyword() {
 }
 
 #[test]
-fn keyword_entries_that_are_not_keywords_are_skipped() {
+fn keyword_entries_that_are_not_keywords_are_skipped_when_read_and_kept_when_written() {
     let doc = KEYWORDED
         .replace("<rdf:li>Beach</rdf:li>\n     <rdf:li>Salt", "<rdf:li>Smith, John</rdf:li>\n     <rdf:li>  </rdf:li>\n     <rdf:li><rdf:Bag/></rdf:li>\n     <rdf:li/>\n     <rdf:li>Salt")
         .replace("<rdf:li>Beach</rdf:li>\n    </rdf:Bag>\n   </l:", "<rdf:li>A||B</rdf:li>\n     <rdf:li>Trip<!-- c -->s|<![CDATA[Rome]]></rdf:li>\n    </rdf:Bag>\n   </l:");
     assert_eq!(
         shown(&xmp::parse(&doc).unwrap()),
         ["Animals > Dog", "Salt & Pepper", "Trips > Rome"]
+    );
+
+    let patched = xmp::patch(&doc, &add(&["Sunset"])).unwrap();
+    assert_well_formed(&patched);
+    assert_eq!(
+        shown(&xmp::parse(&patched).unwrap()),
+        ["Animals > Dog", "Salt & Pepper", "Sunset", "Trips > Rome"]
+    );
+    let subject = &patched[patched.find("<d:subject>").unwrap()..patched.find("</d:subject>").unwrap()];
+    assert_eq!(
+        subject,
+        "<d:subject>\n    <rdf:Bag>\n     <rdf:li>Animals</rdf:li>\n     <rdf:li>Dog</rdf:li>\n     <rdf:li>Salt &amp; Pepper</rdf:li>\n     <rdf:li>Sunset</rdf:li>\n     <rdf:li>Trips</rdf:li>\n     <rdf:li>Rome</rdf:li>\n     <rdf:li>Smith, John</rdf:li>\n     <rdf:li><rdf:Bag/></rdf:li>\n    </rdf:Bag>\n   "
+    );
+    let hier = &patched[patched.find("<l:hierarchicalSubject>").unwrap()..patched.find("</l:hierarchicalSubject>").unwrap()];
+    assert!(hier.contains("<rdf:li>A||B</rdf:li>"), "{hier}");
+    assert!(hier.contains("<rdf:li>Trips|Rome</rdf:li>"), "regenerated from what was read: {hier}");
+    assert!(!hier.contains("<!-- c -->"), "{hier}");
+    assert_eq!(xmp::patch(&patched, &add(&["Sunset"])).unwrap(), patched, "idempotent");
+}
+
+/// Keywords another app added while Crema held an older set survive Crema's write, because
+/// the change is applied to the document on disk, not to the set Crema last read.
+#[test]
+fn a_keyword_change_is_applied_to_what_is_on_disk() {
+    let dir = TempDir::new("keyword-merge");
+    let asset = single(dir.copy_raw_fixture("IMG_4002.JPG"));
+    xmp::write(&asset, &add(&["Dog"])).unwrap();
+    exiftool(&["-overwrite_original", "-XMP-dc:Subject+=Cat"], &asset.sidecar_path());
+    xmp::write(&asset, &add(&["Bird"])).unwrap();
+    assert_eq!(shown(&xmp::read(&asset).unwrap()), ["Bird", "Cat", "Dog"]);
+
+    exiftool(
+        &[
+            "-overwrite_original",
+            "-XMP-dc:Subject+=Lake",
+            "-XMP-lr:HierarchicalSubject+=Places|Lake",
+        ],
+        &asset.sidecar_path(),
+    );
+    xmp::write(&asset, &remove(&["Dog"])).unwrap();
+    assert_eq!(shown(&xmp::read(&asset).unwrap()), ["Bird", "Cat", "Places > Lake"]);
+    xmp::write(&asset, &remove(&["Dog", "Nobody"])).unwrap();
+    assert_eq!(shown(&xmp::read(&asset).unwrap()), ["Bird", "Cat", "Places > Lake"]);
+}
+
+#[test]
+fn later_changes_fold_into_earlier_ones() {
+    let first = SidecarChange {
+        rating: Some(rating(2)),
+        flag: Some(Flag::Picked),
+        keywords: KeywordChange {
+            add: paths(&["Dog", "Cat"]),
+            remove: paths(&["Beach"]),
+        },
+        ..SidecarChange::default()
+    };
+    let later = SidecarChange {
+        rating: Some(rating(4)),
+        keywords: KeywordChange {
+            add: paths(&["Beach"]),
+            remove: paths(&["Cat"]),
+        },
+        edits: Some(sample_edits()),
+        ..SidecarChange::default()
+    };
+    let folded = first.clone().then(later);
+    assert_eq!(folded.rating, Some(rating(4)));
+    assert_eq!(folded.flag, Some(Flag::Picked));
+    assert_eq!(folded.edits, Some(sample_edits()));
+    assert_eq!(
+        folded.keywords,
+        KeywordChange {
+            add: paths(&["Dog", "Beach"]),
+            remove: paths(&["Cat"]),
+        }
+    );
+    assert_eq!(first.clone().then(SidecarChange::default()), first);
+    assert_eq!(
+        KeywordChange::between(&paths(&["A > D", "Beach"]), &paths(&["Beach", "Dog"])),
+        KeywordChange {
+            add: paths(&["Dog"]),
+            remove: paths(&["A > D"]),
+        }
+    );
+}
+
+/// Inserted text matches the document's line ending and indentation unit, and a new
+/// `lr:hierarchicalSubject` lands after an existing `dc:subject`.
+#[test]
+fn inserted_bags_follow_the_documents_layout_and_order() {
+    let crlf = KEYWORDED.replace('\n', "\r\n");
+    let patched = xmp::patch(&crlf, &add(&["Sunset"])).unwrap();
+    assert!(!patched.contains("\n\n"), "{patched:?}");
+    assert_eq!(patched.matches('\n').count(), patched.matches("\r\n").count());
+    assert_eq!(
+        shown(&xmp::parse(&patched).unwrap()),
+        ["Animals > Dog", "Beach", "Salt & Pepper", "Sunset"]
+    );
+
+    let tabbed = KEYWORDED.replace("    ", "\t\t\t\t").replace("   ", "\t\t\t").replace("  ", "\t\t").replace("\n ", "\n\t");
+    assert!(tabbed.contains("\n\t\t\t<d:subject>"), "{tabbed}");
+    let patched = xmp::patch(&tabbed, &add(&["Sunset"])).unwrap();
+    assert!(patched.contains("\n\t\t\t<d:subject>\n\t\t\t\t<rdf:Bag>\n\t\t\t\t\t<rdf:li>Animals</rdf:li>"), "{patched}");
+    assert!(!patched.contains("\t "), "{patched}");
+
+    let flat_only = KEYWORDED.replace(
+        "   <l:hierarchicalSubject>\n    <rdf:Bag>\n     <rdf:li>Animals|Dog</rdf:li>\n     <rdf:li>Beach</rdf:li>\n    </rdf:Bag>\n   </l:hierarchicalSubject>\n",
+        "",
+    ).replace("<rdf:li>Animals</rdf:li>\n     <rdf:li>Dog</rdf:li>\n     ", "");
+    assert_eq!(shown(&xmp::parse(&flat_only).unwrap()), ["Beach", "Salt & Pepper"]);
+    let patched = xmp::patch(&flat_only, &add(&["Animals > Dog"])).unwrap();
+    assert_well_formed(&patched);
+    let dc_end = patched.find("</d:subject>").unwrap();
+    let lr = patched.find("<l:hierarchicalSubject>").unwrap();
+    assert!(lr > dc_end, "{patched}");
+    assert_eq!(&patched[dc_end..lr], "</d:subject>\n   ", "right after it, at the same indent");
+    assert!(patched.contains("</l:hierarchicalSubject>\n   <d:format>"), "{patched}");
+    assert_eq!(
+        shown(&xmp::parse(&patched).unwrap()),
+        ["Animals > Dog", "Beach", "Salt & Pepper"]
     );
 }
 
@@ -1170,7 +1684,7 @@ fn a_self_closing_description_opens_to_take_the_bags() {
 
 fn full_change_with_keywords() -> SidecarChange {
     SidecarChange {
-        keywords: Some(paths(&["Animals > Dog", "Sunset"])),
+        keywords: exactly(&["Animals > Dog", "Sunset"]),
         ..full_change()
     }
 }
@@ -1216,7 +1730,7 @@ fn a_bag_without_an_rdf_prefix_in_scope_declares_its_own() {
 #[test]
 fn keyword_text_is_escaped() {
     let change = SidecarChange {
-        keywords: Some([KeywordPath::from_lightroom("R&D|<Lab").unwrap()].into()),
+        keywords: exactly(&["R&D > <Lab"]),
         ..SidecarChange::default()
     };
     let patched = xmp::patch(&xmp_fixture(LIGHTROOM), &change).unwrap();

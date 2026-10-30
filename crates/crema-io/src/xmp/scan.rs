@@ -38,7 +38,8 @@ pub(super) enum Prop {
 }
 
 impl Prop {
-    /// Insertion order, which is also the order the plan's example shows.
+    /// Insertion order: attributes first, bags last, and `dc:subject` before the hierarchy
+    /// that elaborates it.
     pub(super) const ALL: [Prop; 6] = [
         Prop::Rating,
         Prop::Version,
@@ -110,8 +111,18 @@ pub(super) enum Value {
     Text(String),
     /// Markup where text was expected.
     Markup,
-    /// The texts of a bag's items, in document order. Items holding markup are left out.
-    Items(Vec<String>),
+    /// A bag's items, in document order.
+    Items(Vec<Item>),
+}
+
+/// One `rdf:li` of a bag.
+#[derive(Debug, PartialEq)]
+pub(super) struct Item {
+    /// Its unescaped character data, or `None` when it holds markup.
+    pub text: Option<String>,
+    /// The item as the document spells it, `<rdf:li ...>...</rdf:li>`, so a patch can
+    /// carry through an item it does not understand without touching a byte of it.
+    pub raw: String,
 }
 
 #[derive(Debug)]
@@ -121,6 +132,9 @@ pub(super) struct Found {
     pub site: Site,
     /// A prefix bound to the RDF namespace where the property sits.
     pub rdf_prefix: Option<String>,
+    /// Just past the element, for a property in element form, where a sibling can be
+    /// inserted after it.
+    pub after: Option<usize>,
 }
 
 /// The first top-level `rdf:Description`, where missing properties are inserted:
@@ -201,11 +215,12 @@ enum Role {
     BagProperty {
         prop: Prop,
         content_start: usize,
-        items: Vec<String>,
+        items: Vec<Item>,
     },
     /// An `rdf:Bag`, `rdf:Seq`, or `rdf:Alt` holding a bag property's items.
     Container,
     Item {
+        start: usize,
         has_markup: bool,
         text: String,
     },
@@ -275,6 +290,7 @@ pub(super) fn scan(doc: &str) -> Result<Scan, XmpError> {
                                         qname: tag.name.to_string(),
                                     },
                                     rdf_prefix: prefix_for(&bindings, RDF_NS).map(str::to_string),
+                                    after: Some(end),
                                 });
                                 Role::Other
                             }
@@ -296,12 +312,19 @@ pub(super) fn scan(doc: &str) -> Result<Scan, XmpError> {
                         Role::Container
                     }
                     (Some(Role::Container), Some(RDF_NS), "li") => Role::Item {
+                        start,
                         has_markup: false,
                         text: String::new(),
                     },
                     _ => Role::Other,
                 };
                 if is_empty {
+                    if let Role::Item { .. } = role {
+                        push_item(&mut stack, Item {
+                            text: Some(String::new()),
+                            raw: doc[start..end].to_string(),
+                        });
+                    }
                     bindings.truncate(bindings.len() - declared);
                 } else {
                     stack.push(Frame { role, declared });
@@ -326,6 +349,7 @@ pub(super) fn scan(doc: &str) -> Result<Scan, XmpError> {
                         },
                         site: Site::ElementContent(content_start..start),
                         rdf_prefix: prefix_for(&bindings, RDF_NS).map(str::to_string),
+                        after: Some(end),
                     }),
                     Role::BagProperty {
                         prop,
@@ -336,20 +360,16 @@ pub(super) fn scan(doc: &str) -> Result<Scan, XmpError> {
                         value: Value::Items(items),
                         site: Site::ElementContent(content_start..start),
                         rdf_prefix: prefix_for(&bindings, RDF_NS).map(str::to_string),
+                        after: Some(end),
                     }),
                     Role::Item {
-                        has_markup: false,
+                        start: item_start,
+                        has_markup,
                         text,
-                    } => {
-                        if let Some(items) =
-                            stack.iter_mut().rev().find_map(|f| match &mut f.role {
-                                Role::BagProperty { items, .. } => Some(items),
-                                _ => None,
-                            })
-                        {
-                            items.push(text);
-                        }
-                    }
+                    } => push_item(&mut stack, Item {
+                        text: (!has_markup).then_some(text),
+                        raw: doc[item_start..end].to_string(),
+                    }),
                     _ => {}
                 }
                 bindings.truncate(bindings.len() - frame.declared);
@@ -375,6 +395,15 @@ pub(super) fn scan(doc: &str) -> Result<Scan, XmpError> {
         return Err(XmpError::Xml("unclosed element".into()));
     }
     Ok(scan)
+}
+
+fn push_item(stack: &mut [Frame], item: Item) {
+    if let Some(items) = stack.iter_mut().rev().find_map(|f| match &mut f.role {
+        Role::BagProperty { items, .. } => Some(items),
+        _ => None,
+    }) {
+        items.push(item);
+    }
 }
 
 fn position(reader: &Reader<&[u8]>) -> usize {
@@ -403,7 +432,11 @@ fn record_description(
             scan.found.push(Found {
                 prop,
                 value: if prop.is_bag() {
-                    Value::Items(vec![text])
+                    let rdf = prefix_for(bindings, RDF_NS).unwrap_or("rdf");
+                    Value::Items(vec![Item {
+                        raw: format!("<{rdf}:li>{}</{rdf}:li>", super::escape_text(&text)),
+                        text: Some(text),
+                    }])
                 } else {
                     Value::Text(text)
                 },
@@ -412,6 +445,7 @@ fn record_description(
                     whole: attr.whole.clone(),
                 },
                 rdf_prefix: prefix_for(bindings, RDF_NS).map(str::to_string),
+                after: None,
             });
         }
     }
