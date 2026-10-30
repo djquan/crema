@@ -332,6 +332,7 @@ dependencies = [
  "crema-io",
  "crema-library",
  "crema-pipeline",
+ "image",
 ]
 
 [[package]]

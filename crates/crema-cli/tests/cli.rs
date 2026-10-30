@@ -1,0 +1,293 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crema_core::{Asset, EditParams, File, Flag, Rating};
+use crema_io::xmp::{self, SidecarChange};
+
+/// A fresh directory under the system temp dir, removed on drop. Never inside the library.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> TempDir {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "crema-cli-{label}-{}-{nanos}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path).unwrap();
+        TempDir(fs::canonicalize(path).unwrap())
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    /// Copies a `fixtures/raw/` file in, keeping its name.
+    fn copy(&self, name: &str) -> PathBuf {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/raw")
+            .join(name);
+        assert!(
+            source.is_file(),
+            "missing fixture {}: run scripts/fetch-fixtures.sh",
+            source.display()
+        );
+        let dest = self.0.join(name);
+        fs::copy(source, &dest).unwrap();
+        dest
+    }
+
+    fn entries(&self) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(&self.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn crema(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_crema"))
+        .args(args)
+        .output()
+        .expect("crema runs")
+}
+
+fn ok(args: &[&str]) -> String {
+    let out = crema(args);
+    assert!(
+        out.status.success(),
+        "crema {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn s(path: &Path) -> &str {
+    path.to_str().unwrap()
+}
+
+fn mean_luma(path: &Path) -> f64 {
+    let image = image::open(path).unwrap().into_rgb8();
+    let sum: f64 = image
+        .pixels()
+        .map(|p| 0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2]))
+        .sum();
+    sum / f64::from(image.width() * image.height())
+}
+
+fn single(path: &Path) -> Asset {
+    Asset::Single(File::new(path.to_path_buf()).unwrap())
+}
+
+#[test]
+fn render_applies_the_sidecar_exposure() {
+    let dir = TempDir::new("render");
+    let orf = dir.copy("P8050110.ORF");
+    let plain = dir.path().join("plain.jpg");
+    let stdout = ok(&["render", s(&orf), "--out", s(&plain), "--long-edge", "512"]);
+    assert!(stdout.contains("(512x384, 0 edit modules on)"), "{stdout}");
+    for stage in ["decode", "render", "export", "total"] {
+        assert!(
+            stdout.contains(&format!("{stage} ")),
+            "{stage} timing in {stdout}"
+        );
+    }
+
+    let mut edits = EditParams::default();
+    edits.tone.enabled = true;
+    edits.tone.params.exposure_ev = 1.0;
+    xmp::write(
+        &single(&orf),
+        &SidecarChange {
+            edits: Some(edits),
+            ..SidecarChange::default()
+        },
+    )
+    .unwrap();
+    let brighter = dir.path().join("brighter.jpg");
+    let stdout = ok(&[
+        "render",
+        s(&orf),
+        "--out",
+        s(&brighter),
+        "--long-edge",
+        "512",
+    ]);
+    assert!(stdout.contains("1 edit modules on"), "{stdout}");
+
+    let (before, after) = (mean_luma(&plain), mean_luma(&brighter));
+    assert!(
+        after > before + 20.0,
+        "+1 EV should brighten clearly: {before:.1} -> {after:.1}"
+    );
+}
+
+#[test]
+fn render_writes_each_format_upright_at_the_requested_size() {
+    let dir = TempDir::new("render-formats");
+    let dng = dir.copy("IMG_4103.DNG");
+    for (name, format) in [
+        ("out.jpg", image::ImageFormat::Jpeg),
+        ("out.png", image::ImageFormat::Png),
+        ("out.tif", image::ImageFormat::Tiff),
+    ] {
+        let out = dir.path().join(name);
+        ok(&["render", s(&dng), "--out", s(&out), "--long-edge", "300"]);
+        assert_eq!(image::ImageFormat::from_path(&out).unwrap(), format);
+        let decoded = image::open(&out).unwrap();
+        assert_eq!(
+            (decoded.width(), decoded.height()),
+            (225, 300),
+            "{name}: the portrait DNG is turned upright"
+        );
+        if format == image::ImageFormat::Tiff {
+            assert_eq!(decoded.color(), image::ColorType::Rgb16);
+        }
+    }
+}
+
+#[test]
+fn render_of_a_full_size_jpeg_keeps_its_dimensions() {
+    let dir = TempDir::new("render-full");
+    let jpeg = dir.copy("IMG_4002.JPG");
+    let out = dir.path().join("full.png");
+    let stdout = ok(&["render", s(&jpeg), "--out", s(&out)]);
+    assert!(stdout.contains("(3024x4032,"), "{stdout}");
+}
+
+#[test]
+fn render_rejects_bad_outputs_and_inputs() {
+    let dir = TempDir::new("render-bad");
+    let jpeg = dir.copy("IMG_4002.JPG");
+    let out = crema(&["render", s(&jpeg), "--out", s(&dir.path().join("x.gif"))]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains(".jpg, .png, or .tif"));
+
+    let out = crema(&[
+        "render",
+        s(&dir.path().join("none.ORF")),
+        "--out",
+        s(&dir.path().join("x.jpg")),
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+
+    let heic = dir.copy("IMG_3324.HEIC");
+    let out = crema(&["render", s(&heic), "--out", s(&dir.path().join("x.jpg"))]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not decoded"));
+    assert_eq!(dir.entries(), vec!["IMG_3324.HEIC", "IMG_4002.JPG"]);
+}
+
+/// Every line of `original` appears in `written`, in order, so nothing Lightroom wrote was
+/// dropped or reordered. A trailing `>` is ignored because new attributes are inserted
+/// before the tag closes.
+fn assert_keeps_every_line(original: &str, written: &str) {
+    let mut written = written.lines().map(|l| l.trim_end_matches('>'));
+    for line in original.lines().map(|l| l.trim_end_matches('>')) {
+        assert!(
+            written.any(|w| w == line),
+            "lost or reordered line {line:?}"
+        );
+    }
+}
+
+#[test]
+fn rate_and_flag_on_a_pair_write_its_one_sidecar_and_keep_lightroom_data() {
+    let dir = TempDir::new("rate-pair");
+    let orf = dir.copy("P8050110.ORF");
+    let jpeg = dir.copy("P8050110.JPG");
+    let sidecar = dir.copy("P8050110.xmp");
+    let original = fs::read_to_string(&sidecar).unwrap();
+    assert!(
+        original.matches("crs:").count() > 100,
+        "the fixture carries Lightroom develop settings"
+    );
+
+    let stdout = ok(&["rate", s(&jpeg), "3"]);
+    assert_eq!(
+        stdout.trim(),
+        s(&sidecar),
+        "rating the JPEG half writes the pair's sidecar"
+    );
+    ok(&["flag", s(&orf), "picked"]);
+
+    assert_eq!(
+        dir.entries(),
+        vec!["P8050110.JPG", "P8050110.ORF", "P8050110.xmp"],
+        "one sidecar for the pair, no STEM_ext.xmp beside it"
+    );
+    let written = fs::read_to_string(&sidecar).unwrap();
+    assert_keeps_every_line(&original, &written);
+    assert_eq!(
+        written.matches("crs:").count(),
+        original.matches("crs:").count()
+    );
+    let parsed = xmp::parse(&written).unwrap();
+    assert_eq!(parsed.rating, Rating::new(3).unwrap());
+    assert_eq!(parsed.flag, Flag::Picked);
+    assert_eq!(parsed.edits.unwrap(), EditParams::default());
+
+    ok(&["rate", s(&orf), "0"]);
+    ok(&["flag", s(&jpeg), "rejected"]);
+    let parsed = xmp::parse(&fs::read_to_string(&sidecar).unwrap()).unwrap();
+    assert_eq!(
+        (parsed.rating, parsed.flag),
+        (Rating::UNRATED, Flag::Rejected)
+    );
+    assert_eq!(dir.entries().len(), 3);
+}
+
+#[test]
+fn rate_creates_a_sidecar_for_a_single_and_writing_twice_is_stable() {
+    let dir = TempDir::new("rate-single");
+    let jpeg = dir.copy("IMG_4002.JPG");
+    ok(&["rate", s(&jpeg), "5"]);
+    let sidecar = dir.path().join("IMG_4002.xmp");
+    let first = fs::read(&sidecar).unwrap();
+    ok(&["rate", s(&jpeg), "5"]);
+    assert_eq!(fs::read(&sidecar).unwrap(), first);
+    assert_eq!(
+        xmp::parse(std::str::from_utf8(&first).unwrap())
+            .unwrap()
+            .rating,
+        Rating::MAX
+    );
+    assert_eq!(dir.entries(), vec!["IMG_4002.JPG", "IMG_4002.xmp"]);
+}
+
+#[test]
+fn invalid_rate_and_flag_arguments_write_nothing() {
+    let dir = TempDir::new("rate-bad");
+    let jpeg = dir.copy("IMG_4002.JPG");
+    for args in [
+        vec!["rate", s(&jpeg), "6"],
+        vec!["rate", s(&jpeg), "three"],
+        vec!["flag", s(&jpeg), "maybe"],
+    ] {
+        let out = crema(&args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("usage:"));
+    }
+    let clip = dir.path().join("clip.MP4");
+    fs::write(&clip, b"x").unwrap();
+    let out = crema(&["rate", s(&clip), "1"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not an image Crema reads"));
+    assert_eq!(dir.entries(), vec!["IMG_4002.JPG", "clip.MP4"]);
+}
