@@ -134,6 +134,25 @@ fn a_lone_raw_without_a_preview_is_developed() {
     );
 }
 
+/// The grid must not jump when an edit swaps the camera's preview for a develop: with
+/// identity edits the two thumbnails of a RAW agree in brightness.
+#[test]
+fn a_default_develop_matches_the_embedded_preview() {
+    let setup = Setup::new();
+    let cache = setup.cache();
+    let asset = setup.asset(&[("DSC00294.ARW", "DSC00294.ARW")]);
+    let preview = make(&cache, &asset, &EditParams::default());
+    assert_eq!(preview.source, ThumbSource::EmbeddedPreview);
+    let developed = make(&cache, &asset, &exposure(0.0));
+    assert_eq!(developed.source, ThumbSource::Develop);
+    assert_eq!(developed.image.width(), preview.image.width());
+    let (a, b) = (mean_luma(&preview.image), mean_luma(&developed.image));
+    assert!(
+        (a - b).abs() < 8.0,
+        "preview mean {a:.1} vs develop mean {b:.1}"
+    );
+}
+
 #[test]
 fn jpegs_are_decoded_upright() {
     let setup = Setup::new();

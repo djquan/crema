@@ -372,6 +372,83 @@ fn invalid_rate_and_flag_arguments_write_nothing() {
     assert_eq!(dir.entries(), vec!["IMG_4002.JPG", "clip.MP4"]);
 }
 
+/// The value after `label` on the line of `out` that starts with `prefix`.
+fn number_after(out: &str, prefix: &str, label: &str) -> f64 {
+    let line = out
+        .lines()
+        .find(|l| l.starts_with(prefix))
+        .unwrap_or_else(|| panic!("no line for {prefix} in {out}"));
+    let mut words = line.split_whitespace();
+    words.by_ref().find(|w| *w == label).expect(label);
+    words.next().unwrap().parse().unwrap()
+}
+
+#[test]
+fn lookcheck_measures_each_raw_against_its_camera_rendering() {
+    let photos = TempDir::new("lookcheck-photos");
+    let cache = TempDir::new("lookcheck-cache");
+    for name in [
+        "DSC00294.ARW",
+        "P8050110.ORF",
+        "P8050110.JPG",
+        "IMG_4095.DNG",
+        "IMG_4002.JPG",
+    ] {
+        photos.copy(name);
+    }
+    let cache_dir = cache.path().join("look");
+    let out = ok(&["lookcheck", s(photos.path()), "--cache", s(&cache_dir)]);
+    let sony = out.lines().find(|l| l.starts_with("DSC00294.ARW")).unwrap();
+    assert!(
+        sony.contains("ILCE-7RM5") && sony.ends_with("(preview)"),
+        "{sony}"
+    );
+    let orf = out.lines().find(|l| l.starts_with("P8050110.ORF")).unwrap();
+    assert!(orf.ends_with("(paired jpeg)"), "{orf}");
+    assert!(
+        out.contains("\nno reference 1\n"),
+        "the iPhone DNG has none: {out}"
+    );
+    assert!(out.contains("(default)"), "{out}");
+    assert!(
+        number_after(&out, "DSC00294.ARW", "luma").abs() < 8.0,
+        "the default develop sits on the camera's preview: {sony}"
+    );
+    assert!(number_after(&out, "DSC00294.ARW", "emd") < 8.0, "{sony}");
+    assert_eq!(
+        number_after(&out, "ILCE-7RM5", "|luma|"),
+        number_after(&out, "DSC00294.ARW", "luma").abs()
+    );
+    assert_eq!(
+        fs::read_dir(&cache_dir).unwrap().count(),
+        4,
+        "a .linear and a .png per RAW"
+    );
+    assert_eq!(photos.entries().len(), 5, "the photo folder is only read");
+
+    let again = ok(&["lookcheck", s(photos.path()), "--cache", s(&cache_dir)]);
+    assert_eq!(again, out, "the cache gives the same numbers");
+
+    let none = ok(&[
+        "lookcheck",
+        s(photos.path()),
+        "--cache",
+        s(&cache_dir),
+        "--look",
+        "none",
+    ]);
+    assert!(
+        number_after(&none, "DSC00294.ARW", "luma") < -30.0,
+        "without the look the develop is far darker than the preview: {none}"
+    );
+    let limited = ok(&["lookcheck", s(photos.path()), "--limit", "1"]);
+    assert_eq!(
+        limited.lines().filter(|l| l.ends_with("(preview)")).count(),
+        1,
+        "{limited}"
+    );
+}
+
 /// `(source, count)` for each source line of `crema thumbs` output.
 fn source_counts(out: &str) -> Vec<(String, usize)> {
     out.lines()
