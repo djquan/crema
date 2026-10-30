@@ -19,11 +19,10 @@ impl Histogram {
         }
     }
 
-    fn merge(mut self, other: Histogram) -> Histogram {
-        for (a, b) in self.channels.iter_mut().zip(other.channels) {
+    fn add(&mut self, other: &Histogram) {
+        for (a, b) in self.channels.iter_mut().zip(&other.channels) {
             a.iter_mut().zip(b).for_each(|(x, y)| *x += y);
         }
-        self
     }
 }
 
@@ -92,27 +91,38 @@ fn finish<T: Copy + Send + Sync, const C: usize>(
     let words_per_row = w.div_ceil(64);
     let mut samples = vec![alpha; w * h * C];
     let mut bits = vec![0u64; words_per_row * h];
+    // Partial histograms are boxed: rayon nests stolen jobs on a worker's stack, and 3 KB
+    // values in every frame overflowed the 2 MB worker stack in unoptimized builds.
     let histogram = if w == 0 || h == 0 {
         Histogram::empty()
     } else {
-        samples
+        let total = samples
             .par_chunks_mut(w * C)
             .zip(bits.par_chunks_mut(words_per_row))
             .zip(image.pixels.par_chunks(w))
-            .map(|((out, mask), row)| {
-                let mut hist = Histogram::empty();
-                for (x, (o, p)) in out.as_chunks_mut::<C>().0.iter_mut().zip(row).enumerate() {
-                    for c in 0..3 {
-                        let q = quantize(display(p[c]));
-                        o[c] = q;
-                        hist.channels[c][bin(q)] += 1;
+            .fold(
+                || Box::new(Histogram::empty()),
+                |mut hist, ((out, mask), row)| {
+                    for (x, (o, p)) in out.as_chunks_mut::<C>().0.iter_mut().zip(row).enumerate() {
+                        for c in 0..3 {
+                            let q = quantize(display(p[c]));
+                            o[c] = q;
+                            hist.channels[c][bin(q)] += 1;
+                        }
+                        let clipped = p[0] >= 1.0 || p[1] >= 1.0 || p[2] >= 1.0;
+                        mask[x / 64] |= u64::from(clipped) << (x % 64);
                     }
-                    let clipped = p[0] >= 1.0 || p[1] >= 1.0 || p[2] >= 1.0;
-                    mask[x / 64] |= u64::from(clipped) << (x % 64);
-                }
-                hist
-            })
-            .reduce(Histogram::empty, Histogram::merge)
+                    hist
+                },
+            )
+            .reduce(
+                || Box::new(Histogram::empty()),
+                |mut a, b| {
+                    a.add(&b);
+                    a
+                },
+            );
+        *total
     };
     Encoded {
         samples,
