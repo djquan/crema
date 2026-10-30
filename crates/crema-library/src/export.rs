@@ -12,7 +12,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use crema_core::{CaptureTime, EditParams, Rating};
+use crema_core::{CaptureTime, EditParams, LinearImage, Orientation, Rating};
 use crema_io::{
     Copyright, DecodeError, Dpi, ExportFormat, KeptMetadata, Rgb16Image, Tags, decode, encode,
 };
@@ -29,7 +29,7 @@ pub fn develop(
     border: Option<Border>,
 ) -> Result<Rgb16Image, DecodeError> {
     let decoded = decode(file)?;
-    let upright = orient(&decoded.image, decoded.exif.orientation);
+    let upright = upright(decoded.image, decoded.exif.orientation);
     let spec = long_edge.map_or(OutputSpec::Full, |edge| OutputSpec::LongEdge(edge.get()));
     let rendered = render16(&upright, edits, spec);
     let image = Rgb16Image::new(rendered.width, rendered.height, rendered.rgb16)
@@ -38,6 +38,14 @@ pub fn develop(
         Some(border) => add_border(image, border),
         None => image,
     })
+}
+
+/// `image` turned upright, in place of the stored pixels so only one copy stays alive.
+fn upright(image: LinearImage, orientation: Orientation) -> LinearImage {
+    match orientation {
+        Orientation::Normal => image,
+        orientation => orient(&image, orientation),
+    }
 }
 
 /// The extension an export in `format` gets.
@@ -381,6 +389,19 @@ mod tests {
             captured: CaptureTime::from_civil(2026, 9, 2, 10, 15, 30),
             rating: Rating::new(3).unwrap(),
         }
+    }
+
+    /// An upright image passes through without a copy, which is a 61 MP export's 722 MB; a
+    /// turned one comes out as `orient` turns it.
+    #[test]
+    fn upright_moves_an_image_that_is_already_upright() {
+        let image = LinearImage::new(2, 1, vec![[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]]).unwrap();
+        assert_eq!(
+            upright(image.clone(), Orientation::Rotate90),
+            orient(&image, Orientation::Rotate90)
+        );
+        let pixels = image.pixels.as_ptr();
+        assert_eq!(upright(image, Orientation::Normal).pixels.as_ptr(), pixels);
     }
 
     #[test]
