@@ -14,8 +14,7 @@ crema-core.workspace = true
 crema-io.workspace = true
 crema-pipeline.workspace = true
 crema-library.workspace = true
-
-[dev-dependencies]
+blake3.workspace = true
 image.workspace = true
 
 [lints]

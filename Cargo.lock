@@ -843,6 +843,7 @@ dependencies = [
 name = "crema-cli"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "crema-core",
  "crema-io",
  "crema-library",
