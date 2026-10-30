@@ -347,12 +347,51 @@ fn the_right_side_follows_navigation_and_only_two_pyramids_stay() {
     assert!(h.app.settled());
     assert!(h.compare().left.pyramid().is_some());
 
+    h.send(Message::FilmPressed(h.id(DNG)));
+    assert_eq!(
+        h.sides(),
+        (JPEG.to_string(), DNG.to_string()),
+        "the filmstrip moves the right"
+    );
     h.send(Message::FilmPressed(h.id(JPEG)));
     assert_eq!(
         h.sides(),
-        (JPEG.to_string(), JPEG.to_string()),
-        "the filmstrip moves the right"
+        (JPEG.to_string(), DNG.to_string()),
+        "but not onto the pinned picture"
     );
+    assert_eq!(h.selected(), [JPEG, DNG]);
+}
+
+#[test]
+fn arrows_move_the_right_side_past_the_pinned_picture_and_keep_two_selected() {
+    let mut h = two_selected();
+    h.compare_loaded();
+    assert_eq!(h.sides(), (JPEG.to_string(), DNG.to_string()));
+    let names = h.names();
+    let before = names[h.position(JPEG) - 1].clone();
+    h.key("Left");
+    assert_eq!(h.sides(), (JPEG.to_string(), before.clone()), "past the pinned");
+    assert_eq!(h.selected(), [before.clone(), JPEG.to_string()]);
+    assert_eq!(h.focused(), Some(before));
+    h.key("Right");
+    assert_eq!(h.sides(), (JPEG.to_string(), DNG.to_string()));
+    assert_eq!(h.selected(), [JPEG, DNG]);
+    h.key("3");
+    assert_eq!(h.meta(DNG).rating.stars(), 3, "the keys act on the right");
+    assert_eq!(h.meta(JPEG).rating.stars(), 0);
+}
+
+#[test]
+fn an_arrow_toward_a_pinned_picture_at_the_end_stays_put() {
+    let mut h = Harness::fixtures();
+    let (first, second) = (h.names()[0].clone(), h.names()[1].clone());
+    h.click(1, Mods::NONE);
+    h.click(0, Mods::COMMAND);
+    h.compare_loaded();
+    assert_eq!(h.sides(), (first.clone(), second.clone()));
+    h.key("Left");
+    assert_eq!(h.sides(), (first, second));
+    assert_eq!(h.app.selection.len(), 2);
 }
 
 #[test]

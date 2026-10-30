@@ -159,6 +159,35 @@ impl App {
         Vec::new()
     }
 
+    /// Where a step from position `from` to `to` lands. In compare the right side never
+    /// shows the pinned picture, so a step onto it goes one further the same way, or
+    /// stays where it was when there is none.
+    pub(super) fn past_pinned(&self, from: Option<usize>, to: usize) -> usize {
+        let pinned = self
+            .compare()
+            .and_then(|c| self.library.position(c.left.asset));
+        if pinned != Some(to) {
+            return to;
+        }
+        let further = match from {
+            Some(from) if from > to => to.checked_sub(1),
+            _ => Some(to + 1).filter(|&i| i < self.library.shown().len()),
+        };
+        further.or(from).unwrap_or(to)
+    }
+
+    /// Puts the right side on `id`: in compare the selection is the two sides, the right
+    /// focused. Elsewhere `id` alone.
+    pub(super) fn select_right(&mut self, id: AssetId) {
+        match self.compare().map(|c| c.left.asset) {
+            Some(left) if left != id => {
+                self.selection.select_only(left);
+                self.selection.toggle(id);
+            }
+            _ => self.selection.select_only(id),
+        }
+    }
+
     /// The right side follows the selection's focus to `id`.
     pub(super) fn follow(&mut self, id: AssetId) -> Vec<Effect> {
         if self.compare().is_none_or(|c| c.right.asset == id) {

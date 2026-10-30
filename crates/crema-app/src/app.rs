@@ -695,7 +695,10 @@ impl App {
                 Vec::new()
             }
             Message::FilmPressed(id) if self.compare().is_some() => {
-                self.selection.select_only(id);
+                if self.compare().is_some_and(|c| c.left.asset == id) {
+                    return Vec::new();
+                }
+                self.select_right(id);
                 let mut effects = self.follow(id);
                 effects.extend(self.refresh_thumbs());
                 effects
@@ -1363,11 +1366,11 @@ impl App {
             (Some(i), Step::PageUp) => i.saturating_sub(page),
             (Some(i), Step::PageDown) => (i + page).min(last),
         };
-        let id = self.library.shown()[target];
+        let id = self.library.shown()[self.past_pinned(current, target)];
         if extend {
             self.selection.extend_to(id, self.library.shown());
         } else {
-            self.selection.select_only(id);
+            self.select_right(id);
         }
         let mut effects = self.follow(id);
         if self.viewer().is_some_and(|v| v.asset != id) {
