@@ -286,7 +286,10 @@ mod tests {
         writer.finish();
         let ids: Vec<AssetId> = rx.into_iter().map(|w| w.id).collect();
         assert_eq!(ids, [b.id()]);
-        assert!(!a.sidecar_path().exists(), "no sidecar for the cancelled write");
+        assert!(
+            !a.sidecar_path().exists(),
+            "no sidecar for the cancelled write"
+        );
         assert_eq!(xmp::read(&b).unwrap().rating, Rating::new(3).unwrap());
     }
 

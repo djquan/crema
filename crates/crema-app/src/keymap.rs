@@ -617,7 +617,11 @@ mod tests {
         assert_eq!(parse_chord("cmd+="), Ok((ch('='), M::COMMAND)));
         assert_eq!(parse_chord("cmd++"), Ok((ch('+'), M::COMMAND)));
         assert_eq!(parse_chord("+"), Ok((ch('+'), M::NONE)));
-        assert!(parse_chord("alt+a").unwrap_err().contains("unknown modifier"));
+        assert!(
+            parse_chord("alt+a")
+                .unwrap_err()
+                .contains("unknown modifier")
+        );
         assert!(parse_chord("+a").unwrap_err().contains("unknown modifier"));
         assert!(parse_chord("cmd+Nope").unwrap_err().contains("unknown key"));
         assert!(parse_chord("").is_err());

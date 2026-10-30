@@ -324,7 +324,10 @@ mod tests {
     }
 
     fn field() -> Root {
-        text_input("Search", "").on_input(Msg::Typed).width(200).into()
+        text_input("Search", "")
+            .on_input(Msg::Typed)
+            .width(200)
+            .into()
     }
 
     /// A text field over an empty strip, watched.
@@ -352,7 +355,11 @@ mod tests {
     fn escape_in_a_text_field_reports_the_focus_lost() {
         let mut h = Harness::new(watched(field()));
         press(FIELD, &mut h);
-        assert_eq!(h.send(key(Named::Enter), FIELD), [], "Enter keeps the focus");
+        assert_eq!(
+            h.send(key(Named::Enter), FIELD),
+            [],
+            "Enter keeps the focus"
+        );
         assert_eq!(h.send(key(Named::Escape), FIELD), [Msg::Focus(false)]);
     }
 
