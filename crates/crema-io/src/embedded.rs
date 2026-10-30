@@ -78,9 +78,7 @@ fn tiff_xmp(reader: &mut (impl Read + Seek)) -> io::Result<Option<Vec<u8>>> {
     let Some(mut tiff) = Tiff::open(reader)? else {
         return Ok(None);
     };
-    let Some(ifd0) = tiff.ifd0() else {
-        return Ok(None);
-    };
+    let ifd0 = tiff.ifd0();
     let (entries, _) = tiff.entries(ifd0)?;
     let Some(entry) = entries.iter().find(|e| e.tag == TIFF_XMP_TAG) else {
         return Ok(None);
@@ -89,7 +87,7 @@ fn tiff_xmp(reader: &mut (impl Read + Seek)) -> io::Result<Option<Vec<u8>>> {
     if entry.kind != 1 && entry.kind != 7 {
         return Ok(None);
     }
-    Ok(tiff.value(entry)?.map(<[u8]>::to_vec))
+    tiff.value(entry)
 }
 
 #[cfg(test)]

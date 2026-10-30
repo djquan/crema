@@ -1,18 +1,20 @@
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fs;
-use std::io::BufReader;
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use crema_core::{CameraInfo, CaptureTime, ExposureInfo, Format, Orientation, RawKind};
 use exif::{In, Tag, Value};
 use rawler::RawImage;
+use rawler::decoders::dng::DngDecoder;
 use rawler::decoders::{Decoder, RawDecodeParams, RawMetadata, WellKnownIFD};
-use rawler::formats::tiff::{Rational, SRational};
+use rawler::formats::tiff::reader::TiffReader;
+use rawler::formats::tiff::{GenericTiffReader, Rational, SRational};
 use rawler::rawsource::RawSource;
 use rawler::tags::{DngTag, TiffCommonTag};
 
 use crate::decode::{DecodeError, HEAD, classify, contain, head_source, open_raw, raw_error};
-use crate::tiff::tiff_skeleton;
 
 /// The info-panel facts about a file. Every field is optional because cameras and editors
 /// omit them freely.
@@ -74,36 +76,28 @@ pub fn read_exif(path: &Path) -> Result<ExifSummary, ExifError> {
     })
 }
 
-/// `read_exif` minus the dimensions, for listing a library. A RAW is read from a partial
-/// copy of the file where one is known to hold all its metadata, else opened whole, which
-/// costs as much as reading it.
+/// `read_exif` minus the dimensions, for listing a library. A RAW is read from the part of
+/// the file known to hold all its metadata where there is one, else opened whole, which costs
+/// as much as reading it.
 pub fn read_shot_info(path: &Path) -> Result<ShotInfo, ExifError> {
     match classify(path)? {
-        Format::Raw(kind) => {
-            let partial = contain(path, || {
-                Ok(partial_source(path, kind).and_then(|s| shot_from_source(path, &s)))
-            });
-            match partial {
-                Ok(Some(info)) => Ok(info),
-                _ => Ok(contain(path, || whole_shot_info(path))?),
-            }
-        }
+        Format::Raw(kind) => match contain(path, || Ok(partial_shot_info(path, kind))) {
+            Ok(Some(info)) => Ok(info),
+            _ => Ok(contain(path, || whole_shot_info(path))?),
+        },
         _ => Ok(read_container(path)?.into()),
     }
 }
 
-/// Everything rawler reads for a RAW's metadata, without the rest of the file. rawler reads a
-/// truncated file without complaint and drops what lies past its end, so a format is listed
-/// here only when a whole library agreed with the full read (the ignored test below): ARW and
-/// ORF keep their metadata in the first `HEAD` bytes, and a DNG's lies in its TIFF structure,
-/// at the tail on an iPhone and past 4 MB on a Leica.
-fn partial_source(path: &Path, kind: RawKind) -> Option<RawSource> {
+/// A RAW's shot info from part of the file. rawler reads a truncated file without complaint
+/// and drops what lies past its end, so a format is listed here only when a whole library
+/// agreed with the full read (the ignored test below): ARW and ORF keep their metadata in the
+/// first `HEAD` bytes, and a DNG's lies in its TIFF IFDs, at the tail on an iPhone and past
+/// 4 MB on a Leica.
+fn partial_shot_info(path: &Path, kind: RawKind) -> Option<ShotInfo> {
     match kind {
-        RawKind::Arw | RawKind::Orf => head_source(path, HEAD),
-        RawKind::Dng => {
-            let skeleton = tiff_skeleton(path).ok()??;
-            Some(RawSource::new_from_shared_vec(Arc::new(skeleton)).with_path(path))
-        }
+        RawKind::Arw | RawKind::Orf => shot_from_source(path, &head_source(path, HEAD)?),
+        RawKind::Dng => dng_shot_info(path, Blocks::new(fs::File::open(path).ok()?).ok()?),
         _ => None,
     }
 }
@@ -111,6 +105,19 @@ fn partial_source(path: &Path, kind: RawKind) -> Option<RawSource> {
 fn shot_from_source(path: &Path, source: &RawSource) -> Option<ShotInfo> {
     let decoder = rawler::get_decoder(source).ok()?;
     shot_from_raw(path, decoder.as_ref(), source).ok()?
+}
+
+/// rawler's DNG decoder takes its metadata from the IFDs it parsed and never from the file's
+/// bytes, so the IFDs are parsed through `file`, reading only them, and the decoder is handed
+/// an empty source. `None` when `file` is not a DNG.
+fn dng_shot_info(path: &Path, mut file: impl Read + Seek) -> Option<ShotInfo> {
+    let tiff = GenericTiffReader::new(&mut file, 0, 0, None, &[]).ok()?;
+    if !tiff.has_entry(DngTag::DNGVersion) {
+        return None;
+    }
+    let empty = RawSource::new_from_slice(&[]);
+    let decoder = DngDecoder::new(&empty, tiff, rawler::global_loader()).ok()?;
+    shot_from_raw(path, &decoder, &empty).ok()?
 }
 
 fn whole_shot_info(path: &Path) -> Result<ShotInfo, DecodeError> {
@@ -139,6 +146,67 @@ fn shot_from_raw(
         None => return Ok(None),
     };
     Ok(Some(shot(&metadata, orientation)))
+}
+
+/// A `Read + Seek` that reads `inner` in aligned blocks and keeps every block it read. rawler
+/// parses an IFD a few bytes at a time, seeking between entries and their values, which costs
+/// a system call each through a `BufReader`, whose seeks drop its buffer.
+struct Blocks<R> {
+    inner: R,
+    len: u64,
+    pos: u64,
+    blocks: HashMap<u64, Vec<u8>>,
+}
+
+impl<R: Read + Seek> Blocks<R> {
+    const SIZE: u64 = 64 << 10;
+
+    fn new(mut inner: R) -> io::Result<Blocks<R>> {
+        let len = inner.seek(SeekFrom::End(0))?;
+        Ok(Blocks {
+            inner,
+            len,
+            pos: 0,
+            blocks: HashMap::new(),
+        })
+    }
+}
+
+impl<R: Read + Seek> Read for Blocks<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pos >= self.len {
+            return Ok(0);
+        }
+        let index = self.pos / Self::SIZE;
+        let block = match self.blocks.entry(index) {
+            Entry::Occupied(block) => block.into_mut(),
+            Entry::Vacant(slot) => {
+                let start = index * Self::SIZE;
+                let mut block = vec![0; Self::SIZE.min(self.len - start) as usize];
+                self.inner.seek(SeekFrom::Start(start))?;
+                self.inner.read_exact(&mut block)?;
+                slot.insert(block)
+            }
+        };
+        let at = (self.pos % Self::SIZE) as usize;
+        let n = buf.len().min(block.len() - at);
+        buf[..n].copy_from_slice(&block[at..at + n]);
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl<R> Seek for Blocks<R> {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let pos = match to {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::End(n) => self.len.checked_add_signed(n),
+            SeekFrom::Current(n) => self.pos.checked_add_signed(n),
+        };
+        self.pos = pos
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "seek before the start"))?;
+        Ok(self.pos)
+    }
 }
 
 /// kamadak-exif's reading of a JPEG, PNG, TIFF, or HEIC. No EXIF at all is an empty summary.
@@ -397,6 +465,7 @@ pub(crate) fn parse_exif_datetime(text: &str) -> Option<CaptureTime> {
 mod tests {
     use super::*;
     use crate::fixture;
+    use std::io::Cursor;
 
     #[test]
     fn iso_reads_the_long_tags_only_when_the_short_one_is_saturated() {
@@ -429,13 +498,12 @@ mod tests {
     }
 
     #[test]
-    fn every_fixture_raw_is_read_from_its_partial_copy_alone() {
+    fn every_fixture_raw_is_read_from_part_of_the_file_alone() {
         for name in RAWS {
             let path = fixture(name);
-            let source = partial_source(&path, kind(&path)).expect(name);
             let full = ShotInfo::from(read_exif(&path).unwrap());
             assert!(full.captured.is_some() && full.camera.is_some(), "{name}");
-            assert_eq!(shot_from_source(&path, &source), Some(full), "{name}");
+            assert_eq!(partial_shot_info(&path, kind(&path)), Some(full), "{name}");
         }
     }
 
@@ -448,22 +516,76 @@ mod tests {
         }
     }
 
+    /// Counts the bytes read through it.
+    struct Counting<R> {
+        inner: R,
+        read: u64,
+    }
+
+    impl<R: Read> Read for Counting<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.read += n as u64;
+            Ok(n)
+        }
+    }
+
+    impl<R: Seek> Seek for Counting<R> {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
     #[test]
-    fn a_dng_skeleton_holds_only_bytes_of_the_file_and_few_of_them() {
+    fn blocks_read_what_the_file_holds_wherever_reads_start_and_end() {
+        let bytes: Vec<u8> = (0..200_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let mut blocks = Blocks::new(Cursor::new(bytes.clone())).unwrap();
+        let size = Blocks::<Cursor<Vec<u8>>>::SIZE;
+        for (start, len) in [
+            (0, 10),
+            (size - 3, 9),
+            (5, 3 * size as usize),
+            (bytes.len() as u64 - 4, 4),
+            (2 * size, 1),
+            (0, bytes.len()),
+        ] {
+            blocks.seek(SeekFrom::Start(start)).unwrap();
+            let mut out = vec![0; len];
+            blocks.read_exact(&mut out).unwrap();
+            let start = start as usize;
+            assert_eq!(out, bytes[start..start + len], "{start}+{len}");
+        }
+        assert_eq!(
+            blocks.seek(SeekFrom::End(-2)).unwrap(),
+            bytes.len() as u64 - 2
+        );
+        let mut rest = Vec::new();
+        blocks.read_to_end(&mut rest).unwrap();
+        assert_eq!(rest, bytes[bytes.len() - 2..]);
+        assert_eq!(blocks.read(&mut [0; 4]).unwrap(), 0, "nothing past the end");
+        assert!(
+            blocks
+                .seek(SeekFrom::Current(-(bytes.len() as i64) - 1))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_dng_is_read_from_its_ifds_and_few_bytes() {
         for name in ["IMG_4095.DNG", "IMG_4103.DNG"] {
             let path = fixture(name);
-            let skeleton = tiff_skeleton(&path).unwrap().unwrap();
-            let whole = fs::read(&path).unwrap();
-            assert_eq!(skeleton.len(), whole.len(), "{name}");
-            let read = skeleton.iter().filter(|&&b| b != 0).count();
+            let len = fs::metadata(&path).unwrap().len();
+            let mut file = Counting {
+                inner: fs::File::open(&path).unwrap(),
+                read: 0,
+            };
+            let full = ShotInfo::from(read_exif(&path).unwrap());
+            let blocks = Blocks::new(&mut file).unwrap();
+            assert_eq!(dng_shot_info(&path, blocks), Some(full), "{name}");
             assert!(
-                read < whole.len() / 20,
-                "{name}: {read} of {} bytes",
-                whole.len()
-            );
-            assert!(
-                skeleton.iter().zip(&whole).all(|(s, w)| *s == 0 || s == w),
-                "{name}: every byte read is the file's"
+                file.read < len / 20,
+                "{name}: read {} of {len} bytes",
+                file.read
             );
         }
     }
@@ -480,11 +602,12 @@ mod tests {
     #[test]
     fn formats_without_a_partial_reader_are_read_whole() {
         let path = fixture("P8050110.ORF");
-        assert!(partial_source(&path, RawKind::Cr3).is_none());
-        assert!(
-            tiff_skeleton(&path).unwrap().is_none(),
-            "ORF's header is not TIFF's"
-        );
+        assert_eq!(partial_shot_info(&path, RawKind::Cr3), None);
+        for name in ["P8050110.ORF", "DSC00294.ARW"] {
+            let path = fixture(name);
+            let file = fs::File::open(&path).unwrap();
+            assert_eq!(dng_shot_info(&path, file), None, "{name} is not a DNG");
+        }
     }
 
     /// Read-only. Run with `CREMA_LIBRARY=~/Pictures/Photos cargo test --release -p crema-io
@@ -508,13 +631,11 @@ mod tests {
             }
             if let Format::Raw(kind) = format {
                 raws += 1;
-                let source = partial_source(&path, kind);
-                partial +=
-                    usize::from(source.is_some_and(|s| shot_from_source(&path, &s).is_some()));
+                partial += usize::from(partial_shot_info(&path, kind).is_some());
             }
             checked += 1;
         }
-        println!("{checked} images agree; {partial} of {raws} RAWs read from a partial copy");
+        println!("{checked} images agree; {partial} of {raws} RAWs read from part of the file");
     }
 
     #[test]
