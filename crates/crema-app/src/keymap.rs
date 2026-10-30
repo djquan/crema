@@ -217,6 +217,14 @@ pub enum Action {
     SwapAspect,
     /// Shows two selected pictures side by side, or goes back.
     ToggleCompare,
+    /// Leaves compare for where it was opened from.
+    LeaveCompare,
+    /// Shows or hides the folder sidebar.
+    ToggleSidebar,
+    /// Switches the viewer between a pair's RAW and its JPEG.
+    ToggleSide,
+    /// Resets the rating, flag, and keyword filters.
+    ClearFilter,
     /// Exchanges compare's sides.
     SwapCompare,
     /// Leaves compare for the viewer on the pinned left picture.
@@ -279,6 +287,10 @@ impl Action {
             Action::Rotate { clockwise: true } => "Rotate right".into(),
             Action::SwapAspect => "Swap crop orientation".into(),
             Action::ToggleCompare => "Compare two pictures".into(),
+            Action::LeaveCompare => "Leave compare".into(),
+            Action::ToggleSidebar => "Show or hide the sidebar".into(),
+            Action::ToggleSide => "RAW or JPEG of a pair".into(),
+            Action::ClearFilter => "Clear the filter".into(),
             Action::SwapCompare => "Swap left and right".into(),
             Action::SelectLeft => "Select left item".into(),
             Action::SyncPan => "Synchronize pan".into(),
@@ -402,7 +414,10 @@ pub const KEYMAP: &[Binding] = {
         bind(ch(']'), M::NONE, Crop, Rotate { clockwise: true }),
         bind(ch('x'), M::NONE, Crop, SwapAspect),
         bind(ch('k'), M::NONE, Browse, ToggleCompare),
-        bind(named(Named::Escape), M::NONE, Compare, ToggleCompare),
+        bind(named(Named::Escape), M::NONE, Compare, LeaveCompare),
+        bind(ch('s'), M::ALT_COMMAND, Browse, ToggleSidebar),
+        bind(ch('r'), M::NONE, Viewer, ToggleSide),
+        bind(ch('l'), M::COMMAND, Grid, ClearFilter),
         bind(named(Named::Tab), M::NONE, Compare, SwitchPane),
         bind(ch('s'), M::NONE, Compare, SyncPan),
         bind(ch('0'), M::COMMAND, Compare, Zoom(ZoomTo::Fit)),
@@ -756,6 +771,32 @@ mod tests {
         }
     }
 
+    /// Escape in compare used to read "Compare two pictures" in the help, the opposite of
+    /// what it does.
+    #[test]
+    fn help_says_what_each_key_does_in_its_scope() {
+        let row = |scope: Scope, key: KeySpec, mods: Mods| {
+            help()
+                .into_iter()
+                .find(|s| s.scope == scope)
+                .and_then(|s| s.rows.into_iter().find(|r| r.keys.contains(&(key, mods))))
+                .map(|r| r.action.describe())
+        };
+        assert_eq!(
+            row(Compare, named(Named::Escape), M::NONE).as_deref(),
+            Some("Leave compare")
+        );
+        assert_eq!(
+            row(Browse, ch('s'), M::ALT_COMMAND).as_deref(),
+            Some("Show or hide the sidebar")
+        );
+        assert_eq!(
+            row(Viewer, ch('r'), M::NONE).as_deref(),
+            Some("RAW or JPEG of a pair")
+        );
+        assert_eq!(row(Grid, ch('l'), M::COMMAND).as_deref(), Some("Clear the filter"));
+    }
+
     #[test]
     fn compare_takes_the_culling_keys_and_its_own() {
         assert_eq!(lookup(ch('k'), M::NONE, Grid), Some(ToggleCompare));
@@ -763,7 +804,7 @@ mod tests {
         assert_eq!(lookup(ch('k'), M::NONE, Compare), Some(ToggleCompare));
         assert_eq!(
             lookup(named(Named::Escape), M::NONE, Compare),
-            Some(ToggleCompare)
+            Some(LeaveCompare)
         );
         assert_eq!(lookup(ch('3'), M::NONE, Compare), Some(Rate(3)));
         assert_eq!(

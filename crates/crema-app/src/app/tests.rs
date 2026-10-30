@@ -2111,3 +2111,23 @@ mod pasting;
 mod saving;
 mod settings;
 mod undecoded;
+
+#[test]
+fn keys_reach_the_sidebar_the_filter_and_a_pairs_jpeg() {
+    use crate::viewer::Side;
+    let mut h = Harness::fixtures();
+    assert!(h.app.sidebar);
+    h.key("alt+cmd+s");
+    assert!(!h.app.sidebar, "the sidebar hides");
+    h.send(Message::Filter(FilterItem::Five));
+    h.key("cmd+l");
+    assert_eq!(
+        FilterItem::of(&h.app.config().last_query),
+        Some(FilterItem::UnratedOrBetter)
+    );
+    h.view("P8050110.ORF");
+    h.key("r");
+    assert_eq!(h.viewer().side, Side::Jpeg, "r shows the pair's JPEG");
+    h.key("r");
+    assert_eq!(h.viewer().side, Side::Raw);
+}
