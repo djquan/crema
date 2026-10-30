@@ -51,6 +51,20 @@ impl CaptureTime {
     pub fn seconds(self) -> i64 {
         self.0
     }
+
+    /// `(year, month, day, hour, minute, second)`, the inverse of `from_civil`.
+    pub fn civil(self) -> (i32, u8, u8, u8, u8, u8) {
+        let (days, secs) = (self.0.div_euclid(86_400), self.0.rem_euclid(86_400));
+        let (year, month, day) = civil_from_days(days);
+        (
+            year as i32,
+            month as u8,
+            day as u8,
+            (secs / 3_600) as u8,
+            (secs / 60 % 60) as u8,
+            (secs % 60) as u8,
+        )
+    }
 }
 
 fn is_leap(year: i32) -> bool {
@@ -74,6 +88,21 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let day_of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
     let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     era * 146_097 + day_of_era - 719_468
+}
+
+// Howard Hinnant's civil_from_days, the inverse of days_from_civil.
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let mp = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    (year, month, day)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -130,6 +159,25 @@ mod tests {
             at(2024, 3, 1, 0, 0, 0).unwrap() - at(2024, 2, 29, 0, 0, 0).unwrap(),
             86_400
         );
+    }
+
+    #[test]
+    fn civil_inverts_from_civil() {
+        for (y, mo, d, h, mi, s) in [
+            (1970, 1, 1, 0, 0, 0),
+            (1969, 12, 31, 23, 59, 59),
+            (2000, 2, 29, 12, 30, 1),
+            (2026, 10, 29, 16, 6, 0),
+            (1600, 3, 1, 0, 0, 0),
+            (2400, 12, 31, 23, 0, 59),
+        ] {
+            let time = CaptureTime::from_civil(y, mo, d, h, mi, s).unwrap();
+            assert_eq!(time.civil(), (y, mo, d, h, mi, s));
+        }
+        for seconds in (-3_000_000_000i64..3_000_000_000).step_by(7_777_777) {
+            let (y, mo, d, h, mi, s) = CaptureTime(seconds).civil();
+            assert_eq!(at(y, mo, d, h, mi, s), Some(seconds));
+        }
     }
 
     #[test]
