@@ -319,8 +319,10 @@ pub enum CropEdit {
     Preset(Preset),
     Swap,
     Guides(Guides),
-    /// The angle slider moved; the picture shows it as a draft until `AngleReleased`.
+    /// The angle set at once, as a stepper does.
     Angle(f32),
+    /// The angle slider moved; the picture shows it as a draft until `AngleReleased`.
+    AngleSlid(f32),
     AngleReleased,
     /// A field's text changed; it applies on `Submit`.
     Type(Field, String),

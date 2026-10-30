@@ -220,6 +220,33 @@ fn dragging_outside_the_crop_straightens_with_drafts_then_one_full_render() {
 }
 
 #[test]
+fn a_stepped_angle_renders_at_full_quality_and_settles() {
+    let mut h = Harness::fixtures();
+    h.view(JPEG);
+    h.key("c");
+    h.render_all();
+    for degrees in [0.1, 0.2, -1.0] {
+        h.renders.clear();
+        h.send(Message::Crop(CropEdit::Angle(degrees)));
+        let quality: Vec<Quality> = h.renders.iter().map(|j| j.quality).collect();
+        assert_eq!(quality, [Quality::Full], "{degrees}");
+        h.render_all();
+        assert!(h.viewer().settled(), "{degrees}: nothing more to wait for");
+    }
+    h.renders.clear();
+    for degrees in [2.0, 3.0] {
+        h.send(Message::Crop(CropEdit::AngleSlid(degrees)));
+    }
+    h.send(Message::Crop(CropEdit::AngleReleased));
+    let quality: Vec<Quality> = h.renders.iter().map(|j| j.quality).collect();
+    assert_eq!(
+        quality,
+        [Quality::Draft, Quality::Draft, Quality::Full],
+        "the slider drafts until it lets go"
+    );
+}
+
+#[test]
 fn turning_back_to_level_restores_the_crop() {
     let mut h = Harness::fixtures();
     h.view(JPEG);
@@ -227,10 +254,10 @@ fn turning_back_to_level_restores_the_crop() {
     h.send(Message::Crop(CropEdit::Preset(Preset::Ratio(4, 3))));
     let start = session(&h).rect();
     for degrees in [3.0, 9.5, 20.0, 9.5] {
-        h.send(Message::Crop(CropEdit::Angle(degrees)));
+        h.send(Message::Crop(CropEdit::AngleSlid(degrees)));
         assert!(session(&h).canvas().fits(session(&h).rect()), "{degrees}");
     }
-    h.send(Message::Crop(CropEdit::Angle(0.0)));
+    h.send(Message::Crop(CropEdit::AngleSlid(0.0)));
     h.send(Message::Crop(CropEdit::AngleReleased));
     assert!(near(session(&h).rect(), start, 0.01));
     assert_eq!(h.renders.last().map(|j| j.quality), Some(Quality::Full));

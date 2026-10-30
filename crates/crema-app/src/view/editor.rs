@@ -571,7 +571,7 @@ fn crop_panel(session: &CropSession) -> Element<'_, Message> {
     };
     let slider = release_after_keys(
         slider(-MAX_ANGLE..=MAX_ANGLE, angle, |v| {
-            Message::Crop(CropEdit::Angle(v))
+            Message::Crop(CropEdit::AngleSlid(v))
         })
         .step(0.1_f32)
         .on_release(Message::Crop(CropEdit::AngleReleased))

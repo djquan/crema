@@ -76,6 +76,13 @@ impl App {
             CropEdit::Guides(guides) => session.guides = guides,
             CropEdit::Angle(degrees) => {
                 return if session.set_angle(degrees) {
+                    self.render(Quality::Full)
+                } else {
+                    Vec::new()
+                };
+            }
+            CropEdit::AngleSlid(degrees) => {
+                return if session.set_angle(degrees) {
                     self.render(Quality::Draft)
                 } else {
                     Vec::new()
