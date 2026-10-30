@@ -212,6 +212,7 @@ pub enum Message {
     ToggleSidebar,
     DismissNotice,
     ScaleFactor(f32),
+    /// A held key, one `keymap::held` names, came up.
     KeyReleased(KeySpec),
     /// A filmstrip cell: open that asset in the viewer.
     FilmPressed(AssetId),
@@ -722,7 +723,38 @@ impl App {
             message @ (Message::ExportForm(_)
             | Message::Exported { .. }
             | Message::ExportDone { .. }) => self.update_export(message),
-            message => self.update_viewer(message),
+            message @ (Message::ScaleFactor(_)
+            | Message::KeyReleased(_)
+            | Message::Previewed { .. }
+            | Message::Decoded { .. }
+            | Message::Info { .. }
+            | Message::Rendered { .. }
+            | Message::Sampled { .. }
+            | Message::Slide(..)
+            | Message::SlideReleased
+            | Message::SetKnob(..)
+            | Message::Nudge(..)
+            | Message::ToggleSection(_)
+            | Message::ResetSection(_)
+            | Message::ResetAll
+            | Message::Expand(_)
+            | Message::Aspect(_)
+            | Message::Rotate { .. }
+            | Message::AutoWhiteBalance
+            | Message::Pick(_)
+            | Message::HslBand(_)
+            | Message::CurveChannel(_)
+            | Message::CurvePressed(_)
+            | Message::CurveMoved(_)
+            | Message::CurveReleased
+            | Message::CurveRemove(_)
+            | Message::HistogramChannel(_)
+            | Message::Panel(_)
+            | Message::ToggleClipping
+            | Message::ToggleSide
+            | Message::Zoom(_)
+            | Message::Pointer(_)
+            | Message::Before(_)) => self.update_viewer(message),
         }
     }
 

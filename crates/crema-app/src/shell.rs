@@ -20,7 +20,7 @@ use iced::{Element, Point, Size, Subscription, Task, Theme, event, keyboard};
 
 use crate::app::{App, Effect, Message, ThumbImage};
 use crate::disk;
-use crate::keymap::{KeySpec, Mods};
+use crate::keymap::{self, KeySpec, Mods};
 use crate::script::{Op, Script};
 use crate::style;
 use crate::view::GRID;
@@ -197,7 +197,9 @@ impl Shell {
                     .map(|key| Event::App(Message::Key(key, Mods::from_iced(modifiers))))
             }
             iced::Event::Keyboard(keyboard::Event::KeyReleased { key, .. }) => {
-                KeySpec::from_iced(&key).map(|key| Event::App(Message::KeyReleased(key)))
+                KeySpec::from_iced(&key)
+                    .filter(|&key| keymap::held(key))
+                    .map(|key| Event::App(Message::KeyReleased(key)))
             }
             iced::Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
                 Some(Event::App(Message::Modifiers(Mods::from_iced(modifiers))))

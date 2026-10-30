@@ -17,6 +17,7 @@ const CURVE_GRAB: f32 = 0.04;
 const CURVE_GAP: f32 = 0.01;
 
 impl App {
+    /// The messages `App::update` routes to the viewer.
     pub(super) fn update_viewer(&mut self, message: Message) -> Vec<Effect> {
         match message {
             Message::ScaleFactor(factor) => {
@@ -24,7 +25,7 @@ impl App {
                 self.rerender()
             }
             Message::KeyReleased(key) => {
-                if key == crate::keymap::KeySpec::Char('\\') {
+                if crate::keymap::held(key) {
                     self.update_viewer(Message::Before(false))
                 } else {
                     Vec::new()
@@ -239,7 +240,7 @@ impl App {
                 viewer.before = before;
                 self.render(Quality::Full)
             }
-            _ => Vec::new(),
+            other => unreachable!("App::update routes {other:?} elsewhere"),
         }
     }
 

@@ -369,6 +369,13 @@ pub fn chord(key: KeySpec, mods: Mods) -> String {
     out
 }
 
+/// Whether `key` is held for an action, so its release matters: the before view.
+pub fn held(key: KeySpec) -> bool {
+    KEYMAP
+        .iter()
+        .any(|b| b.key == key && b.action == Action::ShowOriginal)
+}
+
 pub fn lookup(key: KeySpec, mods: Mods, scope: Scope) -> Option<Action> {
     KEYMAP
         .iter()
@@ -446,6 +453,14 @@ mod tests {
         assert_eq!(lookup(enter, M::NONE, Grid), Some(Open));
         assert_eq!(lookup(enter, M::NONE, Viewer), Some(Close));
         assert_eq!(lookup(enter, M::NONE, Dialog), Some(Confirm));
+    }
+
+    #[test]
+    fn only_the_before_key_is_held() {
+        assert!(held(ch('\\')));
+        for binding in KEYMAP.iter().filter(|b| b.action != ShowOriginal) {
+            assert!(!held(binding.key), "{:?}", binding.key);
+        }
     }
 
     #[test]

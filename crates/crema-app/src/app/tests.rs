@@ -1462,6 +1462,8 @@ mod viewing {
         h.render_all();
         let original = mean(on_screen(&h));
         assert!(original < edited - 20.0, "{original} vs {edited}");
+        h.send(Message::KeyReleased(KeySpec::Char('x')));
+        assert!(h.viewer().before, "only the held key's release ends it");
         h.send(Message::KeyReleased(KeySpec::Char('\\')));
         assert!(!h.viewer().before);
         assert_eq!(h.renders[0].edits.tone.params.exposure_ev, 2.0);

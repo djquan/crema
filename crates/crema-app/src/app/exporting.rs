@@ -93,6 +93,7 @@ impl App {
         effects
     }
 
+    /// The messages `App::update` routes to the export sheet.
     pub(super) fn update_export(&mut self, message: Message) -> Vec<Effect> {
         let Some(sheet) = self.export_sheet_mut() else {
             return Vec::new();
@@ -136,7 +137,7 @@ impl App {
                 };
                 effects
             }
-            _ => Vec::new(),
+            other => unreachable!("App::update routes {other:?} elsewhere"),
         }
     }
 
