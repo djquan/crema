@@ -232,12 +232,21 @@ fn an_unreadable_file_is_kept_aside_and_the_rest_loads() {
         let text = format!("{roots}{bad}");
         fs::write(dirs.config_file(), &text).unwrap();
         let loaded = Config::load(&dirs.config_file()).unwrap();
-        let notice = loaded.notice.clone().unwrap_or_else(|| panic!("{bad:?}: no notice"));
+        let notice = loaded
+            .notice
+            .clone()
+            .unwrap_or_else(|| panic!("{bad:?}: no notice"));
         assert!(
-            notice.starts_with(&format!("{} could not be read (", dirs.config_file().display())),
+            notice.starts_with(&format!(
+                "{} could not be read (",
+                dirs.config_file().display()
+            )),
             "{notice}"
         );
-        assert!(notice.contains(&format!("{reset} took defaults")), "{bad:?}: {notice}");
+        assert!(
+            notice.contains(&format!("{reset} took defaults")),
+            "{bad:?}: {notice}"
+        );
         assert_eq!(
             loaded.config.roots,
             vec![Root {
@@ -248,25 +257,47 @@ fn an_unreadable_file_is_kept_aside_and_the_rest_loads() {
         );
         assert_eq!(loaded.config.thumbnail_size, 300, "{bad:?}");
         assert_eq!(loaded.config.export, ExportDefaults::default(), "{bad:?}");
-        assert!(!dirs.config_file().exists(), "{bad:?}: kept aside, not left to be overwritten");
+        assert!(
+            !dirs.config_file().exists(),
+            "{bad:?}: kept aside, not left to be overwritten"
+        );
         let kept = bad_files(&dirs.config);
         assert_eq!(kept.len(), 1, "{bad:?}: {kept:?}");
         assert!(kept[0].starts_with("config.toml.bad-"), "{kept:?}");
-        assert!(notice.contains(&format!("it was kept as {}", dirs.config.join(&kept[0]).display())), "{notice}");
-        assert_eq!(fs::read_to_string(dirs.config.join(&kept[0])).unwrap(), text, "byte for byte");
+        assert!(
+            notice.contains(&format!(
+                "it was kept as {}",
+                dirs.config.join(&kept[0]).display()
+            )),
+            "{notice}"
+        );
+        assert_eq!(
+            fs::read_to_string(dirs.config.join(&kept[0])).unwrap(),
+            text,
+            "byte for byte"
+        );
         fs::remove_file(dirs.config.join(&kept[0])).unwrap();
 
         Config::default().save(&dirs.config_file()).unwrap();
-        assert_eq!(load(&dirs.config_file()), Config::default(), "a launch can save over it");
+        assert_eq!(
+            load(&dirs.config_file()),
+            Config::default(),
+            "a launch can save over it"
+        );
     }
 
-    for text in ["thumbnail_size = \"big\"\n", "[[roots]\n", "roots = [ { path = \"/tmp\"\n"] {
+    for text in [
+        "thumbnail_size = \"big\"\n",
+        "[[roots]\n",
+        "roots = [ { path = \"/tmp\"\n",
+    ] {
         fs::write(dirs.config_file(), text).unwrap();
         let loaded = Config::load(&dirs.config_file()).unwrap();
         assert_eq!(loaded.config, Config::default(), "{text:?}");
         let notice = loaded.notice.unwrap();
         assert!(
-            notice.contains("thumbnail_size took defaults") || notice.contains("all settings took defaults"),
+            notice.contains("thumbnail_size took defaults")
+                || notice.contains("all settings took defaults"),
             "{text:?}: {notice}"
         );
         for kept in bad_files(&dirs.config) {
@@ -282,7 +313,8 @@ fn a_file_that_cannot_be_read_at_all_is_an_io_error_naming_it() {
     fs::create_dir_all(dirs.config_file()).unwrap();
     match Config::load(&dirs.config_file()) {
         Err(e @ ConfigError::Io { .. }) => assert!(
-            e.to_string().starts_with(&dirs.config_file().display().to_string()),
+            e.to_string()
+                .starts_with(&dirs.config_file().display().to_string()),
             "{e}"
         ),
         other => panic!("{other:?}"),
@@ -326,8 +358,14 @@ fn unknown_keys_survive_a_save() {
     assert_eq!(load(&dirs.config_file()), changed);
     let plain = toml::from_str::<toml::Table>(&text).unwrap();
     assert_eq!(plain["future_setting"], toml::Value::Integer(1));
-    assert_eq!(plain["export"]["watermark"], toml::Value::String("© me".into()));
-    assert_eq!(plain["plugins"]["denoise"]["strength"], toml::Value::Float(0.5));
+    assert_eq!(
+        plain["export"]["watermark"],
+        toml::Value::String("© me".into())
+    );
+    assert_eq!(
+        plain["plugins"]["denoise"]["strength"],
+        toml::Value::Float(0.5)
+    );
 }
 
 #[test]

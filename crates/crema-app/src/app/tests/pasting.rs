@@ -36,8 +36,14 @@ fn paste_special_leaves_white_balance_out_from_a_raw_onto_a_jpeg() {
     select(&mut h, &[JPEG, DNG]);
     h.key("alt+shift+cmd+v");
     let sheet = h.app.paste_sheet().expect("Paste Special opens");
-    assert!(!sheet.sections[Section::WhiteBalance as usize], "unchecked for a JPEG target");
-    assert!(!sheet.sections[Section::Crop as usize], "crop stays each picture's");
+    assert!(
+        !sheet.sections[Section::WhiteBalance as usize],
+        "unchecked for a JPEG target"
+    );
+    assert!(
+        !sheet.sections[Section::Crop as usize],
+        "crop stays each picture's"
+    );
     assert!(sheet.sections[Section::Tone as usize]);
     assert!(sheet.note.is_some_and(|n| n.contains("RAW")));
     h.key("Enter");
@@ -46,7 +52,10 @@ fn paste_special_leaves_white_balance_out_from_a_raw_onto_a_jpeg() {
     for name in [JPEG, DNG] {
         let edits = &h.meta(name).edits;
         assert_eq!(edits.tone, copied.tone, "{name} gets the tone");
-        assert_eq!(edits.white_balance, before.white_balance, "{name} keeps its own WB");
+        assert_eq!(
+            edits.white_balance, before.white_balance,
+            "{name} keeps its own WB"
+        );
     }
     let written: Vec<String> = h
         .writes
@@ -115,6 +124,10 @@ fn paste_most_recent_edit_needs_no_copy() {
     assert_eq!(written, [JPEG, DNG], "the source is not written again");
     for name in [JPEG, DNG] {
         assert_eq!(h.meta(name).edits.tone, source.tone, "{name}");
-        assert_eq!(h.meta(name).edits.white_balance, source.white_balance, "{name}");
+        assert_eq!(
+            h.meta(name).edits.white_balance,
+            source.white_balance,
+            "{name}"
+        );
     }
 }

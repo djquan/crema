@@ -265,7 +265,10 @@ fn flag_value(flag: Flag) -> &'static str {
 enum NewValue {
     Text(String),
     /// A bag's items: keyword texts to escape, then items carried through as markup.
-    Items { texts: Vec<String>, raw: Vec<String> },
+    Items {
+        texts: Vec<String>,
+        raw: Vec<String>,
+    },
 }
 
 /// Applies `change` to `doc`, replacing each targeted property wherever it already is
@@ -401,7 +404,10 @@ pub fn patch(doc: &str, change: &SidecarChange) -> Result<String, XmpError> {
                     Site::ElementContent(range) | Site::EmptyElement { range, .. } => range.start,
                     Site::Attribute { whole, .. } => whole.start,
                 };
-                (f.after.expect("filtered"), indent_at(doc, start).to_string())
+                (
+                    f.after.expect("filtered"),
+                    indent_at(doc, start).to_string(),
+                )
             });
         let child_indent = match &after_bag {
             Some((_, indent)) => indent.clone(),
@@ -592,7 +598,8 @@ const EMPTY_WAIT: Duration = Duration::from_secs(1);
 /// [`EMPTY_WAIT`] (another app may be rewriting it in place), or when the sidecar is
 /// read-only.
 pub fn write_batch(jobs: &[(&Asset, &SidecarChange)]) -> Vec<Result<Sidecar, XmpError>> {
-    let mut results: Vec<Option<Result<Sidecar, XmpError>>> = (0..jobs.len()).map(|_| None).collect();
+    let mut results: Vec<Option<Result<Sidecar, XmpError>>> =
+        (0..jobs.len()).map(|_| None).collect();
     let mut by_dir: BTreeMap<PathBuf, Vec<usize>> = BTreeMap::new();
     for (index, (asset, _)) in jobs.iter().enumerate() {
         let dir = parent_dir(&follow_links(&asset.sidecar_path())).to_path_buf();
@@ -624,12 +631,19 @@ pub fn write_batch(jobs: &[(&Asset, &SidecarChange)]) -> Vec<Result<Sidecar, Xmp
         }
         drop(turn);
     }
-    results.into_iter().map(|r| r.expect("every job ran")).collect()
+    results
+        .into_iter()
+        .map(|r| r.expect("every job ran"))
+        .collect()
 }
 
 /// One job of a batch, with the directory's turn already taken. Sets `written` when the
 /// sidecar was replaced and the directory needs an fsync.
-fn write_one(asset: &Asset, change: &SidecarChange, written: &mut bool) -> Result<Sidecar, XmpError> {
+fn write_one(
+    asset: &Asset,
+    change: &SidecarChange,
+    written: &mut bool,
+) -> Result<Sidecar, XmpError> {
     let path = follow_links(&asset.sidecar_path());
     let io_error = |source| XmpError::Io {
         path: path.clone(),
@@ -839,7 +853,11 @@ const STALE_TEMP: Duration = Duration::from_secs(60);
 /// touched (see [`TEMP_MARKER`]), and only once they are [`STALE_TEMP`] old.
 fn sweep_stale_temps(dir: &Path) {
     static SWEPT: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
-    if !SWEPT.lock().unwrap_or_else(|e| e.into_inner()).insert(dir.to_path_buf()) {
+    if !SWEPT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(dir.to_path_buf())
+    {
         return;
     }
     let Ok(entries) = fs::read_dir(dir) else {

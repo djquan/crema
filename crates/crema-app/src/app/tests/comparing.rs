@@ -370,7 +370,11 @@ fn arrows_move_the_right_side_past_the_pinned_picture_and_keep_two_selected() {
     let names = h.names();
     let before = names[h.position(JPEG) - 1].clone();
     h.key("Left");
-    assert_eq!(h.sides(), (JPEG.to_string(), before.clone()), "past the pinned");
+    assert_eq!(
+        h.sides(),
+        (JPEG.to_string(), before.clone()),
+        "past the pinned"
+    );
     assert_eq!(h.selected(), [before.clone(), JPEG.to_string()]);
     assert_eq!(h.focused(), Some(before));
     h.key("Right");

@@ -49,7 +49,11 @@ fn failed_writes_stay_unsaved_on_screen_with_one_notice_for_all() {
     h.flush_writes();
 
     for name in [A, B] {
-        assert_eq!(h.meta(name).rating.stars(), 4, "{name} shows what was asked");
+        assert_eq!(
+            h.meta(name).rating.stars(),
+            4,
+            "{name} shows what was asked"
+        );
         let failure = h.app.saves().failure(h.id(name)).map(str::to_owned);
         assert!(failure.is_some(), "{name} is marked unsaved");
     }
@@ -62,7 +66,11 @@ fn failed_writes_stay_unsaved_on_screen_with_one_notice_for_all() {
     );
     assert_eq!(h.app.saves().reasons().len(), 1);
     assert_eq!(h.app.notice, None, "no one-file, last-wins notice");
-    assert_eq!(h.retries, [(0, Duration::from_secs(1))], "one retry, armed once");
+    assert_eq!(
+        h.retries,
+        [(0, Duration::from_secs(1))],
+        "one retry, armed once"
+    );
 
     h.send(Message::WindowFocused);
     assert_eq!(
@@ -81,10 +89,17 @@ fn a_retry_saves_once_the_cause_is_gone() {
     assert!(h.app.saves().failure(h.id(A)).is_some());
 
     h.send(Message::RetryWrites(7));
-    assert!(h.writes.is_empty(), "a timer from another round does nothing");
+    assert!(
+        h.writes.is_empty(),
+        "a timer from another round does nothing"
+    );
     h.send(Message::RetryWrites(0));
     h.flush_writes();
-    assert_eq!(h.retries.last(), Some(&(1, Duration::from_secs(2))), "backs off");
+    assert_eq!(
+        h.retries.last(),
+        Some(&(1, Duration::from_secs(2))),
+        "backs off"
+    );
 
     unblock(&h, A);
     h.send(Message::RetryWrites(1));
@@ -97,7 +112,9 @@ fn a_retry_saves_once_the_cause_is_gone() {
 
 #[test]
 fn retries_back_off_to_a_minute() {
-    let delays: Vec<u64> = (0..9).map(|round| crate::app::saving::backoff(round).as_secs()).collect();
+    let delays: Vec<u64> = (0..9)
+        .map(|round| crate::app::saving::backoff(round).as_secs())
+        .collect();
     assert_eq!(delays, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
 }
 
@@ -130,7 +147,10 @@ fn a_success_for_an_older_request_leaves_the_newer_one_unsaved() {
         seq,
         result: Ok((Box::default(), None)),
     }));
-    assert!(h.app.saves().contains(id), "the 3-star write is still on its way");
+    assert!(
+        h.app.saves().contains(id),
+        "the 3-star write is still on its way"
+    );
     h.flush_writes();
     assert!(h.app.saves().is_empty());
     assert_eq!(rating_on_disk(&h, A), 3);
@@ -217,7 +237,10 @@ fn a_vanished_folder_holds_changes_until_it_returns() {
 
     rate(&mut h, &[B], "5");
     assert!(h.writes.is_empty(), "no writes into a missing folder");
-    assert!(h.app.saves().failure(h.id(B)).is_some(), "B waits, marked unsaved");
+    assert!(
+        h.app.saves().failure(h.id(B)).is_some(),
+        "B waits, marked unsaved"
+    );
 
     fs::rename(&away, &root).unwrap();
     h.send(Message::RetryWrites(0));
@@ -318,15 +341,24 @@ fn edits_a_newer_crema_wrote_lock_while_the_rating_still_saves() {
     let id = h.id(A);
     let locked = h.app.saves().edits_locked(id).map(str::to_owned);
     assert!(
-        locked.as_deref().is_some_and(|r| r.contains("newer Crema (version 2)")),
+        locked
+            .as_deref()
+            .is_some_and(|r| r.contains("newer Crema (version 2)")),
         "{locked:?}"
     );
     h.flush_writes();
     assert!(h.app.saves().is_empty(), "{:?}", h.app.unsaved_notice());
     let text = fs::read_to_string(sidecar(&h, A)).unwrap();
-    assert!(text.contains(r#"crema:Edits="{}""#), "the newer edits stay: {text}");
+    assert!(
+        text.contains(r#"crema:Edits="{}""#),
+        "the newer edits stay: {text}"
+    );
     assert!(text.contains(r#"crema:Version="2""#), "{text}");
-    assert_eq!(rating_on_disk(&h, A), 3, "the rating rode on without the edits");
+    assert_eq!(
+        rating_on_disk(&h, A),
+        3,
+        "the rating rode on without the edits"
+    );
 
     h.send(Message::SetKnob(Knob::Exposure, -1.0));
     assert!(h.writes.is_empty(), "a locked asset takes no more edits");

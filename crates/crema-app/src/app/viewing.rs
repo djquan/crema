@@ -77,9 +77,10 @@ impl App {
             Message::Presented { session, frame } => {
                 if let Some(viewer) = self.session_mut(session) {
                     let show = match frame.placement {
-                        Placement::Fit => viewer.frame.as_ref().is_none_or(|f| {
-                            f.placement == Placement::Fit && f.width < frame.width
-                        }),
+                        Placement::Fit => viewer
+                            .frame
+                            .as_ref()
+                            .is_none_or(|f| f.placement == Placement::Fit && f.width < frame.width),
                         Placement::At { .. } => viewer.renders.finished(frame.generation),
                     };
                     if show {

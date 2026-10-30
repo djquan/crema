@@ -121,7 +121,6 @@ impl Decoder {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc;
@@ -164,7 +163,9 @@ mod tests {
         }
 
         fn next(&self) -> Message {
-            self.reports.recv_timeout(PATIENCE).expect("a report arrives")
+            self.reports
+                .recv_timeout(PATIENCE)
+                .expect("a report arrives")
         }
 
         fn release(&mut self) {

@@ -360,7 +360,11 @@ fn a_quarter_turn_before_the_decode_turns_the_crop_with_the_picture() {
     let back = geometry(&h);
     assert_eq!(back.rotation, Rotation::Deg0);
     assert!(
-        near(canvas(&back).rect(back.crop), canvas(&stored).rect(stored.crop), 0.05),
+        near(
+            canvas(&back).rect(back.crop),
+            canvas(&stored).rect(stored.crop),
+            0.05
+        ),
         "and back: {back:?} from {stored:?}"
     );
 }

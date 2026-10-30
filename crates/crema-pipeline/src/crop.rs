@@ -557,7 +557,11 @@ fn at_least(canvas: &Canvas, rect: Rect, min: f64) -> Rect {
     let k = min / short.max(EPS);
     let (mut width, mut height) = (rect.width * k, rect.height * k);
     loop {
-        let moved = translate(canvas, Rect::around(rect.center(), width, height), (0.0, 0.0));
+        let moved = translate(
+            canvas,
+            Rect::around(rect.center(), width, height),
+            (0.0, 0.0),
+        );
         if canvas.fits(moved) || width.max(height) <= min {
             return moved;
         }
@@ -1017,8 +1021,20 @@ mod tests {
     /// Strips and specks along every edge and corner of the upright image.
     fn awkward_crops() -> Vec<Rect> {
         let mut out = Vec::new();
-        for (w, h) in [(500.0, 10.0), (10.0, 380.0), (590.0, 8.0), (9.0, 9.0), (0.5, 0.25)] {
-            for (cx, cy) in [(0.0, 0.0), (-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 0.0)] {
+        for (w, h) in [
+            (500.0, 10.0),
+            (10.0, 380.0),
+            (590.0, 8.0),
+            (9.0, 9.0),
+            (0.5, 0.25),
+        ] {
+            for (cx, cy) in [
+                (0.0, 0.0),
+                (-1.0, -1.0),
+                (1.0, -1.0),
+                (1.0, 1.0),
+                (-1.0, 0.0),
+            ] {
                 let x = cx * (300.0 - w / 2.0);
                 let y = cy * (200.0 - h / 2.0);
                 out.push(Rect::around((x, y), w, h));
@@ -1160,16 +1176,37 @@ mod tests {
 
     #[test]
     fn submitting_a_field_with_the_number_it_shows_changes_nothing() {
-        let sizes = [(601, 401), (3023, 4031), (1001, 7), (9503, 6335), (13, 13), (W, H)];
+        let sizes = [
+            (601, 401),
+            (3023, 4031),
+            (1001, 7),
+            (9503, 6335),
+            (13, 13),
+            (W, H),
+        ];
         for (w, h) in sizes {
             for angle in [-45.0, -44.9, -17.3, 0.0, 0.7, 29.99, 45.0] {
                 for rotation in [Rotation::Deg0, Rotation::Deg90] {
-                    let c = Canvas::new(w, h, &Geometry { rotation, ..tilted(angle) });
+                    let c = Canvas::new(
+                        w,
+                        h,
+                        &Geometry {
+                            rotation,
+                            ..tilted(angle)
+                        },
+                    );
                     let full = c.full();
                     let starts = [
                         full,
                         with_ratio(&c, full, 1.4),
-                        refit(&c, Rect::around((full.x * 0.3, full.y * 0.6), full.width * 0.6, full.height * 0.3)),
+                        refit(
+                            &c,
+                            Rect::around(
+                                (full.x * 0.3, full.y * 0.6),
+                                full.width * 0.6,
+                                full.height * 0.3,
+                            ),
+                        ),
                     ];
                     for start in starts {
                         let n = numbers(&c, start);

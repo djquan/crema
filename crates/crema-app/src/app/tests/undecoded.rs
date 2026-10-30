@@ -20,7 +20,10 @@ fn a_heic_in_the_viewer_takes_no_edits() {
     h.send(Message::SetKnob(Knob::Exposure, 1.0));
     h.key("]");
     h.key("cmd+z");
-    assert!(h.writes.is_empty(), "no edit is written for a file Crema cannot decode");
+    assert!(
+        h.writes.is_empty(),
+        "no edit is written for a file Crema cannot decode"
+    );
     assert_eq!(h.meta(HEIC).edits, EditParams::default());
     h.key("3");
     assert_eq!(h.writes.len(), 1, "rating still works");
@@ -52,7 +55,10 @@ fn paste_skips_a_heic_and_says_so() {
     assert_eq!(written, ["DSC00294.ARW"]);
     assert_eq!(h.meta(HEIC).edits, EditParams::default());
     let notice = h.app.notice.clone().unwrap_or_default();
-    assert!(notice.starts_with("Edits not pasted onto 1 HEIC"), "{notice}");
+    assert!(
+        notice.starts_with("Edits not pasted onto 1 HEIC"),
+        "{notice}"
+    );
     h.flush_writes();
     assert_eq!(edits_on_disk(&h, HEIC), None);
 }
@@ -64,7 +70,10 @@ fn export_leaves_out_a_heic_before_it_starts() {
     h.key("cmd+e");
     assert_eq!(h.app.dialog, None, "nothing to export");
     let notice = h.app.notice.clone().unwrap_or_default();
-    assert!(notice.starts_with("Nothing to export: Crema does not decode HEIC"), "{notice}");
+    assert!(
+        notice.starts_with("Nothing to export: Crema does not decode HEIC"),
+        "{notice}"
+    );
 
     h.send(Message::Modifiers(Mods::COMMAND));
     h.send(Message::CellPressed(h.id(JPEG)));

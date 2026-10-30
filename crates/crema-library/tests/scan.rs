@@ -604,10 +604,7 @@ fn asset_of_accepts_a_name_in_the_other_unicode_normalization() {
     }
     let asset = crema_library::asset_of(&nfc).unwrap().unwrap();
     assert_eq!(asset.primary().path(), nfd, "the listed spelling wins");
-    assert_eq!(
-        crema_library::asset_of(&nfd).unwrap(),
-        Some(asset.clone())
-    );
+    assert_eq!(crema_library::asset_of(&nfd).unwrap(), Some(asset.clone()));
     let spelled_upper = dir.path().join("CAF\u{c9}.jpg");
     assert_eq!(
         crema_library::asset_of(&spelled_upper).unwrap(),

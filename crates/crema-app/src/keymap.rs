@@ -794,7 +794,10 @@ mod tests {
             row(Viewer, ch('r'), M::NONE).as_deref(),
             Some("RAW or JPEG of a pair")
         );
-        assert_eq!(row(Grid, ch('l'), M::COMMAND).as_deref(), Some("Clear the filter"));
+        assert_eq!(
+            row(Grid, ch('l'), M::COMMAND).as_deref(),
+            Some("Clear the filter")
+        );
     }
 
     #[test]

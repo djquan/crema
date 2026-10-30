@@ -467,7 +467,12 @@ mod tests {
 
     #[test]
     fn a_stored_crop_with_no_size_opens_as_the_whole_frame() {
-        for (width, height) in [(f32::NAN, 0.25), (0.5, f32::NEG_INFINITY), (0.0, 0.0), (-0.6, -0.6)] {
+        for (width, height) in [
+            (f32::NAN, 0.25),
+            (0.5, f32::NEG_INFINITY),
+            (0.0, 0.0),
+            (-0.6, -0.6),
+        ] {
             let mut s = stored(CropRect {
                 x: 0.1,
                 y: 0.2,
@@ -485,7 +490,11 @@ mod tests {
                     .all(|v| v.is_finite()),
                 "{width} x {height}: Done would store {crop:?}"
             );
-            assert!(s.fields.iter().all(|f| f.parse::<i64>().is_ok()), "{:?}", s.fields);
+            assert!(
+                s.fields.iter().all(|f| f.parse::<i64>().is_ok()),
+                "{:?}",
+                s.fields
+            );
         }
     }
 
@@ -499,11 +508,21 @@ mod tests {
         });
         let (rect, min) = (s.rect(), s.canvas().min_side());
         assert!(s.canvas().fits(rect), "{rect:?}");
-        assert!(rect.width >= min - 1e-3 && rect.height >= min - 1e-3, "{rect:?}");
-        s.press(Grip::Handle(Handle::BottomRight), Handle::BottomRight.point(rect));
+        assert!(
+            rect.width >= min - 1e-3 && rect.height >= min - 1e-3,
+            "{rect:?}"
+        );
+        s.press(
+            Grip::Handle(Handle::BottomRight),
+            Handle::BottomRight.point(rect),
+        );
         s.drag((rect.right() - 40.0, rect.bottom() + 40.0));
         s.release();
-        assert!(s.rect().height > rect.height, "its handles grow it: {:?}", s.rect());
+        assert!(
+            s.rect().height > rect.height,
+            "its handles grow it: {:?}",
+            s.rect()
+        );
     }
 
     #[test]

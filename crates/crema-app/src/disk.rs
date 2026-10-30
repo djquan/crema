@@ -285,7 +285,11 @@ mod tests {
         fs::write(&old, OLD_SIDECAR).unwrap();
         let asset = asset_at(&file);
         assert_eq!(asset.old_sidecar_path().as_deref(), Some(old.as_path()));
-        assert_eq!(trash_paths(&asset), [old.clone(), file.clone()], "no orphan left");
+        assert_eq!(
+            trash_paths(&asset),
+            [old.clone(), file.clone()],
+            "no orphan left"
+        );
 
         let current = asset.sidecar_path();
         fs::write(&current, OLD_SIDECAR).unwrap();

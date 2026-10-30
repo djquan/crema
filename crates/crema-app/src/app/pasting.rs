@@ -84,7 +84,10 @@ impl App {
                 "White Balance is unchecked: it was copied from a JPEG and goes onto a RAW."
             }
         });
-        self.dialog = Some(Dialog::PasteSpecial(Box::new(PasteSheet { sections, note })));
+        self.dialog = Some(Dialog::PasteSpecial(Box::new(PasteSheet {
+            sections,
+            note,
+        })));
         Vec::new()
     }
 

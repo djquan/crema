@@ -101,7 +101,10 @@ mod tests {
         ours.white_balance.params.temperature_k = 6200.0;
         ours.tone.params.exposure_ev = 0.5;
         let merged = merge_edits(stored, &ours).unwrap();
-        assert!(merged.contains("[film_grain.params]\namount = 0.3"), "{merged}");
+        assert!(
+            merged.contains("[film_grain.params]\namount = 0.3"),
+            "{merged}"
+        );
         assert!(merged.contains("exposure_ev = 0.5"), "{merged}");
         assert!(merged.contains("temperature_k = 6200.0"), "{merged}");
         assert!(!merged.contains("exposure_ev = 1.0"), "{merged}");
@@ -119,8 +122,14 @@ mod tests {
         ours.tone.enabled = true;
         ours.tone.params.exposure_ev = 1.0;
         let stored = "[vignette]\nenabled = true\n";
-        assert_eq!(merge_edits(stored, &ours).unwrap(), encode_edits(&ours).unwrap());
-        assert_eq!(merge_edits("", &ours).unwrap(), encode_edits(&ours).unwrap());
+        assert_eq!(
+            merge_edits(stored, &ours).unwrap(),
+            encode_edits(&ours).unwrap()
+        );
+        assert_eq!(
+            merge_edits("", &ours).unwrap(),
+            encode_edits(&ours).unwrap()
+        );
     }
 
     #[test]

@@ -218,8 +218,10 @@ fn run(shared: &Shared, done: &(impl Fn(Written) + ?Sized)) {
                 }
             }
         };
-        let batch: Vec<(&Asset, &SidecarChange)> =
-            jobs.iter().map(|(_, job)| (&job.asset, &job.change)).collect();
+        let batch: Vec<(&Asset, &SidecarChange)> = jobs
+            .iter()
+            .map(|(_, job)| (&job.asset, &job.change))
+            .collect();
         let results = xmp::write_batch(&batch);
         for ((id, job), result) in jobs.into_iter().zip(results) {
             done(Written {
@@ -274,7 +276,8 @@ fn reason(error: &XmpError) -> String {
         }
         XmpError::UnreadableEdits(_) | XmpError::NewerEdits(_) => {
             let text = error.to_string();
-            text.strip_prefix("its ").map_or(text.clone(), |rest| format!("the sidecar's {rest}"))
+            text.strip_prefix("its ")
+                .map_or(text.clone(), |rest| format!("the sidecar's {rest}"))
         }
         other => other.to_string(),
     }
@@ -317,7 +320,11 @@ mod tests {
         assert_eq!(written[0].id, asset.id());
         assert_eq!(written[0].seq, 3);
         let (sidecar, mtime) = written[0].result.clone().unwrap();
-        assert_eq!(sidecar.rating, Rating::new(4).unwrap(), "the result is what landed");
+        assert_eq!(
+            sidecar.rating,
+            Rating::new(4).unwrap(),
+            "the result is what landed"
+        );
         assert_eq!(
             mtime,
             Some(
@@ -359,9 +366,19 @@ mod tests {
         };
         let (tx, rx) = mpsc::channel();
         let writer = SidecarWriter::new(Duration::from_secs(60), move |w| tx.send(w).unwrap());
-        writer.submit(asset.id(), asset.clone(), keywords(&["Beach", "Dog"], &[]), 1);
+        writer.submit(
+            asset.id(),
+            asset.clone(),
+            keywords(&["Beach", "Dog"], &[]),
+            1,
+        );
         writer.submit(asset.id(), asset.clone(), rate(3), 2);
-        writer.submit(asset.id(), asset.clone(), keywords(&["Animals > Dog"], &["Dog"]), 3);
+        writer.submit(
+            asset.id(),
+            asset.clone(),
+            keywords(&["Animals > Dog"], &["Dog"]),
+            3,
+        );
         drop(writer);
 
         assert_eq!(rx.into_iter().count(), 1, "one write");
@@ -493,7 +510,11 @@ mod tests {
         writer.submit(asset.id(), asset.clone(), rate(3), 1);
         drop(writer);
         let failure = rx.recv().unwrap().result.unwrap_err();
-        assert_eq!(failure.cause, Cause::Failed, "the folder is there: {failure:?}");
+        assert_eq!(
+            failure.cause,
+            Cause::Failed,
+            "the folder is there: {failure:?}"
+        );
     }
 
     const NEWER_EDITS: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:crema="https://crema.photo/ns/1.0/" xmp:Rating="1" crema:Version="2" crema:Edits="{}"/></rdf:RDF></x:xmpmeta>"#;

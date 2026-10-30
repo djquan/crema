@@ -701,10 +701,20 @@ fn an_empty_sidecar_reads_as_absent_but_refuses_a_write() {
             },
         )
         .unwrap_err();
-        assert!(matches!(&refused, XmpError::Empty(p) if *p == raw.sidecar_path()), "{refused}");
+        assert!(
+            matches!(&refused, XmpError::Empty(p) if *p == raw.sidecar_path()),
+            "{refused}"
+        );
         assert!(refused.to_string().contains("is empty"), "{refused}");
-        assert!(started.elapsed() >= Duration::from_millis(900), "waited for it to fill");
-        assert_eq!(fs::read_to_string(raw.sidecar_path()).unwrap(), blank, "{blank:?}: untouched");
+        assert!(
+            started.elapsed() >= Duration::from_millis(900),
+            "waited for it to fill"
+        );
+        assert_eq!(
+            fs::read_to_string(raw.sidecar_path()).unwrap(),
+            blank,
+            "{blank:?}: untouched"
+        );
 
         let jpeg = dir.copy_raw_fixture("IMG_4002.JPG");
         let asset = single(jpeg.clone());
@@ -732,7 +742,11 @@ fn a_write_during_another_apps_in_place_rewrite_keeps_that_apps_document() {
     let other_app = {
         let (sidecar, lightroom) = (sidecar.clone(), lightroom.clone());
         thread::spawn(move || {
-            let mut file = fs::OpenOptions::new().write(true).truncate(true).open(&sidecar).unwrap();
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&sidecar)
+                .unwrap();
             thread::sleep(Duration::from_millis(400));
             std::io::Write::write_all(&mut file, lightroom.as_bytes()).unwrap();
         })
@@ -747,7 +761,10 @@ fn a_write_during_another_apps_in_place_rewrite_keeps_that_apps_document() {
     assert!(result.is_ok(), "{result:?}");
 
     let after = fs::read_to_string(&sidecar).unwrap();
-    assert_eq!(after.lines().filter(|l| l.contains("crs:")).count(), crs_lines);
+    assert_eq!(
+        after.lines().filter(|l| l.contains("crs:")).count(),
+        crs_lines
+    );
     let read = xmp::read(&asset).unwrap();
     assert_eq!(read.rating, rating(5));
 }
@@ -792,12 +809,27 @@ fn a_folder_locked_for_good_fails_the_write_with_a_clear_error() {
         },
     )
     .unwrap_err();
-    assert!(started.elapsed() >= Duration::from_secs(10), "{:?}", started.elapsed());
-    assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() >= Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        started.elapsed()
+    );
     let text = refused.to_string();
     assert!(text.contains("held this folder's lock"), "{text}");
-    assert!(text.starts_with(&dir.path().display().to_string()), "{text}");
-    assert_eq!(dir.entries(), ["IMG_4002.JPG"], "nothing written, no temp left");
+    assert!(
+        text.starts_with(&dir.path().display().to_string()),
+        "{text}"
+    );
+    assert_eq!(
+        dir.entries(),
+        ["IMG_4002.JPG"],
+        "nothing written, no temp left"
+    );
     drop(holder);
 }
 
@@ -815,7 +847,10 @@ fn a_read_only_sidecar_is_left_alone_with_an_error() {
         "{refused}"
     );
     assert_eq!(fs::read(&sidecar).unwrap(), before);
-    assert_eq!(fs::metadata(&sidecar).unwrap().permissions().mode() & 0o777, 0o444);
+    assert_eq!(
+        fs::metadata(&sidecar).unwrap().permissions().mode() & 0o777,
+        0o444
+    );
     assert_eq!(dir.entries(), ["DSC00294.xmp"], "no temp left");
     fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o644)).unwrap();
 }
@@ -858,7 +893,12 @@ fn stale_temp_files_of_a_killed_writer_are_swept_by_the_next_write() {
     }
     let an_hour_ago = SystemTime::now() - Duration::from_secs(3600);
     for path in [&old, &foreign, &ds_store] {
-        fs::File::options().write(true).open(path).unwrap().set_modified(an_hour_ago).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(an_hour_ago)
+            .unwrap();
     }
     xmp::write(
         &asset,
@@ -918,7 +958,11 @@ fn a_batch_writes_each_job_like_a_lone_write_and_fails_jobs_on_their_own() {
     let lone: Vec<Result<(), String>> = assets
         .iter()
         .zip(&changes)
-        .map(|(asset, change)| xmp::write(asset, change).map(drop).map_err(|e| e.to_string()))
+        .map(|(asset, change)| {
+            xmp::write(asset, change)
+                .map(drop)
+                .map_err(|e| e.to_string())
+        })
         .collect();
     let assets = setup(&batched);
     let jobs: Vec<(&Asset, &SidecarChange)> = assets.iter().zip(&changes).collect();
@@ -928,13 +972,21 @@ fn a_batch_writes_each_job_like_a_lone_write_and_fails_jobs_on_their_own() {
     for (i, (asset, result)) in assets.iter().zip(&results).enumerate() {
         match (&lone[i], result) {
             (Ok(()), Ok(sidecar)) => {
-                let rel = asset.sidecar_path().strip_prefix(batched.path()).unwrap().to_path_buf();
+                let rel = asset
+                    .sidecar_path()
+                    .strip_prefix(batched.path())
+                    .unwrap()
+                    .to_path_buf();
                 assert_eq!(
                     fs::read(batched.path().join(&rel)).unwrap(),
                     fs::read(one_by_one.path().join(&rel)).unwrap(),
                     "job {i}: same bytes as a lone write"
                 );
-                assert_eq!(*sidecar, xmp::read(asset).unwrap(), "job {i}: result is what is on disk");
+                assert_eq!(
+                    *sidecar,
+                    xmp::read(asset).unwrap(),
+                    "job {i}: result is what is on disk"
+                );
             }
             (Err(lone), Err(batched)) => {
                 let tail = |text: &str| text.rsplit_once('/').map(|(_, t)| t.to_string());
@@ -1012,8 +1064,13 @@ fn an_old_stem_sidecar_of_a_lone_jpeg_is_read_then_migrated_by_the_first_write()
     let asset = lone_jpeg(&dir);
     let old = dir.path().join("IMG_4002.xmp");
     let new = dir.path().join("IMG_4002.JPG.xmp");
-    assert_eq!((asset.old_sidecar_path().as_ref(), asset.sidecar_path()), (Some(&old), new.clone()));
-    let packet = embedded_xmp(&dir.path().join("IMG_4002.JPG")).unwrap().unwrap();
+    assert_eq!(
+        (asset.old_sidecar_path().as_ref(), asset.sidecar_path()),
+        (Some(&old), new.clone())
+    );
+    let packet = embedded_xmp(&dir.path().join("IMG_4002.JPG"))
+        .unwrap()
+        .unwrap();
     let legacy = xmp::patch(
         &packet,
         &SidecarChange {
@@ -1038,15 +1095,27 @@ fn an_old_stem_sidecar_of_a_lone_jpeg_is_read_then_migrated_by_the_first_write()
         },
     )
     .unwrap();
-    assert_eq!(fs::read_to_string(&old).unwrap(), legacy, "the old sidecar is left alone");
+    assert_eq!(
+        fs::read_to_string(&old).unwrap(),
+        legacy,
+        "the old sidecar is left alone"
+    );
     let seeded = fs::read_to_string(&new).unwrap();
-    assert_eq!(changed_run(&legacy, &seeded), ("4", "2"), "seeded from the old one");
+    assert_eq!(
+        changed_run(&legacy, &seeded),
+        ("4", "2"),
+        "seeded from the old one"
+    );
     let read = xmp::read(&asset).unwrap();
     assert_eq!((read.rating, read.flag), (rating(2), Flag::Picked));
     assert_eq!(read.edits.unwrap(), sample_edits());
 
     fs::write(&old, legacy.replace("xmp:Rating=\"4\"", "xmp:Rating=\"5\"")).unwrap();
-    assert_eq!(xmp::read(&asset).unwrap().rating, rating(2), "once migrated, the old one is not read");
+    assert_eq!(
+        xmp::read(&asset).unwrap().rating,
+        rating(2),
+        "once migrated, the old one is not read"
+    );
 }
 
 /// A non-RAW file whose stem another asset shares never reads `STEM.xmp`: it could be the
@@ -1058,7 +1127,11 @@ fn a_jpeg_sharing_its_stem_does_not_read_stem_xmp() {
     let png = dir.path().join("IMG_4002.png");
     fs::write(&png, b"not decoded").unwrap();
     let old = dir.path().join("IMG_4002.xmp");
-    fs::write(&old, xmp_fixture(LIGHTROOM).replace("rdf:about=\"\"", "rdf:about=\"\" xmp:Rating=\"5\"")).unwrap();
+    fs::write(
+        &old,
+        xmp_fixture(LIGHTROOM).replace("rdf:about=\"\"", "rdf:about=\"\" xmp:Rating=\"5\""),
+    )
+    .unwrap();
     for asset in crema_core::group_into_assets([jpeg, png]) {
         assert_eq!(asset.old_sidecar_path(), None, "{asset:?}");
         assert_eq!(asset.sidecar_name(), SidecarName::FileName);
@@ -1080,7 +1153,11 @@ fn edits_this_version_cannot_read_are_never_overwritten() {
     );
     fs::write(asset.sidecar_path(), &doc).unwrap();
     let read = xmp::read(&asset).unwrap();
-    assert!(matches!(read.edits, Err(EditsError::Malformed(_))), "{:?}", read.edits);
+    assert!(
+        matches!(read.edits, Err(EditsError::Malformed(_))),
+        "{:?}",
+        read.edits
+    );
 
     let mut wb = EditParams::default();
     wb.white_balance.enabled = true;
@@ -1093,8 +1170,15 @@ fn edits_this_version_cannot_read_are_never_overwritten() {
         },
     )
     .unwrap_err();
-    assert!(matches!(refused, XmpError::NewerEdits(ref v) if v == "2"), "{refused}");
-    assert_eq!(fs::read_to_string(asset.sidecar_path()).unwrap(), doc, "untouched");
+    assert!(
+        matches!(refused, XmpError::NewerEdits(ref v) if v == "2"),
+        "{refused}"
+    );
+    assert_eq!(
+        fs::read_to_string(asset.sidecar_path()).unwrap(),
+        doc,
+        "untouched"
+    );
 
     xmp::write(
         &asset,
@@ -1107,15 +1191,28 @@ fn edits_this_version_cannot_read_are_never_overwritten() {
     )
     .unwrap();
     let after = fs::read_to_string(asset.sidecar_path()).unwrap();
-    assert!(after.contains("crema:Version=\"2\""), "the version is never lowered: {after}");
-    assert!(after.contains(&format!("crema:Edits=\"{}\"", future.replace('"', "&quot;").replace('\n', "&#xA;"))), "{after}");
+    assert!(
+        after.contains("crema:Version=\"2\""),
+        "the version is never lowered: {after}"
+    );
+    assert!(
+        after.contains(&format!(
+            "crema:Edits=\"{}\"",
+            future.replace('"', "&quot;").replace('\n', "&#xA;")
+        )),
+        "{after}"
+    );
     let read = xmp::read(&asset).unwrap();
     assert_eq!((read.rating, read.flag), (rating(1), Flag::Picked));
     assert_eq!(shown(&read), ["Sunset"]);
 
     // The same edits at this build's version: unreadable, so still refused, but by what
     // they hold rather than by the version.
-    fs::write(asset.sidecar_path(), doc.replace("crema:Version=\"2\"", "crema:Version=\"1\"")).unwrap();
+    fs::write(
+        asset.sidecar_path(),
+        doc.replace("crema:Version=\"2\"", "crema:Version=\"1\""),
+    )
+    .unwrap();
     let refused = xmp::write(
         &asset,
         &SidecarChange {
@@ -1124,8 +1221,16 @@ fn edits_this_version_cannot_read_are_never_overwritten() {
         },
     )
     .unwrap_err();
-    assert!(matches!(refused, XmpError::UnreadableEdits(EditsError::Malformed(_))), "{refused}");
-    assert!(refused.to_string().contains("cannot be changed by this version"), "{refused}");
+    assert!(
+        matches!(refused, XmpError::UnreadableEdits(EditsError::Malformed(_))),
+        "{refused}"
+    );
+    assert!(
+        refused
+            .to_string()
+            .contains("cannot be changed by this version"),
+        "{refused}"
+    );
 }
 
 /// A module this version does not know, in a sidecar it can otherwise read, survives every
@@ -1155,7 +1260,10 @@ fn modules_from_a_newer_version_survive_an_edit() {
     let read = xmp::read(&asset).unwrap();
     assert_eq!(read.edits.unwrap(), edits);
     let after = fs::read_to_string(asset.sidecar_path()).unwrap();
-    assert!(after.contains("[film_grain.params]&#xA;amount = 0.3"), "{after}");
+    assert!(
+        after.contains("[film_grain.params]&#xA;amount = 0.3"),
+        "{after}"
+    );
     assert!(after.contains("temperature_k = 6200.0"), "{after}");
     assert!(after.contains("exposure_ev = 1.0"), "{after}");
 
@@ -1168,14 +1276,23 @@ fn modules_from_a_newer_version_survive_an_edit() {
     )
     .unwrap();
     let after = fs::read_to_string(asset.sidecar_path()).unwrap();
-    assert!(after.contains("[film_grain.params]&#xA;amount = 0.3"), "{after}");
+    assert!(
+        after.contains("[film_grain.params]&#xA;amount = 0.3"),
+        "{after}"
+    );
     assert!(!after.contains("[tone]"), "{after}");
-    assert_eq!(xmp::read(&asset).unwrap().edits.unwrap(), EditParams::default());
+    assert_eq!(
+        xmp::read(&asset).unwrap().edits.unwrap(),
+        EditParams::default()
+    );
 }
 
 #[test]
 fn a_version_this_build_cannot_parse_is_kept_and_locks_edits() {
-    let doc = ELEMENT_FORM.replace("<c:Version>1</c:Version>", "<c:Version>2.1-beta</c:Version>");
+    let doc = ELEMENT_FORM.replace(
+        "<c:Version>1</c:Version>",
+        "<c:Version>2.1-beta</c:Version>",
+    );
     let patched = xmp::patch(
         &doc,
         &SidecarChange {
@@ -1184,10 +1301,16 @@ fn a_version_this_build_cannot_parse_is_kept_and_locks_edits() {
         },
     )
     .unwrap();
-    assert!(patched.contains("<c:Version>2.1-beta</c:Version>"), "{patched}");
+    assert!(
+        patched.contains("<c:Version>2.1-beta</c:Version>"),
+        "{patched}"
+    );
     assert!(patched.contains("<c:Flag>picked</c:Flag>"), "{patched}");
     let refused = xmp::patch(&doc, &full_change()).unwrap_err();
-    assert!(matches!(refused, XmpError::NewerEdits(ref v) if v == "2.1-beta"), "{refused}");
+    assert!(
+        matches!(refused, XmpError::NewerEdits(ref v) if v == "2.1-beta"),
+        "{refused}"
+    );
 }
 
 /// A write returns what the sidecar holds afterwards, so a rating another app set since the
@@ -1198,7 +1321,11 @@ fn a_write_returns_the_merged_sidecar() {
     let asset = single(dir.copy_raw_fixture("IMG_4002.JPG"));
     xmp::write(&asset, &add(&["Dog"])).unwrap();
     exiftool(
-        &["-overwrite_original", "-XMP-xmp:Rating=5", "-XMP-dc:Subject+=Cat"],
+        &[
+            "-overwrite_original",
+            "-XMP-xmp:Rating=5",
+            "-XMP-dc:Subject+=Cat",
+        ],
         &asset.sidecar_path(),
     );
     let after = xmp::write(
@@ -1213,7 +1340,10 @@ fn a_write_returns_the_merged_sidecar() {
     assert_eq!(shown(&after), ["Cat", "Dog"]);
     assert_eq!(after, xmp::read(&asset).unwrap());
     let unchanged = xmp::write(&asset, &SidecarChange::default()).unwrap();
-    assert_eq!(unchanged, after, "a write that changes nothing still reports the truth");
+    assert_eq!(
+        unchanged, after,
+        "a write that changes nothing still reports the truth"
+    );
 }
 
 #[test]
@@ -1563,16 +1693,25 @@ fn keyword_entries_that_are_not_keywords_are_skipped_when_read_and_kept_when_wri
         shown(&xmp::parse(&patched).unwrap()),
         ["Animals > Dog", "Salt & Pepper", "Sunset", "Trips > Rome"]
     );
-    let subject = &patched[patched.find("<d:subject>").unwrap()..patched.find("</d:subject>").unwrap()];
+    let subject =
+        &patched[patched.find("<d:subject>").unwrap()..patched.find("</d:subject>").unwrap()];
     assert_eq!(
         subject,
         "<d:subject>\n    <rdf:Bag>\n     <rdf:li>Animals</rdf:li>\n     <rdf:li>Dog</rdf:li>\n     <rdf:li>Salt &amp; Pepper</rdf:li>\n     <rdf:li>Sunset</rdf:li>\n     <rdf:li>Trips</rdf:li>\n     <rdf:li>Rome</rdf:li>\n     <rdf:li>Smith, John</rdf:li>\n     <rdf:li><rdf:Bag/></rdf:li>\n    </rdf:Bag>\n   "
     );
-    let hier = &patched[patched.find("<l:hierarchicalSubject>").unwrap()..patched.find("</l:hierarchicalSubject>").unwrap()];
+    let hier = &patched[patched.find("<l:hierarchicalSubject>").unwrap()
+        ..patched.find("</l:hierarchicalSubject>").unwrap()];
     assert!(hier.contains("<rdf:li>A||B</rdf:li>"), "{hier}");
-    assert!(hier.contains("<rdf:li>Trips|Rome</rdf:li>"), "regenerated from what was read: {hier}");
+    assert!(
+        hier.contains("<rdf:li>Trips|Rome</rdf:li>"),
+        "regenerated from what was read: {hier}"
+    );
     assert!(!hier.contains("<!-- c -->"), "{hier}");
-    assert_eq!(xmp::patch(&patched, &add(&["Sunset"])).unwrap(), patched, "idempotent");
+    assert_eq!(
+        xmp::patch(&patched, &add(&["Sunset"])).unwrap(),
+        patched,
+        "idempotent"
+    );
 }
 
 /// Keywords another app added while Crema held an older set survive Crema's write, because
@@ -1582,7 +1721,10 @@ fn a_keyword_change_is_applied_to_what_is_on_disk() {
     let dir = TempDir::new("keyword-merge");
     let asset = single(dir.copy_raw_fixture("IMG_4002.JPG"));
     xmp::write(&asset, &add(&["Dog"])).unwrap();
-    exiftool(&["-overwrite_original", "-XMP-dc:Subject+=Cat"], &asset.sidecar_path());
+    exiftool(
+        &["-overwrite_original", "-XMP-dc:Subject+=Cat"],
+        &asset.sidecar_path(),
+    );
     xmp::write(&asset, &add(&["Bird"])).unwrap();
     assert_eq!(shown(&xmp::read(&asset).unwrap()), ["Bird", "Cat", "Dog"]);
 
@@ -1595,9 +1737,15 @@ fn a_keyword_change_is_applied_to_what_is_on_disk() {
         &asset.sidecar_path(),
     );
     xmp::write(&asset, &remove(&["Dog"])).unwrap();
-    assert_eq!(shown(&xmp::read(&asset).unwrap()), ["Bird", "Cat", "Places > Lake"]);
+    assert_eq!(
+        shown(&xmp::read(&asset).unwrap()),
+        ["Bird", "Cat", "Places > Lake"]
+    );
     xmp::write(&asset, &remove(&["Dog", "Nobody"])).unwrap();
-    assert_eq!(shown(&xmp::read(&asset).unwrap()), ["Bird", "Cat", "Places > Lake"]);
+    assert_eq!(
+        shown(&xmp::read(&asset).unwrap()),
+        ["Bird", "Cat", "Places > Lake"]
+    );
 }
 
 #[test]
@@ -1648,30 +1796,51 @@ fn inserted_bags_follow_the_documents_layout_and_order() {
     let crlf = KEYWORDED.replace('\n', "\r\n");
     let patched = xmp::patch(&crlf, &add(&["Sunset"])).unwrap();
     assert!(!patched.contains("\n\n"), "{patched:?}");
-    assert_eq!(patched.matches('\n').count(), patched.matches("\r\n").count());
+    assert_eq!(
+        patched.matches('\n').count(),
+        patched.matches("\r\n").count()
+    );
     assert_eq!(
         shown(&xmp::parse(&patched).unwrap()),
         ["Animals > Dog", "Beach", "Salt & Pepper", "Sunset"]
     );
 
-    let tabbed = KEYWORDED.replace("    ", "\t\t\t\t").replace("   ", "\t\t\t").replace("  ", "\t\t").replace("\n ", "\n\t");
+    let tabbed = KEYWORDED
+        .replace("    ", "\t\t\t\t")
+        .replace("   ", "\t\t\t")
+        .replace("  ", "\t\t")
+        .replace("\n ", "\n\t");
     assert!(tabbed.contains("\n\t\t\t<d:subject>"), "{tabbed}");
     let patched = xmp::patch(&tabbed, &add(&["Sunset"])).unwrap();
-    assert!(patched.contains("\n\t\t\t<d:subject>\n\t\t\t\t<rdf:Bag>\n\t\t\t\t\t<rdf:li>Animals</rdf:li>"), "{patched}");
+    assert!(
+        patched
+            .contains("\n\t\t\t<d:subject>\n\t\t\t\t<rdf:Bag>\n\t\t\t\t\t<rdf:li>Animals</rdf:li>"),
+        "{patched}"
+    );
     assert!(!patched.contains("\t "), "{patched}");
 
     let flat_only = KEYWORDED.replace(
         "   <l:hierarchicalSubject>\n    <rdf:Bag>\n     <rdf:li>Animals|Dog</rdf:li>\n     <rdf:li>Beach</rdf:li>\n    </rdf:Bag>\n   </l:hierarchicalSubject>\n",
         "",
     ).replace("<rdf:li>Animals</rdf:li>\n     <rdf:li>Dog</rdf:li>\n     ", "");
-    assert_eq!(shown(&xmp::parse(&flat_only).unwrap()), ["Beach", "Salt & Pepper"]);
+    assert_eq!(
+        shown(&xmp::parse(&flat_only).unwrap()),
+        ["Beach", "Salt & Pepper"]
+    );
     let patched = xmp::patch(&flat_only, &add(&["Animals > Dog"])).unwrap();
     assert_well_formed(&patched);
     let dc_end = patched.find("</d:subject>").unwrap();
     let lr = patched.find("<l:hierarchicalSubject>").unwrap();
     assert!(lr > dc_end, "{patched}");
-    assert_eq!(&patched[dc_end..lr], "</d:subject>\n   ", "right after it, at the same indent");
-    assert!(patched.contains("</l:hierarchicalSubject>\n   <d:format>"), "{patched}");
+    assert_eq!(
+        &patched[dc_end..lr],
+        "</d:subject>\n   ",
+        "right after it, at the same indent"
+    );
+    assert!(
+        patched.contains("</l:hierarchicalSubject>\n   <d:format>"),
+        "{patched}"
+    );
     assert_eq!(
         shown(&xmp::parse(&patched).unwrap()),
         ["Animals > Dog", "Beach", "Salt & Pepper"]

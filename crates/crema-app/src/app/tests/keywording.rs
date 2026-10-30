@@ -137,8 +137,16 @@ fn enter_in_the_add_field_adds_to_the_whole_selection_and_writes_it() {
                 vec!["Animals > Dog".to_string()],
                 Vec::new()
             ),
-            ("IMG_4095.DNG".into(), vec!["Animals > Dog".into()], Vec::new()),
-            ("IMG_4103.DNG".into(), vec!["Animals > Dog".into()], Vec::new()),
+            (
+                "IMG_4095.DNG".into(),
+                vec!["Animals > Dog".into()],
+                Vec::new()
+            ),
+            (
+                "IMG_4103.DNG".into(),
+                vec!["Animals > Dog".into()],
+                Vec::new()
+            ),
         ],
         "each write adds the keyword and removes nothing"
     );
@@ -334,13 +342,21 @@ fn the_sheet_counts_keywords_across_the_selection_and_adds_or_removes_for_all() 
     h.send(Message::Keyword(KeywordEdit::Add(path("Beach"))));
     assert_eq!(
         keyword_writes(&h),
-        [("IMG_3324.HEIC".to_string(), vec!["Beach".to_string()], Vec::new())]
+        [(
+            "IMG_3324.HEIC".to_string(),
+            vec!["Beach".to_string()],
+            Vec::new()
+        )]
     );
     h.send(Message::Keyword(KeywordEdit::Remove(path("Animals > Dog"))));
     assert_eq!(keywords_of(&h, "DSC00294.ARW"), ["Beach"]);
     assert_eq!(
         keyword_writes(&h).last().unwrap(),
-        &("DSC00294.ARW".to_string(), Vec::new(), vec!["Animals > Dog".to_string()]),
+        &(
+            "DSC00294.ARW".to_string(),
+            Vec::new(),
+            vec!["Animals > Dog".to_string()]
+        ),
         "a removal writes only the removal"
     );
     assert!(
@@ -572,7 +588,10 @@ fn escape_in_the_focused_add_field_cancels_the_sheet() {
     submit(&mut h, "Temp");
     assert!(h.meta("DSC00294.ARW").keywords.contains(&path("Temp")));
     h.key("Escape");
-    assert_eq!(h.app.dialog, None, "Escape closes the sheet with the field focused");
+    assert_eq!(
+        h.app.dialog, None,
+        "Escape closes the sheet with the field focused"
+    );
     assert_eq!(keywords_of(&h, "DSC00294.ARW"), ["Animals > Dog", "Beach"]);
     assert_eq!(
         keywords_of(&h, "IMG_4002.JPG"),
@@ -591,7 +610,10 @@ fn enter_in_an_empty_add_field_is_done() {
     assert!(h.app.keyword_sheet().is_some(), "Enter with text adds it");
     h.send(Message::Keyword(KeywordEdit::Submit));
     assert_eq!(h.app.dialog, None, "Enter with nothing typed is Done");
-    assert_eq!(keywords_of(&h, "DSC00294.ARW"), ["Animals > Dog", "Beach", "Temp"]);
+    assert_eq!(
+        keywords_of(&h, "DSC00294.ARW"),
+        ["Animals > Dog", "Beach", "Temp"]
+    );
 }
 
 #[test]

@@ -366,14 +366,13 @@ impl Shell {
                 self.renderer.render(job);
                 Task::none()
             }
-            Effect::Present { session, frame } => iced::widget::image::allocate(
-                frame.image.clone(),
-            )
-            .map(move |allocation| {
-                let mut frame = frame.clone();
-                frame.allocation = allocation.ok();
-                Event::App(Message::Presented { session, frame })
-            }),
+            Effect::Present { session, frame } => {
+                iced::widget::image::allocate(frame.image.clone()).map(move |allocation| {
+                    let mut frame = frame.clone();
+                    frame.allocation = allocation.ok();
+                    Event::App(Message::Presented { session, frame })
+                })
+            }
             Effect::SampleWhite {
                 session,
                 source,

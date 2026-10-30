@@ -84,7 +84,9 @@ impl Saves {
     pub fn reasons(&self) -> Vec<(String, usize)> {
         let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
         for unsaved in self.failed() {
-            *counts.entry(unsaved.failure.as_deref().unwrap_or_default()).or_default() += 1;
+            *counts
+                .entry(unsaved.failure.as_deref().unwrap_or_default())
+                .or_default() += 1;
         }
         let mut reasons: Vec<(String, usize)> =
             counts.into_iter().map(|(r, n)| (r.to_owned(), n)).collect();
@@ -223,7 +225,12 @@ impl App {
 
     /// A sidecar write, tracked until it lands so a reread cannot undo it and a failure
     /// stays on screen.
-    pub(super) fn write(&mut self, id: AssetId, asset: Asset, change: SidecarChange) -> Vec<Effect> {
+    pub(super) fn write(
+        &mut self,
+        id: AssetId,
+        asset: Asset,
+        change: SidecarChange,
+    ) -> Vec<Effect> {
         self.saves.change(id, asset, change).into_iter().collect()
     }
 
@@ -232,9 +239,7 @@ impl App {
     pub(super) fn written(&mut self, written: Written) -> Vec<Effect> {
         let (saved, resend) = self.saves.landed(&written);
         let mut effects: Vec<Effect> = resend.into_iter().collect();
-        if saved
-            && let Ok((sidecar, mtime)) = written.result
-        {
+        if saved && let Ok((sidecar, mtime)) = written.result {
             let sidecar = *sidecar;
             effects.extend(self.adopt(vec![Reread {
                 id: written.id,

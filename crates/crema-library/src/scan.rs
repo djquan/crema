@@ -161,9 +161,11 @@ pub fn asset_of(path: &Path) -> io::Result<Option<Asset>> {
         .iter()
         .find(|asset| holds(asset, &|p| p == path))
         .or_else(|| {
-            assets
-                .iter()
-                .find(|asset| holds(asset, &|p| fold_name(p.file_name().unwrap_or_default()) == folded))
+            assets.iter().find(|asset| {
+                holds(asset, &|p| {
+                    fold_name(p.file_name().unwrap_or_default()) == folded
+                })
+            })
         })
         .cloned())
 }

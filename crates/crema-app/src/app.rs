@@ -7,8 +7,8 @@ use std::time::SystemTime;
 
 use crema_core::WhiteBalance;
 use crema_core::{
-    Asset, AssetId, Direction, EditParams, Flag, Format, KeywordPath, Query, Rating,
-    RatingFilter, SortKey,
+    Asset, AssetId, Direction, EditParams, Flag, Format, KeywordPath, Query, Rating, RatingFilter,
+    SortKey,
 };
 use crema_io::xmp::SidecarChange;
 use crema_library::{Config, ExportItem, ExportSettings, Root, WindowPlacement};
@@ -18,8 +18,8 @@ use iced::widget::image::Handle;
 use iced::{Point, Size};
 
 use crate::compare::{Compare, Pane};
-use crate::disk::TrashFailure;
 use crate::crop::{Guides, Preset};
+use crate::disk::TrashFailure;
 use crate::export::{ExportSheet, FormEdit};
 use crate::grid::{self, Layout};
 use crate::keymap::{self, Action, KeySpec, Mods, Scope, Step};

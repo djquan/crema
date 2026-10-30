@@ -459,7 +459,9 @@ mod tests {
         let assets = group_into_assets(paths(&[nfc_jpg, nfd_png]));
         assert_eq!(assets.len(), 2);
         assert!(
-            assets.iter().all(|a| a.sidecar_name() == SidecarName::FileName),
+            assets
+                .iter()
+                .all(|a| a.sidecar_name() == SidecarName::FileName),
             "{assets:?}"
         );
         assert_eq!(
@@ -523,7 +525,10 @@ mod tests {
     #[test]
     fn a_stem_named_like_a_file_elsewhere_may_read_stem_xmp() {
         let assets = group_into_assets(paths(&["/p/X.tif.jpg", "/q/X.tif"]));
-        assert_eq!(assets, vec![migrating("/p/X.tif.jpg"), migrating("/q/X.tif")]);
+        assert_eq!(
+            assets,
+            vec![migrating("/p/X.tif.jpg"), migrating("/q/X.tif")]
+        );
         assert_eq!(
             sidecars(&assets),
             paths(&["/p/X.tif.jpg.xmp", "/q/X.tif.xmp"])
@@ -539,9 +544,16 @@ mod tests {
         assert_eq!(alone[0].sidecar_path(), PathBuf::from("/p/A.JPG.xmp"));
         for other in ["/p/A.png", "/p/A.tif", "/p/A.HEIC", "/p/A.jpeg", "/p/a.PNG"] {
             let assets = group_into_assets(paths(&[jpeg, other]));
-            let a = assets.iter().find(|a| a.primary().path() == Path::new(jpeg)).unwrap();
+            let a = assets
+                .iter()
+                .find(|a| a.primary().path() == Path::new(jpeg))
+                .unwrap();
             assert_eq!(a.sidecar_path(), PathBuf::from("/p/A.JPG.xmp"), "{other}");
-            assert_eq!(a.old_sidecar_path(), None, "{other}: A.xmp could be either's");
+            assert_eq!(
+                a.old_sidecar_path(),
+                None,
+                "{other}: A.xmp could be either's"
+            );
         }
     }
 
@@ -572,12 +584,18 @@ mod tests {
                 .collect();
             assert_eq!(
                 stem,
-                stem_owner.map(PathBuf::from).into_iter().collect::<Vec<_>>(),
+                stem_owner
+                    .map(PathBuf::from)
+                    .into_iter()
+                    .collect::<Vec<_>>(),
                 "{names:?}"
             );
         }
         let other_dir = group_into_assets(paths(&["/p/A.JPG", "/q/A.ORF"]));
-        assert_eq!(other_dir[0].old_sidecar_path(), Some(PathBuf::from("/p/A.xmp")));
+        assert_eq!(
+            other_dir[0].old_sidecar_path(),
+            Some(PathBuf::from("/p/A.xmp"))
+        );
         let raw_named_after_it = group_into_assets(paths(&["/p/A.jpg.ORF", "/p/A.jpg"]));
         assert_eq!(
             raw_named_after_it,
@@ -791,7 +809,12 @@ mod tests {
         let assets = group_into_assets(paths(&["/p/A.HEIC", "/p/A.jpg", "/p/B.HEIC", "/q/A.jpg"]));
         assert_eq!(
             sidecars(&assets),
-            paths(&["/p/A.HEIC.xmp", "/p/A.jpg.xmp", "/p/B.HEIC.xmp", "/q/A.jpg.xmp"])
+            paths(&[
+                "/p/A.HEIC.xmp",
+                "/p/A.jpg.xmp",
+                "/p/B.HEIC.xmp",
+                "/q/A.jpg.xmp"
+            ])
         );
         let old: Vec<Option<PathBuf>> = assets.iter().map(Asset::old_sidecar_path).collect();
         assert_eq!(

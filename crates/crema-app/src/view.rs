@@ -7,12 +7,12 @@ use iced::widget::{
 use iced::{Alignment, ContentFit, Element, Fill};
 
 use crate::app::{
-    App, Dialog, FILTER_BAR_H, FilterItem, Message, PasteSheet, Quit, Route, SIDEBAR_W,
-    STATUS_H, SortChoice, TOOLBAR_H, Thumb,
+    App, Dialog, FILTER_BAR_H, FilterItem, Message, PasteSheet, Quit, Route, SIDEBAR_W, STATUS_H,
+    SortChoice, TOOLBAR_H, Thumb,
 };
-use crate::panel::Section;
 use crate::grid::{self, GAP, LABEL, Layout, PADDING};
 use crate::keymap::Action;
+use crate::panel::Section;
 use crate::style;
 use crate::viewer::Side;
 use crate::widget::watch_text_focus;
@@ -504,7 +504,11 @@ impl App {
         };
         container(
             column![
-                text(format!("Paste Edits onto {} {noun}", crate::app::thousands(count))).size(15),
+                text(format!(
+                    "Paste Edits onto {} {noun}",
+                    crate::app::thousands(count)
+                ))
+                .size(15),
                 Column::with_children(boxes).spacing(6),
                 note,
                 row![
@@ -574,10 +578,13 @@ impl App {
             .collect();
         if failed.len() > LISTED {
             rows.push(
-                text(format!("and {} more", crate::app::thousands(failed.len() - LISTED)))
-                    .size(11)
-                    .color(style::MUTED)
-                    .into(),
+                text(format!(
+                    "and {} more",
+                    crate::app::thousands(failed.len() - LISTED)
+                ))
+                .size(11)
+                .color(style::MUTED)
+                .into(),
             );
         }
         let explain = if quitting {

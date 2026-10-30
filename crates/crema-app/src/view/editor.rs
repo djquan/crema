@@ -267,7 +267,10 @@ impl App {
     }
 
     fn exposure_header(&self, viewer: &Viewer) -> Element<'_, Message> {
-        let format = self.library.asset(viewer.asset).map(|a| a.primary().format());
+        let format = self
+            .library
+            .asset(viewer.asset)
+            .map(|a| a.primary().format());
         let mut parts: Vec<Element<'_, Message>> = vec![
             container(
                 text(badge(format, viewer.side))

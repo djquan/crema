@@ -320,10 +320,13 @@ pub(super) fn scan(doc: &str) -> Result<Scan, XmpError> {
                 };
                 if is_empty {
                     if let Role::Item { .. } = role {
-                        push_item(&mut stack, Item {
-                            text: Some(String::new()),
-                            raw: doc[start..end].to_string(),
-                        });
+                        push_item(
+                            &mut stack,
+                            Item {
+                                text: Some(String::new()),
+                                raw: doc[start..end].to_string(),
+                            },
+                        );
                     }
                     bindings.truncate(bindings.len() - declared);
                 } else {
@@ -366,10 +369,13 @@ pub(super) fn scan(doc: &str) -> Result<Scan, XmpError> {
                         start: item_start,
                         has_markup,
                         text,
-                    } => push_item(&mut stack, Item {
-                        text: (!has_markup).then_some(text),
-                        raw: doc[item_start..end].to_string(),
-                    }),
+                    } => push_item(
+                        &mut stack,
+                        Item {
+                            text: (!has_markup).then_some(text),
+                            raw: doc[item_start..end].to_string(),
+                        },
+                    ),
                     _ => {}
                 }
                 bindings.truncate(bindings.len() - frame.declared);

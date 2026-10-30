@@ -154,7 +154,10 @@ impl KeywordPath {
     /// This path with each level spelled as `known` already spells that name, ignoring case,
     /// so adding `animals > dog` to a library that has `Animals` and `Dog` does not create
     /// second spellings. Lightroom treats keyword names case-insensitively.
-    pub fn respelled<'a>(mut self, known: impl IntoIterator<Item = &'a KeywordPath>) -> KeywordPath {
+    pub fn respelled<'a>(
+        mut self,
+        known: impl IntoIterator<Item = &'a KeywordPath>,
+    ) -> KeywordPath {
         let known: Vec<&Keyword> = known.into_iter().flat_map(KeywordPath::levels).collect();
         for level in &mut self.0 {
             if let Some(spelling) = known.iter().find(|k| k.same_ignoring_case(level)) {
@@ -288,10 +291,23 @@ mod tests {
             Err(KeywordError::Forbidden('>'))
         );
         assert_eq!(Keyword::new("A > B"), Err(KeywordError::Forbidden('>')));
-        for text in ["Dog", "Animals|Dog", "Places|USA|San Francisco", "Salt & Pepper"] {
+        for text in [
+            "Dog",
+            "Animals|Dog",
+            "Places|USA|San Francisco",
+            "Salt & Pepper",
+        ] {
             let path = KeywordPath::from_lightroom(text).unwrap();
-            assert_eq!(KeywordPath::parse(&path.to_string()), Ok(path.clone()), "{text}");
-            assert_eq!(KeywordPath::from_lightroom(&path.lightroom()), Ok(path), "{text}");
+            assert_eq!(
+                KeywordPath::parse(&path.to_string()),
+                Ok(path.clone()),
+                "{text}"
+            );
+            assert_eq!(
+                KeywordPath::from_lightroom(&path.lightroom()),
+                Ok(path),
+                "{text}"
+            );
         }
     }
 
@@ -307,13 +323,21 @@ mod tests {
             ("soft\u{ad}hyphen", '\u{ad}'),
             ("word\u{2060}joiner", '\u{2060}'),
         ] {
-            assert_eq!(Keyword::new(text), Err(KeywordError::Forbidden(c)), "{text:?}");
+            assert_eq!(
+                Keyword::new(text),
+                Err(KeywordError::Forbidden(c)),
+                "{text:?}"
+            );
         }
         assert_eq!(
             KeywordError::Forbidden('\u{200b}').to_string(),
             "a keyword cannot hold an invisible character"
         );
-        assert_eq!(Keyword::new("\u{a0}"), Err(KeywordError::Empty), "no-break space");
+        assert_eq!(
+            Keyword::new("\u{a0}"),
+            Err(KeywordError::Empty),
+            "no-break space"
+        );
         assert_eq!(Keyword::new("\u{301}"), Err(KeywordError::LeadingMark));
         assert_eq!(Keyword::new("\u{301}abc"), Err(KeywordError::LeadingMark));
         assert_eq!(
@@ -340,8 +364,10 @@ mod tests {
 
     #[test]
     fn respelling_takes_each_levels_known_spelling() {
-        let known: BTreeSet<KeywordPath> =
-            ["Animals > Dog", "Places", "Beach"].into_iter().map(path).collect();
+        let known: BTreeSet<KeywordPath> = ["Animals > Dog", "Places", "Beach"]
+            .into_iter()
+            .map(path)
+            .collect();
         assert_eq!(
             path("animals > DOG").respelled(&known).to_string(),
             "Animals > Dog"
