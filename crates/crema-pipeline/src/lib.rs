@@ -3,6 +3,7 @@
 
 mod balance;
 mod color;
+pub mod crop;
 mod geometry;
 mod kernel;
 mod local;

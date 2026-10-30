@@ -25,41 +25,92 @@ pub fn is_identity(geometry: &Geometry) -> bool {
 
 /// The size `window(src, geometry, ..)` works in, without touching pixels.
 pub fn shaped_size(width: u32, height: u32, geometry: &Geometry) -> (u32, u32) {
-    let (mut w, mut h) = turned_size(width as usize, height as usize, geometry.rotation);
-    if w == 0 || h == 0 {
-        return (w as u32, h as u32);
-    }
-    let angle = param::straighten_deg(geometry.straighten_deg);
-    if angle != 0.0 {
-        (w, h) = straightened_size(w, h, angle);
-    }
-    if let Some(rect) = geometry.crop {
-        let (x0, x1) = span(rect.x, rect.width, w);
-        let (y0, y1) = span(rect.y, rect.height, h);
-        (w, h) = (x1 - x0, y1 - y0);
-    }
-    (w as u32, h as u32)
+    let shape = Shape::new(width as usize, height as usize, geometry);
+    (shape.size.0 as u32, shape.size.1 as u32)
 }
 
-/// `window` of the shaped image. A window reaching past it is cut to it.
+/// Where the shaped image lies in the straightened frame.
+///
+/// ```text
+///   bounds +--------------------------+
+///          |        .-'```'-.         |   the turned image, turned by
+///          |   .-'`  +------+ `'-.    |   `angle`, has empty corners
+///          |  <      | frame|     >   |   in its bounds; the frame is
+///          |   `'-.  +------+  .-'`   |   the largest rectangle of the
+///          |        `'-.,.-'`         |   image's shape inside it
+///          +--------------------------+
+/// ```
+///
+/// A crop is a fraction of the frame. Fractions outside 0 to 1 reach into the rest of the
+/// straightened image, up to its bounds; the crop tool keeps them inside the image itself.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Shape {
+    pub turned: (usize, usize),
+    /// Degrees clockwise.
+    pub angle: f64,
+    pub frame: (usize, usize),
+    /// The bounds as pixel spans `[start, end)` of the frame's coordinates.
+    pub bounds: [(i64, i64); 2],
+    /// The shaped image's top-left corner in the frame's pixels, and its size.
+    pub origin: (i64, i64),
+    pub size: (usize, usize),
+}
+
+impl Shape {
+    pub fn new(width: usize, height: usize, geometry: &Geometry) -> Shape {
+        let (w, h) = turned_size(width, height, geometry.rotation);
+        let angle = param::straighten_deg(geometry.straighten_deg);
+        let frame = if angle != 0.0 && w > 0 && h > 0 {
+            straightened_size(w, h, angle)
+        } else {
+            (w, h)
+        };
+        let (sin, cos) = angle.to_radians().sin_cos();
+        let (sin, cos) = (sin.abs(), cos.abs());
+        let reach = |size: usize, extent: f64| {
+            if angle == 0.0 {
+                (0, size as i64)
+            } else {
+                let middle = size as f64 / 2.0;
+                (
+                    (middle - extent / 2.0).round() as i64,
+                    (middle + extent / 2.0).round() as i64,
+                )
+            }
+        };
+        let bounds = [
+            reach(frame.0, w as f64 * cos + h as f64 * sin),
+            reach(frame.1, w as f64 * sin + h as f64 * cos),
+        ];
+        let (origin, size) = match geometry.crop {
+            Some(rect) if frame.0 > 0 && frame.1 > 0 => {
+                let (x0, x1) = span(rect.x, rect.width, frame.0, bounds[0]);
+                let (y0, y1) = span(rect.y, rect.height, frame.1, bounds[1]);
+                ((x0, y0), ((x1 - x0) as usize, (y1 - y0) as usize))
+            }
+            _ => ((0, 0), frame),
+        };
+        Shape {
+            turned: (w, h),
+            angle,
+            frame,
+            bounds,
+            origin,
+            size,
+        }
+    }
+}
+
+/// `window` of the shaped image. A window reaching past it is cut to it. Pixels outside the
+/// turned image, which only a crop past the image's edges reaches, are black.
 pub fn window(src: &LinearImage, geometry: &Geometry, window: Window) -> LinearImage {
     let turned = Turned::new(src, geometry.rotation);
+    let shape = Shape::new(src.width as usize, src.height as usize, geometry);
     let (w, h) = (turned.width, turned.height);
-    let angle = param::straighten_deg(geometry.straighten_deg);
-    let (sw, sh) = if angle != 0.0 && w > 0 && h > 0 {
-        straightened_size(w, h, angle)
-    } else {
-        (w, h)
-    };
-    let (cx, cy, shaped) = match geometry.crop {
-        Some(rect) if sw > 0 && sh > 0 => {
-            let (x0, x1) = span(rect.x, rect.width, sw);
-            let (y0, y1) = span(rect.y, rect.height, sh);
-            (x0, y0, (x1 - x0, y1 - y0))
-        }
-        _ => (0, 0, (sw, sh)),
-    };
-    let window = window.clamp(shaped.0 as u32, shaped.1 as u32);
+    let (sw, sh) = shape.frame;
+    let (cx, cy) = shape.origin;
+    let angle = shape.angle;
+    let window = window.clamp(shape.size.0 as u32, shape.size.1 as u32);
     let (ww, wh) = (window.width as usize, window.height as usize);
     let mut pixels = vec![[0.0f32; 3]; ww * wh];
     let (sin, cos) = angle.to_radians().sin_cos();
@@ -67,16 +118,17 @@ pub fn window(src: &LinearImage, geometry: &Geometry, window: Window) -> LinearI
         .par_chunks_mut(ww.max(1))
         .enumerate()
         .for_each(|(y, row)| {
-            let sy = window.y as usize + y + cy;
+            let sy = i64::from(window.y) + y as i64 + cy;
+            let left = i64::from(window.x) + cx;
             if angle == 0.0 {
                 for (x, p) in row.iter_mut().enumerate() {
-                    *p = turned.at(window.x as usize + x + cx, sy);
+                    *p = turned.at((left + x as i64) as usize, sy as usize);
                 }
             } else {
                 let v = sy as f64 + 0.5 - sh as f64 / 2.0;
                 for (x, p) in row.iter_mut().enumerate() {
-                    let u = (window.x as usize + x + cx) as f64 + 0.5 - sw as f64 / 2.0;
-                    *p = turned.bilinear(
+                    let u = (left + x as i64) as f64 + 0.5 - sw as f64 / 2.0;
+                    *p = turned.sample(
                         cos * u + sin * v + w as f64 / 2.0,
                         -sin * u + cos * v + h as f64 / 2.0,
                     );
@@ -116,6 +168,17 @@ impl<'a> Turned<'a> {
             Rotation::Deg270 => (w - 1 - y, x),
         };
         self.src.pixels[sy * w + sx]
+    }
+
+    /// The image at `(x, y)`, pixel `(i, j)` covering `[i, i + 1)` by `[j, j + 1)`, or black
+    /// more than a pixel outside it. The pixel of slack keeps rounding at a crop's edge from
+    /// blackening pixels that belong to the image.
+    fn sample(&self, x: f64, y: f64) -> [f32; 3] {
+        let (w, h) = (self.width as f64, self.height as f64);
+        if x < -1.0 || y < -1.0 || x > w + 1.0 || y > h + 1.0 {
+            return [0.0; 3];
+        }
+        self.bilinear(x, y)
     }
 
     fn bilinear(&self, x: f64, y: f64) -> [f32; 3] {
@@ -198,20 +261,18 @@ fn inscribed_scale(w: f64, h: f64, angle: f64) -> f64 {
     (w / (w * cos + h * sin)).min(h / (w * sin + h * cos))
 }
 
-/// Pixel bounds `[start, end)` of a fractional span, at least one pixel wide.
-fn span(start: f32, len: f32, size: usize) -> (usize, usize) {
+/// Pixel bounds `[start, end)` of a fractional span of `size` pixels, kept inside `limit`
+/// and at least one pixel wide. A start that is no number is 0; a length that is none is 1.
+fn span(start: f32, len: f32, size: usize, limit: (i64, i64)) -> (i64, i64) {
     let start = if start.is_finite() {
-        f64::from(start).clamp(0.0, 1.0)
+        f64::from(start)
     } else {
         0.0
     };
-    let len = if len.is_finite() {
-        f64::from(len).clamp(0.0, 1.0)
-    } else {
-        1.0
-    };
-    let s = ((start * size as f64).round() as usize).min(size - 1);
-    let e = (((start + len).min(1.0) * size as f64).round() as usize).clamp(s + 1, size);
+    let len = if len.is_finite() { f64::from(len) } else { 1.0 };
+    let size = size as f64;
+    let s = ((start * size).round() as i64).clamp(limit.0, limit.1 - 1);
+    let e = (((start + len) * size).round() as i64).clamp(s + 1, limit.1);
     (s, e)
 }
 
