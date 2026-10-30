@@ -1051,6 +1051,95 @@ fn a_batch_holds_the_folders_turn_until_its_last_job() {
     }
 }
 
+/// A batch that names one sidecar twice writes the second change on top of the first, as
+/// two lone writes would, and each result is the sidecar right after its own change.
+#[test]
+fn a_batch_naming_a_sidecar_twice_applies_both_changes_in_order() {
+    let dir = TempDir::new("batch-twice");
+    let a = single(dir.copy_raw_fixture("IMG_4002.JPG"));
+    let b = single(dir.copy_raw_fixture("DSC00294.ARW"));
+    dir.copy_raw_fixture("DSC00294.xmp");
+    let two = SidecarChange {
+        rating: Some(rating(2)),
+        ..SidecarChange::default()
+    };
+    let picked = SidecarChange {
+        flag: Some(Flag::Picked),
+        ..SidecarChange::default()
+    };
+    let five = SidecarChange {
+        rating: Some(rating(5)),
+        ..SidecarChange::default()
+    };
+    let results = xmp::write_batch(&[
+        (&a, &two),
+        (&b, &two),
+        (&a, &picked),
+        (&b, &five),
+        (&a, &five),
+    ]);
+    let seen: Vec<(Rating, Flag)> = results
+        .into_iter()
+        .map(|r| {
+            let sidecar = r.unwrap();
+            (sidecar.rating, sidecar.flag)
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (rating(2), Flag::None),
+            (rating(2), Flag::None),
+            (rating(2), Flag::Picked),
+            (rating(5), Flag::None),
+            (rating(5), Flag::Picked),
+        ]
+    );
+    let a_now = xmp::read(&a).unwrap();
+    assert_eq!((a_now.rating, a_now.flag), (rating(5), Flag::Picked));
+    assert_eq!(xmp::read(&b).unwrap().rating, rating(5));
+    let lightroom = fs::read_to_string(b.sidecar_path()).unwrap();
+    assert!(lightroom.contains("crs:"), "Lightroom's properties kept");
+    assert_eq!(
+        dir.entries(),
+        [
+            "DSC00294.ARW",
+            "DSC00294.xmp",
+            "IMG_4002.JPG",
+            "IMG_4002.xmp"
+        ],
+        "no temp files"
+    );
+}
+
+/// A lone JPEG reads its old `STEM.xmp` until its first write. When an earlier job in the
+/// same batch wrote that file as another asset's sidecar, the JPEG starts from what that job
+/// wrote, as it would after a lone write.
+#[test]
+fn a_batch_job_reading_an_old_sidecar_sees_an_earlier_jobs_write_to_it() {
+    let dir = TempDir::new("batch-old-sidecar");
+    let raw = dir.path().join("IMG_4002.ARW");
+    fs::copy(raw_fixture("DSC00294.ARW"), &raw).unwrap();
+    let raw = single(raw);
+    let jpeg = Asset::Single {
+        file: File::new(dir.copy_raw_fixture("IMG_4002.JPG")).unwrap(),
+        sidecar: SidecarName::FileNameAfterStem,
+    };
+    assert_eq!(jpeg.old_sidecar_path(), Some(raw.sidecar_path()));
+    let three = SidecarChange {
+        rating: Some(rating(3)),
+        ..SidecarChange::default()
+    };
+    let picked = SidecarChange {
+        flag: Some(Flag::Picked),
+        ..SidecarChange::default()
+    };
+    let results = xmp::write_batch(&[(&raw, &three), (&jpeg, &picked)]);
+    let jpeg_now = results[1].as_ref().unwrap();
+    assert_eq!((jpeg_now.rating, jpeg_now.flag), (rating(3), Flag::Picked));
+    assert_eq!(*jpeg_now, xmp::read(&jpeg).unwrap());
+}
+
 fn lone_jpeg(dir: &TempDir) -> Asset {
     let jpeg = dir.copy_raw_fixture("IMG_4002.JPG");
     let assets = crema_core::group_into_assets([jpeg]);

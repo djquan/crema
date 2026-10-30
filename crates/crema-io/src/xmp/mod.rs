@@ -7,6 +7,7 @@ mod scan;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -653,15 +654,25 @@ pub fn write_batch(jobs: &[(&Asset, &SidecarChange)]) -> Vec<Result<Sidecar, Xmp
             }
         };
         sweep_stale_temps(&dir);
+        let mut staged: Vec<Staged> = Vec::new();
         let mut written = false;
         for index in indices {
             let (asset, change) = jobs[index];
-            results[index] = Some(write_one(asset, change, &mut written));
+            let path = follow_links(&asset.sidecar_path());
+            let old = asset.old_sidecar_path().map(|old| follow_links(&old));
+            if staged
+                .iter()
+                .any(|s| s.path == path || Some(&s.path) == old.as_ref())
+            {
+                written |= commit(&dir, &mut staged, &mut results);
+            }
+            results[index] = stage(index, asset, change, path, &mut staged);
         }
+        written |= commit(&dir, &mut staged, &mut results);
         if written {
             // A failed directory fsync is the only way the batch's renames could still be
             // lost in a crash, and it is rare enough that it does not change the results.
-            let _ = fs::File::open(&dir).and_then(|d| d.sync_all());
+            let _ = flush_drive(&dir);
         }
         drop(turn);
     }
@@ -671,25 +682,86 @@ pub fn write_batch(jobs: &[(&Asset, &SidecarChange)]) -> Vec<Result<Sidecar, Xmp
         .collect()
 }
 
-/// One job of a batch, with the directory's turn already taken. Sets `written` when the
-/// sidecar was replaced and the directory needs an fsync.
-fn write_one(
+/// A job's patched document in a temporary file beside its sidecar, waiting for [`commit`].
+struct Staged {
+    index: usize,
+    path: PathBuf,
+    tmp: PathBuf,
+    doc: String,
+}
+
+/// Patches one job's change into the document at `path`, its asset's sidecar, with the
+/// directory's turn already taken. A changed document joins `staged` in a temporary file and
+/// gets its result from [`commit`]; any other job's result comes back here.
+fn stage(
+    index: usize,
     asset: &Asset,
     change: &SidecarChange,
-    written: &mut bool,
-) -> Result<Sidecar, XmpError> {
-    let path = follow_links(&asset.sidecar_path());
-    let io_error = |source| XmpError::Io {
-        path: path.clone(),
-        source,
+    path: PathBuf,
+    staged: &mut Vec<Staged>,
+) -> Option<Result<Sidecar, XmpError>> {
+    let current = match current_document_for_write(asset) {
+        Ok(current) => current,
+        Err(e) => return Some(Err(e)),
     };
-    let current = current_document_for_write(asset)?;
-    let patched = patch(current.as_deref().unwrap_or(MINIMAL_DOCUMENT), change)?;
-    if current.as_deref() != Some(patched.as_str()) {
-        replace_file(&path, patched.as_bytes()).map_err(io_error)?;
-        *written = true;
+    let patched = match patch(current.as_deref().unwrap_or(MINIMAL_DOCUMENT), change) {
+        Ok(patched) => patched,
+        Err(e) => return Some(Err(e)),
+    };
+    if current.as_deref() == Some(patched.as_str()) {
+        return Some(parse(&patched));
     }
-    parse(&patched)
+    match write_temp(&path, patched.as_bytes()) {
+        Ok(tmp) => {
+            staged.push(Staged {
+                index,
+                path,
+                tmp,
+                doc: patched,
+            });
+            None
+        }
+        Err(source) => Some(Err(XmpError::Io { path, source })),
+    }
+}
+
+/// Renames the staged temporaries into place once the drive holds them, so a crash leaves
+/// each sidecar old or new, and records each job's result. Returns whether any sidecar was
+/// replaced, which leaves the directory needing an fsync.
+///
+/// One drive flush covers every temporary: each was written through to the drive as it was
+/// made, and the flush empties the drive's cache. Flushing each one on its own costs about
+/// 5 ms a file on Apple storage.
+fn commit(
+    dir: &Path,
+    staged: &mut Vec<Staged>,
+    results: &mut [Option<Result<Sidecar, XmpError>>],
+) -> bool {
+    if staged.is_empty() {
+        return false;
+    }
+    let flushed = flush_drive(dir);
+    let mut written = false;
+    for s in staged.drain(..) {
+        let renamed = match &flushed {
+            Ok(()) => fs::rename(&s.tmp, &s.path),
+            Err(e) => Err(io::Error::new(e.kind(), e.to_string())),
+        };
+        results[s.index] = Some(match renamed {
+            Ok(()) => {
+                written = true;
+                parse(&s.doc)
+            }
+            Err(source) => {
+                let _ = fs::remove_file(&s.tmp);
+                Err(XmpError::Io {
+                    path: s.path,
+                    source,
+                })
+            }
+        });
+    }
+    written
 }
 
 /// An exclusive advisory lock on `dir`, held until the handle drops. `None` on a filesystem
@@ -825,14 +897,27 @@ fn embedded_document(asset: &Asset) -> Result<Option<String>, XmpError> {
     Ok(None)
 }
 
-/// Writes to a temporary file beside `path`, fsyncs it, renames it into place, and fsyncs
-/// the directory, so a crash leaves either the old file or the new one. An existing file
-/// keeps its permissions, and one that is read-only is left alone with an error. When `path`
-/// is a symlink, the link stays and the file it points to is replaced, beside itself.
+/// Writes to a temporary file beside `path`, flushes it to the drive, renames it into place,
+/// and flushes the directory, so a crash leaves either the old file or the new one. An
+/// existing file keeps its permissions, and one that is read-only is left alone with an
+/// error. When `path` is a symlink, the link stays and the file it points to is replaced,
+/// beside itself.
 pub fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let path = &follow_links(path);
-    replace_file(path, bytes)?;
-    fs::File::open(parent_dir(path))?.sync_all()
+    let dir = parent_dir(path);
+    let tmp = write_temp(path, bytes)?;
+    let renamed = flush_drive(dir).and_then(|()| fs::rename(&tmp, path));
+    if renamed.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    renamed?;
+    flush_drive(dir)
+}
+
+/// Asks the drive to put everything written so far on stable storage: `F_FULLFSYNC` on Apple
+/// systems, where a plain fsync leaves data in the drive's cache.
+fn flush_drive(dir: &Path) -> io::Result<()> {
+    fs::File::open(dir)?.sync_all()
 }
 
 /// The longest file name most filesystems take, in bytes.
@@ -842,8 +927,17 @@ const NAME_MAX: usize = 255;
 /// tell Crema's leftovers from other hidden files.
 const TEMP_MARKER: &str = ".crema-";
 
-/// [`write_atomically`] without the directory fsync, for a batch that fsyncs once.
-fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+/// Opening a file with this flag makes each write reach the drive before it returns, as
+/// fsync(2) would, without the drive-cache flush that [`flush_drive`] does once for a batch.
+/// std's `sync_all` is that flush on Apple systems, and calling fsync(2) itself needs unsafe.
+#[cfg(target_os = "linux")]
+const O_SYNC: i32 = 0o4010000;
+#[cfg(not(target_os = "linux"))]
+const O_SYNC: i32 = 0x80;
+
+/// Writes `bytes` to a new temporary file beside `path`, through to the drive, and returns
+/// its path. Refuses when `path` exists and is read-only.
+fn write_temp(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let dir = parent_dir(path);
     let existing = match fs::OpenOptions::new().write(true).open(path) {
@@ -864,18 +958,24 @@ fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
     let tmp = dir.join(format!(".{}{suffix}", &name[..keep]));
     let result = (|| {
-        let mut file = fs::File::create(&tmp)?;
-        file.write_all(bytes)?;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .custom_flags(O_SYNC)
+            .open(&tmp)?;
         if let Some(meta) = &existing {
             file.set_permissions(meta.permissions())?;
         }
-        file.sync_all()?;
-        fs::rename(&tmp, path)
+        file.write_all(bytes)
     })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
+    match result {
+        Ok(()) => Ok(tmp),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(e)
+        }
     }
-    result
 }
 
 /// How old a temporary file must be before a later writer takes it for a leftover of a
