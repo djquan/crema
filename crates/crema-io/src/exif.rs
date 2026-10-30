@@ -1,0 +1,282 @@
+use std::fs;
+use std::io::BufReader;
+use std::path::{Path, PathBuf};
+
+use crema_core::{CameraInfo, CaptureTime, ExposureInfo};
+use exif::{In, Tag, Value};
+use rawler::RawImage;
+use rawler::decoders::{Decoder, RawDecodeParams};
+use rawler::formats::tiff::{Rational, SRational};
+use rawler::rawsource::RawSource;
+
+use crate::decode::{DecodeError, classify, open_raw, raw_error};
+
+/// How to turn the stored pixels upright, as EXIF tag 0x0112 encodes it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Orientation {
+    #[default]
+    Normal,
+    FlipHorizontal,
+    Rotate180,
+    FlipVertical,
+    Transpose,
+    Rotate90,
+    Transverse,
+    Rotate270,
+}
+
+impl Orientation {
+    /// Unknown and out-of-range values read as `Normal`, the EXIF default.
+    pub fn from_exif(value: u32) -> Orientation {
+        match value {
+            2 => Orientation::FlipHorizontal,
+            3 => Orientation::Rotate180,
+            4 => Orientation::FlipVertical,
+            5 => Orientation::Transpose,
+            6 => Orientation::Rotate90,
+            7 => Orientation::Transverse,
+            8 => Orientation::Rotate270,
+            _ => Orientation::Normal,
+        }
+    }
+
+    fn from_rawler(orientation: rawler::Orientation) -> Orientation {
+        Orientation::from_exif(u32::from(orientation.to_u16()))
+    }
+}
+
+/// The info-panel facts about a file. Every field is optional because cameras and editors
+/// omit them freely.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ExifSummary {
+    pub camera: Option<CameraInfo>,
+    pub exposure: Option<ExposureInfo>,
+    pub captured: Option<CaptureTime>,
+    /// Width and height of the image as decoded, before orientation is applied.
+    pub dimensions: Option<(u32, u32)>,
+    pub orientation: Orientation,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ExifError {
+    #[error(transparent)]
+    Decode(#[from] DecodeError),
+    #[error("{}: {source}", path.display())]
+    Exif { path: PathBuf, source: exif::Error },
+}
+
+/// Reads the summary without decoding pixels: rawler's metadata for RAWs, kamadak-exif for
+/// JPEG, PNG, TIFF, and HEIC.
+pub fn read_exif(path: &Path) -> Result<ExifSummary, ExifError> {
+    if classify(path)?.is_raw() {
+        let source = open_raw(path)?;
+        let decoder = rawler::get_decoder(&source).map_err(|e| raw_error(path, e))?;
+        let raw = decoder
+            .raw_image(&source, &RawDecodeParams::default(), true)
+            .map_err(|e| raw_error(path, e))?;
+        return Ok(from_raw(decoder.as_ref(), &source, &raw).map_err(|e| raw_error(path, e))?);
+    }
+    let exif_error = |source| ExifError::Exif {
+        path: path.to_path_buf(),
+        source,
+    };
+    let file = fs::File::open(path).map_err(|e| exif_error(exif::Error::Io(e)))?;
+    let exif = exif::Reader::new()
+        .read_from_container(&mut BufReader::new(file))
+        .map_err(exif_error)?;
+    let summary = from_kamadak(&exif);
+    Ok(ExifSummary {
+        dimensions: summary
+            .dimensions
+            .or_else(|| image::image_dimensions(path).ok()),
+        ..summary
+    })
+}
+
+pub(crate) fn from_raw(
+    decoder: &dyn Decoder,
+    source: &RawSource,
+    raw: &RawImage,
+) -> rawler::Result<ExifSummary> {
+    let metadata = decoder.raw_metadata(source, &RawDecodeParams::default())?;
+    let exif = &metadata.exif;
+    let lens = exif
+        .lens_model
+        .clone()
+        .filter(|l| !l.trim().is_empty())
+        .or_else(|| metadata.lens.as_ref().map(|l| l.lens_model.clone()));
+    let camera = camera(metadata.make.clone(), metadata.model.clone(), lens);
+    let exposure = exposure(ExposureInfo {
+        exposure_time_s: exif.exposure_time.and_then(ratio),
+        f_number: exif.fnumber.and_then(ratio).map(|v| v as f32),
+        iso: exif
+            .iso_speed_ratings
+            .map(u32::from)
+            .or(exif.iso_speed)
+            .or(exif.recommended_exposure_index),
+        exposure_bias_ev: exif.exposure_bias.and_then(signed_ratio).map(|v| v as f32),
+        focal_length_mm: exif.focal_length.and_then(ratio).map(|v| v as f32),
+    });
+    let area = raw.crop_area.or(raw.active_area);
+    let dimensions = area.map_or((raw.width, raw.height), |a| (a.d.w, a.d.h));
+    Ok(ExifSummary {
+        camera,
+        exposure,
+        captured: exif
+            .date_time_original
+            .as_deref()
+            .or(exif.create_date.as_deref())
+            .and_then(parse_exif_datetime),
+        dimensions: Some((
+            u32::try_from(dimensions.0).unwrap_or(u32::MAX),
+            u32::try_from(dimensions.1).unwrap_or(u32::MAX),
+        )),
+        orientation: Orientation::from_rawler(raw.orientation),
+    })
+}
+
+fn from_kamadak(exif: &exif::Exif) -> ExifSummary {
+    let field = |tag| exif.get_field(tag, In::PRIMARY).map(|f| &f.value);
+    let text = |tag| field(tag).and_then(ascii);
+    let uint = |tag| field(tag).and_then(|v| v.get_uint(0));
+    let rational = |tag| match field(tag) {
+        Some(Value::Rational(r)) => r.first().and_then(|r| (r.denom != 0).then(|| r.to_f64())),
+        _ => None,
+    };
+    let srational = |tag| match field(tag) {
+        Some(Value::SRational(r)) => r.first().and_then(|r| (r.denom != 0).then(|| r.to_f64())),
+        _ => None,
+    };
+
+    let camera = match (text(Tag::Make), text(Tag::Model)) {
+        (Some(make), Some(model)) => camera(make, model, text(Tag::LensModel)),
+        _ => None,
+    };
+    let exposure = exposure(ExposureInfo {
+        exposure_time_s: rational(Tag::ExposureTime),
+        f_number: rational(Tag::FNumber).map(|v| v as f32),
+        iso: uint(Tag::PhotographicSensitivity),
+        exposure_bias_ev: srational(Tag::ExposureBiasValue).map(|v| v as f32),
+        focal_length_mm: rational(Tag::FocalLength).map(|v| v as f32),
+    });
+    let dimensions = uint(Tag::PixelXDimension)
+        .zip(uint(Tag::PixelYDimension))
+        .or_else(|| uint(Tag::ImageWidth).zip(uint(Tag::ImageLength)));
+    ExifSummary {
+        camera,
+        exposure,
+        captured: text(Tag::DateTimeOriginal)
+            .or_else(|| text(Tag::DateTime))
+            .as_deref()
+            .and_then(parse_exif_datetime),
+        dimensions,
+        orientation: uint(Tag::Orientation).map_or_else(Orientation::default, Orientation::from_exif),
+    }
+}
+
+fn ascii(value: &Value) -> Option<String> {
+    match value {
+        Value::Ascii(parts) => parts
+            .first()
+            .map(|bytes| String::from_utf8_lossy(bytes).trim().to_string())
+            .filter(|s| !s.is_empty()),
+        _ => None,
+    }
+}
+
+fn camera(make: String, model: String, lens: Option<String>) -> Option<CameraInfo> {
+    let (make, model) = (make.trim().to_string(), model.trim().to_string());
+    (!make.is_empty() || !model.is_empty()).then_some(CameraInfo { make, model, lens })
+}
+
+fn exposure(info: ExposureInfo) -> Option<ExposureInfo> {
+    let any = info.exposure_time_s.is_some()
+        || info.f_number.is_some()
+        || info.iso.is_some()
+        || info.exposure_bias_ev.is_some()
+        || info.focal_length_mm.is_some();
+    any.then_some(info)
+}
+
+fn ratio(r: Rational) -> Option<f64> {
+    (r.d != 0).then(|| f64::from(r.n) / f64::from(r.d))
+}
+
+fn signed_ratio(r: SRational) -> Option<f64> {
+    (r.d != 0).then(|| f64::from(r.n) / f64::from(r.d))
+}
+
+/// `YYYY:MM:DD HH:MM:SS`, the EXIF DateTime layout. Dashes are accepted in the date too.
+pub(crate) fn parse_exif_datetime(text: &str) -> Option<CaptureTime> {
+    let bytes = text.trim().as_bytes();
+    if bytes.len() < 19 {
+        return None;
+    }
+    let num = |range: std::ops::Range<usize>| -> Option<u32> {
+        std::str::from_utf8(&bytes[range]).ok()?.parse().ok()
+    };
+    let separators_ok = matches!(bytes[4], b':' | b'-')
+        && bytes[7] == bytes[4]
+        && matches!(bytes[10], b' ' | b'T')
+        && bytes[13] == b':'
+        && bytes[16] == b':';
+    if !separators_ok {
+        return None;
+    }
+    CaptureTime::from_civil(
+        i32::try_from(num(0..4)?).ok()?,
+        u8::try_from(num(5..7)?).ok()?,
+        u8::try_from(num(8..10)?).ok()?,
+        u8::try_from(num(11..13)?).ok()?,
+        u8::try_from(num(14..16)?).ok()?,
+        u8::try_from(num(17..19)?).ok()?,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_exif_datetimes() {
+        let expected = CaptureTime::from_civil(2026, 8, 5, 15, 36, 2);
+        assert_eq!(parse_exif_datetime("2026:08:05 15:36:02"), expected);
+        assert_eq!(parse_exif_datetime("2026-08-05T15:36:02"), expected);
+        assert_eq!(parse_exif_datetime("2026:08:05 15:36:02.123"), expected);
+    }
+
+    #[test]
+    fn rejects_malformed_datetimes() {
+        for text in [
+            "",
+            "0000:00:00 00:00:00",
+            "2026:13:05 15:36:02",
+            "2026:08:05",
+            "2026/08/05 15:36:02",
+            "2026:08-05 15:36:02",
+            "    :  :     :  :  ",
+        ] {
+            assert_eq!(parse_exif_datetime(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn orientation_maps_every_exif_value() {
+        let all: Vec<Orientation> = (1..=8).map(Orientation::from_exif).collect();
+        assert_eq!(
+            all,
+            vec![
+                Orientation::Normal,
+                Orientation::FlipHorizontal,
+                Orientation::Rotate180,
+                Orientation::FlipVertical,
+                Orientation::Transpose,
+                Orientation::Rotate90,
+                Orientation::Transverse,
+                Orientation::Rotate270,
+            ]
+        );
+        assert_eq!(Orientation::from_exif(0), Orientation::Normal);
+        assert_eq!(Orientation::from_exif(9), Orientation::Normal);
+    }
+}

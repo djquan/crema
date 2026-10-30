@@ -1,0 +1,286 @@
+mod common;
+
+use std::path::Path;
+
+use common::raw_fixture;
+use crema_core::{CameraInfo, CaptureTime, Format, LinearImage};
+use crema_io::{DecodeError, Orientation, decode, decode_scaled, embedded_preview, embedded_xmp, read_exif, xmp};
+
+fn mean(image: &LinearImage) -> [f64; 3] {
+    let n = image.pixels.len() as f64;
+    [0, 1, 2].map(|c| image.pixels.iter().map(|p| f64::from(p[c])).sum::<f64>() / n)
+}
+
+fn assert_sane(image: &LinearImage, name: &str) {
+    assert_eq!(
+        image.pixels.len(),
+        image.width as usize * image.height as usize,
+        "{name}"
+    );
+    assert!(
+        image.pixels.iter().flatten().all(|v| v.is_finite() && *v >= 0.0),
+        "{name}: every sample is finite and non-negative"
+    );
+    let [r, g, b] = mean(image);
+    for (channel, m) in [("r", r), ("g", g), ("b", b)] {
+        assert!(
+            (0.05..0.6).contains(&m),
+            "{name}: mean {channel} {m} is a plausible exposure"
+        );
+    }
+}
+
+fn captured(text: &str) -> Option<CaptureTime> {
+    let n: Vec<u32> = text
+        .split([':', ' '])
+        .map(|s| s.parse().unwrap())
+        .collect();
+    CaptureTime::from_civil(
+        n[0] as i32, n[1] as u8, n[2] as u8, n[3] as u8, n[4] as u8, n[5] as u8,
+    )
+}
+
+#[test]
+fn raws_decode_to_developed_dimensions_and_orientation() {
+    for (name, width, height) in [
+        ("DSC00294.ARW", 9504, 6336),
+        ("IMG_4095.DNG", 4032, 3024),
+        ("P8050110.ORF", 5184, 3888),
+    ] {
+        let decoded = decode(&raw_fixture(name)).unwrap();
+        assert_eq!(
+            (decoded.image.width, decoded.image.height),
+            (width, height),
+            "{name}"
+        );
+        assert_eq!(decoded.exif.dimensions, Some((width, height)), "{name}");
+        assert_eq!(decoded.exif.orientation, Orientation::Normal, "{name}");
+        assert_sane(&decoded.image, name);
+    }
+}
+
+#[test]
+fn jpegs_decode_with_their_orientation() {
+    for (name, width, height, orientation) in [
+        ("P8050110.JPG", 5184, 3888, Orientation::Normal),
+        ("IMG_4002.JPG", 4032, 3024, Orientation::Rotate90),
+    ] {
+        let decoded = decode(&raw_fixture(name)).unwrap();
+        assert_eq!((decoded.image.width, decoded.image.height), (width, height), "{name}");
+        assert_eq!(decoded.exif.orientation, orientation, "{name}");
+        assert_sane(&decoded.image, name);
+    }
+}
+
+/// The ORF and the JPEG the camera made from it show the same scene. If white balance or the
+/// camera matrix were skipped, the RAW's green would run about twice its red and blue.
+#[test]
+fn orf_color_balance_matches_its_camera_jpeg() {
+    let raw = mean(&decode(&raw_fixture("P8050110.ORF")).unwrap().image);
+    let jpeg = mean(&decode(&raw_fixture("P8050110.JPG")).unwrap().image);
+    for (label, raw_ratio, jpeg_ratio) in [
+        ("r/g", raw[0] / raw[1], jpeg[0] / jpeg[1]),
+        ("b/g", raw[2] / raw[1], jpeg[2] / jpeg[1]),
+    ] {
+        assert!(
+            (raw_ratio / jpeg_ratio - 1.0).abs() < 0.05,
+            "{label}: RAW {raw_ratio:.3} vs JPEG {jpeg_ratio:.3}"
+        );
+    }
+}
+
+/// iPhone ProRAW stores BaselineExposure of about +2.64 EV. Without it the decode averages
+/// near 0.02, which is the bound below.
+#[test]
+fn dng_applies_baseline_exposure() {
+    let [_, g, _] = mean(&decode(&raw_fixture("IMG_4095.DNG")).unwrap().image);
+    assert!(g > 0.1, "green mean {g}");
+}
+
+#[test]
+fn scaled_decode_bounds_the_long_edge_and_keeps_the_mean() {
+    let path = raw_fixture("P8050110.ORF");
+    let full = decode(&path).unwrap();
+    let small = decode_scaled(&path, 1024).unwrap();
+    assert_eq!(
+        (small.image.width, small.image.height),
+        (864, 648),
+        "5184 / 1024 rounds up to a factor of 6"
+    );
+    let (a, b) = (mean(&full.image), mean(&small.image));
+    for c in 0..3 {
+        assert!((a[c] - b[c]).abs() / a[c] < 0.01, "channel {c}: {} vs {}", a[c], b[c]);
+    }
+    assert_eq!(small.exif.camera, full.exif.camera);
+
+    let untouched = decode_scaled(&raw_fixture("IMG_4002.JPG"), 10_000).unwrap();
+    assert_eq!((untouched.image.width, untouched.image.height), (4032, 3024));
+}
+
+#[test]
+fn heic_is_listed_but_not_decoded() {
+    match decode(&raw_fixture("IMG_3324.HEIC")) {
+        Err(DecodeError::Unsupported { format, .. }) => assert_eq!(format, Format::Heic),
+        other => panic!("expected Unsupported, got {other:?}"),
+    }
+}
+
+#[test]
+fn unknown_and_missing_files_are_typed_errors() {
+    assert!(matches!(
+        decode(Path::new("/nonexistent/clip.MP4")),
+        Err(DecodeError::UnknownFormat(_))
+    ));
+    assert!(matches!(
+        decode(Path::new("/nonexistent/P1.ORF")),
+        Err(DecodeError::Io { .. })
+    ));
+    assert!(matches!(
+        decode(Path::new("/nonexistent/P1.jpg")),
+        Err(DecodeError::Io { .. })
+    ));
+}
+
+#[test]
+fn exif_summaries_match_exiftool() {
+    struct Expect {
+        name: &'static str,
+        make: &'static str,
+        model: &'static str,
+        lens: &'static str,
+        exposure_s: f64,
+        f_number: f32,
+        iso: u32,
+        focal_mm: f32,
+        captured: &'static str,
+        dimensions: (u32, u32),
+    }
+    for e in [
+        Expect {
+            name: "DSC00294.ARW",
+            make: "Sony",
+            model: "ILCE-7RM5",
+            lens: "FE 100-400mm F4.5-5.6 GM OSS + 1.4X Teleconverter",
+            exposure_s: 1.0 / 500.0,
+            f_number: 8.0,
+            iso: 160,
+            focal_mm: 483.0,
+            captured: "2025:03:30 10:34:22",
+            dimensions: (9504, 6336),
+        },
+        Expect {
+            name: "IMG_4095.DNG",
+            make: "Apple",
+            model: "iPhone 17 Pro Max",
+            lens: "iPhone 17 Pro Max back camera 16.891mm f/2.8",
+            exposure_s: 1.0 / 40.0,
+            f_number: 2.8,
+            iso: 640,
+            focal_mm: 16.9,
+            captured: "2026:10:04 08:04:58",
+            dimensions: (4032, 3024),
+        },
+        Expect {
+            name: "P8050110.ORF",
+            make: "OM Digital Solutions",
+            model: "OM-1 Mark II",
+            lens: "OM 50-200mm F2.8",
+            exposure_s: 1.0 / 2000.0,
+            f_number: 2.8,
+            iso: 125,
+            focal_mm: 200.0,
+            captured: "2026:08:05 15:36:24",
+            dimensions: (5184, 3888),
+        },
+        Expect {
+            name: "P8050110.JPG",
+            make: "OM Digital Solutions",
+            model: "OM-1MarkII",
+            lens: "OM 50-200mm F2.8",
+            exposure_s: 1.0 / 2000.0,
+            f_number: 2.8,
+            iso: 125,
+            focal_mm: 200.0,
+            captured: "2026:08:05 15:36:24",
+            dimensions: (5184, 3888),
+        },
+        Expect {
+            name: "IMG_3324.HEIC",
+            make: "Apple",
+            model: "iPhone 15 Pro Max",
+            lens: "iPhone 15 Pro Max back triple camera 2.22mm f/2.2",
+            exposure_s: 1.0 / 40.0,
+            f_number: 2.2,
+            iso: 1250,
+            focal_mm: 2.22,
+            captured: "2025:07:26 19:36:22",
+            dimensions: (4032, 3024),
+        },
+    ] {
+        let summary = read_exif(&raw_fixture(e.name)).unwrap();
+        assert_eq!(
+            summary.camera,
+            Some(CameraInfo {
+                make: e.make.into(),
+                model: e.model.into(),
+                lens: Some(e.lens.into()),
+            }),
+            "{}",
+            e.name
+        );
+        let exposure = summary.exposure.unwrap_or_else(|| panic!("{}: exposure", e.name));
+        assert!((exposure.exposure_time_s.unwrap() - e.exposure_s).abs() < 1e-9, "{}", e.name);
+        assert!((exposure.f_number.unwrap() - e.f_number).abs() < 0.01, "{}", e.name);
+        assert_eq!(exposure.iso, Some(e.iso), "{}", e.name);
+        assert!((exposure.focal_length_mm.unwrap() - e.focal_mm).abs() < 0.02, "{}", e.name);
+        assert_eq!(exposure.exposure_bias_ev, Some(0.0), "{}", e.name);
+        assert_eq!(summary.captured, captured(e.captured), "{}", e.name);
+        assert_eq!(summary.dimensions, Some(e.dimensions), "{}", e.name);
+    }
+}
+
+#[test]
+fn exif_without_camera_tags_still_has_date_and_orientation() {
+    let summary = read_exif(&raw_fixture("IMG_4002.JPG")).unwrap();
+    assert_eq!(summary.camera, None);
+    assert_eq!(summary.captured, captured("2026:08:30 13:37:17"));
+    assert_eq!(summary.orientation, Orientation::Rotate90);
+    assert_eq!(summary.dimensions, Some((4032, 3024)));
+}
+
+#[test]
+fn raw_exif_without_decoding_matches_the_decode() {
+    for name in ["DSC00294.ARW", "IMG_4095.DNG", "P8050110.ORF"] {
+        let path = raw_fixture(name);
+        assert_eq!(read_exif(&path).unwrap(), decode(&path).unwrap().exif, "{name}");
+    }
+}
+
+#[test]
+fn embedded_previews() {
+    let arw = embedded_preview(&raw_fixture("DSC00294.ARW")).unwrap().unwrap();
+    assert_eq!(arw.dimensions(), (1616, 1080));
+    for name in ["P8050110.ORF", "P8050110.JPG", "IMG_3324.HEIC"] {
+        assert!(embedded_preview(&raw_fixture(name)).unwrap().is_none(), "{name}");
+    }
+}
+
+#[test]
+fn embedded_xmp_packets() {
+    let jpeg = embedded_xmp(&raw_fixture("IMG_4002.JPG")).unwrap().unwrap();
+    assert!(jpeg.starts_with("<?xpacket begin="), "{}", &jpeg[..40]);
+    assert!(jpeg.contains("crs:Exposure2012=\"-0.05\""));
+    xmp::parse(&jpeg).unwrap();
+
+    let dng = embedded_xmp(&raw_fixture("IMG_4095.DNG")).unwrap().unwrap();
+    assert!(dng.contains("http://ns.adobe.com/camera-raw-settings/1.0/"));
+    xmp::parse(&dng).unwrap();
+
+    let arw = embedded_xmp(&raw_fixture("DSC00294.ARW")).unwrap().unwrap();
+    assert!(arw.contains("<xmp:Rating>0</xmp:Rating>"));
+    assert_eq!(xmp::parse(&arw).unwrap().rating.stars(), 0);
+
+    for name in ["P8050110.ORF", "IMG_3324.HEIC"] {
+        assert_eq!(embedded_xmp(&raw_fixture(name)).unwrap(), None, "{name}");
+    }
+}

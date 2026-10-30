@@ -1,0 +1,219 @@
+use std::fs;
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::path::Path;
+
+use crema_core::Format;
+
+use crate::decode::classify;
+use crate::xmp::XmpError;
+
+const JPEG_XMP_SIGNATURE: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
+const TIFF_XMP_TAG: u16 = 700;
+
+/// The XMP packet a file carries inside itself: the APP1 segment of a JPEG, or TIFF tag 700
+/// in IFD0 of a TIFF, DNG, or other TIFF-based RAW. PNG, HEIC, and non-TIFF RAWs (ORF's
+/// header is not TIFF's) return `None`.
+pub fn embedded_xmp(path: &Path) -> Result<Option<String>, XmpError> {
+    let format = classify(path).map_err(|_| XmpError::UnknownFormat(path.to_path_buf()))?;
+    let io_error = |source| XmpError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let packet = match format {
+        Format::Jpeg => {
+            let mut reader = BufReader::new(fs::File::open(path).map_err(io_error)?);
+            jpeg_xmp(&mut reader).map_err(io_error)?
+        }
+        Format::Tiff | Format::Raw(_) => {
+            let mut reader = BufReader::new(fs::File::open(path).map_err(io_error)?);
+            tiff_xmp(&mut reader).map_err(io_error)?
+        }
+        Format::Png | Format::Heic => None,
+    };
+    packet
+        .map(|bytes| {
+            String::from_utf8(bytes).map_err(|_| XmpError::NotUtf8(path.to_path_buf()))
+        })
+        .transpose()
+}
+
+/// Walks JPEG marker segments up to the start of scan, returning the first standard XMP
+/// APP1 payload.
+fn jpeg_xmp(reader: &mut (impl Read + Seek)) -> io::Result<Option<Vec<u8>>> {
+    let mut soi = [0u8; 2];
+    reader.read_exact(&mut soi)?;
+    if soi != [0xFF, 0xD8] {
+        return Ok(None);
+    }
+    loop {
+        let mut marker = [0u8; 2];
+        reader.read_exact(&mut marker)?;
+        if marker[0] != 0xFF {
+            return Ok(None);
+        }
+        match marker[1] {
+            0xFF => {
+                reader.seek(SeekFrom::Current(-1))?;
+                continue;
+            }
+            0xD8 | 0x01 | 0xD0..=0xD7 => continue,
+            0xD9 | 0xDA => return Ok(None),
+            _ => {}
+        }
+        let mut length = [0u8; 2];
+        reader.read_exact(&mut length)?;
+        let payload_len = usize::from(u16::from_be_bytes(length)).saturating_sub(2);
+        if marker[1] == 0xE1 && payload_len >= JPEG_XMP_SIGNATURE.len() {
+            let mut payload = vec![0u8; payload_len];
+            reader.read_exact(&mut payload)?;
+            if let Some(packet) = payload.strip_prefix(JPEG_XMP_SIGNATURE) {
+                return Ok(Some(packet.to_vec()));
+            }
+        } else {
+            reader.seek(SeekFrom::Current(payload_len as i64))?;
+        }
+    }
+}
+
+/// Reads tag 700 from IFD0 without loading the rest of the file.
+fn tiff_xmp(reader: &mut (impl Read + Seek)) -> io::Result<Option<Vec<u8>>> {
+    let mut header = [0u8; 8];
+    reader.read_exact(&mut header)?;
+    let little = match &header[..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return Ok(None),
+    };
+    let u16_at = |b: [u8; 2]| {
+        if little {
+            u16::from_le_bytes(b)
+        } else {
+            u16::from_be_bytes(b)
+        }
+    };
+    let u32_at = |b: [u8; 4]| {
+        if little {
+            u32::from_le_bytes(b)
+        } else {
+            u32::from_be_bytes(b)
+        }
+    };
+    if u16_at([header[2], header[3]]) != 42 {
+        return Ok(None);
+    }
+    reader.seek(SeekFrom::Start(u64::from(u32_at([
+        header[4], header[5], header[6], header[7],
+    ]))))?;
+    let mut count = [0u8; 2];
+    reader.read_exact(&mut count)?;
+    for _ in 0..u16_at(count) {
+        let mut entry = [0u8; 12];
+        reader.read_exact(&mut entry)?;
+        if u16_at([entry[0], entry[1]]) != TIFF_XMP_TAG {
+            continue;
+        }
+        let field_type = u16_at([entry[2], entry[3]]);
+        // BYTE (1) and UNDEFINED (7) are one byte per count, as the XMP spec requires.
+        if field_type != 1 && field_type != 7 {
+            return Ok(None);
+        }
+        let len = u32_at([entry[4], entry[5], entry[6], entry[7]]) as usize;
+        let mut packet = vec![0u8; len];
+        if len <= 4 {
+            packet.copy_from_slice(&entry[8..8 + len]);
+        } else {
+            reader.seek(SeekFrom::Start(u64::from(u32_at([
+                entry[8], entry[9], entry[10], entry[11],
+            ]))))?;
+            reader.read_exact(&mut packet)?;
+        }
+        return Ok(Some(packet));
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn segment(marker: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![0xFF, marker];
+        out.extend_from_slice(&u16::try_from(payload.len() + 2).unwrap().to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn finds_xmp_after_an_exif_app1() {
+        let mut jpeg = vec![0xFF, 0xD8];
+        jpeg.extend(segment(0xE0, b"JFIF\0stuff"));
+        jpeg.extend(segment(0xE1, b"Exif\0\0not xmp"));
+        jpeg.extend(segment(0xE1, &[JPEG_XMP_SIGNATURE, b"<x:xmpmeta/>"].concat()));
+        jpeg.extend([0xFF, 0xDA]);
+        assert_eq!(
+            jpeg_xmp(&mut Cursor::new(jpeg)).unwrap().as_deref(),
+            Some(&b"<x:xmpmeta/>"[..])
+        );
+    }
+
+    #[test]
+    fn stops_at_start_of_scan() {
+        let mut jpeg = vec![0xFF, 0xD8];
+        jpeg.extend(segment(0xE0, b"JFIF\0"));
+        jpeg.extend([0xFF, 0xDA]);
+        jpeg.extend(segment(0xE1, &[JPEG_XMP_SIGNATURE, b"after scan"].concat()));
+        assert_eq!(jpeg_xmp(&mut Cursor::new(jpeg)).unwrap(), None);
+    }
+
+    #[test]
+    fn non_jpeg_bytes_have_no_packet() {
+        assert_eq!(jpeg_xmp(&mut Cursor::new(b"GIF89a....".to_vec())).unwrap(), None);
+    }
+
+    fn tiff_with_tag(little: bool, field_type: u16, packet: &[u8]) -> Vec<u8> {
+        let u16b = |v: u16| if little { v.to_le_bytes() } else { v.to_be_bytes() };
+        let u32b = |v: u32| if little { v.to_le_bytes() } else { v.to_be_bytes() };
+        let mut out = Vec::new();
+        out.extend_from_slice(if little { b"II" } else { b"MM" });
+        out.extend(u16b(42));
+        out.extend(u32b(8));
+        out.extend(u16b(2));
+        out.extend(u16b(256));
+        out.extend(u16b(3));
+        out.extend(u32b(1));
+        out.extend(u32b(64));
+        out.extend(u16b(TIFF_XMP_TAG));
+        out.extend(u16b(field_type));
+        out.extend(u32b(u32::try_from(packet.len()).unwrap()));
+        let data_offset = 8 + 2 + 24 + 4;
+        out.extend(u32b(data_offset));
+        out.extend(u32b(0));
+        out.extend_from_slice(packet);
+        out
+    }
+
+    #[test]
+    fn reads_tag_700_in_both_byte_orders() {
+        for little in [true, false] {
+            for field_type in [1, 7] {
+                let tiff = tiff_with_tag(little, field_type, b"<x:xmpmeta>packet</x:xmpmeta>");
+                assert_eq!(
+                    tiff_xmp(&mut Cursor::new(tiff)).unwrap().as_deref(),
+                    Some(&b"<x:xmpmeta>packet</x:xmpmeta>"[..]),
+                    "little={little} type={field_type}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ignores_tag_700_of_the_wrong_type_and_non_tiff_headers() {
+        let tiff = tiff_with_tag(true, 2, b"<x:xmpmeta/>");
+        assert_eq!(tiff_xmp(&mut Cursor::new(tiff)).unwrap(), None);
+        assert_eq!(
+            tiff_xmp(&mut Cursor::new(b"IIRO\x08\0\0\0".to_vec())).unwrap(),
+            None
+        );
+    }
+}
