@@ -248,6 +248,39 @@ impl App {
         .into()
     }
 
+    pub(super) fn scan_warnings_card(&self) -> Element<'_, Message> {
+        let rows = self.scan_warnings.iter().map(|note| {
+            let name = note.path.file_name().unwrap_or(note.path.as_os_str());
+            column![
+                text(name.to_string_lossy().into_owned()).size(12),
+                text(note.text.clone()).size(11).color(style::MUTED),
+            ]
+            .spacing(1)
+            .into()
+        });
+        container(
+            column![
+                row![
+                    text("Files not read in full").size(15),
+                    Space::new().width(Fill),
+                    button(text("Done").size(13))
+                        .on_press(Message::Action(Action::Cancel))
+                        .padding([5, 14])
+                        .style(style::secondary),
+                ]
+                .align_y(Alignment::Center),
+                muted("Their tiles carry a ! badge and show what could be read."),
+                scrollable(Column::with_children(rows).spacing(8)).height(iced::Shrink),
+            ]
+            .spacing(12),
+        )
+        .padding(20)
+        .width(560)
+        .max_height(self.window.height - 40.0)
+        .style(style::dialog)
+        .into()
+    }
+
     pub(super) fn help_card(&self) -> Element<'_, Message> {
         let sections = keymap::help();
         let total: usize = sections.iter().map(|s| s.rows.len() + 2).sum();
@@ -266,17 +299,18 @@ impl App {
         .spacing(28);
         container(
             column![
-                text("Keyboard Shortcuts").size(15),
-                scrollable(body).height(iced::Shrink),
                 row![
-                    muted("? or Esc closes this"),
+                    text("Keyboard Shortcuts").size(15),
                     Space::new().width(Fill),
+                    muted("? or Esc closes this"),
                     button(text("Done").size(13))
                         .on_press(Message::Action(Action::Help))
                         .padding([5, 14])
                         .style(style::secondary),
                 ]
+                .spacing(12)
                 .align_y(Alignment::Center),
+                scrollable(body).id(super::HELP).height(iced::Shrink),
             ]
             .spacing(14),
         )

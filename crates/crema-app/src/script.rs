@@ -34,6 +34,8 @@ pub enum Step {
     /// Clicks the shown asset at this index.
     Click(usize),
     Scroll(f32),
+    /// Scrolls the help overlay to this offset.
+    ScrollHelp(f32),
     /// Scrolls from the top to the end at this many pixels a frame, logging frame times.
     Sweep(f32),
     Focus,
@@ -152,6 +154,7 @@ fn parse_step(word: &str) -> Result<Step, String> {
         }
         "click" => Step::Click(number(arg)? as usize),
         "scroll" => Step::Scroll(number(arg)?),
+        "scroll-help" => Step::ScrollHelp(number(arg)?),
         "sweep" => Step::Sweep(number(arg)?.max(1.0)),
         "focus" => Step::Focus,
         "shot" if !arg.is_empty() => Step::Shot(arg.into()),
@@ -472,6 +475,7 @@ impl Script {
                 None => vec![Op::Fail(format!("no asset at {index}"))],
             },
             Step::Scroll(y) => vec![Op::Dispatch(Message::ScrollTo(y))],
+            Step::ScrollHelp(y) => vec![Op::Dispatch(Message::ScrollHelp(y))],
             Step::Focus => vec![Op::Dispatch(Message::WindowFocused)],
             Step::Quit => vec![Op::Dispatch(Message::Closing)],
             Step::Unsaved => vec![Op::Dispatch(Message::ShowUnsaved)],

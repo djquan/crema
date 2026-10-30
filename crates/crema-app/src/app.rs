@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -104,6 +104,15 @@ pub enum Dialog {
     Help,
     /// The changes that could not be saved, with Retry; when quitting, also Quit Anyway.
     Unsaved,
+    /// The files the scan could not read in full.
+    ScanWarnings,
+}
+
+/// A file the scan could not read in full, and what went wrong.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScanNote {
+    pub path: PathBuf,
+    pub text: String,
 }
 
 /// The Filter menu.
@@ -141,6 +150,19 @@ impl FilterItem {
             FilterItem::Flagged => (RatingFilter::default(), Some(Flag::Picked)),
             FilterItem::Rejected => (RatingFilter::default(), Some(Flag::Rejected)),
         }
+    }
+
+    /// What the Quick Filter key moves on to from `query`: a pass over the flagged and
+    /// the unrated without the mouse. Any other filter starts the round again.
+    fn next_quick(query: &Query) -> FilterItem {
+        const ROUND: [FilterItem; 4] = [
+            FilterItem::UnratedOrBetter,
+            FilterItem::Flagged,
+            FilterItem::Unrated,
+            FilterItem::Rejected,
+        ];
+        let at = FilterItem::of(query).and_then(|item| ROUND.iter().position(|&r| r == item));
+        ROUND[at.map_or(0, |at| (at + 1) % ROUND.len())]
     }
 
     pub fn of(query: &Query) -> Option<FilterItem> {
@@ -222,7 +244,7 @@ pub enum Message {
     Scanned {
         generation: u64,
         arrivals: Vec<Arrival>,
-        warnings: Vec<String>,
+        warnings: Vec<ScanNote>,
     },
     ScanFinished {
         generation: u64,
@@ -290,6 +312,8 @@ pub enum Message {
     AddFolder,
     ToggleSidebar,
     DismissNotice,
+    ShowScanWarnings,
+    ScrollHelp(f32),
     ScaleFactor(f32),
     /// A held key, one `keymap::held` names, came up.
     KeyReleased(KeySpec),
@@ -453,6 +477,8 @@ pub enum Effect {
     Trash(Vec<(AssetId, Asset)>),
     SaveConfig(Box<Config>),
     ScrollTo(f32),
+    /// Scroll the help overlay.
+    ScrollHelp(f32),
     /// Decode a file for the viewer, showing its embedded preview and info meanwhile.
     Open {
         session: u64,
@@ -497,7 +523,9 @@ pub struct App {
     pub(crate) library: Library,
     pub(crate) scan_generation: u64,
     pub(crate) scanning: bool,
-    pub(crate) scan_warnings: usize,
+    pub(crate) scan_warnings: Vec<ScanNote>,
+    /// Why an asset's tile shows less than its files hold.
+    pub(crate) warned: HashMap<AssetId, String>,
     pub(crate) selection: Selection,
     pub(crate) route: Route,
     pub(crate) dialog: Option<Dialog>,
@@ -568,7 +596,8 @@ impl App {
             library: Library::default(),
             scan_generation: 0,
             scanning: false,
-            scan_warnings: 0,
+            scan_warnings: Vec::new(),
+            warned: HashMap::new(),
             selection: Selection::default(),
             route: Route::Grid,
             dialog: None,
@@ -616,15 +645,20 @@ impl App {
                     return Vec::new();
                 }
                 if arrivals.is_empty() && self.library.total() == 0 {
-                    self.notice = warnings.first().cloned().or(self.notice.take());
+                    let first = warnings.first().map(|w| w.text.clone());
+                    self.notice = first.or(self.notice.take());
                 }
-                self.scan_warnings += warnings.len();
                 for arrival in &arrivals {
-                    let id = arrival.scanned.asset.id();
+                    let asset = &arrival.scanned.asset;
+                    let id = asset.id();
+                    if let Some(note) = warnings.iter().find(|w| warned_about(asset, &w.path)) {
+                        self.warned.insert(id, note.text.clone());
+                    }
                     self.saves
                         .set_edits_lock(id, arrival.scanned.edits_lock.as_ref());
                 }
                 self.library.add(arrivals);
+                self.scan_warnings.extend(warnings);
                 self.requery()
             }
             Message::ScanFinished { generation } => {
@@ -664,6 +698,13 @@ impl App {
                 }
                 self.retry_now()
             }
+            Message::ShowScanWarnings => {
+                if self.dialog.is_none() && !self.scan_warnings.is_empty() {
+                    self.dialog = Some(Dialog::ScanWarnings);
+                }
+                Vec::new()
+            }
+            Message::ScrollHelp(y) => vec![Effect::ScrollHelp(y)],
             Message::ShowUnsaved => {
                 if self.dialog.is_none() && self.saves.failed().next().is_some() {
                     self.dialog = Some(Dialog::Unsaved);
@@ -947,6 +988,12 @@ impl App {
         for reread in rereads {
             self.saves
                 .set_edits_lock(reread.id, reread.edits_lock.as_ref());
+            if self.warned.remove(&reread.id).is_some()
+                && let Some(asset) = self.library.asset(reread.id)
+            {
+                let sidecar = asset.sidecar_path();
+                self.scan_warnings.retain(|note| note.path != sidecar);
+            }
             if self.saves.contains(reread.id) {
                 continue;
             }
@@ -1163,7 +1210,8 @@ impl App {
         effects.extend(self.running_batch().map(Effect::CancelExport));
         self.scan_generation += 1;
         self.scanning = false;
-        self.scan_warnings = 0;
+        self.scan_warnings.clear();
+        self.warned.clear();
         self.library = Library::default();
         self.thumbs.clear();
         self.selection.clear();
@@ -1346,6 +1394,17 @@ impl App {
                 self.selection.select_all(self.library.shown());
                 Vec::new()
             }
+            Action::DeselectAll => {
+                self.selection.clear();
+                Vec::new()
+            }
+            Action::FocusSearch => vec![Effect::Focus(crate::view::SEARCH)],
+            Action::NextFilter => {
+                let next = FilterItem::next_quick(&self.config.last_query);
+                (self.config.last_query.rating, self.config.last_query.flag) = next.criteria();
+                self.notice = Some(format!("Filter: {next}"));
+                self.query_changed()
+            }
             Action::Open => match self.selection.focus() {
                 Some(id) => self.open_viewer(id),
                 None => Vec::new(),
@@ -1376,15 +1435,19 @@ impl App {
                 Some(Dialog::Keywords(sheet)) => self.close_keyword_sheet(*sheet, true),
                 Some(Dialog::PasteSpecial(sheet)) => self.confirm_paste_special(*sheet),
                 Some(Dialog::Unsaved) => self.retry_now(),
-                Some(Dialog::Help) | None => Vec::new(),
+                Some(Dialog::Help | Dialog::ScanWarnings) | None => Vec::new(),
             },
             Action::Cancel => match self.dialog.take() {
                 Some(Dialog::Export(sheet)) => self.cancel_export(sheet),
                 Some(Dialog::Keywords(sheet)) => self.close_keyword_sheet(*sheet, false),
                 Some(Dialog::Unsaved) => self.stay(),
-                Some(Dialog::Trash(_) | Dialog::PasteSpecial(_) | Dialog::Help) | None => {
-                    Vec::new()
-                }
+                Some(
+                    Dialog::Trash(_)
+                    | Dialog::PasteSpecial(_)
+                    | Dialog::Help
+                    | Dialog::ScanWarnings,
+                )
+                | None => Vec::new(),
             },
             Action::Export => self.open_export(),
             Action::FocusKeywords => self.focus_keywords(),
@@ -1612,6 +1675,13 @@ pub fn thousands(n: usize) -> String {
 /// Why an asset Crema cannot decode can be rated, flagged, and keyworded but not edited or
 /// exported.
 pub const NOT_DECODED: &str = "Crema does not decode HEIC, so it cannot edit or export it";
+
+/// Whether a scan warning about `path` is about one of `asset`'s files.
+fn warned_about(asset: &Asset, path: &Path) -> bool {
+    asset.sidecar_path() == path
+        || asset.old_sidecar_path().is_some_and(|old| old == path)
+        || asset.primary().path() == path
+}
 
 /// Whether Crema decodes the asset's picture, so it can be edited and exported.
 pub fn develops(asset: &Asset) -> bool {

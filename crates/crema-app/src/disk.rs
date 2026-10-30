@@ -14,7 +14,7 @@ use crema_pipeline::{
 use iced::widget::image::Handle;
 use image::DynamicImage;
 
-use crate::app::{Recheck, Reread, ThumbImage};
+use crate::app::{Recheck, Reread, ScanNote, ThumbImage};
 use crate::library::Arrival;
 use crate::viewer::Info;
 
@@ -25,7 +25,7 @@ pub fn sidecar_mtime(asset: &Asset) -> Option<SystemTime> {
 }
 
 /// A scan batch with each asset's sidecar mtime, and its warnings as text.
-pub fn arrivals(batch: DirBatch) -> (Vec<Arrival>, Vec<String>) {
+pub fn arrivals(batch: DirBatch) -> (Vec<Arrival>, Vec<ScanNote>) {
     let arrivals = batch
         .assets
         .into_iter()
@@ -34,7 +34,14 @@ pub fn arrivals(batch: DirBatch) -> (Vec<Arrival>, Vec<String>) {
             scanned,
         })
         .collect();
-    let warnings = batch.warnings.iter().map(ToString::to_string).collect();
+    let warnings = batch
+        .warnings
+        .iter()
+        .map(|warning| ScanNote {
+            path: warning.path.clone(),
+            text: warning.problem.to_string(),
+        })
+        .collect();
     (arrivals, warnings)
 }
 

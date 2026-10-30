@@ -24,6 +24,8 @@ mod sheet;
 
 /// The grid's scrollable, which `Effect::ScrollTo` moves.
 pub const GRID: &str = "grid";
+pub const HELP: &str = "help";
+pub const SEARCH: &str = "search";
 
 /// Average advance of an 11 px label character, for shortening names that would not fit.
 const LABEL_CHAR_W: f32 = 6.3;
@@ -222,6 +224,7 @@ impl App {
                     .text_size(12)
                     .padding([3, 8]),
                 text_input("File Name", &query.name_prefix)
+                    .id(SEARCH)
                     .on_input(Message::Search)
                     .size(12)
                     .padding([4, 8])
@@ -343,6 +346,19 @@ impl App {
             Some(Flag::Rejected) => left.push(badge("✕", style::REJECT)),
             _ => {}
         }
+        if let Some(reason) = self.warned.get(&id) {
+            left.push(
+                tooltip(
+                    badge("!", style::REJECT),
+                    container(text(format!("Not read in full: {reason}")).size(11))
+                        .padding(6)
+                        .max_width(420)
+                        .style(style::tooltip),
+                    tooltip::Position::FollowCursor,
+                )
+                .into(),
+            );
+        }
         if let Some(reason) = self.saves().edits_locked(id) {
             left.push(
                 tooltip(
@@ -409,18 +425,16 @@ impl App {
             format!("Saving {}…", changes(self.writes_pending()))
         } else if self.scanning {
             format!("Scanning… {}", crate::app::thousands(self.library.total()))
-        } else if self.scan_warnings > 0 {
-            format!(
-                "{} scan warnings",
-                crate::app::thousands(self.scan_warnings)
-            )
         } else {
             String::new()
         };
+        let warned = activity.is_empty() && !self.scan_warnings.is_empty();
+        let status = self.status();
+        let room = status_side_width(self.main_width(), &status);
         let notice = |words: String, press: Message| -> Element<'_, Message> {
             tooltip(
                 button(
-                    text(words.clone())
+                    text(clipped(&words, room))
                         .size(11)
                         .color(style::REJECT)
                         .wrapping(Wrapping::None),
@@ -443,10 +457,14 @@ impl App {
         };
         container(
             row![
-                container(text(activity).size(11).color(style::MUTED))
-                    .width(Fill)
-                    .clip(true),
-                text(self.status()).size(11).color(style::TEXT),
+                container(if warned {
+                    scan_warnings_button(self.scan_warnings.len())
+                } else {
+                    text(activity).size(11).color(style::MUTED).into()
+                })
+                .width(Fill)
+                .clip(true),
+                text(status).size(11).color(style::TEXT),
                 container(
                     row![right, tool("🗑", Message::Action(Action::Trash))]
                         .spacing(6)
@@ -475,6 +493,7 @@ impl App {
             Dialog::PasteSpecial(sheet) => self.paste_card(sheet),
             Dialog::Help => self.help_card(),
             Dialog::Unsaved => self.unsaved_card(),
+            Dialog::ScanWarnings => self.scan_warnings_card(),
         };
         // A card taller than a small window scrolls instead of running off its bottom.
         opaque(
@@ -727,9 +746,45 @@ fn fit(name: &str, max: usize) -> String {
     out
 }
 
+/// The status bar's count of scan warnings, which lists them when pressed.
+fn scan_warnings_button<'a>(count: usize) -> Element<'a, Message> {
+    let words = match count {
+        1 => "1 scan warning".to_owned(),
+        n => format!("{} scan warnings", crate::app::thousands(n)),
+    };
+    button(text(words).size(11).color(style::REJECT))
+        .on_press(Message::ShowScanWarnings)
+        .padding([2, 6])
+        .style(style::flat)
+        .into()
+}
+
+/// Logical pixels an average character of the status bar's 11 pt text takes.
+const STATUS_CHAR_W: f32 = 6.2;
+/// The trash button, the bar's padding and gaps, and the notice's own padding.
+const STATUS_CHROME_W: f32 = 62.0;
+
+/// What the notice on the status bar's right has to itself, in a bar `width` wide around
+/// the centered `status`.
+fn status_side_width(width: f32, status: &str) -> f32 {
+    let center = status.chars().count() as f32 * STATUS_CHAR_W;
+    ((width - center) / 2.0 - STATUS_CHROME_W).max(0.0)
+}
+
+/// `words` cut with an ellipsis to fit `room` logical pixels of status bar text. The whole
+/// text stays in the notice's tooltip.
+fn clipped(words: &str, room: f32) -> String {
+    let fits = (room / STATUS_CHAR_W) as usize;
+    if words.chars().count() <= fits {
+        return words.to_owned();
+    }
+    let kept: String = words.chars().take(fits.saturating_sub(1)).collect();
+    format!("{}…", kept.trim_end())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::fit;
+    use super::{clipped, fit, status_side_width};
 
     #[test]
     fn long_names_keep_their_start_and_extension() {
@@ -741,5 +796,21 @@ mod tests {
         );
         assert_eq!(fit("abcdefgh", 5).chars().count(), 5);
         assert_eq!(fit("abcdefgh", 1), "…");
+    }
+
+    #[test]
+    fn a_notice_is_cut_to_the_room_it_has_and_only_then() {
+        assert_eq!(clipped("Select two", 200.0), "Select two");
+        let cut = clipped("Select two or more pictures to compare", 62.0);
+        assert_eq!(cut, "Select tw…");
+        assert_eq!(clipped("Select", 0.0), "…");
+    }
+
+    #[test]
+    fn a_640_pixel_window_leaves_the_notice_room_beside_the_status() {
+        let status = "Item 3 of 1,507; 1 Selected; Sort: Name ↑";
+        let room = status_side_width(640.0, status);
+        assert!(room > 60.0 && room < 200.0, "{room}");
+        assert!(status_side_width(100.0, status) == 0.0);
     }
 }

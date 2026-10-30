@@ -132,6 +132,7 @@ impl Harness {
                 Effect::Trash(assets) => self.trash.push(assets),
                 Effect::SaveConfig(config) => self.saved.push(*config),
                 Effect::ScrollTo(y) => self.scrolls.push(y),
+                Effect::ScrollHelp(_) => {}
                 Effect::CancelThumbs => {}
                 Effect::Open { session, path } => self.opens.push((session, path)),
                 Effect::Render(job) => self.renders.push(*job),
@@ -1074,13 +1075,91 @@ fn stale_scan_batches_and_thumbnails_are_ignored() {
     ));
 
     let current = h.app.scan_generation;
-    let warnings = h.app.scan_warnings;
+    let warnings = h.app.scan_warnings.clone();
     h.send(Message::Scanned {
         generation: current - 1,
         arrivals: Vec::new(),
-        warnings: vec!["old".into()],
+        warnings: vec![ScanNote {
+            path: PathBuf::from("old"),
+            text: "old".into(),
+        }],
     });
     assert_eq!(h.app.scan_warnings, warnings);
+}
+
+#[test]
+fn deselect_all_clears_the_selection_from_either_key() {
+    let mut h = Harness::fixtures();
+    for key in ["shift+cmd+a", "Escape"] {
+        h.key("cmd+a");
+        assert!(h.selected().len() > 1);
+        h.key(key);
+        assert!(h.selected().is_empty(), "{key}");
+    }
+}
+
+#[test]
+fn the_quick_filter_key_goes_round_and_cmd_f_focuses_the_search() {
+    let mut h = Harness::fixtures();
+    let item = |h: &Harness| FilterItem::of(&h.app.config.last_query);
+    assert_eq!(item(&h), Some(FilterItem::UnratedOrBetter));
+    for (want, words) in [
+        (FilterItem::Flagged, "Filter: Flagged"),
+        (FilterItem::Unrated, "Filter: Unrated"),
+        (FilterItem::Rejected, "Filter: Rejected"),
+        (FilterItem::UnratedOrBetter, "Filter: Unrated or Better"),
+    ] {
+        h.key("f");
+        assert_eq!(item(&h), Some(want));
+        assert_eq!(h.app.notice.as_deref(), Some(words));
+    }
+    h.send(Message::Filter(FilterItem::Five));
+    h.key("f");
+    assert_eq!(
+        item(&h),
+        Some(FilterItem::UnratedOrBetter),
+        "the round restarts"
+    );
+    assert_eq!(h.app.library.shown().len(), h.app.library.total());
+    h.key("cmd+f");
+    assert_eq!(h.focuses, [crate::view::SEARCH]);
+}
+
+#[test]
+fn a_malformed_sidecar_names_its_file_and_marks_its_tile_until_it_is_fixed() {
+    let dir = TempDir::new("app-malformed");
+    let raw = dir.path().join("P1.ORF");
+    fs::copy(crate::testing::fixture("P8020007.ORF"), &raw).unwrap();
+    let sidecar = dir.path().join("P1.xmp");
+    fs::write(
+        &sidecar,
+        "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><aux:broken/></x:xmpmeta>",
+    )
+    .unwrap();
+    let mut h = Harness::open(dir);
+    let id = h.id("P1.ORF");
+    assert_eq!(h.app.scan_warnings.len(), 1);
+    assert_eq!(h.app.scan_warnings[0].path, sidecar);
+    assert!(h.app.warned[&id].contains("aux"), "{:?}", h.app.warned);
+
+    h.send(Message::ShowScanWarnings);
+    assert_eq!(h.app.dialog, Some(Dialog::ScanWarnings));
+    h.key("Escape");
+    assert_eq!(h.app.dialog, None);
+
+    fs::write(&sidecar, "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"/>").unwrap();
+    h.send(Message::Reread {
+        generation: h.app.scan_generation,
+        rereads: disk::recheck(vec![Recheck {
+            id,
+            asset: h.app.library.asset(id).unwrap().clone(),
+            known: None,
+        }]),
+    });
+    assert!(h.app.warned.is_empty(), "the badge goes with the fault");
+    assert!(h.app.scan_warnings.is_empty());
+    h.send(Message::ShowScanWarnings);
+    assert_eq!(h.app.dialog, None, "nothing left to list");
 }
 
 #[test]

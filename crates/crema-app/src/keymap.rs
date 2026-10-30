@@ -183,6 +183,11 @@ pub enum Action {
     /// Moves the focus and selects the range from the anchor to it.
     Extend(Step),
     SelectAll,
+    DeselectAll,
+    /// Puts the keyboard focus in the file name search.
+    FocusSearch,
+    /// Moves the Quick Filter on: everything, flagged, unrated, rejected, and round again.
+    NextFilter,
     Open,
     Close,
     Trash,
@@ -263,6 +268,9 @@ impl Action {
             Action::Move(step) => format!("Move {}", step.describe()),
             Action::Extend(step) => format!("Extend selection {}", step.describe()),
             Action::SelectAll => "Select all".into(),
+            Action::DeselectAll => "Deselect all".into(),
+            Action::FocusSearch => "Search file names".into(),
+            Action::NextFilter => "Next Quick Filter".into(),
             Action::Open => "Open in viewer".into(),
             Action::Close => "Back to grid".into(),
             Action::Trash => "Move to Trash".into(),
@@ -384,6 +392,10 @@ pub const KEYMAP: &[Binding] = {
         bind(named(Named::Home), M::SHIFT, Grid, Extend(Step::First)),
         bind(named(Named::End), M::SHIFT, Grid, Extend(Step::Last)),
         bind(ch('a'), M::COMMAND, Grid, SelectAll),
+        bind(ch('a'), M::SHIFT_COMMAND, Grid, DeselectAll),
+        bind(named(Named::Escape), M::NONE, Grid, DeselectAll),
+        bind(ch('f'), M::COMMAND, Grid, FocusSearch),
+        bind(ch('f'), M::NONE, Browse, NextFilter),
         bind(named(Named::Enter), M::NONE, Grid, Open),
         bind(named(Named::Enter), M::NONE, Viewer, Close),
         bind(named(Named::Escape), M::NONE, Viewer, Close),
