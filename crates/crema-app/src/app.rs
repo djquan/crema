@@ -326,6 +326,8 @@ pub enum Effect {
         generation: u64,
         entries: Vec<Recheck>,
     },
+    /// Forget the sidecar writes still waiting for these assets.
+    DropWrites(Vec<AssetId>),
     Trash(Vec<(AssetId, Asset)>),
     SaveConfig(Config),
     ScrollTo(f32),
@@ -545,6 +547,7 @@ impl App {
                 }
                 for id in &gone {
                     self.thumbs.remove(id);
+                    self.writes.remove(id);
                 }
                 self.library.remove(&gone);
                 self.requery()
@@ -1049,10 +1052,13 @@ impl App {
             Action::Confirm => match self.dialog.take() {
                 Some(Dialog::Trash(ids)) => {
                     let assets: Vec<(AssetId, Asset)> = ids
-                        .into_iter()
-                        .filter_map(|id| self.library.asset(id).map(|a| (id, a.clone())))
+                        .iter()
+                        .filter_map(|&id| self.library.asset(id).map(|a| (id, a.clone())))
                         .collect();
-                    vec![Effect::Trash(assets)]
+                    for id in &ids {
+                        self.writes.remove(id);
+                    }
+                    vec![Effect::DropWrites(ids), Effect::Trash(assets)]
                 }
                 Some(Dialog::Export(sheet)) => self.confirm_export(sheet),
                 Some(Dialog::Help) | None => Vec::new(),

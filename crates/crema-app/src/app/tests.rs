@@ -116,6 +116,9 @@ impl Harness {
                 }),
                 Effect::Write { .. } => self.writes.push(effect),
                 Effect::Thumbs { .. } => self.thumbs.push(effect),
+                Effect::DropWrites(ids) => self.writes.retain(
+                    |write| !matches!(write, Effect::Write { id, .. } if ids.contains(id)),
+                ),
                 Effect::Trash(assets) => self.trash.push(assets),
                 Effect::SaveConfig(config) => self.saved.push(config),
                 Effect::ScrollTo(y) => self.scrolls.push(y),
@@ -717,6 +720,58 @@ fn a_focused_text_field_keeps_the_keys_it_passes_on() {
     );
     h.key("Enter");
     assert_eq!(h.viewing().as_deref(), Some(FIXTURES[2]));
+}
+
+/// Rates `name` and trashes it before the rating's write lands, then lets the trash take
+/// the files and runs whatever writes are left.
+fn rate_then_trash(h: &mut Harness, name: &str, sidecar: &str) {
+    let other = h.id("IMG_4095.DNG");
+    h.send(Message::CellPressed(other));
+    h.key("2");
+    h.send(Message::CellPressed(h.id(name)));
+    h.key("5");
+    assert_eq!(h.app.writes_pending(), 2);
+    h.key("Delete");
+    h.key("Enter");
+    assert_eq!(h.trash.len(), 1);
+    assert_eq!(h.app.writes_pending(), 1, "only the other asset's write is left");
+    fs::remove_file(h.path(name)).unwrap();
+    h.flush_writes();
+    assert_eq!(h.app.notice, None, "no error for a file the trash took");
+    assert!(!h.path(sidecar).exists(), "no sidecar left behind");
+    assert_eq!(
+        xmp::read(h.app.library.asset(other).unwrap()).unwrap().rating,
+        Rating::new(2).unwrap(),
+        "the other asset's write still lands"
+    );
+    assert_eq!(h.app.writes_pending(), 0);
+}
+
+#[test]
+fn trashing_an_asset_drops_its_pending_jpeg_write() {
+    let mut h = Harness::fixtures();
+    rate_then_trash(&mut h, "IMG_4002.JPG", "IMG_4002.xmp");
+}
+
+#[test]
+fn trashing_an_asset_drops_its_pending_raw_write() {
+    let mut h = Harness::fixtures();
+    rate_then_trash(&mut h, "P8020007.ORF", "P8020007.xmp");
+}
+
+#[test]
+fn a_write_asked_for_while_the_trash_runs_is_forgotten_with_the_asset() {
+    let mut h = Harness::fixtures();
+    let id = h.id("IMG_4002.JPG");
+    h.send(Message::CellPressed(id));
+    h.key("Delete");
+    h.key("Enter");
+    h.key("4");
+    h.send(Message::CellPressed(h.id("IMG_4095.DNG")));
+    h.key("3");
+    assert_eq!(h.app.writes_pending(), 2);
+    h.send(Message::Trashed(vec![(id, Ok(()))]));
+    assert_eq!(h.app.writes_pending(), 1, "only the other asset's write is tracked");
 }
 
 #[test]

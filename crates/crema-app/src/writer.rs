@@ -90,6 +90,15 @@ impl SidecarWriter {
         self.shared.wake.notify_one();
     }
 
+    /// Drops the writes waiting for `ids`, as for assets about to be trashed. A write
+    /// already running finishes.
+    pub fn cancel(&self, ids: &[AssetId]) {
+        let mut state = lock(&self.shared);
+        for id in ids {
+            state.pending.remove(id);
+        }
+    }
+
     /// Writes everything pending without waiting out the debounce, then stops.
     pub fn finish(mut self) {
         self.close();
@@ -262,6 +271,23 @@ mod tests {
         writer.finish();
         let written = rx.recv().unwrap();
         assert!(written.result.is_err(), "{written:?}");
+    }
+
+    #[test]
+    fn a_cancelled_write_never_runs() {
+        let dir = TempDir::new("writer-cancel");
+        let a = asset_at(&dir.copy("IMG_4002.JPG"));
+        let b = asset_at(&dir.copy("IMG_4095.DNG"));
+        let (tx, rx) = mpsc::channel();
+        let writer = SidecarWriter::new(Duration::from_secs(60), move |w| tx.send(w).unwrap());
+        writer.submit(a.id(), a.clone(), rate(2), 1);
+        writer.submit(b.id(), b.clone(), rate(3), 2);
+        writer.cancel(&[a.id()]);
+        writer.finish();
+        let ids: Vec<AssetId> = rx.into_iter().map(|w| w.id).collect();
+        assert_eq!(ids, [b.id()]);
+        assert!(!a.sidecar_path().exists(), "no sidecar for the cancelled write");
+        assert_eq!(xmp::read(&b).unwrap().rating, Rating::new(3).unwrap());
     }
 
     #[test]

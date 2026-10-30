@@ -138,7 +138,12 @@ impl Shell {
 
     pub fn update(&mut self, event: Event) -> Task<Event> {
         match event {
-            Event::App(message) => self.dispatch(message),
+            Event::App(message) => {
+                if let Message::ExportDone { batch, .. } = message {
+                    self.exports.remove(&batch);
+                }
+                self.dispatch(message)
+            }
             Event::Opened(id, position, size) => {
                 self.window = Some(id);
                 let moved =
@@ -284,6 +289,12 @@ impl Shell {
                     rereads: disk::recheck(entries),
                 })
             }),
+            Effect::DropWrites(ids) => {
+                if let Some(writer) = &self.writer {
+                    writer.cancel(&ids);
+                }
+                Task::none()
+            }
             Effect::Trash(assets) => {
                 background(move || Event::App(Message::Trashed(disk::trash(assets))))
             }
@@ -442,4 +453,44 @@ fn save_png(path: &Path, shot: &Screenshot) -> Result<PathBuf, String> {
         .ok_or("screenshot size does not match its pixels")?;
     image.save(path).map_err(|e| e.to_string())?;
     Ok(path.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use crema_io::{ExportFormat, JpegQuality};
+    use crema_library::ExportSettings;
+
+    use super::*;
+    use crate::testing::TempDir;
+
+    #[test]
+    fn a_finished_export_batch_lets_go_of_its_cancel_flag() {
+        let dir = TempDir::new("shell-exports");
+        let options = Options {
+            open: Vec::new(),
+            config_file: None,
+            thumbs: dir.path().join("thumbs"),
+            window: Size::new(800.0, 600.0),
+            script: None,
+        };
+        let (mut shell, _) = Shell::new(options, Config::default());
+        let settings = ExportSettings {
+            format: ExportFormat::Jpeg(JpegQuality::new(90).unwrap()),
+            long_edge: None,
+            folder: dir.path().join("out"),
+        };
+        for batch in [1, 2] {
+            let _ = shell.run(Effect::Export {
+                batch,
+                items: Vec::new(),
+                settings: settings.clone(),
+            });
+        }
+        assert_eq!(shell.exports.len(), 2);
+        let _ = shell.update(Event::App(Message::ExportDone {
+            batch: 1,
+            cancelled: false,
+        }));
+        assert_eq!(shell.exports.keys().collect::<Vec<_>>(), [&2]);
+    }
 }
