@@ -467,6 +467,14 @@ pub enum Picker {
     HslBand,
 }
 
+/// A slider or curve point moving. What it shows is the history's preview until it ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Drag {
+    Slider,
+    /// The index of the curve point.
+    CurvePoint(usize),
+}
+
 /// The file facts the info panel lists.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Info {
@@ -480,7 +488,8 @@ pub struct Viewer {
     pub session: u64,
     pub side: Side,
     pub source: Source,
-    pub history: History,
+    history: History,
+    drag: Option<Drag>,
     pub frame: Option<Frame>,
     pub zoom: Zoom,
     pub before: bool,
@@ -489,13 +498,9 @@ pub struct Viewer {
     pub expanded: [bool; 11],
     pub hsl_band: u8,
     pub curve_channel: Channel,
-    /// The curve point being dragged.
-    pub curve_point: Option<usize>,
     pub histogram_channels: [bool; 3],
     pub info: Option<Result<Info, String>>,
     pub renders: Renders,
-    /// A slider or curve point is moving, so renders are drafts.
-    pub dragging: bool,
     pub picker: Option<Picker>,
     /// The last cursor position of a pan in progress.
     pub panning: Option<(f32, f32)>,
@@ -511,6 +516,7 @@ impl Viewer {
             side,
             source: Source::Loading,
             history: History::new(edits),
+            drag: None,
             frame: None,
             zoom: Zoom::Fit,
             before: false,
@@ -519,14 +525,50 @@ impl Viewer {
             expanded,
             hsl_band: 0,
             curve_channel: Channel::Rgb,
-            curve_point: None,
             histogram_channels: [true; 3],
             info: None,
             renders: Renders::default(),
-            dragging: false,
             picker: None,
             panning: None,
         }
+    }
+
+    pub fn history(&self) -> &History {
+        &self.history
+    }
+
+    pub fn drag(&self) -> Option<Drag> {
+        self.drag
+    }
+
+    /// Shows `edits` as the state of `drag`, recording nothing yet.
+    pub fn preview(&mut self, drag: Drag, edits: EditParams) {
+        self.history.preview(edits);
+        self.drag = Some(drag);
+    }
+
+    /// Ends the drag in progress, recording what it shows as one entry.
+    pub fn release(&mut self) {
+        self.history.commit();
+        self.drag = None;
+    }
+
+    /// Records `edits` as one entry. A drag in progress is over: its preview is dropped.
+    pub fn record(&mut self, edits: EditParams) {
+        self.history.push(edits);
+        self.drag = None;
+    }
+
+    /// Steps back, dropping a drag in progress. Returns whether the edits changed.
+    pub fn undo(&mut self) -> bool {
+        self.drag = None;
+        self.history.undo()
+    }
+
+    /// Steps forward. Never during a drag, whose preview would discard the redo tail.
+    /// Returns whether the edits changed.
+    pub fn redo(&mut self) -> bool {
+        self.history.redo()
     }
 
     /// The edits the picture shows: none for the before view or a pair's JPEG.
@@ -534,7 +576,7 @@ impl Viewer {
         if self.before || self.side == Side::Jpeg {
             EditParams::default()
         } else {
-            self.history.current().clone()
+            self.history().current().clone()
         }
     }
 

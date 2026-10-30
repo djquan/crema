@@ -1196,7 +1196,7 @@ mod viewing {
     }
 
     fn exposure(h: &Harness) -> f32 {
-        h.viewer().history.current().tone.params.exposure_ev
+        h.viewer().history().current().tone.params.exposure_ev
     }
 
     fn written_edits(h: &Harness) -> Vec<(String, EditParams)> {
@@ -1324,7 +1324,7 @@ mod viewing {
 
         h.key("cmd+z");
         assert_eq!(exposure(&h), 0.0, "one undo takes back the whole drag");
-        assert!(!h.viewer().history.can_undo());
+        assert!(!h.viewer().history().can_undo());
         assert_eq!(h.meta(JPEG).edits, EditParams::default());
         h.key("shift+cmd+z");
         assert_eq!(exposure(&h), 1.0, "redo");
@@ -1489,9 +1489,9 @@ mod viewing {
         h.load();
         h.render_all();
         h.key("shift+cmd+v");
-        assert_eq!(h.viewer().history.current().enhance.params.contrast, 0.5);
+        assert_eq!(h.viewer().history().current().enhance.params.contrast, 0.5);
         h.key("cmd+z");
-        assert_eq!(h.viewer().history.current(), &EditParams::default());
+        assert_eq!(h.viewer().history().current(), &EditParams::default());
         assert_eq!(h.meta("IMG_4095.DNG").edits, EditParams::default());
     }
 
@@ -1502,11 +1502,11 @@ mod viewing {
         h.send(Message::SetKnob(Knob::Exposure, 1.0));
         h.send(Message::Nudge(Knob::Contrast, 1));
         h.send(Message::Nudge(Knob::Contrast, 1));
-        assert!((h.viewer().history.current().enhance.params.contrast - 0.02).abs() < 1e-6);
+        assert!((h.viewer().history().current().enhance.params.contrast - 0.02).abs() < 1e-6);
         h.send(Message::ToggleSection(Section::Tone));
-        assert!(!h.viewer().history.current().tone.enabled);
+        assert!(!h.viewer().history().current().tone.enabled);
         assert_eq!(
-            h.viewer().history.current().tone.params.exposure_ev,
+            h.viewer().history().current().tone.params.exposure_ev,
             1.0,
             "unchecking keeps the values"
         );
@@ -1516,16 +1516,16 @@ mod viewing {
         );
         h.send(Message::ResetSection(Section::Enhance));
         assert_eq!(
-            h.viewer().history.current().enhance,
+            h.viewer().history().current().enhance,
             EditParams::default().enhance
         );
         h.send(Message::ResetAll);
-        assert_eq!(h.viewer().history.current(), &EditParams::default());
+        assert_eq!(h.viewer().history().current(), &EditParams::default());
         assert_eq!(h.meta(JPEG).edits, EditParams::default());
         for _ in 0..5 {
             h.key("cmd+z");
         }
-        assert_eq!(h.viewer().history.current().tone.params.exposure_ev, 1.0);
+        assert_eq!(h.viewer().history().current().tone.params.exposure_ev, 1.0);
     }
 
     #[test]
@@ -1539,7 +1539,7 @@ mod viewing {
         h.send(Message::CurveReleased);
         let points = h
             .viewer()
-            .history
+            .history()
             .current()
             .curves
             .params
@@ -1548,31 +1548,31 @@ mod viewing {
             .clone();
         assert_eq!(points.len(), 3);
         assert_eq!(points[1], CurvePoint { x: 0.45, y: 0.7 });
-        assert!(h.viewer().history.current().curves.enabled);
+        assert!(h.viewer().history().current().curves.enabled);
         assert_eq!(written_edits(&h).len(), 1);
         h.send(Message::CurvePressed([0.452, 0.69]));
         h.send(Message::CurveMoved([0.3, 0.2]));
         h.send(Message::CurveReleased);
         assert_eq!(
-            h.viewer().history.current().curves.params.rgb.points.len(),
+            h.viewer().history().current().curves.params.rgb.points.len(),
             3,
             "pressing near a point grabs it instead of adding one"
         );
         h.send(Message::CurveRemove([0.3, 0.2]));
         assert_eq!(
-            h.viewer().history.current().curves.params.rgb.points.len(),
+            h.viewer().history().current().curves.params.rgb.points.len(),
             2
         );
         h.send(Message::CurveRemove([0.0, 0.0]));
         assert_eq!(
-            h.viewer().history.current().curves.params.rgb.points.len(),
+            h.viewer().history().current().curves.params.rgb.points.len(),
             2,
             "the end points stay"
         );
         h.key("cmd+z");
         h.key("cmd+z");
         assert_eq!(
-            h.viewer().history.current().curves.params.rgb.points[1].x,
+            h.viewer().history().current().curves.params.rgb.points[1].x,
             0.45
         );
     }
@@ -1586,12 +1586,12 @@ mod viewing {
         let (w, hh) = h.app.viewport_logical();
         h.send(Message::Pointer(Pointer::Pressed(w / 2.0, hh / 2.0)));
         assert_eq!(h.viewer().picker, None, "one click per pick");
-        let wb = h.viewer().history.current().white_balance.clone();
+        let wb = h.viewer().history().current().white_balance.clone();
         assert!(wb.enabled);
         assert_ne!(wb.params, WhiteBalance::default());
         h.send(Message::SetKnob(Knob::Temperature, 3000.0));
         h.send(Message::AutoWhiteBalance);
-        let auto = h.viewer().history.current().white_balance.params;
+        let auto = h.viewer().history().current().white_balance.params;
         assert_ne!(auto.temperature_k, 3000.0);
         assert_eq!(written_edits(&h).len(), 3);
     }
@@ -1673,7 +1673,7 @@ mod viewing {
         );
         h.send(Message::ToggleSide);
         assert_eq!(h.viewer().side, Side::Raw);
-        assert_eq!(h.viewer().history.current().tone.params.exposure_ev, 1.0);
+        assert_eq!(h.viewer().history().current().tone.params.exposure_ev, 1.0);
     }
 
     #[test]
@@ -1717,7 +1717,7 @@ mod viewing {
             .set_modified(later)
             .unwrap();
         h.send(Message::WindowFocused);
-        assert_eq!(h.viewer().history.current(), &theirs);
+        assert_eq!(h.viewer().history().current(), &theirs);
         assert!(matches!(
             h.app.thumbs.get(&h.id(JPEG)),
             Some(Thumb::Pending { .. })

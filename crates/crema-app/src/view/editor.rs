@@ -210,14 +210,14 @@ impl App {
             small_button(
                 "↶",
                 viewer
-                    .history
+                    .history()
                     .can_undo()
                     .then_some(Message::Action(Action::Undo)),
             ),
             small_button(
                 "↷",
                 viewer
-                    .history
+                    .history()
                     .can_redo()
                     .then_some(Message::Action(Action::Redo)),
             ),
@@ -306,7 +306,7 @@ impl App {
     }
 
     fn section<'a>(&'a self, viewer: &'a Viewer, section: Section) -> Element<'a, Message> {
-        let edits = viewer.history.current();
+        let edits = viewer.history().current();
         let open = viewer.expanded[section.index()];
         let editable = viewer.editable();
         let mut enable = checkbox(section.enabled(edits)).size(13);
@@ -344,7 +344,7 @@ impl App {
     }
 
     fn section_body<'a>(&'a self, viewer: &'a Viewer, section: Section) -> Element<'a, Message> {
-        let edits = viewer.history.current();
+        let edits = viewer.history().current();
         let editable = viewer.editable();
         let mut parts: Vec<Element<'_, Message>> = Vec::new();
         match section {

@@ -7,7 +7,7 @@ use crema_pipeline::{OutputSpec, frame_size};
 use super::{App, Effect, FILM_H, Message, PANEL_W, RAIL_W, Route, STATUS_H, TOOLBAR_H, Thumb};
 use crate::panel::Section;
 use crate::viewer::{
-    Channel, Frame, Picker, Placement, Pointer, Quality, Side, Source, Viewer, WHEEL_STEP, ZoomTo,
+    Channel, Drag, Frame, Picker, Placement, Pointer, Quality, Side, Source, Viewer, WHEEL_STEP, ZoomTo,
     pan, zoom_at, zoom_to,
 };
 
@@ -91,10 +91,9 @@ impl App {
                 let Some(viewer) = self.editor() else {
                     return Vec::new();
                 };
-                let mut edits = viewer.history.current().clone();
+                let mut edits = viewer.history().current().clone();
                 knob.set(&mut edits, value);
-                viewer.history.preview(edits);
-                viewer.dragging = true;
+                viewer.preview(Drag::Slider, edits);
                 self.render(Quality::Draft)
             }
             Message::SlideReleased => self.release(),
@@ -171,8 +170,7 @@ impl App {
             Message::CurvePressed(at) => self.curve_press(at),
             Message::CurveMoved(at) => self.curve_move(at),
             Message::CurveReleased => {
-                let dragging = self.viewer_mut().and_then(|v| v.curve_point.take());
-                if dragging.is_some() {
+                if matches!(self.viewer().and_then(Viewer::drag), Some(Drag::CurvePoint(_))) {
                     self.release()
                 } else {
                     Vec::new()
@@ -183,7 +181,7 @@ impl App {
                     return Vec::new();
                 };
                 let channel = viewer.curve_channel;
-                let curve = curve(viewer.history.current(), channel);
+                let curve = curve(viewer.history().current(), channel);
                 let Some(index) = nearest_point(curve, at) else {
                     return Vec::new();
                 };
@@ -303,7 +301,7 @@ impl App {
 
     /// Leaves the viewer, recording a drag still in progress.
     pub(super) fn close_viewer(&mut self) -> Vec<Effect> {
-        let effects = match self.viewer().is_some_and(|v| v.dragging) {
+        let effects = match self.viewer().is_some_and(|v| v.drag().is_some()) {
             true => self.release(),
             false => Vec::new(),
         };
@@ -330,10 +328,9 @@ impl App {
         let Some(viewer) = self.editor() else {
             return Vec::new();
         };
-        let mut edits = viewer.history.current().clone();
+        let mut edits = viewer.history().current().clone();
         edit(&mut edits);
-        viewer.history.push(edits);
-        viewer.dragging = false;
+        viewer.record(edits);
         self.edited()
     }
 
@@ -342,8 +339,7 @@ impl App {
         let Some(viewer) = self.viewer_mut() else {
             return Vec::new();
         };
-        viewer.history.commit();
-        viewer.dragging = false;
+        viewer.release();
         self.edited()
     }
 
@@ -354,7 +350,7 @@ impl App {
         let Some(viewer) = self.viewer() else {
             return effects;
         };
-        let (id, edits) = (viewer.asset, viewer.history.current().clone());
+        let (id, edits) = (viewer.asset, viewer.history().current().clone());
         effects.extend(self.save_edits(id, edits));
         effects
     }
@@ -386,10 +382,13 @@ impl App {
     /// Edits another app wrote take over the viewer's, as a new history entry, unless the
     /// user is in the middle of a drag.
     pub(super) fn adopt_edits(&mut self, id: AssetId, edits: EditParams) -> Vec<Effect> {
-        let Some(viewer) = self.viewer_mut().filter(|v| v.asset == id && !v.dragging) else {
+        let Some(viewer) = self
+            .viewer_mut()
+            .filter(|v| v.asset == id && v.drag().is_none())
+        else {
             return Vec::new();
         };
-        viewer.history.push(edits);
+        viewer.record(edits);
         self.render(Quality::Full)
     }
 
@@ -397,27 +396,24 @@ impl App {
         let Some(viewer) = self.editor() else {
             return Vec::new();
         };
-        if !viewer.history.undo() {
+        if !viewer.undo() {
             return Vec::new();
         }
-        viewer.dragging = false;
         self.edited()
     }
 
     pub(super) fn redo(&mut self) -> Vec<Effect> {
-        match self.editor() {
-            Some(viewer) if viewer.history.can_redo() => {
-                viewer.history.redo();
-                self.edited()
-            }
-            _ => Vec::new(),
+        if self.editor().is_some_and(Viewer::redo) {
+            self.edited()
+        } else {
+            Vec::new()
         }
     }
 
     /// The viewer's edits, or the focused asset's in the grid.
     pub(super) fn copy_edits(&mut self) {
         let edits = match self.viewer() {
-            Some(viewer) => Some(viewer.history.current().clone()),
+            Some(viewer) => Some(viewer.history().current().clone()),
             None => self
                 .selection
                 .focus()
@@ -446,8 +442,7 @@ impl App {
             };
             match self.editor().filter(|v| v.asset == id) {
                 Some(viewer) => {
-                    viewer.history.push(edits);
-                    viewer.dragging = false;
+                    viewer.record(edits);
                     effects.extend(self.edited());
                 }
                 None => effects.extend(self.save_edits(id, edits)),
@@ -463,7 +458,7 @@ impl App {
         let Some(source) = viewer.pyramid().cloned() else {
             return Vec::new();
         };
-        let current = viewer.history.current();
+        let current = viewer.history().current();
         let edits = EditParams {
             geometry: current.geometry.clone(),
             ..EditParams::default()
@@ -568,7 +563,7 @@ impl App {
             return Vec::new();
         };
         let channel = viewer.curve_channel;
-        let mut edits = viewer.history.current().clone();
+        let mut edits = viewer.history().current().clone();
         let points = curve_mut(&mut edits, channel);
         let index = match nearest_point(points, at) {
             Some(index) => index,
@@ -582,9 +577,7 @@ impl App {
         };
         place(points, index, at);
         edits.curves.enabled = true;
-        viewer.history.preview(edits);
-        viewer.curve_point = Some(index);
-        viewer.dragging = true;
+        viewer.preview(Drag::CurvePoint(index), edits);
         self.render(Quality::Draft)
     }
 
@@ -592,13 +585,13 @@ impl App {
         let Some(viewer) = self.editor() else {
             return Vec::new();
         };
-        let Some(index) = viewer.curve_point else {
+        let Some(Drag::CurvePoint(index)) = viewer.drag() else {
             return Vec::new();
         };
         let channel = viewer.curve_channel;
-        let mut edits = viewer.history.current().clone();
+        let mut edits = viewer.history().current().clone();
         place(curve_mut(&mut edits, channel), index, at);
-        viewer.history.preview(edits);
+        viewer.preview(Drag::CurvePoint(index), edits);
         self.render(Quality::Draft)
     }
 }
