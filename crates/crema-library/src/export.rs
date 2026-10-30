@@ -31,6 +31,12 @@ pub fn develop(
     border: Option<Border>,
 ) -> Result<Rgb16Image, DecodeError> {
     let decoded = decode(file)?;
+    if let Some(reason) = decoded.damage {
+        return Err(DecodeError::Damaged {
+            path: file.to_path_buf(),
+            reason,
+        });
+    }
     let upright = upright(decoded.image, decoded.exif.orientation);
     let spec = long_edge.map_or(OutputSpec::Full, |edge| OutputSpec::LongEdge(edge.get()));
     let rendered = render16(&upright, edits, spec);

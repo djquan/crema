@@ -20,6 +20,17 @@ pub fn raw_fixture(name: &str) -> PathBuf {
     path
 }
 
+/// The first 4 MiB of the fixture ARW, with its SubIFD's StripByteCounts set to 1 so the file
+/// looks whole. rawler's tasks slice past the end of it.
+pub fn crashing_arw() -> Vec<u8> {
+    const STRIP_BYTE_COUNTS_VALUE: usize = 138_768;
+    let mut bytes = fs::read(raw_fixture("DSC00294.ARW")).unwrap();
+    bytes.truncate(4 << 20);
+    bytes[STRIP_BYTE_COUNTS_VALUE..STRIP_BYTE_COUNTS_VALUE + 4]
+        .copy_from_slice(&1u32.to_le_bytes());
+    bytes
+}
+
 pub fn xmp_fixture(name: &str) -> String {
     let path = repo_root().join("fixtures/xmp").join(name);
     fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))

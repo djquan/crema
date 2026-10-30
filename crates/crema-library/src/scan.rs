@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crema_core::{Asset, AssetMeta, EditParams, fold_name, group_into_assets};
 use crema_io::xmp::{self, EditsError, EditsLock, XmpError};
-use crema_io::{ExifError, read_shot_info};
+use crema_io::{ExifError, raw_cut_short, read_shot_info};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -42,6 +42,8 @@ pub enum Problem {
     Edits(EditsError),
     #[error(transparent)]
     Exif(ExifError),
+    #[error("{0}")]
+    Damaged(&'static str),
 }
 
 /// Something the scan could not read or will not guess about. The scan keeps going.
@@ -244,13 +246,20 @@ fn read_asset(asset: Asset) -> (Option<Scanned>, Vec<ScanWarning>) {
         });
         EditParams::default()
     });
-    let exif = read_shot_info(primary).unwrap_or_else(|e| {
-        warnings.push(ScanWarning {
-            path: primary.to_path_buf(),
-            problem: Problem::Exif(e),
-        });
-        Default::default()
-    });
+    let problem = |problem| ScanWarning {
+        path: primary.to_path_buf(),
+        problem,
+    };
+    let exif = match read_shot_info(primary) {
+        Ok(exif) => {
+            warnings.extend(raw_cut_short(primary).map(|reason| problem(Problem::Damaged(reason))));
+            exif
+        }
+        Err(e) => {
+            warnings.push(problem(Problem::Exif(e)));
+            Default::default()
+        }
+    };
 
     let meta = AssetMeta {
         rating: sidecar.rating,

@@ -5,7 +5,7 @@ use std::panic;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use common::{TempDir, raw_fixture};
+use common::{TempDir, crashing_arw};
 use crema_io::{DecodeError, decode, silence_contained_panics};
 
 /// The panic hook is the process's, so this file holds one test.
@@ -19,13 +19,12 @@ fn only_panics_nobody_contains_reach_the_hook() {
     silence_contained_panics();
     silence_contained_panics();
 
-    let dir = TempDir::new("truncated-panics");
-    let path = dir.path().join("truncated.ARW");
-    let whole = fs::read(raw_fixture("DSC00294.ARW")).unwrap();
-    fs::write(&path, &whole[..4 << 20]).unwrap();
+    let dir = TempDir::new("crashing-panics");
+    let path = dir.path().join("crashing.ARW");
+    fs::write(&path, crashing_arw()).unwrap();
     assert!(
         matches!(decode(&path), Err(DecodeError::Panicked { .. })),
-        "a truncated ARW panics in rawler's tasks"
+        "the ARW panics in rawler's tasks"
     );
     assert_eq!(printed.load(Ordering::SeqCst), 0);
 

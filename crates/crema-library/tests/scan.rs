@@ -376,6 +376,25 @@ fn a_damaged_image_without_a_sidecar_warns_only_about_its_exif() {
 }
 
 #[test]
+fn a_raw_cut_short_is_listed_with_a_warning_naming_it() {
+    let dir = TempDir::new("cut-short");
+    let whole = dir.copy_fixture("DSC00294.ARW", "whole.ARW");
+    let bytes = fs::read(&whole).unwrap();
+    let cut = dir.write("cut.ARW", &bytes[..bytes.len() / 2]);
+    let batches = scan_all(&[root(dir.path(), false)]);
+    assert_eq!(by_name(&batches).len(), 2);
+    let warnings = &batches[0].warnings;
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0].path.file_name(), cut.file_name());
+    assert!(matches!(warnings[0].problem, Problem::Damaged(_)));
+    assert!(
+        warnings[0]
+            .to_string()
+            .ends_with("the file ends before its picture data does")
+    );
+}
+
+#[test]
 fn assets_sharing_a_stem_each_read_their_own_sidecar() {
     let dir = TempDir::new("shared-stem");
     dir.copy_fixture("IMG_3324.HEIC", "X.HEIC");

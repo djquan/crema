@@ -142,5 +142,6 @@ pub(crate) fn problem_label(problem: &Problem) -> &'static str {
         Problem::Sidecar(_) => "bad sidecar",
         Problem::Edits(_) => "bad edits",
         Problem::Exif(_) => "bad exif",
+        Problem::Damaged(_) => "damaged",
     }
 }

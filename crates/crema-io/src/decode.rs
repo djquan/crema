@@ -62,6 +62,8 @@ pub enum DecodeError {
 pub struct Decoded {
     pub image: LinearImage,
     pub exif: ExifSummary,
+    /// Why part of the picture is missing, when the decoder filled the gap and carried on.
+    pub damage: Option<&'static str>,
 }
 
 /// How much of a file's picture a decode develops, after its default crop.
@@ -405,6 +407,9 @@ const SUB_IFD_TAGS: [u16; 4] = [0x014A, 0x8769, 0x8825, 0x8773];
 /// Sub-IFDs one LONG pointer may name. Cameras write a handful; DNG previews add a few more.
 const MAX_SUB_IFDS: u32 = 64;
 
+/// The header numbers of the TIFF-shaped RAWs: TIFF, Panasonic, and Olympus's two.
+const TIFF_MAGICS: [u16; 4] = [42, 85, 0x4f52, 0x5352];
+
 /// Why rawler must not parse this TIFF-shaped file, as its first parse would read it.
 /// rawler follows the IFD chain with no record of where it has been, follows every offset
 /// a sub-IFD pointer names, and sizes a buffer for each entry by its count before reading
@@ -419,7 +424,7 @@ const MAX_SUB_IFDS: u32 = 64;
 ///   every entry's count x size, summed over all of them, within twice the file
 /// ```
 pub(crate) fn tiff_damage(reader: impl Read + Seek) -> Option<&'static str> {
-    let mut tiff = Tiff::open_with_magics(reader, &[42, 85, 0x4f52, 0x5352]).ok()??;
+    let mut tiff = Tiff::open_with_magics(reader, &TIFF_MAGICS).ok()??;
     let file = tiff.len();
     let mut budget = file.saturating_mul(2);
     let mut claim = |claimed: u64| {
@@ -486,6 +491,81 @@ fn bytes_kept_of_a_blob(entries: &[tiff::Entry], file: u64) -> u64 {
     kept
 }
 
+/// Why the picture data of the RAW at `path` is not all in the file, for a scan that shows
+/// the embedded preview of a file a bad card copy cut short. `None` for anything else.
+pub fn raw_cut_short(path: &Path) -> Option<&'static str> {
+    if !classify(path).ok()?.is_raw() {
+        return None;
+    }
+    picture_cut_short(fs::File::open(path).ok()?)
+}
+
+/// The strip and tile tables of the IFD chain and its SubIFDs against the file's length.
+fn picture_cut_short(reader: impl Read + Seek) -> Option<&'static str> {
+    const DATA_TABLES: [(u16, u16); 2] = [(0x0111, 0x0117), (0x0144, 0x0145)];
+    let mut tiff = Tiff::open_with_magics(reader, &TIFF_MAGICS).ok()??;
+    let file = tiff.len();
+    const CUT_SHORT: &str = "the file ends before its picture data does";
+    if u64::from(tiff.ifd0()) >= file {
+        return Some(CUT_SHORT);
+    }
+    let mut pending = vec![tiff.ifd0()];
+    let mut seen = HashSet::new();
+    while let Some(ifd) = pending.pop() {
+        if ifd == 0 || !seen.insert(ifd) {
+            continue;
+        }
+        let (entries, next) = tiff.entries(ifd).ok()?;
+        pending.extend(next);
+        for entry in entries.iter().filter(|e| e.tag == 0x014A) {
+            let subs = tiff.numbers(entry).ok()?;
+            if subs.iter().any(|&sub| u64::from(sub) >= file) {
+                return Some(CUT_SHORT);
+            }
+            pending.extend(subs.into_iter().take(MAX_SUB_IFDS as usize));
+        }
+        for (offsets, counts) in DATA_TABLES {
+            let table = |tag| entries.iter().find(|e| e.tag == tag);
+            let (Some(offsets), Some(counts)) = (table(offsets), table(counts)) else {
+                continue;
+            };
+            let offsets = tiff.numbers(offsets).ok()?;
+            let counts = tiff.numbers(counts).ok()?;
+            let past = |(at, len): (&u32, &u32)| u64::from(*at) + u64::from(*len) > file;
+            if offsets.iter().zip(&counts).any(past) {
+                return Some(CUT_SHORT);
+            }
+        }
+    }
+    None
+}
+
+/// Whether a JPEG stops before its end-of-image marker. The decoder fills what is missing
+/// with grey and reports nothing, so the markers are walked here: past each scan's data, every
+/// 0xFF is stuffed or a restart until the next marker.
+fn jpeg_ends_early(jpeg: &[u8]) -> bool {
+    if !jpeg.starts_with(&[0xFF, 0xD8]) {
+        return false;
+    }
+    let mut at = 2;
+    while at + 1 < jpeg.len() {
+        if jpeg[at] != 0xFF {
+            at += 1;
+            continue;
+        }
+        at += match jpeg[at + 1] {
+            0xD9 => return false,
+            0xFF => 1,
+            0x00 | 0x01 | 0xD0..=0xD8 => 2,
+            _ => match jpeg.get(at + 2..at + 4) {
+                Some(&[high, low]) => 2 + usize::from(u16::from_be_bytes([high, low])),
+                _ => return true,
+            },
+        };
+    }
+    true
+}
+
 /// The bytes rawler allocates for an entry's value: an unknown type counts one byte each.
 fn rawler_value_size(entry: &tiff::Entry) -> u64 {
     let shift = match entry.kind {
@@ -527,6 +607,12 @@ const LINEAR_DEVELOP: &[ProcessingStep] = &[
 fn decode_raw(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
     let _permit = GATE.admit(decode_cost(path, true), DECODE_BUDGET);
     let source = open_raw(path)?;
+    if let Some(reason) = picture_cut_short(source.reader()) {
+        return Err(DecodeError::Damaged {
+            path: path.to_path_buf(),
+            reason,
+        });
+    }
     let decoder = raw_decoder(path, &source)?;
     let params = RawDecodeParams::default();
     let mut raw = decoder
@@ -577,6 +663,7 @@ fn decode_raw(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
             ..summary
         },
         image,
+        damage: None,
     })
 }
 
@@ -963,12 +1050,19 @@ fn decode_encoded(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
         _ => decoded,
     };
     let image = srgb_to_linear_image(decoded);
+    let is_jpeg = matches!(classify(path)?, Format::Jpeg);
+    let cut_short = is_jpeg
+        && jpeg_ends_early(&fs::read(path).map_err(|source| DecodeError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?);
     Ok(Decoded {
         exif: ExifSummary {
             dimensions: Some(dimensions),
             ..summary
         },
         image,
+        damage: cut_short.then_some("the file ends before its picture data does"),
     })
 }
 
@@ -1775,6 +1869,61 @@ mod tests {
             None,
             "rawler stops at five misses in a row and never reaches the rest"
         );
+    }
+
+    #[test]
+    fn a_jpeg_ends_at_its_end_of_image_marker() {
+        let whole = fs::read(fixture("IMG_4002.JPG")).unwrap();
+        assert!(!jpeg_ends_early(&whole));
+        for keep in [whole.len() - 1, whole.len() / 2, 1000, 3, 2] {
+            assert!(jpeg_ends_early(&whole[..keep]), "first {keep} bytes");
+        }
+        assert!(!jpeg_ends_early(b"not a jpeg"));
+
+        let mut trailed = whole.clone();
+        trailed.extend([0; 4096]);
+        assert!(!jpeg_ends_early(&trailed), "padding past the end is fine");
+
+        let scan = [
+            0xFF, 0xD8, 0xFF, 0xE0, 0, 4, 0xFF, 0xD9, 0xFF, 0xDA, 0, 2, 7, 0xFF, 0, 8, 0xFF, 0xD3,
+            9,
+        ];
+        assert!(
+            jpeg_ends_early(&scan),
+            "a marker inside a segment, stuffing, and a restart are not the end"
+        );
+        assert!(!jpeg_ends_early(&[&scan[..], &[0xFF, 0xFF, 0xD9]].concat()));
+    }
+
+    /// The fixture cut through its picture data.
+    fn cut_short(name: &str, keep: f64, dir: &Path) -> PathBuf {
+        let whole = fs::read(fixture(name)).unwrap();
+        let path = dir.join(name);
+        fs::write(&path, &whole[..(whole.len() as f64 * keep) as usize]).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_raw_cut_short_says_so_without_decoding() {
+        let dir = std::env::temp_dir().join(format!("crema-io-cut-short-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for name in RAWS {
+            assert_eq!(raw_cut_short(&fixture(name)), None, "{name}");
+        }
+        for name in RAWS {
+            let path = cut_short(name, 0.5, &dir);
+            assert_eq!(
+                raw_cut_short(&path),
+                Some("the file ends before its picture data does"),
+                "{name}"
+            );
+            assert!(
+                matches!(decode(&path), Err(DecodeError::Damaged { .. })),
+                "{name}"
+            );
+        }
+        assert_eq!(raw_cut_short(&fixture("IMG_4002.JPG")), None);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -1,8 +1,9 @@
 mod common;
 
+use std::fs;
 use std::path::Path;
 
-use common::raw_fixture;
+use common::{TempDir, crashing_arw, raw_fixture};
 use crema_core::{BaseLook, CameraInfo, CaptureTime, Format, LinearImage, Orientation, Referred};
 use crema_io::{
     DecodeError, Extent, ShotInfo, decode, decode_extent, embedded_preview, embedded_xmp,
@@ -350,7 +351,7 @@ fn exif_without_camera_tags_still_has_date_and_orientation() {
 
 #[test]
 fn a_file_with_no_exif_has_an_empty_summary() {
-    let dir = common::TempDir::new("no-exif");
+    let dir = TempDir::new("no-exif");
     let png = dir.path().join("plain.png");
     image::RgbImage::new(7, 3).save(&png).unwrap();
     let summary = read_exif(&png).unwrap();
@@ -364,9 +365,9 @@ fn a_file_with_no_exif_has_an_empty_summary() {
 
 #[test]
 fn a_truncated_jpeg_is_still_an_error() {
-    let dir = common::TempDir::new("bad-exif");
+    let dir = TempDir::new("bad-exif");
     let jpeg = dir.path().join("broken.jpg");
-    std::fs::write(&jpeg, [0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x40, b'E', b'x']).unwrap();
+    fs::write(&jpeg, [0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x40, b'E', b'x']).unwrap();
     assert!(read_exif(&jpeg).is_err());
     assert!(read_shot_info(&jpeg).is_err());
 }
@@ -410,7 +411,7 @@ fn raw_exif_without_decoding_matches_the_decode() {
 fn the_scan_read_agrees_with_the_full_read_on_every_fixture() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/raw");
     let mut images = 0;
-    for entry in std::fs::read_dir(dir).unwrap() {
+    for entry in fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
         if path.extension().and_then(Format::from_extension).is_none() {
             continue;
@@ -428,23 +429,23 @@ fn the_scan_read_agrees_with_the_full_read_on_every_fixture() {
     assert_eq!(images, 8, "ARW, two DNGs, two ORFs, two JPEGs, HEIC");
 }
 
-/// A truncated ARW makes rawler panic mid-decode. Every entry point turns that into an error.
+/// A RAW cut short is refused before rawler sees its picture data; its metadata still reads.
 #[test]
-fn a_raw_that_crashes_rawler_is_an_error_not_a_panic() {
-    let dir = common::TempDir::new("truncated");
-    let whole = std::fs::read(raw_fixture("DSC00294.ARW")).unwrap();
+fn a_raw_cut_short_is_an_error_not_a_panic() {
+    let dir = TempDir::new("truncated");
+    let whole = fs::read(raw_fixture("DSC00294.ARW")).unwrap();
     let half = dir.path().join("half.ARW");
-    std::fs::write(&half, &whole[..whole.len() / 2]).unwrap();
+    fs::write(&half, &whole[..whole.len() / 2]).unwrap();
     match decode(&half) {
-        Err(DecodeError::Panicked { path, message }) => {
+        Err(DecodeError::Damaged { path, reason }) => {
             assert_eq!(path, half);
-            assert!(!message.is_empty());
+            assert_eq!(reason, "the file ends before its picture data does");
         }
-        other => panic!("expected a contained panic, got {other:?}"),
+        other => panic!("expected damage, got {other:?}"),
     }
     assert!(matches!(
         decode_extent(&half, Extent::LongEdge(256)),
-        Err(DecodeError::Panicked { .. })
+        Err(DecodeError::Damaged { .. })
     ));
     let full = ShotInfo::from(read_exif(&half).unwrap());
     assert_eq!(
@@ -454,14 +455,34 @@ fn a_raw_that_crashes_rawler_is_an_error_not_a_panic() {
     );
 }
 
+/// An ARW cut short whose strip claims one byte passes the checks before rawler, whose
+/// decoder then slices past the file. Every entry point turns that into an error.
+#[test]
+fn a_raw_that_crashes_rawler_is_an_error_not_a_panic() {
+    let dir = TempDir::new("crashing");
+    let path = dir.path().join("crashing.ARW");
+    fs::write(&path, crashing_arw()).unwrap();
+    match decode(&path) {
+        Err(DecodeError::Panicked { path: named, message }) => {
+            assert_eq!(named, path);
+            assert!(!message.is_empty());
+        }
+        other => panic!("expected a contained panic, got {other:?}"),
+    }
+    assert!(matches!(
+        decode_extent(&path, Extent::LongEdge(256)),
+        Err(DecodeError::Panicked { .. })
+    ));
+}
+
 #[test]
 fn truncated_and_garbage_raws_never_panic() {
-    let dir = common::TempDir::new("damaged");
+    let dir = TempDir::new("damaged");
     for name in ["DSC00294.ARW", "IMG_4095.DNG", "P8050110.ORF"] {
-        let whole = std::fs::read(raw_fixture(name)).unwrap();
+        let whole = fs::read(raw_fixture(name)).unwrap();
         for percent in [1, 10, 50, 90] {
             let path = dir.path().join(format!("{percent}-{name}"));
-            std::fs::write(&path, &whole[..whole.len() * percent / 100]).unwrap();
+            fs::write(&path, &whole[..whole.len() * percent / 100]).unwrap();
             assert!(decode(&path).is_err(), "{}", path.display());
             let _ = read_exif(&path);
             let _ = read_shot_info(&path);
@@ -484,7 +505,7 @@ fn truncated_and_garbage_raws_never_panic() {
         } else {
             &noise
         };
-        std::fs::write(&path, bytes).unwrap();
+        fs::write(&path, bytes).unwrap();
         assert!(decode(&path).is_err(), "{name}");
         assert!(read_exif(&path).is_err(), "{name}");
         assert!(read_shot_info(&path).is_err(), "{name}");
@@ -579,7 +600,7 @@ fn returns<T: Send + 'static>(what: &str, read: impl FnOnce() -> T + Send + 'sta
 /// The first 8 MB of the 61 MP ARW with one bit-rotted byte: the second count byte of
 /// IFD0's Exif-IFD pointer, so the pointer names 42241 sub-IFDs of garbage.
 fn bit_rotted_arw() -> Vec<u8> {
-    let mut bytes = std::fs::read(raw_fixture("DSC00294.ARW")).unwrap();
+    let mut bytes = fs::read(raw_fixture("DSC00294.ARW")).unwrap();
     bytes.truncate(8 << 20);
     assert_eq!(bytes[207], 0, "the Exif pointer's count is 1");
     bytes[207] = 0xA5;
@@ -588,9 +609,9 @@ fn bit_rotted_arw() -> Vec<u8> {
 
 #[test]
 fn a_raw_whose_ifds_claim_more_than_the_file_is_refused_at_once() {
-    let dir = common::TempDir::new("bit-rot");
+    let dir = TempDir::new("bit-rot");
     let path = dir.path().join("rot.ARW");
-    std::fs::write(&path, bit_rotted_arw()).unwrap();
+    fs::write(&path, bit_rotted_arw()).unwrap();
     let started = std::time::Instant::now();
     let p = path.clone();
     let info = returns("read_shot_info", move || {
@@ -633,10 +654,10 @@ fn a_raw_whose_ifds_claim_more_than_the_file_is_refused_at_once() {
 
 #[test]
 fn a_file_whose_ifd_chain_loops_is_an_error_not_a_hang() {
-    let dir = common::TempDir::new("cyclic");
+    let dir = TempDir::new("cyclic");
     for name in ["cycle.DNG", "cycle.ARW", "cycle.ORF", "cycle.TIF"] {
         let path = dir.path().join(name);
-        std::fs::write(&path, cyclic_tiff()).unwrap();
+        fs::write(&path, cyclic_tiff()).unwrap();
         let raw = !name.ends_with("TIF");
         let p = path.clone();
         let decoded = returns(&format!("decode {name}"), move || decode(&p));
@@ -683,4 +704,19 @@ fn a_file_whose_ifd_chain_loops_is_an_error_not_a_hang() {
         });
         assert_eq!(packet, None, "{name}");
     }
+}
+
+#[test]
+fn a_jpeg_cut_short_decodes_what_is_there_and_says_the_rest_is_missing() {
+    let dir = TempDir::new("jpeg-cut-short");
+    let bytes = fs::read(raw_fixture("IMG_4002.JPG")).unwrap();
+    let path = dir.path().join("cut.JPG");
+    fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
+    let cut = decode(&path).unwrap();
+    assert_eq!(
+        cut.damage,
+        Some("the file ends before its picture data does")
+    );
+    assert_eq!(decode(&raw_fixture("IMG_4002.JPG")).unwrap().damage, None);
+    assert_eq!(decode(&raw_fixture("DSC00294.ARW")).unwrap().damage, None);
 }

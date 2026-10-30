@@ -372,6 +372,45 @@ fn a_panic_outside_any_item_ends_the_batch_instead_of_unwinding_into_the_caller(
 }
 
 #[test]
+fn a_jpeg_cut_short_fails_its_export_by_name() {
+    let dir = TempDir::new("batch-cut-short");
+    let whole = dir.copy_fixture("IMG_4002.JPG", "whole.JPG");
+    let bytes = fs::read(&whole).unwrap();
+    let cut = dir.path().join("cut.JPG");
+    fs::write(&cut, &bytes[..bytes.len() / 2]).unwrap();
+    let settings = ExportSettings {
+        format: ExportFormat::Jpeg(JpegQuality::new(80).unwrap()),
+        long_edge: NonZeroU32::new(100),
+        border: None,
+        dpi: Dpi::default(),
+        copyright: None,
+        folder: dir.path().join("out"),
+    };
+    let items: Vec<ExportItem> = [&cut, &whole]
+        .map(|source| ExportItem {
+            source: source.clone(),
+            edits: EditParams::default(),
+            stem: source.file_stem().unwrap().to_str().unwrap().to_string(),
+            metadata: None,
+        })
+        .into();
+    let mut outcomes = Vec::new();
+    let cancelled = export_batch(&items, &settings, &AtomicBool::new(false), |_, r| {
+        outcomes.push(r);
+    });
+    assert!(!cancelled);
+    assert_eq!(
+        outcomes[0],
+        Err(format!(
+            "{}: the file ends before its picture data does",
+            cut.display()
+        ))
+    );
+    assert!(outcomes[1].is_ok());
+    assert_eq!(names(&dir.path().join("out")), ["whole.jpg"]);
+}
+
+#[test]
 fn a_cancel_after_the_last_write_is_not_a_cancelled_batch() {
     let dir = TempDir::new("batch-cancel-last");
     let source = dir.copy_fixture("IMG_4002.JPG", "IMG_4002.JPG");
