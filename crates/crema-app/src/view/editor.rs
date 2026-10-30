@@ -85,6 +85,8 @@ impl App {
                 Side::Jpeg => "JPG",
             };
             items.push(rail_button(label, Message::ToggleSide, Some(style::ACCENT)));
+        } else {
+            items.push(rail_gap());
         }
         container(
             Column::with_children(items)
@@ -725,6 +727,11 @@ pub(super) fn rail_button<'a>(
     .padding([3, 0])
     .style(style::flat)
     .into()
+}
+
+/// As tall as a rail button, so the rail stays put from a pair to a single picture.
+fn rail_gap<'a>() -> Element<'a, Message> {
+    container(text(" ").size(13)).padding([3, 0]).into()
 }
 
 fn small_button<'a>(label: &str, message: Option<Message>) -> Element<'a, Message> {

@@ -196,3 +196,26 @@ fn a_filter_that_matches_nothing_says_so_and_clearing_it_brings_the_pictures_bac
     h.send(Message::Filter(FilterItem::Five));
     assert_eq!(h.app.empty_grid(), Some(EmptyGrid::Filtered));
 }
+
+#[test]
+fn a_typed_path_that_is_no_folder_is_refused_and_stays_in_the_field() {
+    let mut h = Harness::fixtures();
+    let roots = h.app.config.roots.clone();
+    let open = h.app.folder;
+    h.saved.clear();
+    for path in [
+        "/no/such/folder".to_owned(),
+        h.path("IMG_4002.JPG").display().to_string(),
+    ] {
+        h.send(Message::FolderInput(path.clone()));
+        h.send(Message::AddFolder);
+        assert_eq!(h.app.config.roots, roots, "no dead root in the sidebar");
+        assert_eq!(h.app.folder, open);
+        assert!(h.saved.is_empty(), "nothing is saved");
+        assert_eq!(h.app.folder_input, path, "there to correct");
+        assert_eq!(
+            h.app.notice_words().map(str::to_owned),
+            Some(format!("Not a folder: {path}"))
+        );
+    }
+}

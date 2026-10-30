@@ -413,6 +413,12 @@ impl Shell {
                     None => iced::exit(),
                 }
             }
+            Effect::ProbeFolder(path) => background("checking the folder", move || {
+                Some(Event::App(Message::FolderProbed {
+                    is_folder: path.is_dir(),
+                    path,
+                }))
+            }),
             Effect::ExpireNotice { serial, after } => background("the notice timer", move || {
                 thread::sleep(after);
                 Some(Event::App(Message::NoticeExpired(serial)))

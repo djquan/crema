@@ -189,6 +189,10 @@ impl Harness {
                     by: RootCheck::Timer,
                 } => self.root_timers.push((generation, folder)),
                 Effect::ExpireNotice { serial, after } => self.notice_timers.push((serial, after)),
+                Effect::ProbeFolder(path) => self.send(Message::FolderProbed {
+                    is_folder: path.is_dir(),
+                    path,
+                }),
                 Effect::Exit => self.exits += 1,
             }
         }

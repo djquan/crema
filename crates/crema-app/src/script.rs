@@ -19,7 +19,7 @@ use crate::crop::{Grip, Guides, Mapping, Preset};
 use crate::export::{BorderColor, FormEdit, Phase};
 use crate::keymap::{self, Action, KeySpec, Mods};
 use crate::panel::{Knob, Section};
-use crate::viewer::{Panel, Pointer, Quality, ZoomTo};
+use crate::viewer::{Channel, Panel, Picker, Pointer, Quality, ZoomTo};
 
 /// How long a `wait-*` step may wait before the run fails.
 const TIMEOUT: Duration = Duration::from_secs(180);
@@ -87,6 +87,42 @@ pub enum Step {
     Quit,
     /// Shows the dialog listing the changes that could not be saved.
     Unsaved,
+    /// Shows the list of files the scan could not read in full.
+    ScanWarnings,
+    Curve(CurveStep),
+    /// Measures White Balance over the whole picture, as the Auto button does.
+    AutoWhite,
+    /// Arms the White Balance eyedropper or the HSL color picker.
+    Pick(Picker),
+    /// Presses and lets go at this fraction of the picture on screen.
+    ClickImage(f32, f32),
+    /// Sets a text field, as typing would; `Submit` also presses Return.
+    Type(TextField, String),
+    Submit(TextField),
+}
+
+/// The curve editor, in curve coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CurveStep {
+    Channel(Channel),
+    /// Presses, moves, and lets go, adding a point or moving the one under the press.
+    Drag([f32; 2], [f32; 2]),
+    Remove([f32; 2]),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextField {
+    Search,
+    AddFolder,
+}
+
+impl TextField {
+    fn typed(self, text: String) -> Message {
+        match self {
+            TextField::Search => Message::Search(text),
+            TextField::AddFolder => Message::FolderInput(text),
+        }
+    }
 }
 
 /// What a scripted crop drag holds and how far it goes.
@@ -225,6 +261,44 @@ fn parse_step(word: &str) -> Result<Step, String> {
         "wait-export" => Step::WaitExport,
         "quit" => Step::Quit,
         "unsaved" => Step::Unsaved,
+        "scan-warnings" => Step::ScanWarnings,
+        "curve-channel" => Step::Curve(CurveStep::Channel(match arg {
+            "rgb" => Channel::Rgb,
+            "red" => Channel::Red,
+            "green" => Channel::Green,
+            "blue" => Channel::Blue,
+            _ => return Err(format!("{word}: curve-channel rgb, red, green, or blue")),
+        })),
+        "curve" => {
+            let bad = || format!("{word}: expected X:Y=X:Y");
+            let (from, to) = arg.split_once('=').ok_or_else(bad)?;
+            let point = |text: &str| {
+                let (x, y) = text.split_once(':').ok_or_else(bad)?;
+                Ok::<_, String>([number(x)?, number(y)?])
+            };
+            Step::Curve(CurveStep::Drag(point(from)?, point(to)?))
+        }
+        "curve-remove" => {
+            let (x, y) = arg
+                .split_once(':')
+                .ok_or_else(|| format!("{word}: expected X:Y"))?;
+            Step::Curve(CurveStep::Remove([number(x)?, number(y)?]))
+        }
+        "wb-auto" => Step::AutoWhite,
+        "pick" => Step::Pick(match arg {
+            "wb" => Picker::WhiteBalance,
+            "hsl" => Picker::HslBand,
+            _ => return Err(format!("{word}: pick wb or hsl")),
+        }),
+        "click-image" => {
+            let (x, y) = arg
+                .split_once(':')
+                .ok_or_else(|| format!("{word}: expected X:Y"))?;
+            Step::ClickImage(number(x)?, number(y)?)
+        }
+        "type-search" => Step::Type(TextField::Search, arg.to_owned()),
+        "type-folder" => Step::Type(TextField::AddFolder, arg.to_owned()),
+        "add-folder" => Step::Submit(TextField::AddFolder),
         "crop" => Step::Crop(crop_edit(word, arg)?),
         "pan" => {
             let bad = || format!("{word}: expected left|right=DX:DY/FRAMES");
@@ -484,6 +558,22 @@ impl Script {
             Step::Focus => vec![Op::Dispatch(Message::WindowFocused)],
             Step::Quit => vec![Op::Dispatch(Message::Closing)],
             Step::Unsaved => vec![Op::Dispatch(Message::ShowUnsaved)],
+            Step::ScanWarnings => vec![Op::Dispatch(Message::ShowScanWarnings)],
+            Step::Curve(CurveStep::Channel(channel)) => {
+                vec![Op::Dispatch(Message::CurveChannel(channel))]
+            }
+            Step::Curve(CurveStep::Drag(from, to)) => vec![
+                Op::Dispatch(Message::CurvePressed(from)),
+                Op::Dispatch(Message::CurveMoved(to)),
+                Op::Dispatch(Message::CurveReleased),
+            ],
+            Step::Curve(CurveStep::Remove(at)) => vec![Op::Dispatch(Message::CurveRemove(at))],
+            Step::AutoWhite => vec![Op::Dispatch(Message::AutoWhiteBalance)],
+            Step::Pick(picker) => vec![Op::Dispatch(Message::Pick(picker))],
+            Step::ClickImage(x, y) => click_image(app, x, y),
+            Step::Type(field, text) => vec![Op::Dispatch(field.typed(text))],
+            Step::Submit(TextField::AddFolder) => vec![Op::Dispatch(Message::AddFolder)],
+            Step::Submit(TextField::Search) => Vec::new(),
             Step::Shot(path) => {
                 self.awaiting_shot = true;
                 vec![Op::Screenshot(path)]
@@ -865,6 +955,22 @@ fn drag_report(log: &DragLog, knob: Knob, frames: u32) -> String {
     )
 }
 
+/// A press and release at a fraction of the picture on screen.
+fn click_image(app: &App, x: f32, y: f32) -> Vec<Op> {
+    let Some(rect) = app.viewer().and_then(|v| v.frame_rect(app.viewport())) else {
+        return vec![Op::Fail("click-image: no picture is on screen".into())];
+    };
+    let k = app.scale_factor;
+    let at = (
+        (rect.x + rect.width * x) / k,
+        (rect.y + rect.height * y) / k,
+    );
+    vec![
+        Op::Dispatch(Message::Pointer(Pointer::Pressed(at.0, at.1))),
+        Op::Dispatch(Message::Pointer(Pointer::Released)),
+    ]
+}
+
 fn export(app: &App, step: ExportStep) -> Vec<Op> {
     let sheet = app.export_sheet();
     match step {
@@ -1197,6 +1303,41 @@ mod tests {
                 Step::Key(KeySpec::Char('v'), Mods::ALT_COMMAND),
             ]
         );
+    }
+
+    #[test]
+    fn parses_editor_and_text_steps() {
+        assert_eq!(
+            parse(
+                "curve-channel:red curve:0.25:0.25=0.25:0.4 curve-remove:0.25:0.4 wb-auto \
+                 pick:wb pick:hsl click-image:0.5:0.25 type-search:DSC_0 \
+                 type-folder:~/My_Photos add-folder scan-warnings"
+            )
+            .unwrap(),
+            [
+                Step::Curve(CurveStep::Channel(Channel::Red)),
+                Step::Curve(CurveStep::Drag([0.25, 0.25], [0.25, 0.4])),
+                Step::Curve(CurveStep::Remove([0.25, 0.4])),
+                Step::AutoWhite,
+                Step::Pick(Picker::WhiteBalance),
+                Step::Pick(Picker::HslBand),
+                Step::ClickImage(0.5, 0.25),
+                Step::Type(TextField::Search, "DSC_0".into()),
+                Step::Type(TextField::AddFolder, "~/My_Photos".into()),
+                Step::Submit(TextField::AddFolder),
+                Step::ScanWarnings,
+            ]
+        );
+        for bad in [
+            "curve-channel:alpha",
+            "curve:0.5",
+            "curve:0.5:0.5=0.5",
+            "curve-remove:0.5",
+            "pick:lasso",
+            "click-image:0.5",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

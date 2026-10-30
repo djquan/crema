@@ -354,6 +354,11 @@ pub enum Message {
     RemoveFolder(usize),
     FolderInput(String),
     AddFolder,
+    /// Whether the path typed to add is a folder.
+    FolderProbed {
+        path: PathBuf,
+        is_folder: bool,
+    },
     ToggleSidebar,
     DismissNotice,
     /// The notice with this serial has been up for its lifetime.
@@ -518,6 +523,8 @@ pub enum Effect {
         round: u32,
         after: std::time::Duration,
     },
+    /// Send `Message::FolderProbed` saying whether this is a folder.
+    ProbeFolder(PathBuf),
     /// Send `Message::NoticeExpired(serial)` after `after`.
     ExpireNotice {
         serial: u64,
@@ -1013,10 +1020,20 @@ impl App {
                 Vec::new()
             }
             Message::AddFolder => {
-                let text = std::mem::take(&mut self.folder_input);
-                let Some(path) = folder_path(text.trim()) else {
+                folder_path(self.folder_input.trim())
+                    .map(Effect::ProbeFolder)
+                    .into_iter()
+                    .collect()
+            }
+            Message::FolderProbed { path, is_folder } => {
+                if !is_folder {
+                    self.tell(
+                        Severity::Warning,
+                        format!("Not a folder: {}", path.display()),
+                    );
                     return Vec::new();
-                };
+                }
+                self.folder_input.clear();
                 let index = match self.config.roots.iter().position(|r| r.path == path) {
                     Some(index) => index,
                     None => {
@@ -1852,6 +1869,7 @@ fn acts_behind_a_dialog(message: &Message) -> bool {
             | Message::ToggleSubfolders(_)
             | Message::RemoveFolder(_)
             | Message::AddFolder
+            | Message::FolderProbed { .. }
             | Message::ToggleSidebar
             | Message::Keyword(KeywordEdit::Filter(_) | KeywordEdit::Unfilter(_))
     )
