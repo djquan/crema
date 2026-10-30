@@ -4,12 +4,13 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::TempDir;
 use crema_core::{Asset, AssetId, EditParams, File, SidecarName};
 use crema_library::{
-    JobPanicked, PoolResults, PriorityPool, ThumbCache, ThumbError, ThumbSource, thumb_workers,
+    JobPanicked, PoolResults, PriorityPool, ThumbCache, ThumbError, ThumbSource, Work,
+    thumb_workers,
 };
 
 fn id(n: usize) -> AssetId {
@@ -270,10 +271,7 @@ fn the_thumbnail_pool_delivers_each_asset_by_id() {
         })
         .collect();
     let cache = ThumbCache::new(cache_dir.path().join("thumbs"));
-    let (pool, results) = PriorityPool::new(
-        thumb_workers(),
-        move |(asset, edits): &(Asset, EditParams)| cache.thumbnail(asset, edits),
-    );
+    let (pool, results) = PriorityPool::new(thumb_workers(), cache);
     for (index, asset) in assets.iter().enumerate() {
         pool.request(asset.id(), index, (asset.clone(), EditParams::default()));
     }
@@ -315,4 +313,232 @@ fn an_empty_viewport_leaves_the_queue_as_it_is() {
         "still ranked against the last real viewport"
     );
     assert_eq!(pending, 5);
+}
+
+/// Jobs from 100 up need a heavy run, which waits at the gate; the rest are light.
+struct Develops {
+    gate: Arc<Gate>,
+}
+
+impl Work<usize> for Develops {
+    type Output = usize;
+    const HEAVY: usize = 2;
+
+    fn light(&self, &n: &usize) -> Option<usize> {
+        (n < 100).then_some(n)
+    }
+
+    fn heavy(&self, &n: &usize) -> usize {
+        if n == 666 {
+            panic!("the develop broke");
+        }
+        self.gate.pass(n)
+    }
+}
+
+fn develops(
+    workers: usize,
+) -> (
+    PriorityPool<usize>,
+    PoolResults<usize, usize>,
+    Arc<Gate>,
+    Receiver<usize>,
+) {
+    let (gate, started) = Gate::new();
+    let (pool, results) = PriorityPool::new(
+        workers,
+        Develops {
+            gate: Arc::clone(&gate),
+        },
+    );
+    (pool, results, gate, started)
+}
+
+#[test]
+fn light_jobs_run_past_heavy_ones_waiting_for_a_slot() {
+    let (pool, results, gate, started) = develops(3);
+    for n in 0..6 {
+        pool.request(id(100 + n), n, 100 + n);
+    }
+    for n in 1..=4 {
+        pool.request(id(n), 10 + n, n);
+    }
+    let mut light: Vec<Option<usize>> = (0..4)
+        .map(|_| {
+            results
+                .recv_timeout(Duration::from_secs(5))
+                .ok()
+                .map(|(_, n)| n.unwrap())
+        })
+        .collect();
+    let running: Vec<Option<usize>> = (0..2)
+        .map(|_| started.recv_timeout(Duration::from_secs(5)).ok())
+        .collect();
+    let third = started.recv_timeout(Duration::from_millis(100)).ok();
+    gate.open();
+    pool.finish();
+    light.sort_unstable();
+    assert_eq!(
+        light,
+        [1, 2, 3, 4].map(Some),
+        "every light job finishes while both heavy slots are held"
+    );
+    assert!(
+        running
+            .iter()
+            .all(|n| n.is_some_and(|n| (100..106).contains(&n))),
+        "two heavy runs at once: {running:?}"
+    );
+    assert_eq!(third, None, "no third heavy run while two hold the slots");
+    let mut rest: Vec<usize> = results.iter().map(|(_, n)| n.unwrap()).collect();
+    rest.sort_unstable();
+    assert_eq!(rest, (100..106).collect::<Vec<_>>());
+}
+
+/// Every job needs a heavy run, which takes `DEVELOP` and reports its start.
+struct Sleepy(Mutex<Sender<usize>>);
+
+const DEVELOP: Duration = Duration::from_millis(400);
+
+impl Work<usize> for Sleepy {
+    type Output = usize;
+    const HEAVY: usize = 2;
+
+    fn light(&self, _: &usize) -> Option<usize> {
+        None
+    }
+
+    fn heavy(&self, &n: &usize) -> usize {
+        let _ = self.0.lock().unwrap().send(n);
+        std::thread::sleep(DEVELOP);
+        n
+    }
+}
+
+#[test]
+fn dropping_the_pool_waits_only_for_the_heavy_runs_in_flight() {
+    let (tx, started) = mpsc::channel();
+    let (pool, results) = PriorityPool::new(6, Sleepy(Mutex::new(tx)));
+    for n in 0..6 {
+        pool.request(id(n), n, n);
+    }
+    let mut in_flight: Vec<usize> = (0..2)
+        .map(|_| started.recv_timeout(Duration::from_secs(5)).unwrap())
+        .collect();
+    in_flight.sort_unstable();
+    let quitting = Instant::now();
+    drop(pool);
+    let quit = quitting.elapsed();
+    assert!(
+        quit < DEVELOP * 2,
+        "quit waits one round of develops, not all three: {quit:?}"
+    );
+    let mut ran: Vec<usize> = results.iter().map(|(_, n)| n.unwrap()).collect();
+    ran.sort_unstable();
+    assert_eq!(ran, in_flight, "only the two heavy runs in flight finish");
+    assert_eq!(
+        started.try_iter().count(),
+        0,
+        "no waiting heavy job started"
+    );
+}
+
+#[test]
+fn a_heavy_run_that_panics_frees_its_slot() {
+    let (pool, results, gate, _started) = develops(1);
+    gate.open();
+    for (index, n) in [666, 667, 668].into_iter().enumerate() {
+        pool.request(id(n), index, n);
+    }
+    pool.finish();
+    let got: Vec<Result<usize, JobPanicked<usize>>> = results.iter().map(|(_, r)| r).collect();
+    assert_eq!(
+        got,
+        vec![
+            Err(JobPanicked {
+                job: 666,
+                message: "the develop broke".into()
+            }),
+            Ok(667),
+            Ok(668),
+        ]
+    );
+}
+
+type Labelled = (usize, &'static str);
+
+/// Light runs wait at the gate, then hand every job labelled "heavy" to a heavy run.
+struct Slow {
+    gate: Arc<Gate>,
+}
+
+impl Work<Labelled> for Slow {
+    type Output = &'static str;
+    const HEAVY: usize = 1;
+
+    fn light(&self, &(n, label): &Labelled) -> Option<&'static str> {
+        self.gate.pass(n);
+        (label != "heavy").then_some(label)
+    }
+
+    fn heavy(&self, &(_, label): &Labelled) -> &'static str {
+        label
+    }
+}
+
+/// One worker held in the light run of a job that needs a heavy one, at grid index 5.
+fn light_run_out() -> (
+    PriorityPool<Labelled>,
+    PoolResults<Labelled, &'static str>,
+    Arc<Gate>,
+) {
+    let (gate, started) = Gate::new();
+    let (pool, results) = PriorityPool::new(
+        1,
+        Slow {
+            gate: Arc::clone(&gate),
+        },
+    );
+    pool.request(id(1), 5, (1, "heavy"));
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    (pool, results, gate)
+}
+
+#[test]
+fn a_new_request_while_the_light_run_is_out_replaces_its_heavy_run() {
+    let (pool, results, gate) = light_run_out();
+    pool.request(id(1), 5, (1, "fresh"));
+    gate.open();
+    pool.finish();
+    let got: Vec<&str> = results.iter().map(|(_, r)| r.unwrap()).collect();
+    assert_eq!(got, vec!["fresh"], "the stale job never runs heavy");
+}
+
+#[test]
+fn a_clear_while_the_light_run_is_out_drops_its_heavy_run() {
+    let (pool, results, gate) = light_run_out();
+    pool.clear();
+    gate.open();
+    pool.finish();
+    assert_eq!(results.iter().count(), 0, "nothing runs after the clear");
+}
+
+#[test]
+fn a_light_run_that_comes_back_far_from_the_viewport_drops_its_heavy_run() {
+    let (pool, results, gate) = light_run_out();
+    pool.reprioritize(100..102);
+    gate.open();
+    pool.finish();
+    assert_eq!(
+        results.iter().count(),
+        0,
+        "index 5 is beyond one screen of 100..102"
+    );
+
+    let (pool, results, gate) = light_run_out();
+    pool.reprioritize(4..6);
+    gate.open();
+    pool.finish();
+    let got: Vec<&str> = results.iter().map(|(_, r)| r.unwrap()).collect();
+    assert_eq!(got, vec!["heavy"], "a job on screen still develops");
 }

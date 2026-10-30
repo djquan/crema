@@ -11,7 +11,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crema_core::{Asset, AssetId, EditParams};
-use crema_library::{Config, JobPanicked, PriorityPool, ThumbCache, export_batch, thumb_workers};
+use crema_library::{
+    Config, JobPanicked, PriorityPool, ThumbCache, Work, export_batch, thumb_workers,
+};
 use iced::futures::channel::{mpsc, oneshot};
 use iced::widget::operation::{AbsoluteOffset, focus, scroll_to};
 use iced::window::{self, Screenshot};
@@ -46,6 +48,24 @@ pub(crate) struct ThumbJob {
 }
 
 type ThumbOutcome = (u64, Result<ThumbImage, String>);
+
+/// The thumbnail cache's work, carrying each job's ticket through.
+struct Thumbs(ThumbCache);
+
+impl Work<ThumbJob> for Thumbs {
+    type Output = ThumbOutcome;
+    const HEAVY: usize = <ThumbCache as Work<(Asset, EditParams)>>::HEAVY;
+
+    fn light(&self, job: &ThumbJob) -> Option<ThumbOutcome> {
+        let made = self.0.without_develop(&job.asset, &job.edits).transpose()?;
+        Some((job.ticket, disk::thumb_image(made)))
+    }
+
+    fn heavy(&self, job: &ThumbJob) -> ThumbOutcome {
+        let made = self.0.develop(&job.asset, &job.edits);
+        (job.ticket, disk::thumb_image(made))
+    }
+}
 
 /// A pool result as the message `App` takes. A job that panicked fails the request it was.
 pub(crate) fn thumb_message(
@@ -85,14 +105,8 @@ pub enum Event {
 
 impl Shell {
     pub fn new(options: Options, config: Config) -> (Shell, Task<Event>) {
-        let cache = ThumbCache::new(options.thumbs);
         let (pool, results) =
-            PriorityPool::new(thumb_workers(), move |job: &ThumbJob| -> ThumbOutcome {
-                (
-                    job.ticket,
-                    disk::thumb_image(cache.thumbnail(&job.asset, &job.edits)),
-                )
-            });
+            PriorityPool::new(thumb_workers(), Thumbs(ThumbCache::new(options.thumbs)));
         let (thumb_tx, thumb_rx) = mpsc::unbounded();
         thread::spawn(move || {
             for (id, outcome) in results {

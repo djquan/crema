@@ -1,8 +1,8 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
 use std::time::UNIX_EPOCH;
 
 use crema_core::{Asset, EditParams, File, Format, Orientation};
@@ -10,6 +10,8 @@ use crema_io::{DecodeError, decode_scaled, embedded_preview, write_atomically};
 use crema_pipeline::{OutputSpec, orient, render};
 use image::codecs::jpeg::JpegEncoder;
 use image::{DynamicImage, ImageReader, RgbImage, RgbaImage, metadata};
+
+use crate::pool::Work;
 
 /// Long edge of a cached thumbnail, in pixels.
 pub const THUMB_EDGE: u32 = 512;
@@ -58,24 +60,32 @@ pub enum ThumbError {
     Io { path: PathBuf, source: io::Error },
 }
 
-/// RAW develops a cache runs at once, across its clones. Each holds 0.5 to 1 GB of a large
-/// RAW while it runs.
-const DEVELOPS: usize = 2;
-
-/// Thumbnails on disk, one JPEG per (files, sizes, mtimes, edits) under `dir`. Clones share
-/// the bound on develops.
+/// Thumbnails on disk, one JPEG per (files, sizes, mtimes, edits) under `dir`.
 #[derive(Clone, Debug)]
 pub struct ThumbCache {
     dir: PathBuf,
-    develops: Arc<Gate>,
     failing: Arc<AtomicBool>,
+}
+
+/// A thumbnail pool runs a develop as a heavy job, two at most: each holds a RAW's
+/// half-size decode while it runs.
+impl Work<(Asset, EditParams)> for ThumbCache {
+    type Output = Result<Thumbnail, ThumbError>;
+    const HEAVY: usize = 2;
+
+    fn light(&self, (asset, edits): &(Asset, EditParams)) -> Option<Self::Output> {
+        self.without_develop(asset, edits).transpose()
+    }
+
+    fn heavy(&self, (asset, edits): &(Asset, EditParams)) -> Self::Output {
+        self.develop(asset, edits)
+    }
 }
 
 impl ThumbCache {
     pub fn new(dir: PathBuf) -> ThumbCache {
         ThumbCache {
             dir,
-            develops: Arc::new(Gate::new(DEVELOPS)),
             failing: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -89,6 +99,18 @@ impl ThumbCache {
     /// then a develop; an edited asset always renders its develop through the pipeline. A
     /// thumbnail the cache cannot store is still returned.
     pub fn thumbnail(&self, asset: &Asset, edits: &EditParams) -> Result<Thumbnail, ThumbError> {
+        match self.without_develop(asset, edits)? {
+            Some(thumbnail) => Ok(thumbnail),
+            None => self.develop(asset, edits),
+        }
+    }
+
+    /// `thumbnail` up to the develop: `None` when only a develop can make it.
+    pub fn without_develop(
+        &self,
+        asset: &Asset,
+        edits: &EditParams,
+    ) -> Result<Option<Thumbnail>, ThumbError> {
         let primary = asset.primary();
         if primary.format() == Format::Heic {
             return Err(ThumbError::Unsupported {
@@ -98,21 +120,34 @@ impl ThumbCache {
         }
         let path = self.path_for(asset, edits)?;
         if let Ok(image) = image::open(&path) {
-            return Ok(Thumbnail {
+            return Ok(Some(Thumbnail {
                 image: image.into_rgb8(),
                 source: ThumbSource::Cache,
                 not_cached: None,
-            });
+            }));
         }
-        let mut thumbnail = make(asset, edits, &self.develops)?;
-        match self.store(&path, &thumbnail.image) {
+        let Some(thumbnail) = make(asset, edits)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.stored(&path, thumbnail)))
+    }
+
+    /// The asset's thumbnail developed through the pipeline under `edits`, and stored.
+    pub fn develop(&self, asset: &Asset, edits: &EditParams) -> Result<Thumbnail, ThumbError> {
+        let path = self.path_for(asset, edits)?;
+        Ok(self.stored(&path, develop(asset.primary(), edits)?))
+    }
+
+    /// Stores `thumbnail` at `path`; a failure is noted on it, once until a store works.
+    fn stored(&self, path: &Path, mut thumbnail: Thumbnail) -> Thumbnail {
+        match self.store(path, &thumbnail.image) {
             Ok(()) => self.failing.store(false, Ordering::Relaxed),
             Err(e) if !self.failing.swap(true, Ordering::Relaxed) => {
                 thumbnail.not_cached = Some(e.to_string());
             }
             Err(_) => {}
         }
-        Ok(thumbnail)
+        thumbnail
     }
 
     /// `dir/<blake3 of every file's path, size, and mtime, plus the edits>.jpg`.
@@ -162,10 +197,12 @@ impl ThumbCache {
     }
 }
 
-fn make(asset: &Asset, edits: &EditParams, develops: &Gate) -> Result<Thumbnail, ThumbError> {
+/// The thumbnail from the cheapest source short of a develop, or `None` when a develop is
+/// the only one.
+fn make(asset: &Asset, edits: &EditParams) -> Result<Option<Thumbnail>, ThumbError> {
     let primary = asset.primary();
     if edits.any_enabled() {
-        return develops.pass(|| develop(primary, edits));
+        return Ok(None);
     }
     if primary.format().is_raw() {
         if let Some(preview) = embedded_preview(primary.path())? {
@@ -173,26 +210,26 @@ fn make(asset: &Asset, edits: &EditParams, develops: &Gate) -> Result<Thumbnail,
                 shrink(DynamicImage::ImageRgb8(preview.image)),
                 preview.orientation,
             );
-            return Ok(Thumbnail {
+            return Ok(Some(Thumbnail {
                 image,
                 source: ThumbSource::EmbeddedPreview,
                 not_cached: None,
-            });
+            }));
         }
         return match asset {
-            Asset::Pair { jpeg, .. } => Ok(Thumbnail {
+            Asset::Pair { jpeg, .. } => Ok(Some(Thumbnail {
                 image: encoded(jpeg.path())?,
                 source: ThumbSource::PairedJpeg,
                 not_cached: None,
-            }),
-            Asset::Single { .. } => develops.pass(|| develop(primary, edits)),
+            })),
+            Asset::Single { .. } => Ok(None),
         };
     }
-    Ok(Thumbnail {
+    Ok(Some(Thumbnail {
         image: encoded(primary.path())?,
         source: ThumbSource::Encoded,
         not_cached: None,
-    })
+    }))
 }
 
 /// A JPEG, PNG, or TIFF decoded with its own EXIF orientation applied.
@@ -231,45 +268,6 @@ fn develop(file: &File, edits: &EditParams) -> Result<Thumbnail, ThumbError> {
     })
 }
 
-/// Lets at most `limit` callers run at once; the rest wait their turn.
-#[derive(Debug)]
-struct Gate {
-    inside: Mutex<usize>,
-    left: Condvar,
-    limit: usize,
-}
-
-impl Gate {
-    fn new(limit: usize) -> Gate {
-        Gate {
-            inside: Mutex::new(0),
-            left: Condvar::new(),
-            limit,
-        }
-    }
-
-    fn pass<T>(&self, run: impl FnOnce() -> T) -> T {
-        let mut inside = self.inside.lock().expect("gate lock");
-        while *inside >= self.limit {
-            inside = self.left.wait(inside).expect("gate lock");
-        }
-        *inside += 1;
-        drop(inside);
-        let _leave = Leave(self);
-        run()
-    }
-}
-
-/// Leaves the gate when dropped, so a caller that panics still makes room.
-struct Leave<'a>(&'a Gate);
-
-impl Drop for Leave<'_> {
-    fn drop(&mut self) {
-        *self.0.inside.lock().expect("gate lock") -= 1;
-        self.0.left.notify_one();
-    }
-}
-
 fn shrink(image: DynamicImage) -> DynamicImage {
     if image.width().max(image.height()) > THUMB_EDGE {
         image.thumbnail(THUMB_EDGE, THUMB_EDGE)
@@ -302,53 +300,6 @@ pub fn image_orientation(orientation: Orientation) -> metadata::Orientation {
 mod tests {
     use super::*;
     use crema_core::LinearImage;
-    use std::panic;
-    use std::sync::Barrier;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::thread;
-    use std::time::Duration;
-
-    #[test]
-    fn a_gate_lets_its_limit_in_at_once_and_no_more() {
-        let gate = Arc::new(Gate::new(2));
-        let inside = Arc::new(AtomicUsize::new(0));
-        let most = Arc::new(AtomicUsize::new(0));
-        let start = Arc::new(Barrier::new(6));
-        let threads: Vec<_> = (0..6)
-            .map(|_| {
-                let (gate, inside, most, start) = (
-                    Arc::clone(&gate),
-                    Arc::clone(&inside),
-                    Arc::clone(&most),
-                    Arc::clone(&start),
-                );
-                thread::spawn(move || {
-                    start.wait();
-                    gate.pass(|| {
-                        let now = inside.fetch_add(1, Ordering::SeqCst) + 1;
-                        most.fetch_max(now, Ordering::SeqCst);
-                        thread::sleep(Duration::from_millis(30));
-                        inside.fetch_sub(1, Ordering::SeqCst);
-                    })
-                })
-            })
-            .collect();
-        for thread in threads {
-            thread.join().unwrap();
-        }
-        assert_eq!(most.load(Ordering::SeqCst), 2);
-        assert_eq!(*gate.inside.lock().unwrap(), 0);
-    }
-
-    #[test]
-    fn a_caller_that_panics_leaves_the_gate() {
-        let gate = Gate::new(1);
-        let panicked = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            gate.pass(|| panic!("boom"));
-        }));
-        assert!(panicked.is_err());
-        assert_eq!(gate.pass(|| 7), 7, "the gate is open again");
-    }
 
     #[test]
     fn image_crate_orientation_matches_pipeline_orient() {

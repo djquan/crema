@@ -2,9 +2,32 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use crema_core::{Asset, EditParams};
 use crema_library::{
-    Dirs, PriorityPool, Problem, Root, ThumbCache, ThumbError, ThumbSource, scan, thumb_workers,
+    Dirs, PriorityPool, Problem, Root, ThumbCache, ThumbError, ThumbSource, Thumbnail, Work, scan,
+    thumb_workers,
 };
+
+/// The thumbnail cache's work, timing the run that made each thumbnail.
+struct Timed(ThumbCache);
+
+type Job = (Asset, EditParams);
+
+impl Work<Job> for Timed {
+    type Output = (Result<Thumbnail, ThumbError>, Duration);
+    const HEAVY: usize = <ThumbCache as Work<Job>>::HEAVY;
+
+    fn light(&self, job: &Job) -> Option<Self::Output> {
+        let started = Instant::now();
+        let made = self.0.light(job)?;
+        Some((made, started.elapsed()))
+    }
+
+    fn heavy(&self, job: &Job) -> Self::Output {
+        let started = Instant::now();
+        (self.0.heavy(job), started.elapsed())
+    }
+}
 
 /// Scans `dir` with its subfolders and makes every thumbnail on `thumb_workers()` pool workers,
 /// as the grid would on a cold cache, timing each job. `cache` is the cache base (thumbnails go in
@@ -35,13 +58,8 @@ pub fn run(dir: &Path, cache: Option<&Path>) -> Result<(), String> {
     let scanned = started.elapsed();
 
     let edited = jobs.iter().filter(|(_, edits)| edits.any_enabled()).count();
-    let cache = ThumbCache::new(thumbs.clone());
     let workers = thumb_workers();
-    let (pool, results) = PriorityPool::new(workers, move |(asset, edits)| {
-        let started = Instant::now();
-        let result = cache.thumbnail(asset, edits);
-        (result, started.elapsed())
-    });
+    let (pool, results) = PriorityPool::new(workers, Timed(ThumbCache::new(thumbs.clone())));
     for (index, (asset, edits)) in jobs.into_iter().enumerate() {
         pool.request(asset.id(), index, (asset, edits));
     }
