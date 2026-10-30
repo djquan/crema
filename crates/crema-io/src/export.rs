@@ -251,7 +251,7 @@ pub struct Tags<'a> {
 /// Encodes `img` with `tags`. Pixels are written as given: resizing and the transfer curve
 /// are the pipeline's job.
 pub fn encode(img: &Rgb16Image, format: ExportFormat, tags: &Tags) -> Result<Vec<u8>, ExportError> {
-    let mut fields = exif_fields(tags, img.width, img.height);
+    let mut fields = exif_fields(tags, format, img.width, img.height);
     let packet = xmp_packet(tags);
     let quality = match format {
         ExportFormat::Tiff16 => return tiff(img, tags.dpi, fields, packet.as_deref()),
@@ -343,19 +343,33 @@ fn resolution_fields(dpi: Dpi) -> [Field; 3] {
     ]
 }
 
-/// The EXIF fields for the kept metadata and the copyright; empty when there is neither.
-fn exif_fields(tags: &Tags, width: u32, height: u32) -> Vec<Field> {
+/// The EXIF fields for the kept metadata and the copyright, with the tags EXIF requires of
+/// `format` (as `exiftool -validate` checks them); empty when there is neither.
+fn exif_fields(tags: &Tags, format: ExportFormat, width: u32, height: u32) -> Vec<Field> {
     let mut fields = Vec::new();
     if let Some(copyright) = tags.copyright {
         fields.push(field(Tag::Copyright, ascii(copyright.as_str())));
     }
     if let Some(metadata) = tags.kept {
-        fields.extend(kept_fields(metadata, width, height));
+        fields.extend(kept_fields(metadata));
+        if format != ExportFormat::Tiff16 {
+            fields.extend([
+                field(Tag::PixelXDimension, Value::Long(vec![width])),
+                field(Tag::PixelYDimension, Value::Long(vec![height])),
+            ]);
+        }
+        if matches!(format, ExportFormat::Jpeg(_)) {
+            let ycbcr = Value::Undefined(vec![1, 2, 3, 0], 0);
+            fields.push(field(Tag::ComponentsConfiguration, ycbcr));
+        }
+    }
+    if matches!(format, ExportFormat::Jpeg(_)) && !fields.is_empty() {
+        fields.push(field(Tag::YCbCrPositioning, short(1)));
     }
     fields
 }
 
-fn kept_fields(metadata: &KeptMetadata, width: u32, height: u32) -> Vec<Field> {
+fn kept_fields(metadata: &KeptMetadata) -> Vec<Field> {
     let rational = |v: f64, denom: u32| {
         Value::Rational(vec![Rational::from((
             (v * f64::from(denom)).round() as u32,
@@ -363,12 +377,11 @@ fn kept_fields(metadata: &KeptMetadata, width: u32, height: u32) -> Vec<Field> {
         ))])
     };
     let mut fields = vec![
-        field(Tag::ExifVersion, Value::Undefined(b"0230".to_vec(), 0)),
+        field(Tag::ExifVersion, Value::Undefined(b"0231".to_vec(), 0)),
+        field(Tag::FlashpixVersion, Value::Undefined(b"0100".to_vec(), 0)),
         field(Tag::Orientation, short(1)),
         field(Tag::Software, ascii("Crema")),
         field(Tag::ColorSpace, short(1)),
-        field(Tag::PixelXDimension, Value::Long(vec![width])),
-        field(Tag::PixelYDimension, Value::Long(vec![height])),
     ];
     if let Some(camera) = &metadata.camera {
         fields.push(field(Tag::Make, ascii(&camera.make)));

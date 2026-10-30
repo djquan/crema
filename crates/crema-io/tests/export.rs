@@ -457,6 +457,49 @@ fn kept_keywords_reach_every_format_as_lightroom_writes_them() {
 }
 
 #[test]
+fn exiftool_validates_every_format_kept_or_stripped() {
+    let dir = TempDir::new("validate");
+    let metadata = KeptMetadata {
+        keywords: [KeywordPath::parse("Animals > Dog").unwrap()].into(),
+        ..kept()
+    };
+    let copyright = Copyright::new("© Crema").unwrap();
+    for (format, ext) in formats() {
+        for (name, tags) in [
+            ("stripped", Tags::default()),
+            ("kept", keeping(&metadata)),
+            (
+                "copyright",
+                Tags {
+                    copyright: Some(&copyright),
+                    ..Tags::default()
+                },
+            ),
+            (
+                "both",
+                Tags {
+                    copyright: Some(&copyright),
+                    ..keeping(&metadata)
+                },
+            ),
+        ] {
+            let path = dir.path().join(format!("{name}.{ext}"));
+            std::fs::write(&path, encode(&gradient(), format, &tags).unwrap()).unwrap();
+            let out = std::process::Command::new("exiftool")
+                .args(["-validate", "-warning", "-error", "-a", "-s3"])
+                .arg(&path)
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8(out.stdout).unwrap(),
+                "OK\n",
+                "{name}.{ext}"
+            );
+        }
+    }
+}
+
+#[test]
 fn pixels_per_metre_round_to_the_nearest() {
     let ppm: Vec<u32> = Dpi::PRESETS.iter().map(|d| d.pixels_per_metre()).collect();
     assert_eq!(ppm, [2835, 3780, 5906, 9449, 11811, 14173]);
