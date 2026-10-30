@@ -12,6 +12,18 @@ pub(crate) struct Entry {
     value_len: u64,
 }
 
+impl Entry {
+    /// Where the entry's value ends in the file: 0 when it sits within the entry.
+    #[cfg(test)]
+    pub(crate) fn end(&self) -> u64 {
+        if self.value_len <= 4 {
+            0
+        } else {
+            self.value_at + self.value_len
+        }
+    }
+}
+
 pub(crate) struct Tiff<R> {
     reader: R,
     len: u64,

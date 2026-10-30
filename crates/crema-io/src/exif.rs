@@ -503,6 +503,48 @@ mod tests {
     use crate::fixture;
     use std::io::Cursor;
 
+    /// Where the Exif IFD of `path` starts and where the last of its values ends.
+    fn exif_ifd_span(path: &Path) -> (u64, u64) {
+        let mut tiff = crate::tiff::Tiff::open(fs::File::open(path).unwrap())
+            .unwrap()
+            .unwrap();
+        let (ifd0, _) = tiff.entries(tiff.ifd0()).unwrap();
+        let pointer = ifd0.iter().find(|e| e.tag == 0x8769).unwrap();
+        let at = u32::from_le_bytes(tiff.value(pointer).unwrap().unwrap().try_into().unwrap());
+        let (entries, _) = tiff.entries(at).unwrap();
+        let table_end = u64::from(at) + 2 + 12 * entries.len() as u64 + 4;
+        let end = entries
+            .iter()
+            .map(|e| e.end())
+            .max()
+            .unwrap()
+            .max(table_end);
+        (u64::from(at), end)
+    }
+
+    /// rawler reads a truncated head without complaint, so a head is trusted only because
+    /// every cut that leaves out part of the metadata makes rawler fail outright. Every byte
+    /// through the Exif IFD's values, then every 64 bytes past the first head that parses.
+    #[test]
+    fn a_head_rawler_accepts_agrees_with_the_full_read() {
+        let path = fixture("DSC00294.ARW");
+        let full = ShotInfo::from(read_exif(&path).unwrap());
+        let (start, end) = exif_ifd_span(&path);
+        let parsed = |len: u64| shot_from_source(&path, &head_source(&path, len).unwrap());
+        for len in start..=end {
+            assert_eq!(parsed(len), None, "cut at {len}, inside {start}..{end}");
+        }
+        let first = (end..FIRST_HEAD)
+            .step_by(64)
+            .find(|&len| parsed(len).is_some())
+            .expect("the metadata lies in the first head");
+        for len in (end..first + (16 << 10)).step_by(64) {
+            if let Some(info) = parsed(len) {
+                assert_eq!(info, full, "cut at {len}");
+            }
+        }
+    }
+
     #[test]
     fn iso_reads_the_long_tags_only_when_the_short_one_is_saturated() {
         assert_eq!(iso(Some(400), Some(102_400), None), Some(400));
