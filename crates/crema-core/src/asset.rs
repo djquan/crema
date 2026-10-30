@@ -2,6 +2,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+use unicode_normalization::UnicodeNormalization;
+
 /// Identifies an asset for the lifetime of a library. A blake3 hash of the asset's primary
 /// file path (the RAW of a pair), so it is stable across processes and unique even when
 /// several assets share a stem.
@@ -232,11 +234,11 @@ pub fn group_into_assets(paths: impl IntoIterator<Item = PathBuf>) -> Vec<Asset>
     let dir_of = |file: &File| file.path.parent().unwrap_or(Path::new("")).to_path_buf();
     let names: HashSet<(PathBuf, Vec<u8>)> = files
         .iter()
-        .map(|file| (dir_of(file), fold(file.name())))
+        .map(|file| (dir_of(file), fold_name(file.name())))
         .collect();
     let mut groups: BTreeMap<(PathBuf, Vec<u8>), Vec<File>> = BTreeMap::new();
     for file in files {
-        let stem = fold(file.path.file_stem().unwrap_or_default());
+        let stem = fold_name(file.path.file_stem().unwrap_or_default());
         groups.entry((dir_of(&file), stem)).or_default().push(file);
     }
 
@@ -277,10 +279,11 @@ pub fn group_into_assets(paths: impl IntoIterator<Item = PathBuf>) -> Vec<Asset>
 }
 
 /// A name as a case-insensitive filesystem compares it. Lowercasing approximates APFS's case
-/// folding; names that are not UTF-8 fold only their ASCII letters.
-fn fold(name: &OsStr) -> Vec<u8> {
+/// folding, and NFC makes `Café` typed on macOS (NFD) and `Café` from Windows or a zip (NFC)
+/// one name, as APFS and HFS+ do. Names that are not UTF-8 fold only their ASCII letters.
+pub fn fold_name(name: &OsStr) -> Vec<u8> {
     match name.to_str() {
-        Some(name) => name.to_lowercase().into_bytes(),
+        Some(name) => name.nfc().collect::<String>().to_lowercase().into_bytes(),
         None => name.as_encoded_bytes().to_ascii_lowercase(),
     }
 }
@@ -409,6 +412,34 @@ mod tests {
             }]
         );
         assert_eq!(sidecars(&assets), paths(&["/p/X.xmp"]));
+    }
+
+    /// `Café` composed (NFC) and decomposed (NFD) are one name on APFS and HFS+, so files
+    /// spelled both ways share a stem.
+    #[test]
+    fn stems_match_regardless_of_unicode_normalization() {
+        let nfc = "/p/Caf\u{e9}.ORF";
+        let nfd = "/p/Cafe\u{301}.jpg";
+        assert_eq!(
+            group_into_assets(paths(&[nfc, nfd])),
+            vec![Asset::Pair {
+                raw: file(nfc),
+                jpeg: file(nfd),
+                sidecar: SidecarName::Stem,
+            }]
+        );
+        let nfd_png = "/p/Cafe\u{301}.png";
+        let nfc_jpg = "/p/Caf\u{e9}.JPG";
+        let assets = group_into_assets(paths(&[nfc_jpg, nfd_png]));
+        assert_eq!(assets.len(), 2);
+        assert!(
+            assets.iter().all(|a| a.sidecar_name() == SidecarName::FileName),
+            "{assets:?}"
+        );
+        assert_eq!(
+            fold_name(OsStr::new("Cafe\u{301}.JPG")),
+            fold_name(OsStr::new("CAF\u{c9}.jpg"))
+        );
     }
 
     #[test]

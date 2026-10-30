@@ -544,3 +544,37 @@ fn a_directory_with_no_images_produces_no_batch() {
         .collect();
     assert_eq!(dirs, vec![dir.path().join("photos")]);
 }
+
+/// On APFS a path typed in the other Unicode normalization still names the file, so the
+/// asset must be found and its sidecar written beside the file as listed.
+#[test]
+fn asset_of_accepts_a_name_in_the_other_unicode_normalization() {
+    let dir = TempDir::new("asset-of-nfc");
+    let nfd = dir.copy_fixture("IMG_4002.JPG", "Cafe\u{301}.JPG");
+    let nfc = dir.path().join("Caf\u{e9}.JPG");
+    if !nfc.is_file() {
+        eprintln!("skipped: this filesystem keeps NFC and NFD names apart");
+        return;
+    }
+    let asset = crema_library::asset_of(&nfc).unwrap().unwrap();
+    assert_eq!(asset.primary().path(), nfd, "the listed spelling wins");
+    assert_eq!(
+        crema_library::asset_of(&nfd).unwrap(),
+        Some(asset.clone())
+    );
+    let spelled_upper = dir.path().join("CAF\u{c9}.jpg");
+    assert_eq!(
+        crema_library::asset_of(&spelled_upper).unwrap(),
+        Some(asset)
+    );
+}
+
+/// Stems differing only in normalization are one stem on this filesystem, so two non-RAW
+/// files spelled both ways must not share `STEM.xmp`.
+#[test]
+fn stems_differing_only_by_unicode_normalization_never_share_a_sidecar() {
+    let dir = TempDir::new("nfc-stems");
+    dir.copy_fixture("IMG_4002.JPG", "Caf\u{e9}.JPG");
+    dir.write("Cafe\u{301}.png", b"not decoded here");
+    assert_independent_sidecars(&dir, &["Caf\u{e9}.JPG", "Cafe\u{301}.png"]);
+}

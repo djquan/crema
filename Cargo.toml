@@ -26,6 +26,7 @@ directories = "6"
 toml = "1.1"
 trash = "5.2"
 blake3 = "1.8"
+unicode-normalization = "0.1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

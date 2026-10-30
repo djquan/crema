@@ -8,7 +8,7 @@ mod orientation;
 mod query;
 mod rating;
 
-pub use asset::{Asset, AssetId, File, Format, RawKind, SidecarName, group_into_assets};
+pub use asset::{Asset, AssetId, File, Format, RawKind, SidecarName, fold_name, group_into_assets};
 pub use edit::{
     Aspect, BlackWhite, CropRect, Curve, CurvePoint, Curves, Detail, EditParams, Enhance, Geometry,
     Hsl, HslBand, Levels, Module, Rotation, SplitToning, Tone, Vignette, WhiteBalance,

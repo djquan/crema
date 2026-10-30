@@ -3,7 +3,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crema_core::{Asset, AssetMeta, EditParams, group_into_assets};
+use crema_core::{Asset, AssetMeta, EditParams, fold_name, group_into_assets};
 use crema_io::xmp::{self, EditsError, XmpError};
 use crema_io::{ExifError, read_shot_info};
 use rayon::prelude::*;
@@ -141,7 +141,9 @@ fn list(dir: &Path) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
 }
 
 /// The asset `path` belongs to, found by grouping its directory, so a RAW finds its JPEG and
-/// either half of a pair finds the pair. `None` for a file Crema does not list.
+/// either half of a pair finds the pair. `None` for a file Crema does not list. The name may
+/// be spelled in another case or Unicode normalization than the directory lists it, as a
+/// shell on a case-insensitive filesystem hands it over; the listed spelling wins.
 pub fn asset_of(path: &Path) -> io::Result<Option<Asset>> {
     let dir = fs::canonicalize(path.parent().unwrap_or(Path::new(".")))?;
     let name = path
@@ -152,9 +154,18 @@ pub fn asset_of(path: &Path) -> io::Result<Option<Asset>> {
         return Err(io::Error::new(io::ErrorKind::NotFound, "no such file"));
     }
     let (files, _) = list(&dir)?;
-    Ok(group_into_assets(files)
-        .into_iter()
-        .find(|asset| asset.files().any(|f| f.path() == path)))
+    let assets = group_into_assets(files);
+    let holds = |asset: &Asset, same: &dyn Fn(&Path) -> bool| asset.files().any(|f| same(f.path()));
+    let folded = fold_name(name);
+    Ok(assets
+        .iter()
+        .find(|asset| holds(asset, &|p| p == path))
+        .or_else(|| {
+            assets
+                .iter()
+                .find(|asset| holds(asset, &|p| fold_name(p.file_name().unwrap_or_default()) == folded))
+        })
+        .cloned())
 }
 
 /// Walks `roots` and hands each directory's assets to `on_batch` as they are read, at most
