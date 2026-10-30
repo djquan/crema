@@ -217,7 +217,8 @@ fn upright(image: DynamicImage, orientation: Orientation) -> RgbImage {
     image.into_rgb8()
 }
 
-pub(crate) fn image_orientation(orientation: Orientation) -> metadata::Orientation {
+/// The `image` crate's name for an EXIF orientation.
+pub fn image_orientation(orientation: Orientation) -> metadata::Orientation {
     match orientation {
         Orientation::Normal => metadata::Orientation::NoTransforms,
         Orientation::FlipHorizontal => metadata::Orientation::FlipHorizontal,
