@@ -1,0 +1,109 @@
+use std::collections::HashMap;
+use std::time::SystemTime;
+
+use crema_core::{Asset, AssetId, AssetMeta, Metadata, Query, select};
+use crema_library::Scanned;
+
+/// One scanned asset and the sidecar mtime its metadata was read at (`None` when it had no
+/// sidecar), so a later check can tell whether another app rewrote it.
+#[derive(Clone, Debug)]
+pub struct Arrival {
+    pub scanned: Scanned,
+    pub sidecar_mtime: Option<SystemTime>,
+}
+
+/// Every asset of the open folder with its metadata, and the ids the current query shows,
+/// in order.
+#[derive(Debug, Default)]
+pub struct Library {
+    assets: Vec<Asset>,
+    meta: Metadata,
+    sidecar_mtimes: HashMap<AssetId, Option<SystemTime>>,
+    by_id: HashMap<AssetId, usize>,
+    shown: Vec<AssetId>,
+    position: HashMap<AssetId, usize>,
+}
+
+impl Library {
+    /// Adds or replaces assets. The shown list is stale until `requery`.
+    pub fn add(&mut self, arrivals: impl IntoIterator<Item = Arrival>) {
+        for Arrival {
+            scanned,
+            sidecar_mtime,
+        } in arrivals
+        {
+            let id = scanned.asset.id();
+            self.meta.insert(id, scanned.meta);
+            self.sidecar_mtimes.insert(id, sidecar_mtime);
+            match self.by_id.get(&id) {
+                Some(&i) => self.assets[i] = scanned.asset,
+                None => {
+                    self.by_id.insert(id, self.assets.len());
+                    self.assets.push(scanned.asset);
+                }
+            }
+        }
+    }
+
+    pub fn remove(&mut self, ids: &[AssetId]) {
+        for id in ids {
+            self.meta.remove(id);
+            self.sidecar_mtimes.remove(id);
+        }
+        self.assets.retain(|a| !ids.contains(&a.id()));
+        self.by_id = self
+            .assets
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (a.id(), i))
+            .collect();
+    }
+
+    pub fn requery(&mut self, query: &Query) {
+        self.shown = select(&self.assets, &self.meta, query);
+        self.position = self
+            .shown
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| (id, i))
+            .collect();
+    }
+
+    pub fn shown(&self) -> &[AssetId] {
+        &self.shown
+    }
+
+    pub fn position(&self, id: AssetId) -> Option<usize> {
+        self.position.get(&id).copied()
+    }
+
+    pub fn asset(&self, id: AssetId) -> Option<&Asset> {
+        self.by_id.get(&id).map(|&i| &self.assets[i])
+    }
+
+    pub fn assets(&self) -> &[Asset] {
+        &self.assets
+    }
+
+    pub fn meta(&self, id: AssetId) -> Option<&AssetMeta> {
+        self.meta.get(&id)
+    }
+
+    pub fn meta_mut(&mut self, id: AssetId) -> Option<&mut AssetMeta> {
+        self.meta.get_mut(&id)
+    }
+
+    pub fn sidecar_mtime(&self, id: AssetId) -> Option<SystemTime> {
+        self.sidecar_mtimes.get(&id).copied().flatten()
+    }
+
+    pub fn set_sidecar_mtime(&mut self, id: AssetId, mtime: Option<SystemTime>) {
+        if self.by_id.contains_key(&id) {
+            self.sidecar_mtimes.insert(id, mtime);
+        }
+    }
+
+    pub fn total(&self) -> usize {
+        self.assets.len()
+    }
+}
