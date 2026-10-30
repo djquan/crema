@@ -287,9 +287,10 @@ pub enum Message {
     ScrollTo(f32),
     WindowResized(Size),
     WindowFocused,
-    /// Whether the open folder is there, as a check found it.
+    /// Whether `folder`, the open folder or the part of it found missing, is there.
     RootChecked {
         generation: u64,
+        folder: PathBuf,
         present: bool,
         by: RootCheck,
     },
@@ -461,10 +462,10 @@ pub enum Effect {
     DropWrites(Vec<AssetId>),
     /// Write what is waiting now instead of after the debounce, as when quitting.
     FlushWrites,
-    /// Send `Message::RootChecked` saying whether `root` is there, after `by`'s delay.
+    /// Send `Message::RootChecked` saying whether `folder` is there, after `by`'s delay.
     CheckRoot {
         generation: u64,
-        root: PathBuf,
+        folder: PathBuf,
         by: RootCheck,
     },
     /// Send `Message::RetryWrites(round)` after `after`.
@@ -748,6 +749,8 @@ impl App {
                 }
                 for id in &gone {
                     self.thumbs.remove(id);
+                    self.thumb_seen.remove(id);
+                    self.abandoned_thumbs.remove(id);
                 }
                 self.saves.forget(&gone);
                 self.library.remove(&gone);
@@ -813,9 +816,7 @@ impl App {
                 self.refresh_thumbs()
             }
             Message::ScrollTo(y) => {
-                let count = self.library.shown().len();
-                let end = (self.layout().content_height(count) - self.grid_size.height).max(0.0);
-                self.scroll_y = y.clamp(0.0, end);
+                self.scroll_y = y.clamp(0.0, self.scroll_end());
                 let mut effects = vec![Effect::ScrollTo(self.scroll_y)];
                 effects.extend(self.refresh_thumbs());
                 effects
@@ -824,15 +825,17 @@ impl App {
                 self.window = size;
                 self.grid_size = self.grid_size_for(size);
                 let mut effects = self.rerender();
+                effects.extend(self.keep_scroll_in_range());
                 effects.extend(self.refresh_thumbs());
                 effects
             }
             Message::WindowFocused => self.check_root(RootCheck::Focus),
             Message::RootChecked {
                 generation,
+                folder,
                 present,
                 by,
-            } => self.root_checked(generation, present, by),
+            } => self.root_checked(generation, folder, present, by),
             Message::WindowUnfocused => self.end_drag(),
             Message::Sort(SortChoice(key)) => {
                 self.config.last_query.sort = key;
@@ -929,6 +932,7 @@ impl App {
                 self.sidebar = !self.sidebar;
                 self.grid_size = self.grid_size_for(self.window);
                 let mut effects = self.rerender();
+                effects.extend(self.keep_scroll_in_range());
                 effects.extend(self.refresh_thumbs());
                 effects
             }
@@ -1184,34 +1188,42 @@ impl App {
         effects
     }
 
-    /// Asks whether the open folder is still there: a volume can be ejected under it.
+    /// Asks whether the open folder is still there, a volume can be ejected under it, or
+    /// the part of it a write found missing.
     fn check_root(&self, by: RootCheck) -> Vec<Effect> {
         let Some(root) = self.folder.and_then(|i| self.config.roots.get(i)) else {
             return Vec::new();
         };
         vec![Effect::CheckRoot {
             generation: self.scan_generation,
-            root: root.path.clone(),
+            folder: self.saves.folder_missing.as_ref().unwrap_or(&root.path).clone(),
             by,
         }]
     }
 
     /// A vanished folder holds writes back and shows as unavailable; once it is back the
-    /// writes go out and sidecars are read again. Its sidecars are not read while it is
-    /// gone, which would show every rating as cleared.
-    fn root_checked(&mut self, generation: u64, present: bool, by: RootCheck) -> Vec<Effect> {
-        if generation != self.scan_generation {
+    /// writes go out, sidecars are read again, and thumbnails that failed are asked for
+    /// again. Its sidecars are not read while it is gone, which would show every rating as
+    /// cleared.
+    fn root_checked(
+        &mut self,
+        generation: u64,
+        folder: PathBuf,
+        present: bool,
+        by: RootCheck,
+    ) -> Vec<Effect> {
+        if generation != self.scan_generation || self.folder.is_none() {
             return Vec::new();
         }
-        let Some(root) = self.folder.and_then(|i| self.config.roots.get(i)) else {
-            return Vec::new();
-        };
         let mut effects = Vec::new();
         if !present {
-            self.saves.folder_missing = Some(root.path.clone());
-        } else if self.saves.folder_missing.as_ref() == Some(&root.path) {
+            self.saves.folder_missing.get_or_insert(folder);
+        } else if self.saves.folder_missing.as_ref() == Some(&folder) {
             effects.extend(self.saves.retry());
             effects.extend(self.recheck());
+            self.thumbs
+                .retain(|_, thumb| !matches!(thumb, Thumb::Failed { .. }));
+            effects.extend(self.refresh_thumbs());
         } else if by == RootCheck::Focus {
             effects.extend(self.recheck());
         }
@@ -1230,6 +1242,8 @@ impl App {
         self.warned.clear();
         self.library = Library::default();
         self.thumbs.clear();
+        self.thumb_seen.clear();
+        self.abandoned_thumbs.clear();
         self.selection.clear();
         self.dialog = None;
         self.scroll_y = 0.0;
@@ -1256,7 +1270,8 @@ impl App {
         let shown = self.library.shown();
         let fallback = old.and_then(|i| shown.get(i.min(shown.len().saturating_sub(1))).copied());
         self.selection.retain(shown, fallback);
-        let mut effects = self.recheck_compare(old);
+        let mut effects = self.keep_scroll_in_range();
+        effects.extend(self.recheck_compare(old));
         if let Some(viewer) = self.viewer()
             && self.library.position(viewer.asset).is_none()
         {
@@ -1270,6 +1285,22 @@ impl App {
         self.requested_visible = None;
         effects.extend(self.refresh_with(stale));
         effects
+    }
+
+    /// Brings the scroll back when the grid got shorter. The scrollable clamps itself
+    /// without saying so, which would leave `scroll_y` past the last row.
+    fn keep_scroll_in_range(&mut self) -> Vec<Effect> {
+        let end = self.scroll_end();
+        if self.scroll_y <= end {
+            return Vec::new();
+        }
+        self.scroll_y = end;
+        vec![Effect::ScrollTo(end)]
+    }
+
+    fn scroll_end(&self) -> f32 {
+        let count = self.library.shown().len();
+        (self.layout().content_height(count) - self.grid_size.height).max(0.0)
     }
 
     /// Requests thumbnails for the visible cells and one screen around them, reorders the
@@ -1669,6 +1700,7 @@ impl App {
         }
         self.config.thumbnail_size = size;
         let mut effects = vec![self.save()];
+        effects.extend(self.keep_scroll_in_range());
         effects.extend(self.reveal_focus());
         effects.extend(self.refresh_thumbs());
         effects
@@ -1725,12 +1757,12 @@ pub fn thousands(n: usize) -> String {
     out
 }
 
-/// Why an asset Crema cannot decode can be rated, flagged, and keyworded but not edited or
-/// exported.
 /// Decoded thumbnails held at most, about 500 MB at 512 pixels: some twenty screens of the
 /// default grid, for a sweep back to find its tiles.
 pub(crate) const THUMBS_HELD: usize = 720;
 
+/// Why an asset Crema cannot decode can be rated, flagged, and keyworded but not edited or
+/// exported.
 pub const NOT_DECODED: &str = "Crema does not decode HEIC, so it cannot edit or export it";
 
 /// Whether a scan warning about `path` is about one of `asset`'s files.

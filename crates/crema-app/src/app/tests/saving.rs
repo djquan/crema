@@ -521,3 +521,67 @@ fn the_timer_alone_finds_a_vanished_folder() {
     h.send(Message::WindowFocused);
     assert_eq!(h.app.unsaved_notice(), None, "focus finds it back too");
 }
+
+#[test]
+fn a_thumbnail_that_failed_while_the_folder_was_away_is_asked_for_when_it_returns() {
+    let mut h = Harness::fixtures();
+    let id = h.id(A);
+    let ticket = h.ticket(id);
+    h.send(Message::Thumb {
+        ticket,
+        id,
+        result: Err("No such file or directory (os error 2)".into()),
+    });
+    assert!(matches!(h.app.thumbs.get(&id), Some(Thumb::Failed { .. })));
+    let away = eject(&h);
+    h.tick_root();
+    assert!(
+        matches!(h.app.thumbs.get(&id), Some(Thumb::Failed { .. })),
+        "nothing is asked for while the folder is gone"
+    );
+    fs::rename(&away, h.dir.path()).unwrap();
+    h.thumbs.clear();
+    h.tick_root();
+    assert_eq!(h.app.saves.folder_missing, None);
+    assert!(
+        matches!(h.app.thumbs.get(&id), Some(Thumb::Pending { .. })),
+        "{:?}",
+        h.app.thumbs.get(&id)
+    );
+    assert!(
+        h.thumbs.iter().any(|e| matches!(
+            e,
+            Effect::Thumbs { requests, .. } if requests.iter().any(|r| r.id == id)
+        )),
+        "the tile is asked for again"
+    );
+}
+
+#[test]
+fn a_subfolder_that_returns_is_noticed_by_the_timer_and_lands_its_changes() {
+    let dir = TempDir::new("sub-away");
+    let sub = dir.path().join("card");
+    fs::create_dir(&sub).unwrap();
+    fs::copy(crate::testing::fixture(A), sub.join(A)).unwrap();
+    dir.copy(B);
+    let mut h = Harness::open(dir);
+    let away = h.dir.path().join("card-away");
+    fs::rename(&sub, &away).unwrap();
+    rate(&mut h, &[A], "3");
+    h.flush_writes();
+    assert_eq!(h.app.saves.folder_missing.as_ref(), Some(&sub));
+    h.writes.clear();
+    h.tick_root();
+    assert!(h.writes.is_empty(), "the subfolder is still gone");
+    assert_eq!(
+        h.app.saves.folder_missing.as_ref(),
+        Some(&sub),
+        "the root being there says nothing about the subfolder"
+    );
+    fs::rename(&away, &sub).unwrap();
+    h.tick_root();
+    assert_eq!(h.app.saves.folder_missing, None);
+    h.flush_writes();
+    assert_eq!(rating_on_disk(&h, A), 3);
+    assert_eq!(h.app.saves.len(), 0);
+}

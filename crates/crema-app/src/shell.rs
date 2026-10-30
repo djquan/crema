@@ -386,13 +386,14 @@ impl Shell {
             }
             Effect::CheckRoot {
                 generation,
-                root,
+                folder,
                 by,
             } => background("checking the folder", move || {
                 thread::sleep(by.delay());
                 Some(Event::App(Message::RootChecked {
                     generation,
-                    present: root.is_dir(),
+                    present: folder.is_dir(),
+                    folder,
                     by,
                 }))
             }),
@@ -550,7 +551,6 @@ impl Shell {
     }
 }
 
-/// Runs blocking work on its own thread and delivers the result as a task.
 /// Runs `work` on a thread of its own and delivers what it returns. A panic arrives as a
 /// notice that `what` failed, so a message the app waits for is never silently lost.
 fn background(

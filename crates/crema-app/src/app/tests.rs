@@ -172,18 +172,19 @@ impl Harness {
                 Effect::FlushWrites => self.flushes += 1,
                 Effect::CheckRoot {
                     generation,
-                    root,
+                    folder,
                     by: RootCheck::Focus,
                 } => self.send(Message::RootChecked {
                     generation,
-                    present: root.is_dir(),
+                    present: folder.is_dir(),
+                    folder,
                     by: RootCheck::Focus,
                 }),
                 Effect::CheckRoot {
                     generation,
-                    root,
+                    folder,
                     by: RootCheck::Timer,
-                } => self.root_timers.push((generation, root)),
+                } => self.root_timers.push((generation, folder)),
                 Effect::Exit => self.exits += 1,
             }
         }
@@ -191,10 +192,11 @@ impl Harness {
 
     /// Fires the timed folder checks waiting now.
     fn tick_root(&mut self) {
-        for (generation, root) in std::mem::take(&mut self.root_timers) {
+        for (generation, folder) in std::mem::take(&mut self.root_timers) {
             self.send(Message::RootChecked {
                 generation,
-                present: root.is_dir(),
+                present: folder.is_dir(),
+                folder,
                 by: RootCheck::Timer,
             });
         }
@@ -1440,6 +1442,70 @@ fn deliver_pending(app: &mut App) {
 fn ready(app: &App) -> usize {
     let ready = |t: &&Thumb| matches!(t, Thumb::Ready(_));
     app.thumbs.values().filter(ready).count()
+}
+
+#[test]
+fn a_list_that_shrinks_under_the_scroll_brings_the_grid_back_and_asks_for_its_rows() {
+    let mut app = big_library(3456);
+    deliver_pending(&mut app);
+    scroll_to_row(&mut app, 600);
+    deliver_pending(&mut app);
+    app.update(Message::Action(Action::DeselectAll));
+    let effects = app.update(Message::Search("IMG_020".into()));
+    assert_eq!(app.library.shown().len(), 100);
+    let end = app.layout().content_height(100) - app.grid_size.height;
+    assert_eq!(app.scroll_y, end.max(0.0));
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::ScrollTo(y) if *y == app.scroll_y)),
+        "the scrollable is told, since it sends nothing when it clamps itself"
+    );
+    assert!(!app.visible_range().is_empty());
+    let (visible, requested) = thumbs_effect(&effects).expect("the new rows are asked for");
+    assert_eq!(visible, app.visible_range());
+    assert!(!requested.is_empty());
+}
+
+#[test]
+fn a_wider_grid_past_the_new_end_comes_back_too() {
+    let mut app = big_library(300);
+    let end = app.layout().content_height(300) - app.grid_size.height;
+    app.update(Message::ScrollTo(end));
+    assert_eq!(app.scroll_y, end);
+    let effects = app.update(Message::WindowResized(Size::new(2400.0, 860.0)));
+    let end = (app.layout().content_height(300) - app.grid_size.height).max(0.0);
+    assert_eq!(app.scroll_y, end);
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::ScrollTo(y) if *y == end))
+    );
+    assert!(!app.visible_range().is_empty());
+}
+
+#[test]
+fn a_list_that_fits_keeps_the_scroll_where_it_is() {
+    let mut app = big_library(3456);
+    scroll_to_row(&mut app, 100);
+    let y = app.scroll_y;
+    let effects = app.update(Message::Search("IMG_0".into()));
+    assert_eq!(app.scroll_y, y);
+    assert!(!effects.iter().any(|e| matches!(e, Effect::ScrollTo(_))));
+}
+
+#[test]
+fn closing_a_folder_forgets_which_thumbnails_were_seen_or_abandoned() {
+    let mut app = big_library(3456);
+    deliver_pending(&mut app);
+    scroll_to_row(&mut app, 600);
+    assert!(!app.thumb_seen.is_empty());
+    assert!(!app.abandoned_thumbs.is_empty() || !app.thumbs.is_empty());
+    let id = app.library.shown()[0];
+    app.abandoned_thumbs.insert(id, 1);
+    app.update(Message::RemoveFolder(0));
+    assert!(app.thumb_seen.is_empty(), "{}", app.thumb_seen.len());
+    assert!(app.abandoned_thumbs.is_empty());
 }
 
 #[test]
