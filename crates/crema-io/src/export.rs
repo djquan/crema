@@ -36,10 +36,10 @@ pub struct Rgb16Image {
 }
 
 impl Rgb16Image {
-    /// `None` unless `samples.len() == width * height * 3`.
+    /// `None` unless both sides are at least 1 and `samples.len() == width * height * 3`.
     pub fn new(width: u32, height: u32, samples: Vec<u16>) -> Option<Rgb16Image> {
         let expected = usize::try_from(u64::from(width) * u64::from(height) * 3).ok()?;
-        (samples.len() == expected).then_some(Rgb16Image {
+        (width > 0 && height > 0 && samples.len() == expected).then_some(Rgb16Image {
             width,
             height,
             samples,
@@ -615,6 +615,9 @@ mod tests {
         assert!(Rgb16Image::new(2, 2, vec![0; 12]).is_some());
         assert!(Rgb16Image::new(2, 2, vec![0; 11]).is_none());
         assert!(Rgb16Image::new(2, 2, vec![0; 4]).is_none());
+        for (w, h) in [(0, 3), (3, 0), (0, 0)] {
+            assert!(Rgb16Image::new(w, h, vec![]).is_none(), "{w}x{h}");
+        }
     }
 
     #[test]
