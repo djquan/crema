@@ -265,6 +265,27 @@ fn exif_without_camera_tags_still_has_date_and_orientation() {
 }
 
 #[test]
+fn a_file_with_no_exif_has_an_empty_summary() {
+    let dir = common::TempDir::new("no-exif");
+    let png = dir.path().join("plain.png");
+    image::RgbImage::new(7, 3).save(&png).unwrap();
+    let summary = read_exif(&png).unwrap();
+    assert_eq!(summary.camera, None);
+    assert_eq!(summary.exposure, None);
+    assert_eq!(summary.captured, None);
+    assert_eq!(summary.orientation, Orientation::Normal);
+    assert_eq!(summary.dimensions, Some((7, 3)));
+}
+
+#[test]
+fn a_truncated_jpeg_is_still_an_error() {
+    let dir = common::TempDir::new("bad-exif");
+    let jpeg = dir.path().join("broken.jpg");
+    std::fs::write(&jpeg, [0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x40, b'E', b'x']).unwrap();
+    assert!(read_exif(&jpeg).is_err());
+}
+
+#[test]
 fn raw_exif_without_decoding_matches_the_decode() {
     for name in ["DSC00294.ARW", "IMG_4095.DNG", "P8050110.ORF"] {
         let path = raw_fixture(name);

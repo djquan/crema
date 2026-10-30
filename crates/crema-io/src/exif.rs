@@ -32,7 +32,7 @@ pub enum ExifError {
 }
 
 /// Reads the summary without decoding pixels: rawler's metadata for RAWs, kamadak-exif for
-/// JPEG, PNG, TIFF, and HEIC.
+/// JPEG, PNG, TIFF, and HEIC. A file that carries no EXIF at all gets an empty summary.
 pub fn read_exif(path: &Path) -> Result<ExifSummary, ExifError> {
     if classify(path)?.is_raw() {
         let source = open_raw(path)?;
@@ -47,10 +47,11 @@ pub fn read_exif(path: &Path) -> Result<ExifSummary, ExifError> {
         source,
     };
     let file = fs::File::open(path).map_err(|e| exif_error(exif::Error::Io(e)))?;
-    let exif = exif::Reader::new()
-        .read_from_container(&mut BufReader::new(file))
-        .map_err(exif_error)?;
-    let summary = from_kamadak(&exif);
+    let summary = match exif::Reader::new().read_from_container(&mut BufReader::new(file)) {
+        Ok(exif) => from_kamadak(&exif),
+        Err(exif::Error::NotFound(_)) => ExifSummary::default(),
+        Err(e) => return Err(exif_error(e)),
+    };
     Ok(ExifSummary {
         dimensions: summary
             .dimensions
