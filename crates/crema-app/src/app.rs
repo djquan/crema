@@ -10,11 +10,12 @@ use crema_core::{
     Asset, AssetId, Direction, EditParams, Flag, Query, Rating, RatingFilter, SortKey,
 };
 use crema_io::xmp::SidecarChange;
-use crema_library::{Config, Root};
+use crema_library::{Config, ExportItem, ExportSettings, Root, WindowPlacement};
 use crema_pipeline::Pyramid;
-use iced::Size;
 use iced::widget::image::Handle;
+use iced::{Point, Size};
 
+use crate::export::{ExportSheet, FormEdit};
 use crate::grid::{self, Layout};
 use crate::keymap::{self, Action, KeySpec, Mods, Scope, Step};
 use crate::library::{Arrival, Library};
@@ -23,6 +24,7 @@ use crate::selection::Selection;
 use crate::viewer::{Channel, Frame, Info, Panel, Picker, Pointer, RenderJob, Viewer, ZoomTo};
 use crate::writer::Written;
 
+mod exporting;
 mod viewing;
 
 pub const SIDEBAR_W: f32 = 200.0;
@@ -60,10 +62,13 @@ pub enum Route {
     Viewer(Box<Viewer>),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Dialog {
     /// Move these assets to the trash, in grid order.
     Trash(Vec<AssetId>),
+    Export(Box<ExportSheet>),
+    /// The keyboard help overlay.
+    Help,
 }
 
 /// The Filter menu.
@@ -260,6 +265,21 @@ pub enum Message {
     Zoom(ZoomTo),
     Pointer(Pointer),
     Before(bool),
+    ExportForm(FormEdit),
+    /// One file of an export batch finished.
+    Exported {
+        batch: u64,
+        result: Result<PathBuf, String>,
+    },
+    /// An export batch ran out of files or was cancelled.
+    ExportDone {
+        batch: u64,
+        cancelled: bool,
+    },
+    /// The window's outer position, in logical pixels.
+    WindowMoved(Point),
+    /// The window is about to close.
+    Closing,
 }
 
 #[derive(Clone, Debug)]
@@ -319,6 +339,15 @@ pub enum Effect {
         edits: Box<EditParams>,
         point: Option<[f32; 2]>,
     },
+    /// Write `items` one at a time, reporting each, until done or cancelled.
+    Export {
+        batch: u64,
+        items: Vec<ExportItem>,
+        settings: ExportSettings,
+    },
+    CancelExport(u64),
+    /// Show these files in the file manager.
+    Reveal(Vec<PathBuf>),
 }
 
 pub struct App {
@@ -334,6 +363,7 @@ pub struct App {
     pub(crate) thumbs: HashMap<AssetId, Thumb>,
     requested_visible: Option<Range<usize>>,
     pub(crate) window: Size,
+    position: Option<Point>,
     pub(crate) grid_size: Size,
     pub(crate) scroll_y: f32,
     modifiers: Mods,
@@ -347,15 +377,17 @@ pub struct App {
     /// Physical pixels per logical pixel.
     pub(crate) scale_factor: f32,
     pub(crate) clipboard: Option<EditParams>,
+    next_batch: u64,
 }
 
 impl App {
     /// `open` are folders named on the command line, already canonical; each becomes a root
-    /// if it is not one, and the first is shown. Otherwise the first configured root is.
+    /// if it is not one, and the first is shown. Otherwise the root shown last is, or else
+    /// the first configured root.
     pub fn new(mut config: Config, open: Vec<PathBuf>, window: Size) -> (App, Vec<Effect>) {
         let mut effects = Vec::new();
         let mut first = None;
-        let roots_before = config.roots.len();
+        let before = config.clone();
         for path in open {
             let index = match config.roots.iter().position(|r| r.path == path) {
                 Some(index) => index,
@@ -369,10 +401,17 @@ impl App {
             };
             first.get_or_insert(index);
         }
-        if config.roots.len() != roots_before {
-            effects.push(Effect::SaveConfig(config.clone()));
+        if let Some(index) = first {
+            config.last_folder = Some(config.roots[index].path.clone());
+            if config != before {
+                effects.push(Effect::SaveConfig(config.clone()));
+            }
         }
-        let folder = first.or((!config.roots.is_empty()).then_some(0));
+        let last = config
+            .last_folder
+            .as_ref()
+            .and_then(|path| config.roots.iter().position(|r| &r.path == path));
+        let folder = first.or(last).or((!config.roots.is_empty()).then_some(0));
         let mut app = App {
             config,
             folder: None,
@@ -386,6 +425,7 @@ impl App {
             thumbs: HashMap::new(),
             requested_visible: None,
             window,
+            position: None,
             grid_size: Size::ZERO,
             scroll_y: 0.0,
             modifiers: Mods::NONE,
@@ -398,6 +438,7 @@ impl App {
             next_session: 0,
             scale_factor: 1.0,
             clipboard: None,
+            next_batch: 0,
         };
         app.grid_size = app.grid_size_for(window);
         if let Some(index) = folder {
@@ -573,7 +614,9 @@ impl App {
                 if self.folder == Some(index) || index >= self.config.roots.len() {
                     Vec::new()
                 } else {
-                    self.open_folder(index)
+                    let mut effects = self.open_folder(index);
+                    effects.push(self.save());
+                    effects
                 }
             }
             Message::ToggleSubfolders(index) => {
@@ -592,11 +635,12 @@ impl App {
                     return Vec::new();
                 }
                 self.config.roots.remove(index);
-                let mut effects = vec![self.save()];
+                let mut effects = Vec::new();
                 match self.folder {
                     Some(open) if open == index => {
                         self.folder = None;
                         if self.config.roots.is_empty() {
+                            self.config.last_folder = None;
                             effects.extend(self.close_folder());
                         } else {
                             effects.extend(self.open_folder(0));
@@ -605,6 +649,7 @@ impl App {
                     Some(open) if open > index => self.folder = Some(open - 1),
                     _ => {}
                 }
+                effects.push(self.save());
                 effects
             }
             Message::FolderInput(text) => {
@@ -626,8 +671,8 @@ impl App {
                         self.config.roots.len() - 1
                     }
                 };
-                let mut effects = vec![self.save()];
-                effects.extend(self.open_folder(index));
+                let mut effects = self.open_folder(index);
+                effects.push(self.save());
                 effects
             }
             Message::ToggleSidebar => {
@@ -641,6 +686,26 @@ impl App {
                 self.notice = None;
                 Vec::new()
             }
+            Message::WindowMoved(position) => {
+                self.position = Some(position);
+                Vec::new()
+            }
+            Message::Closing => {
+                let placement = WindowPlacement {
+                    width: self.window.width,
+                    height: self.window.height,
+                    x: self.position.map(|p| p.x),
+                    y: self.position.map(|p| p.y),
+                };
+                if self.config.window == Some(placement) {
+                    return Vec::new();
+                }
+                self.config.window = Some(placement);
+                vec![self.save()]
+            }
+            message @ (Message::ExportForm(_)
+            | Message::Exported { .. }
+            | Message::ExportDone { .. }) => self.update_export(message),
             message => self.update_viewer(message),
         }
     }
@@ -757,6 +822,7 @@ impl App {
     fn open_folder(&mut self, index: usize) -> Vec<Effect> {
         let mut effects = self.close_folder();
         self.folder = Some(index);
+        self.config.last_folder = Some(self.config.roots[index].path.clone());
         self.scanning = true;
         effects.push(Effect::Scan {
             generation: self.scan_generation,
@@ -767,6 +833,7 @@ impl App {
 
     fn close_folder(&mut self) -> Vec<Effect> {
         let mut effects = self.close_viewer();
+        effects.extend(self.running_batch().map(Effect::CancelExport));
         self.scan_generation += 1;
         self.scanning = false;
         self.scan_warnings = 0;
@@ -974,10 +1041,20 @@ impl App {
                         .collect();
                     vec![Effect::Trash(assets)]
                 }
-                None => Vec::new(),
+                Some(Dialog::Export(sheet)) => self.confirm_export(sheet),
+                Some(Dialog::Help) | None => Vec::new(),
             },
-            Action::Cancel => {
-                self.dialog = None;
+            Action::Cancel => match self.dialog.take() {
+                Some(Dialog::Export(sheet)) => self.cancel_export(sheet),
+                Some(Dialog::Trash(_) | Dialog::Help) | None => Vec::new(),
+            },
+            Action::Export => self.open_export(),
+            Action::Help => {
+                match self.dialog {
+                    None => self.dialog = Some(Dialog::Help),
+                    Some(Dialog::Help) => self.dialog = None,
+                    Some(_) => {}
+                }
                 Vec::new()
             }
             Action::Larger => {
@@ -1119,7 +1196,7 @@ impl App {
 }
 
 /// A typed folder path, with a leading `~` meaning the home directory.
-fn folder_path(text: &str) -> Option<PathBuf> {
+pub(crate) fn folder_path(text: &str) -> Option<PathBuf> {
     if text.is_empty() {
         return None;
     }

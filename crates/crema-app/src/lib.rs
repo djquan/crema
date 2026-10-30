@@ -4,6 +4,7 @@
 mod app;
 mod canvas;
 mod disk;
+mod export;
 mod grid;
 mod keymap;
 mod library;

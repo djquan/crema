@@ -148,6 +148,27 @@ pub fn recheck(entries: Vec<Recheck>) -> Vec<Reread> {
         .collect()
 }
 
+/// Shows `paths` in the file manager: selected in Finder on macOS, their folder elsewhere.
+pub fn reveal(paths: &[PathBuf]) -> Result<(), String> {
+    let Some(first) = paths.first() else {
+        return Ok(());
+    };
+    let mut command = if cfg!(target_os = "macos") {
+        let mut command = std::process::Command::new("open");
+        command.arg("-R").args(paths);
+        command
+    } else {
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(first.parent().unwrap_or(first));
+        command
+    };
+    match command.status() {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("revealing the export failed: {status}")),
+        Err(e) => Err(format!("revealing the export failed: {e}")),
+    }
+}
+
 /// An asset's files and its sidecar if it has one: everything that goes to the trash together.
 pub fn trash_paths(asset: &Asset) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = asset.files().map(|f| f.path().to_path_buf()).collect();

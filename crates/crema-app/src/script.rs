@@ -6,7 +6,10 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use crema_library::{AfterExport, ExportKind, MetadataPolicy};
+
 use crate::app::{App, Message, Thumb};
+use crate::export::{FormEdit, Phase};
 use crate::keymap::{Action, KeySpec, Mods};
 use crate::panel::{Knob, Section};
 use crate::viewer::{Panel, Pointer, Quality, ZoomTo};
@@ -51,6 +54,18 @@ pub enum Step {
     Wheel(f32),
     /// Saves the focused asset's thumbnail as a PNG and logs its mean value.
     Thumb(PathBuf),
+    Export(ExportStep),
+    /// Waits until the export batch finishes, then logs each file written or failed.
+    WaitExport,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExportStep {
+    /// Opens the sheet over the selection, as cmd+E does.
+    Open,
+    Edit(Vec<FormEdit>),
+    /// Starts the batch; fails the run if the form is invalid.
+    Start,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,8 +157,49 @@ fn parse_step(word: &str) -> Result<Step, String> {
             Step::Expand(Section::parse(arg).ok_or_else(|| format!("{word}: unknown section"))?)
         }
         "wheel" => Step::Wheel(number(arg)?),
+        "wait-export" => Step::WaitExport,
+        "export" => Step::Export(export_step(word, arg)?),
         _ => return Err(format!("unknown step {word}")),
     })
+}
+
+/// `open`, `start`, or `FIELD=VALUE` for `format` (jpeg, png, tiff), `quality`, `size`
+/// (none or pixels), `metadata` (keep, strip), `folder`, `name`, and `after` (none, reveal).
+fn export_step(word: &str, arg: &str) -> Result<ExportStep, String> {
+    let bad = || format!("{word}: unknown export step");
+    match arg {
+        "open" => return Ok(ExportStep::Open),
+        "start" => return Ok(ExportStep::Start),
+        _ => {}
+    }
+    let (field, value) = arg.split_once('=').ok_or_else(bad)?;
+    let number = || {
+        value
+            .parse::<u32>()
+            .map_err(|_| format!("{word}: {value} is not a whole number"))
+    };
+    let one = |edit| Ok(ExportStep::Edit(vec![edit]));
+    match (field, value) {
+        ("format", "jpeg") => one(FormEdit::Kind(ExportKind::Jpeg)),
+        ("format", "png") => one(FormEdit::Kind(ExportKind::Png)),
+        ("format", "tiff") => one(FormEdit::Kind(ExportKind::Tiff16)),
+        ("quality", _) => one(FormEdit::Quality(number()?.min(255) as u8)),
+        ("size", "none") => one(FormEdit::Resize(false)),
+        ("size", _) => {
+            number()?;
+            Ok(ExportStep::Edit(vec![
+                FormEdit::Resize(true),
+                FormEdit::LongEdge(value.into()),
+            ]))
+        }
+        ("metadata", "keep") => one(FormEdit::Metadata(MetadataPolicy::Keep)),
+        ("metadata", "strip") => one(FormEdit::Metadata(MetadataPolicy::Strip)),
+        ("folder", _) => one(FormEdit::Folder(value.into())),
+        ("name", _) => one(FormEdit::Pattern(value.into())),
+        ("after", "none") => one(FormEdit::After(AfterExport::Nothing)),
+        ("after", "reveal") => one(FormEdit::After(AfterExport::Reveal)),
+        _ => Err(bad()),
+    }
 }
 
 fn knob(word: &str, name: &str) -> Result<Knob, String> {
@@ -228,6 +284,9 @@ impl Script {
             Step::WaitThumbs => app.scan_done() && app.visible_thumbs_settled(),
             Step::WaitWrites => app.writes_pending() == 0,
             Step::WaitRender => app.viewer().is_some_and(|v| v.settled()),
+            Step::WaitExport => app
+                .export_sheet()
+                .is_some_and(|s| matches!(s.phase, Phase::Finished { .. })),
             Step::Wait(duration) => waited >= *duration,
             _ => true,
         };
@@ -287,6 +346,8 @@ impl Script {
                 )))]
             }
             Step::Thumb(path) => thumb(app, path),
+            Step::Export(step) => export(app, step),
+            Step::WaitExport => exported(app),
             Step::WaitScan
             | Step::WaitThumbs
             | Step::WaitWrites
@@ -420,6 +481,60 @@ fn drag_report(log: &DragLog, knob: Knob, frames: u32) -> String {
         at(1.0),
         renders.len(),
     )
+}
+
+fn export(app: &App, step: ExportStep) -> Vec<Op> {
+    let sheet = app.export_sheet();
+    match step {
+        ExportStep::Open => {
+            let mut ops = vec![Op::Dispatch(Message::Action(Action::Export))];
+            if app.selection.len() == 0 {
+                ops.push(Op::Fail("export:open: nothing is selected".into()));
+            }
+            ops
+        }
+        ExportStep::Edit(_) | ExportStep::Start if sheet.is_none() => {
+            vec![Op::Fail("export: the sheet is not open".into())]
+        }
+        ExportStep::Edit(edits) => edits
+            .into_iter()
+            .map(|edit| Op::Dispatch(Message::ExportForm(edit)))
+            .collect(),
+        ExportStep::Start => match sheet.map(|s| s.form.validate()) {
+            Some(Err(e)) => vec![Op::Fail(format!("export:start: {e}"))],
+            _ => vec![Op::Dispatch(Message::Action(Action::Confirm))],
+        },
+    }
+}
+
+/// `export: 3 written, 1 failed` and a line per file.
+fn exported(app: &App) -> Vec<Op> {
+    let Some(Phase::Finished {
+        progress,
+        cancelled,
+    }) = app.export_sheet().map(|s| &s.phase)
+    else {
+        return Vec::new();
+    };
+    let mut ops = vec![Op::Log(format!(
+        "export: {} written, {} failed{}",
+        progress.written.len(),
+        progress.failed.len(),
+        if *cancelled { ", cancelled" } else { "" }
+    ))];
+    ops.extend(
+        progress
+            .written
+            .iter()
+            .map(|path| Op::Log(format!("export wrote {}", path.display()))),
+    );
+    ops.extend(
+        progress
+            .failed
+            .iter()
+            .map(|reason| Op::Log(format!("export failed {reason}"))),
+    );
+    ops
 }
 
 /// The focused asset's thumbnail as the grid shows it.
@@ -574,6 +689,41 @@ mod tests {
     }
 
     #[test]
+    fn parses_export_steps() {
+        let steps = parse(
+            "export:open export:format=png export:format=tiff export:format=jpeg \
+             export:quality=85 export:size=none export:size=2048 export:metadata=strip \
+             export:metadata=keep export:folder=/tmp/out export:name={name}-{n} \
+             export:after=reveal export:after=none export:start wait-export",
+        )
+        .unwrap();
+        let edit = |e| Step::Export(ExportStep::Edit(vec![e]));
+        assert_eq!(
+            steps,
+            [
+                Step::Export(ExportStep::Open),
+                edit(FormEdit::Kind(ExportKind::Png)),
+                edit(FormEdit::Kind(ExportKind::Tiff16)),
+                edit(FormEdit::Kind(ExportKind::Jpeg)),
+                edit(FormEdit::Quality(85)),
+                edit(FormEdit::Resize(false)),
+                Step::Export(ExportStep::Edit(vec![
+                    FormEdit::Resize(true),
+                    FormEdit::LongEdge("2048".into())
+                ])),
+                edit(FormEdit::Metadata(MetadataPolicy::Strip)),
+                edit(FormEdit::Metadata(MetadataPolicy::Keep)),
+                edit(FormEdit::Folder("/tmp/out".into())),
+                edit(FormEdit::Pattern("{name}-{n}".into())),
+                edit(FormEdit::After(AfterExport::Reveal)),
+                edit(FormEdit::After(AfterExport::Nothing)),
+                Step::Export(ExportStep::Start),
+                Step::WaitExport,
+            ]
+        );
+    }
+
+    #[test]
     fn key_plus_and_minus_parse() {
         assert_eq!(
             parse("key:cmd+= key:cmd+-").unwrap(),
@@ -599,6 +749,13 @@ mod tests {
             "toggle:sideways",
             "zoom:lots",
             "expand:nowhere",
+            "export",
+            "export:go",
+            "export:format=gif",
+            "export:quality=high",
+            "export:size=big",
+            "export:metadata=some",
+            "export:after=later",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }

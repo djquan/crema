@@ -30,6 +30,10 @@ struct Harness {
     /// Decodes and renders wait here until a test runs them, so it can interleave them.
     opens: Vec<(u64, PathBuf)>,
     renders: Vec<RenderJob>,
+    /// Export batches wait here until a test runs them; cancels and reveals are recorded.
+    exports: Vec<(u64, Vec<ExportItem>, ExportSettings)>,
+    cancels: Vec<u64>,
+    reveals: Vec<Vec<PathBuf>>,
 }
 
 impl Harness {
@@ -51,6 +55,9 @@ impl Harness {
             scrolls: Vec::new(),
             opens: Vec::new(),
             renders: Vec::new(),
+            exports: Vec::new(),
+            cancels: Vec::new(),
+            reveals: Vec::new(),
         };
         harness.perform(effects);
         harness
@@ -124,7 +131,31 @@ impl Harness {
                     session,
                     white_balance: disk::sample_white(&source, &edits, point),
                 }),
+                Effect::Export {
+                    batch,
+                    items,
+                    settings,
+                } => self.exports.push((batch, items, settings)),
+                Effect::CancelExport(batch) => self.cancels.push(batch),
+                Effect::Reveal(paths) => self.reveals.push(paths),
             }
+        }
+    }
+
+    /// Runs the waiting export batches for real, reporting each file and the end.
+    fn run_exports(&mut self) {
+        for (batch, items, settings) in std::mem::take(&mut self.exports) {
+            let mut results = Vec::new();
+            let cancelled = crema_library::export_batch(
+                &items,
+                &settings,
+                &std::sync::atomic::AtomicBool::new(false),
+                |_, result| results.push(result),
+            );
+            for result in results {
+                self.send(Message::Exported { batch, result });
+            }
+            self.send(Message::ExportDone { batch, cancelled });
         }
     }
 
@@ -1725,3 +1756,6 @@ mod viewing {
         assert_eq!(written_edits(&h).len(), 1);
     }
 }
+
+mod exporting;
+mod settings;

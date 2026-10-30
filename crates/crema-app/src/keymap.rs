@@ -153,6 +153,61 @@ pub enum Action {
     Zoom(ZoomTo),
     ToggleClipping,
     ToggleInfo,
+    /// Opens the export sheet over the selection.
+    Export,
+    /// Shows or hides the keyboard help.
+    Help,
+}
+
+impl Action {
+    /// What the help overlay says the action does.
+    pub fn describe(self) -> String {
+        match self {
+            Action::Rate(0) => "Clear rating".into(),
+            Action::Rate(n) => format!("Rate {}", "★".repeat(n as usize)),
+            Action::SetFlag(Flag::Picked) => "Flag".into(),
+            Action::SetFlag(Flag::Rejected) => "Reject".into(),
+            Action::SetFlag(Flag::None) => "Unflag".into(),
+            Action::Move(step) => format!("Move {}", step.describe()),
+            Action::Extend(step) => format!("Extend selection {}", step.describe()),
+            Action::SelectAll => "Select all".into(),
+            Action::Open => "Open in viewer".into(),
+            Action::Close => "Back to grid".into(),
+            Action::Trash => "Move to Trash".into(),
+            Action::Confirm => "Confirm".into(),
+            Action::Cancel => "Cancel or close".into(),
+            Action::Larger => "Larger thumbnails".into(),
+            Action::Smaller => "Smaller thumbnails".into(),
+            Action::Undo => "Undo".into(),
+            Action::Redo => "Redo".into(),
+            Action::CopyEdits => "Copy edits".into(),
+            Action::PasteEdits => "Paste edits".into(),
+            Action::ShowOriginal => "Show original while held".into(),
+            Action::Zoom(ZoomTo::Fit) => "Zoom to fit".into(),
+            Action::Zoom(ZoomTo::In) => "Zoom in".into(),
+            Action::Zoom(ZoomTo::Out) => "Zoom out".into(),
+            Action::Zoom(ZoomTo::Scale(scale)) => format!("Zoom to {:.0}%", scale * 100.0),
+            Action::ToggleClipping => "Clipping warning".into(),
+            Action::ToggleInfo => "Info or Edit panel".into(),
+            Action::Export => "Export selection".into(),
+            Action::Help => "Keyboard help".into(),
+        }
+    }
+}
+
+impl Step {
+    fn describe(self) -> &'static str {
+        match self {
+            Step::Left => "left",
+            Step::Right => "right",
+            Step::Up => "up",
+            Step::Down => "down",
+            Step::PageUp => "a page up",
+            Step::PageDown => "a page down",
+            Step::First => "to first",
+            Step::Last => "to last",
+        }
+    }
 }
 
 pub struct Binding {
@@ -235,8 +290,84 @@ pub const KEYMAP: &[Binding] = {
         bind(ch('-'), M::COMMAND, Viewer, Zoom(ZoomTo::Out)),
         bind(ch('j'), M::NONE, Viewer, ToggleClipping),
         bind(ch('i'), M::NONE, Viewer, ToggleInfo),
+        bind(ch('e'), M::COMMAND, Browse, Export),
+        bind(ch('?'), M::SHIFT, Browse, Help),
+        bind(ch('/'), M::COMMAND, Browse, Help),
+        bind(ch('?'), M::SHIFT, Dialog, Help),
+        bind(ch('/'), M::COMMAND, Dialog, Help),
     ]
 };
+
+/// One line of the help overlay: an action and every key that does it in one scope.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HelpRow {
+    pub action: Action,
+    pub keys: Vec<(KeySpec, Mods)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct HelpSection {
+    pub scope: Scope,
+    pub rows: Vec<HelpRow>,
+}
+
+impl Scope {
+    pub const ALL: [Scope; 4] = [Scope::Browse, Scope::Grid, Scope::Viewer, Scope::Dialog];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Scope::Browse => "Grid and Viewer",
+            Scope::Grid => "Grid",
+            Scope::Viewer => "Viewer",
+            Scope::Dialog => "Sheets and Dialogs",
+        }
+    }
+}
+
+/// The keymap grouped for the help overlay: a section per scope, a row per action, in table
+/// order.
+pub fn help() -> Vec<HelpSection> {
+    Scope::ALL
+        .into_iter()
+        .map(|scope| {
+            let mut rows: Vec<HelpRow> = Vec::new();
+            for binding in KEYMAP.iter().filter(|b| b.scope == scope) {
+                let key = (binding.key, binding.mods);
+                match rows.iter_mut().find(|row| row.action == binding.action) {
+                    Some(row) => row.keys.push(key),
+                    None => rows.push(HelpRow {
+                        action: binding.action,
+                        keys: vec![key],
+                    }),
+                }
+            }
+            HelpSection { scope, rows }
+        })
+        .collect()
+}
+
+/// A key with its modifiers as the help overlay shows it: `⇧⌘Z`, `→`, `Delete`.
+pub fn chord(key: KeySpec, mods: Mods) -> String {
+    let mut out = String::new();
+    if mods.shift && key != KeySpec::Char('?') {
+        out.push('⇧');
+    }
+    if mods.command {
+        out.push_str(if cfg!(target_os = "macos") {
+            "⌘"
+        } else {
+            "Ctrl+"
+        });
+    }
+    out.push_str(&match key {
+        KeySpec::Named(Named::ArrowLeft) => "←".into(),
+        KeySpec::Named(Named::ArrowRight) => "→".into(),
+        KeySpec::Named(Named::ArrowUp) => "↑".into(),
+        KeySpec::Named(Named::ArrowDown) => "↓".into(),
+        key => key.label(),
+    });
+    out
+}
 
 pub fn lookup(key: KeySpec, mods: Mods, scope: Scope) -> Option<Action> {
     KEYMAP
@@ -337,6 +468,102 @@ mod tests {
         );
         assert_eq!(Mods::from_iced(Modifiers::SHIFT), M::SHIFT);
         assert_eq!(Mods::from_iced(Modifiers::ALT), M::NONE);
+    }
+
+    #[test]
+    fn help_lists_every_binding_once_under_its_scope_and_action() {
+        let mut listed: Vec<(Scope, KeySpec, Mods, String)> = Vec::new();
+        for section in help() {
+            assert!(!section.rows.is_empty(), "{:?} has bindings", section.scope);
+            for row in &section.rows {
+                for &(key, mods) in &row.keys {
+                    listed.push((section.scope, key, mods, format!("{:?}", row.action)));
+                    assert_eq!(
+                        lookup(key, mods, section.scope),
+                        Some(row.action),
+                        "{} does what its row says",
+                        chord(key, mods)
+                    );
+                }
+            }
+            let actions: Vec<String> = section
+                .rows
+                .iter()
+                .map(|r| format!("{:?}", r.action))
+                .collect();
+            let mut unique = actions.clone();
+            unique.dedup();
+            assert_eq!(actions.len(), unique.len(), "one row per action");
+        }
+        let table: Vec<(Scope, KeySpec, Mods, String)> = KEYMAP
+            .iter()
+            .map(|b| (b.scope, b.key, b.mods, format!("{:?}", b.action)))
+            .collect();
+        let mut sorted_listed: Vec<String> = listed.iter().map(|e| format!("{e:?}")).collect();
+        let mut sorted_table: Vec<String> = table.iter().map(|e| format!("{e:?}")).collect();
+        sorted_listed.sort();
+        sorted_table.sort();
+        assert_eq!(
+            sorted_listed, sorted_table,
+            "the overlay is exactly the table"
+        );
+    }
+
+    #[test]
+    fn help_groups_keys_that_share_an_action_in_table_order() {
+        let sections = help();
+        let titles: Vec<&str> = sections.iter().map(|s| s.scope.title()).collect();
+        assert_eq!(
+            titles,
+            ["Grid and Viewer", "Grid", "Viewer", "Sheets and Dialogs"]
+        );
+        let browse = &sections[0];
+        assert_eq!(browse.rows[0].action, Rate(0));
+        assert_eq!(browse.rows[0].action.describe(), "Clear rating");
+        assert_eq!(browse.rows[3].action.describe(), "Rate ★★★");
+        let trash = browse.rows.iter().find(|r| r.action == Trash).unwrap();
+        let keys: Vec<String> = trash.keys.iter().map(|&(k, m)| chord(k, m)).collect();
+        let cmd = if cfg!(target_os = "macos") {
+            "⌘"
+        } else {
+            "Ctrl+"
+        };
+        assert_eq!(
+            keys,
+            [
+                "Backspace".to_string(),
+                "Delete".into(),
+                format!("{cmd}Backspace")
+            ]
+        );
+        let help_row = browse.rows.iter().find(|r| r.action == Help).unwrap();
+        let keys: Vec<String> = help_row.keys.iter().map(|&(k, m)| chord(k, m)).collect();
+        assert_eq!(keys, ["?".to_string(), format!("{cmd}/")]);
+        assert_eq!(chord(ch('z'), M::SHIFT_COMMAND), format!("⇧{cmd}Z"));
+        assert_eq!(chord(named(Named::ArrowLeft), M::SHIFT), "⇧←");
+    }
+
+    #[test]
+    fn export_and_help_open_from_grid_and_viewer_and_help_closes_from_a_sheet() {
+        for scope in [Grid, Viewer] {
+            assert_eq!(lookup(ch('e'), M::COMMAND, scope), Some(Export));
+            assert_eq!(lookup(ch('?'), M::SHIFT, scope), Some(Help));
+            assert_eq!(lookup(ch('/'), M::COMMAND, scope), Some(Help));
+        }
+        assert_eq!(lookup(ch('?'), M::SHIFT, Dialog), Some(Help));
+        assert_eq!(lookup(ch('e'), M::COMMAND, Dialog), None);
+    }
+
+    #[test]
+    fn every_action_has_a_description() {
+        for binding in KEYMAP {
+            assert!(!binding.action.describe().is_empty());
+        }
+        assert_eq!(Zoom(ZoomTo::Scale(2.0)).describe(), "Zoom to 200%");
+        assert_eq!(
+            Extend(Step::PageUp).describe(),
+            "Extend selection a page up"
+        );
     }
 
     #[test]

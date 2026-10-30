@@ -3,7 +3,11 @@ use std::process::ExitCode;
 
 use crema_app::{Options, Script, Shell, parse_script};
 use crema_library::{Config, Dirs};
-use iced::Size;
+use iced::window::Position;
+use iced::{Point, Size};
+
+/// The smallest window a saved size restores to.
+const MIN: Size = Size::new(640.0, 400.0);
 
 const USAGE: &str = "usage: crema-app [folder...]
 
@@ -16,7 +20,10 @@ environment:
                      click:N scroll:Y sweep:PX focus shot:PATH dump:PATH open[:N]
                      wait-render edit:SECTION.SLIDER=V drag:SECTION.SLIDER=A..B/FRAMES
                      toggle:before|clipping|info|side zoom:fit|in|out|PERCENT
-                     expand:SECTION wheel:LINES thumb:PATH";
+                     expand:SECTION wheel:LINES thumb:PATH wait-export
+                     export:open|start export:format=jpeg|png|tiff export:quality=N
+                     export:size=none|PX export:metadata=keep|strip export:folder=PATH
+                     export:name=PATTERN export:after=none|reveal";
 
 fn main() -> ExitCode {
     match run() {
@@ -60,11 +67,20 @@ fn run() -> Result<(), String> {
         None => Config::default(),
     };
 
-    let window = match std::env::var("CREMA_WINDOW") {
-        Ok(text) => {
-            parse_size(&text).ok_or_else(|| format!("CREMA_WINDOW: {text} is not WIDTHxHEIGHT"))?
-        }
-        Err(_) => Size::new(1280.0, 860.0),
+    let (window, position) = match std::env::var("CREMA_WINDOW") {
+        Ok(text) => (
+            parse_size(&text).ok_or_else(|| format!("CREMA_WINDOW: {text} is not WIDTHxHEIGHT"))?,
+            Position::Default,
+        ),
+        Err(_) => match config.window {
+            Some(placed) => (
+                Size::new(placed.width.max(MIN.width), placed.height.max(MIN.height)),
+                placed.x.zip(placed.y).map_or(Position::Default, |(x, y)| {
+                    Position::Specific(Point::new(x, y))
+                }),
+            ),
+            None => (Size::new(1280.0, 860.0), Position::Default),
+        },
     };
     let script = match std::env::var_os("CREMA_SCREENSHOT") {
         Some(path) => {
@@ -95,6 +111,7 @@ fn run() -> Result<(), String> {
     .theme(Shell::theme)
     .subscription(Shell::subscription)
     .window_size(window)
+    .position(position)
     .exit_on_close_request(false)
     .run()
     .map_err(|e| e.to_string())

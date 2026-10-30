@@ -13,8 +13,10 @@ use crate::app::{
 use crate::grid::{self, GAP, LABEL, Layout, PADDING};
 use crate::keymap::Action;
 use crate::style;
+use crate::viewer::Side;
 
 mod editor;
+mod sheet;
 
 /// The grid's scrollable, which `Effect::ScrollTo` moves.
 pub const GRID: &str = "grid";
@@ -102,7 +104,7 @@ impl App {
         .into()
     }
 
-    fn title(&self) -> String {
+    pub(crate) fn title(&self) -> String {
         let folder = self
             .folder
             .and_then(|i| self.config.roots.get(i))
@@ -110,11 +112,13 @@ impl App {
             .map(|name| name.to_string_lossy().into_owned());
         match &self.route {
             Route::Grid => folder.unwrap_or_else(|| "Crema".into()),
-            Route::Viewer(viewer) => self
-                .library
-                .asset(viewer.asset)
-                .map(|a| a.primary().name().to_string_lossy().into_owned())
-                .unwrap_or_default(),
+            Route::Viewer(viewer) => match (self.library.asset(viewer.asset), viewer.side) {
+                (Some(Asset::Pair { jpeg, .. }), Side::Jpeg) => {
+                    jpeg.name().to_string_lossy().into_owned()
+                }
+                (Some(asset), _) => asset.primary().name().to_string_lossy().into_owned(),
+                (None, _) => String::new(),
+            },
         }
     }
 
@@ -380,39 +384,47 @@ impl App {
         .into()
     }
 
-    fn dialog(&self, dialog: &Dialog) -> Element<'_, Message> {
-        let Dialog::Trash(ids) = dialog;
-        let noun = if ids.len() == 1 { "item" } else { "items" };
-        let card = container(
-            column![
-                text(format!(
-                    "Move {} {noun} to the Trash?",
-                    crate::app::thousands(ids.len())
-                ))
-                .size(15),
-                text("RAW+JPEG pairs go together, with their sidecars.")
-                    .size(12)
-                    .color(style::MUTED),
-                row![
-                    Space::new().width(Fill),
-                    button(text("Cancel").size(13))
-                        .on_press(Message::Action(Action::Cancel))
-                        .padding([5, 14])
-                        .style(style::secondary),
-                    button(text("Move to Trash").size(13))
-                        .on_press(Message::Action(Action::Confirm))
-                        .padding([5, 14])
-                        .style(style::danger),
-                ]
-                .spacing(8),
-            ]
-            .spacing(12),
-        )
-        .padding(20)
-        .width(380)
-        .style(style::dialog);
+    fn dialog<'a>(&'a self, dialog: &'a Dialog) -> Element<'a, Message> {
+        let card = match dialog {
+            Dialog::Trash(ids) => trash_card(ids),
+            Dialog::Export(sheet) => self.export_card(sheet),
+            Dialog::Help => self.help_card(),
+        };
         opaque(center(card).style(style::backdrop))
     }
+}
+
+fn trash_card<'a>(ids: &[AssetId]) -> Element<'a, Message> {
+    let noun = if ids.len() == 1 { "item" } else { "items" };
+    let card = container(
+        column![
+            text(format!(
+                "Move {} {noun} to the Trash?",
+                crate::app::thousands(ids.len())
+            ))
+            .size(15),
+            text("RAW+JPEG pairs go together, with their sidecars.")
+                .size(12)
+                .color(style::MUTED),
+            row![
+                Space::new().width(Fill),
+                button(text("Cancel").size(13))
+                    .on_press(Message::Action(Action::Cancel))
+                    .padding([5, 14])
+                    .style(style::secondary),
+                button(text("Move to Trash").size(13))
+                    .on_press(Message::Action(Action::Confirm))
+                    .padding([5, 14])
+                    .style(style::danger),
+            ]
+            .spacing(8),
+        ]
+        .spacing(12),
+    )
+    .padding(20)
+    .width(380)
+    .style(style::dialog);
+    card.into()
 }
 
 fn divider<'a>() -> Element<'a, Message> {

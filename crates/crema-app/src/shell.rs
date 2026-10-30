@@ -2,18 +2,21 @@
 //! `Shell::run` carries the decision out and turns results back into messages.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::fs;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crema_core::{Asset, AssetId, EditParams};
-use crema_library::{Config, JobPanicked, PriorityPool, THUMB_WORKERS, ThumbCache};
+use crema_library::{Config, JobPanicked, PriorityPool, THUMB_WORKERS, ThumbCache, export_batch};
 use iced::futures::channel::{mpsc, oneshot};
 use iced::widget::operation::{AbsoluteOffset, scroll_to};
 use iced::window::{self, Screenshot};
-use iced::{Element, Size, Subscription, Task, Theme, event, keyboard};
+use iced::{Element, Point, Size, Subscription, Task, Theme, event, keyboard};
 
 use crate::app::{App, Effect, Message, ThumbImage};
 use crate::disk;
@@ -62,12 +65,14 @@ pub struct Shell {
     window: Option<window::Id>,
     script: Option<Script>,
     view_time: Cell<Duration>,
+    /// The cancel flag of each export batch still running.
+    exports: HashMap<u64, Arc<AtomicBool>>,
 }
 
 #[derive(Clone, Debug)]
 pub enum Event {
     App(Message),
-    Opened(window::Id, Size),
+    Opened(window::Id, Option<Point>, Size),
     Frame(Instant),
     Shot(PathBuf, Screenshot),
     ShotSaved(Result<PathBuf, String>),
@@ -106,6 +111,7 @@ impl Shell {
             window: None,
             script: options.script,
             view_time: Cell::new(Duration::ZERO),
+            exports: HashMap::new(),
         };
         let mut tasks = vec![
             Task::run(thumb_rx, Event::App),
@@ -133,9 +139,12 @@ impl Shell {
     pub fn update(&mut self, event: Event) -> Task<Event> {
         match event {
             Event::App(message) => self.dispatch(message),
-            Event::Opened(id, size) => {
+            Event::Opened(id, position, size) => {
                 self.window = Some(id);
+                let moved =
+                    position.map_or_else(Task::none, |p| self.dispatch(Message::WindowMoved(p)));
                 Task::batch([
+                    moved,
                     self.dispatch(Message::WindowResized(size)),
                     window::scale_factor(id).map(|f| Event::App(Message::ScaleFactor(f))),
                 ])
@@ -153,9 +162,14 @@ impl Shell {
                 Task::none()
             }
             Event::CloseRequested(id) => {
-                if let Some(writer) = self.writer.take() {
-                    writer.finish();
+                for effect in self.app.update(Message::Closing) {
+                    if let (Effect::SaveConfig(config), Some(path)) = (effect, &self.config_file)
+                        && let Err(e) = config.save(path)
+                    {
+                        eprintln!("crema: {e}");
+                    }
                 }
+                self.finish();
                 window::close(id).chain(iced::exit())
             }
         }
@@ -175,8 +189,11 @@ impl Shell {
             iced::Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
                 Some(Event::App(Message::Modifiers(Mods::from_iced(modifiers))))
             }
-            iced::Event::Window(window::Event::Opened { size, .. }) => {
-                Some(Event::Opened(id, size))
+            iced::Event::Window(window::Event::Opened { position, size }) => {
+                Some(Event::Opened(id, position, size))
+            }
+            iced::Event::Window(window::Event::Moved(position)) => {
+                Some(Event::App(Message::WindowMoved(position)))
             }
             iced::Event::Window(window::Event::Resized(size)) => {
                 Some(Event::App(Message::WindowResized(size)))
@@ -307,6 +324,44 @@ impl Shell {
                     white_balance: disk::sample_white(&source, &edits, point),
                 })
             }),
+            Effect::Export {
+                batch,
+                items,
+                settings,
+            } => {
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.exports.insert(batch, cancel.clone());
+                let (tx, rx) = mpsc::unbounded();
+                thread::spawn(move || {
+                    let cancelled = export_batch(&items, &settings, &cancel, |_, result| {
+                        let _ = tx.unbounded_send(Message::Exported { batch, result });
+                    });
+                    let _ = tx.unbounded_send(Message::ExportDone { batch, cancelled });
+                });
+                Task::run(rx, Event::App)
+            }
+            Effect::CancelExport(batch) => {
+                if let Some(cancel) = self.exports.remove(&batch) {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                Task::none()
+            }
+            Effect::Reveal(paths) => {
+                background(move || disk::reveal(&paths)).then(|result| match result {
+                    Ok(()) => Task::none(),
+                    Err(e) => Task::done(Event::App(Message::Failed(e))),
+                })
+            }
+        }
+    }
+
+    /// Lands pending sidecar writes and stops running exports after their current file.
+    fn finish(&mut self) {
+        if let Some(writer) = self.writer.take() {
+            writer.finish();
+        }
+        for cancel in self.exports.values() {
+            cancel.store(true, Ordering::Relaxed);
         }
     }
 
@@ -350,9 +405,7 @@ impl Shell {
                     std::process::exit(1);
                 }
                 Op::Exit => {
-                    if let Some(writer) = self.writer.take() {
-                        writer.finish();
-                    }
+                    self.finish();
                     tasks.push(iced::exit());
                 }
             }

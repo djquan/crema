@@ -1,0 +1,150 @@
+//! The export sheet half of `App::update`.
+
+use super::{App, Dialog, Effect, Message};
+use crate::export::{self, ExportSheet, Phase, Progress};
+use crema_library::AfterExport;
+
+impl App {
+    pub fn export_sheet(&self) -> Option<&ExportSheet> {
+        match &self.dialog {
+            Some(Dialog::Export(sheet)) => Some(sheet),
+            _ => None,
+        }
+    }
+
+    fn export_sheet_mut(&mut self) -> Option<&mut ExportSheet> {
+        match &mut self.dialog {
+            Some(Dialog::Export(sheet)) => Some(sheet),
+            _ => None,
+        }
+    }
+
+    pub(super) fn open_export(&mut self) -> Vec<Effect> {
+        let ids = self.selection.in_order(self.library.shown());
+        if self.dialog.is_none() && !ids.is_empty() {
+            let sheet = ExportSheet::new(ids, &self.config.export);
+            self.dialog = Some(Dialog::Export(Box::new(sheet)));
+        }
+        Vec::new()
+    }
+
+    /// Enter or the Export button: starts the batch from a valid form, or closes a finished
+    /// sheet.
+    pub(super) fn confirm_export(&mut self, mut sheet: Box<ExportSheet>) -> Vec<Effect> {
+        match sheet.phase {
+            Phase::Editing => {
+                let Ok(defaults) = sheet.form.validate() else {
+                    self.dialog = Some(Dialog::Export(sheet));
+                    return Vec::new();
+                };
+                let library = &self.library;
+                let assets: Vec<_> = sheet
+                    .ids
+                    .iter()
+                    .filter_map(|&id| library.asset(id).zip(library.meta(id)))
+                    .collect();
+                let items = export::items(assets.into_iter(), &defaults);
+                self.next_batch += 1;
+                let batch = self.next_batch;
+                sheet.phase = Phase::Running {
+                    progress: Progress {
+                        batch,
+                        total: items.len(),
+                        written: Vec::new(),
+                        failed: Vec::new(),
+                    },
+                    cancelling: false,
+                };
+                let settings = export::settings(&defaults);
+                self.config.export = defaults;
+                self.dialog = Some(Dialog::Export(sheet));
+                vec![
+                    self.save(),
+                    Effect::Export {
+                        batch,
+                        items,
+                        settings,
+                    },
+                ]
+            }
+            Phase::Running { .. } => {
+                self.dialog = Some(Dialog::Export(sheet));
+                Vec::new()
+            }
+            Phase::Finished { .. } => Vec::new(),
+        }
+    }
+
+    /// Escape or the Cancel button: closes the sheet, or stops a running batch after the file
+    /// it is on.
+    pub(super) fn cancel_export(&mut self, mut sheet: Box<ExportSheet>) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        if let Phase::Running {
+            progress,
+            cancelling,
+        } = &mut sheet.phase
+        {
+            if !*cancelling {
+                *cancelling = true;
+                effects.push(Effect::CancelExport(progress.batch));
+            }
+            self.dialog = Some(Dialog::Export(sheet));
+        }
+        effects
+    }
+
+    pub(super) fn update_export(&mut self, message: Message) -> Vec<Effect> {
+        let Some(sheet) = self.export_sheet_mut() else {
+            return Vec::new();
+        };
+        match message {
+            Message::ExportForm(edit) => {
+                if sheet.phase == Phase::Editing {
+                    sheet.form.edit(edit);
+                }
+                Vec::new()
+            }
+            Message::Exported { batch, result } => {
+                if let Phase::Running { progress, .. } = &mut sheet.phase
+                    && progress.batch == batch
+                {
+                    match result {
+                        Ok(path) => progress.written.push(path),
+                        Err(reason) => progress.failed.push(reason),
+                    }
+                }
+                Vec::new()
+            }
+            Message::ExportDone { batch, cancelled } => {
+                let Phase::Running { progress, .. } = &sheet.phase else {
+                    return Vec::new();
+                };
+                if progress.batch != batch {
+                    return Vec::new();
+                }
+                let progress = progress.clone();
+                let reveal =
+                    sheet.form.after == AfterExport::Reveal && !progress.written.is_empty();
+                let effects = if reveal {
+                    vec![Effect::Reveal(progress.written.clone())]
+                } else {
+                    Vec::new()
+                };
+                sheet.phase = Phase::Finished {
+                    progress,
+                    cancelled,
+                };
+                effects
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The batch a closing folder should stop, if one is running.
+    pub(super) fn running_batch(&self) -> Option<u64> {
+        match &self.export_sheet()?.phase {
+            Phase::Running { progress, .. } => Some(progress.batch),
+            _ => None,
+        }
+    }
+}

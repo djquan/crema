@@ -1,0 +1,456 @@
+//! The export sheet and the help overlay, driven through `update` with real batches.
+
+use std::num::NonZeroU32;
+
+use crema_io::{ExportFormat, JpegQuality, KeptMetadata};
+use crema_library::{AfterExport, ExportKind, MetadataPolicy, NamePattern, PatternError};
+
+use super::*;
+use crate::export::{FormError, Phase};
+use crate::keymap::Scope;
+use crate::panel::Knob;
+use crate::testing::TempDir;
+
+fn sheet(h: &Harness) -> &ExportSheet {
+    h.app.export_sheet().expect("the export sheet is open")
+}
+
+fn phase(h: &Harness) -> &Phase {
+    &sheet(h).phase
+}
+
+fn edit(h: &mut Harness, edit: FormEdit) {
+    h.send(Message::ExportForm(edit));
+}
+
+/// Opens the sheet over these grid indices and points it at a fresh folder.
+fn open_over(h: &mut Harness, indices: &[usize], out: &Path) {
+    h.click(indices[0], Mods::NONE);
+    for &i in &indices[1..] {
+        h.click(i, Mods::COMMAND);
+    }
+    h.key("cmd+e");
+    edit(h, FormEdit::Folder(out.display().to_string()));
+}
+
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+#[test]
+fn cmd_e_opens_the_sheet_over_the_selection_from_the_config_defaults() {
+    let mut h = Harness::fixtures();
+    h.key("cmd+e");
+    assert!(
+        h.app.dialog.is_none(),
+        "nothing selected, nothing to export"
+    );
+
+    h.app.config.export.format = ExportKind::Png;
+    h.app.config.export.long_edge = NonZeroU32::new(1600);
+    h.app.config.export.folder = Some(PathBuf::from("/exports/web"));
+    h.click(5, Mods::NONE);
+    h.click(2, Mods::COMMAND);
+    h.key("cmd+e");
+    assert_eq!(h.app.scope(), Scope::Dialog);
+    let open = sheet(&h);
+    let ids: Vec<String> = open.ids.iter().map(|&id| name(&h.app, id)).collect();
+    assert_eq!(ids, ["IMG_4002.JPG", "P8020007.ORF"], "grid order");
+    assert_eq!(open.phase, Phase::Editing);
+    let form = &open.form;
+    assert_eq!(form.kind, ExportKind::Png);
+    assert_eq!((form.resize, form.long_edge.as_str()), (true, "1600"));
+    assert_eq!(form.folder, "/exports/web");
+    assert_eq!(form.pattern, "{name}");
+    assert_eq!(form.metadata, MetadataPolicy::Keep);
+    assert_eq!(form.after, AfterExport::Nothing);
+
+    h.key("3");
+    assert_eq!(
+        h.meta("IMG_4002.JPG").rating,
+        Rating::UNRATED,
+        "the sheet swallows culling"
+    );
+    h.key("cmd+e");
+    assert_eq!(sheet(&h).ids.len(), 2, "a second cmd+E changes nothing");
+    h.key("Escape");
+    assert!(h.app.dialog.is_none());
+}
+
+#[test]
+fn the_sheet_opens_from_the_viewer_over_the_shown_asset() {
+    let mut h = Harness::fixtures();
+    h.send(Message::CellOpened(h.id("P8050110.ORF")));
+    h.key("cmd+e");
+    let ids: Vec<String> = sheet(&h).ids.iter().map(|&id| name(&h.app, id)).collect();
+    assert_eq!(ids, ["P8050110.ORF"]);
+    h.key("Escape");
+    assert!(h.app.dialog.is_none());
+    assert!(
+        h.app.viewer().is_some(),
+        "closing the sheet leaves the viewer open"
+    );
+}
+
+#[test]
+fn a_fresh_config_proposes_the_default_folder() {
+    let mut h = Harness::fixtures();
+    h.click(0, Mods::NONE);
+    h.key("cmd+e");
+    let folder = &sheet(&h).form.folder;
+    assert!(folder.ends_with("Pictures/Crema Exports"), "{folder}");
+}
+
+#[test]
+fn every_field_edits_and_validates() {
+    let mut h = Harness::fixtures();
+    open_over(&mut h, &[2], Path::new("/exports"));
+    edit(&mut h, FormEdit::Kind(ExportKind::Tiff16));
+    edit(&mut h, FormEdit::Quality(0));
+    assert_eq!(sheet(&h).form.quality, 1, "quality clamps to 1..=100");
+    edit(&mut h, FormEdit::Quality(250));
+    assert_eq!(sheet(&h).form.quality, 100);
+    edit(&mut h, FormEdit::Quality(72));
+    edit(&mut h, FormEdit::Metadata(MetadataPolicy::Strip));
+    edit(&mut h, FormEdit::After(AfterExport::Reveal));
+    edit(&mut h, FormEdit::Pattern("{date}-{n}".into()));
+    edit(&mut h, FormEdit::LongEdge("abc".into()));
+    let form = &sheet(&h).form;
+    let valid = form
+        .validate()
+        .expect("resize is off, so the long edge is not read");
+    assert_eq!(valid.format, ExportKind::Tiff16);
+    assert_eq!(valid.jpeg_quality, JpegQuality::new(72).unwrap());
+    assert_eq!(valid.long_edge, None);
+    assert_eq!(valid.metadata, MetadataPolicy::Strip);
+    assert_eq!(valid.folder, Some(PathBuf::from("/exports")));
+    assert_eq!(
+        valid.name_pattern,
+        NamePattern::parse("{date}-{n}").unwrap()
+    );
+    assert_eq!(valid.after, AfterExport::Reveal);
+
+    let check = |h: &mut Harness, e: FormEdit, expected: Result<(), FormError>| {
+        edit(h, e.clone());
+        assert_eq!(sheet(h).form.validate().map(|_| ()), expected, "{e:?}");
+    };
+    check(&mut h, FormEdit::Resize(true), Err(FormError::LongEdge));
+    check(
+        &mut h,
+        FormEdit::LongEdge("0".into()),
+        Err(FormError::LongEdge),
+    );
+    check(&mut h, FormEdit::LongEdge(" 1200 ".into()), Ok(()));
+    assert_eq!(
+        sheet(&h).form.validate().unwrap().long_edge,
+        NonZeroU32::new(1200)
+    );
+    check(
+        &mut h,
+        FormEdit::Folder("  ".into()),
+        Err(FormError::NoFolder),
+    );
+    check(
+        &mut h,
+        FormEdit::Folder("exports".into()),
+        Err(FormError::RelativeFolder),
+    );
+    check(&mut h, FormEdit::Folder("~/out".into()), Ok(()));
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap();
+    assert_eq!(
+        sheet(&h).form.validate().unwrap().folder,
+        Some(home.join("out"))
+    );
+    check(
+        &mut h,
+        FormEdit::Pattern("{size}".into()),
+        Err(FormError::Pattern(PatternError::UnknownToken(
+            "size".into(),
+        ))),
+    );
+
+    let before = h.saved.len();
+    h.key("Enter");
+    assert_eq!(*phase(&h), Phase::Editing, "an invalid form does not start");
+    assert!(h.exports.is_empty());
+    assert_eq!(h.saved.len(), before);
+}
+
+#[test]
+fn starting_saves_the_defaults_and_names_each_item_by_the_pattern() {
+    let mut h = Harness::fixtures();
+    let out = h.dir.path().join("out");
+    h.click(0, Mods::NONE);
+    h.key("4");
+    h.app
+        .library
+        .meta_mut(h.id("P8050110.ORF"))
+        .unwrap()
+        .edits
+        .tone
+        .enabled = true;
+    open_over(&mut h, &[0, 2, 6], &out);
+    edit(&mut h, FormEdit::Pattern("{rating}_{name}_{n}".into()));
+    edit(&mut h, FormEdit::Resize(true));
+    edit(&mut h, FormEdit::LongEdge("640".into()));
+    h.key("Enter");
+
+    let saved = h.saved.last().unwrap();
+    assert_eq!(saved.export.folder, Some(out.clone()));
+    assert_eq!(saved.export.long_edge, NonZeroU32::new(640));
+    assert_eq!(saved.export.name_pattern.to_string(), "{rating}_{name}_{n}");
+    assert_eq!(h.app.config.export, saved.export);
+
+    let Phase::Running {
+        progress,
+        cancelling,
+    } = phase(&h)
+    else {
+        panic!("running: {:?}", phase(&h));
+    };
+    assert_eq!(
+        (progress.total, progress.done(), *cancelling),
+        (3, 0, false)
+    );
+    let (batch, items, settings) = &h.exports[0];
+    assert_eq!(*batch, progress.batch);
+    assert_eq!(
+        *settings,
+        ExportSettings {
+            format: ExportFormat::Jpeg(JpegQuality::new(90).unwrap()),
+            long_edge: NonZeroU32::new(640),
+            folder: out.clone(),
+        }
+    );
+    let stems: Vec<&str> = items.iter().map(|i| i.stem.as_str()).collect();
+    assert_eq!(stems, ["4_DSC00294_1", "0_IMG_4002_2", "0_P8050110_3"]);
+    assert_eq!(
+        items[2].source,
+        h.path("P8050110.ORF"),
+        "a pair exports its RAW"
+    );
+    assert!(items[2].edits.tone.enabled, "with the asset's edits");
+    let meta = h.meta("DSC00294.ARW");
+    assert_eq!(
+        items[0].metadata,
+        Some(KeptMetadata {
+            camera: meta.camera.clone(),
+            exposure: meta.exposure.clone(),
+            captured: meta.captured,
+            rating: Rating::new(4).unwrap(),
+        })
+    );
+
+    h.key("Enter");
+    assert_eq!(h.exports.len(), 1, "Enter while running starts nothing");
+    edit(&mut h, FormEdit::Pattern("changed".into()));
+    assert_eq!(
+        sheet(&h).form.pattern,
+        "{rating}_{name}_{n}",
+        "the form is frozen"
+    );
+}
+
+#[test]
+fn a_batch_reports_progress_failures_and_never_overwrites() {
+    let mut h = Harness::fixtures();
+    let out = h.dir.path().join("out");
+    fs::create_dir_all(&out).unwrap();
+    fs::write(out.join("0.jpg"), b"already here").unwrap();
+    open_over(&mut h, &[1, 2, 5], &out);
+    edit(&mut h, FormEdit::Pattern("{rating}".into()));
+    edit(&mut h, FormEdit::Resize(true));
+    edit(&mut h, FormEdit::LongEdge("200".into()));
+    edit(&mut h, FormEdit::After(AfterExport::Reveal));
+    h.key("Enter");
+    h.run_exports();
+
+    let Phase::Finished {
+        progress,
+        cancelled,
+    } = phase(&h)
+    else {
+        panic!("finished: {:?}", phase(&h));
+    };
+    assert!(!cancelled);
+    assert_eq!(progress.total, 3);
+    assert_eq!(progress.written, [out.join("0-1.jpg"), out.join("0-2.jpg")]);
+    assert_eq!(progress.failed.len(), 1, "the HEIC cannot be decoded");
+    assert!(
+        progress.failed[0].contains("IMG_3324.HEIC"),
+        "{}",
+        progress.failed[0]
+    );
+    assert_eq!(names_in(&out), ["0-1.jpg", "0-2.jpg", "0.jpg"]);
+    assert_eq!(fs::read(out.join("0.jpg")).unwrap(), b"already here");
+    let written = image::open(out.join("0-1.jpg")).unwrap();
+    assert_eq!(written.width().max(written.height()), 200);
+    assert_eq!(
+        h.reveals,
+        std::slice::from_ref(&progress.written),
+        "reveal shows what was written"
+    );
+
+    h.key("Enter");
+    assert!(h.app.dialog.is_none(), "Enter closes a finished sheet");
+    assert!(h.cancels.is_empty());
+}
+
+#[test]
+fn cancelling_stops_the_batch_and_keeps_the_sheet_until_it_ends() {
+    let mut h = Harness::fixtures();
+    let out = h.dir.path().join("out");
+    open_over(&mut h, &[2, 5], &out);
+    h.key("Enter");
+    let batch = h.exports[0].0;
+    h.send(Message::Exported {
+        batch: batch + 7,
+        result: Ok(PathBuf::from("/elsewhere.jpg")),
+    });
+    h.send(Message::Exported {
+        batch,
+        result: Ok(PathBuf::from("/out/IMG_4002.jpg")),
+    });
+    h.key("Escape");
+    assert_eq!(h.cancels, [batch]);
+    let Phase::Running {
+        progress,
+        cancelling,
+    } = phase(&h)
+    else {
+        panic!("still running");
+    };
+    assert!(*cancelling);
+    assert_eq!(
+        progress.written,
+        [PathBuf::from("/out/IMG_4002.jpg")],
+        "other batches ignored"
+    );
+    h.key("Escape");
+    assert_eq!(h.cancels, [batch], "one cancel is enough");
+
+    h.send(Message::ExportDone {
+        batch: batch + 7,
+        cancelled: false,
+    });
+    assert!(matches!(phase(&h), Phase::Running { .. }));
+    h.send(Message::ExportDone {
+        batch,
+        cancelled: true,
+    });
+    assert!(matches!(
+        phase(&h),
+        Phase::Finished {
+            cancelled: true,
+            ..
+        }
+    ));
+    assert!(h.reveals.is_empty(), "nothing to reveal unless asked");
+    h.key("Escape");
+    assert!(h.app.dialog.is_none());
+}
+
+#[test]
+fn switching_folders_mid_export_cancels_it() {
+    let dir = TempDir::new("export-switch");
+    dir.copy("IMG_4002.JPG");
+    let other = TempDir::new("export-switch-other");
+    other.copy("P8020007.ORF");
+    let (app, effects) = App::new(
+        Config::default(),
+        vec![dir.path().to_path_buf(), other.path().to_path_buf()],
+        WINDOW,
+    );
+    let mut h = Harness {
+        app,
+        ..Harness::open(dir)
+    };
+    h.perform(effects);
+    let out = h.dir.path().join("out");
+    open_over(&mut h, &[0], &out);
+    h.key("Enter");
+    let batch = h.exports[0].0;
+    h.send(Message::SelectFolder(1));
+    assert_eq!(h.cancels, [batch]);
+    assert!(h.app.dialog.is_none());
+}
+
+#[test]
+fn an_export_through_the_app_matches_the_cli_render_of_the_same_sidecar() {
+    let mut h = Harness::fixtures();
+    let out = h.dir.path().join("out");
+    h.view("IMG_4002.JPG");
+    h.send(Message::SetKnob(Knob::Exposure, 0.8));
+    h.send(Message::SetKnob(Knob::Contrast, 0.3));
+    h.send(Message::Rotate { clockwise: true });
+    h.flush_writes();
+    open_over(&mut h, &[2], &out);
+    edit(&mut h, FormEdit::Metadata(MetadataPolicy::Strip));
+    h.key("Enter");
+    h.run_exports();
+    let Phase::Finished { progress, .. } = phase(&h) else {
+        panic!("finished");
+    };
+    assert_eq!(progress.failed, Vec::<String>::new());
+    let exported = fs::read(&progress.written[0]).unwrap();
+
+    // `crema render`'s composition: the sidecar's edits, develop at full size, JPEG 90.
+    let asset = h.app.library.asset(h.id("IMG_4002.JPG")).unwrap().clone();
+    let edits = xmp::read(&asset).unwrap().edits.unwrap();
+    assert!(edits.tone.enabled && edits.geometry.enabled, "{edits:?}");
+    let image = crema_library::develop(&h.path("IMG_4002.JPG"), &edits, None).unwrap();
+    let upright =
+        crema_library::develop(&h.path("IMG_4002.JPG"), &EditParams::default(), None).unwrap();
+    assert_eq!(
+        (image.width(), image.height()),
+        (upright.height(), upright.width()),
+        "full size, turned a quarter"
+    );
+    let cli = crema_io::encode(
+        &image,
+        ExportFormat::Jpeg(JpegQuality::new(90).unwrap()),
+        None,
+    )
+    .unwrap();
+    assert!(exported == cli, "the app and the CLI write the same bytes");
+}
+
+#[test]
+fn question_mark_toggles_the_help_and_never_covers_another_dialog() {
+    let mut h = Harness::fixtures();
+    h.key("shift+?");
+    assert_eq!(h.app.dialog, Some(Dialog::Help));
+    h.key("3");
+    h.key("shift+?");
+    assert_eq!(h.app.dialog, None);
+    h.key("cmd+/");
+    assert_eq!(h.app.dialog, Some(Dialog::Help));
+    h.key("Escape");
+    assert_eq!(h.app.dialog, None);
+    h.send(Message::CellOpened(h.id("IMG_4002.JPG")));
+    h.key("cmd+/");
+    assert_eq!(
+        h.app.dialog,
+        Some(Dialog::Help),
+        "help opens over the viewer"
+    );
+    h.key("Enter");
+    assert_eq!(h.app.dialog, None);
+
+    h.click(0, Mods::NONE);
+    h.key("Delete");
+    assert!(matches!(h.app.dialog, Some(Dialog::Trash(_))));
+    h.key("shift+?");
+    assert!(
+        matches!(h.app.dialog, Some(Dialog::Trash(_))),
+        "the trash prompt stays"
+    );
+}

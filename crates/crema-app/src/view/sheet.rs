@@ -1,0 +1,350 @@
+//! The export sheet and the keyboard help overlay, both drawn as cards over the window.
+
+use crema_library::{AfterExport, ExportKind, MetadataPolicy};
+use iced::widget::text::Wrapping;
+use iced::widget::{
+    Column, Row, Space, button, checkbox, column, container, progress_bar, row, scrollable, slider,
+    text, text_input,
+};
+use iced::{Alignment, Element, Fill};
+
+use crate::app::{App, Message};
+use crate::export::{self, ExportSheet, FormEdit, Phase, Progress};
+use crate::keymap::{self, Action, HelpSection};
+use crate::style;
+
+const LABEL_W: f32 = 104.0;
+
+impl App {
+    pub(super) fn export_card<'a>(&'a self, sheet: &'a ExportSheet) -> Element<'a, Message> {
+        let count = sheet.ids.len();
+        let noun = if count == 1 { "Photo" } else { "Photos" };
+        let body: Element<'_, Message> = match &sheet.phase {
+            Phase::Editing => self.export_form(sheet, count, noun),
+            Phase::Running {
+                progress,
+                cancelling,
+            } => running(progress, *cancelling, noun),
+            Phase::Finished {
+                progress,
+                cancelled,
+            } => finished(progress, *cancelled, &sheet.form.folder),
+        };
+        container(body)
+            .padding(20)
+            .width(480)
+            .style(style::dialog)
+            .into()
+    }
+
+    fn export_form<'a>(
+        &'a self,
+        sheet: &'a ExportSheet,
+        count: usize,
+        noun: &'static str,
+    ) -> Element<'a, Message> {
+        let form = &sheet.form;
+        let format = segments(
+            &[
+                (ExportKind::Jpeg, "JPEG"),
+                (ExportKind::Png, "PNG"),
+                (ExportKind::Tiff16, "TIFF 16-bit"),
+            ],
+            form.kind,
+            |k| edit(FormEdit::Kind(k)),
+        );
+        let quality: Element<'a, Message> = if form.kind == ExportKind::Jpeg {
+            row![
+                slider(1.0..=100.0, f32::from(form.quality), |v| {
+                    edit(FormEdit::Quality(v.round() as u8))
+                })
+                .width(Fill),
+                text(form.quality.to_string()).size(12).width(28),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into()
+        } else {
+            muted("Lossless")
+        };
+        let size = row![
+            checkbox(form.resize)
+                .label("Long edge")
+                .on_toggle(|on| edit(FormEdit::Resize(on)))
+                .size(13)
+                .text_size(12),
+            text_input("2048", &form.long_edge)
+                .on_input(|t| edit(FormEdit::LongEdge(t)))
+                .size(12)
+                .padding([3, 6])
+                .width(70)
+                .style(style::search),
+            text("px").size(12).color(style::MUTED),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        let metadata = segments(
+            &[
+                (MetadataPolicy::Keep, "Keep EXIF and Rating"),
+                (MetadataPolicy::Strip, "Strip All"),
+            ],
+            form.metadata,
+            |m| edit(FormEdit::Metadata(m)),
+        );
+        let metadata: Element<'a, Message> =
+            if form.kind == ExportKind::Tiff16 && form.metadata == MetadataPolicy::Keep {
+                column![metadata, muted("TIFF exports carry no metadata yet")]
+                    .spacing(4)
+                    .into()
+            } else {
+                metadata
+            };
+        let after = segments(
+            &[
+                (AfterExport::Nothing, "Do Nothing"),
+                (AfterExport::Reveal, "Show in Finder"),
+            ],
+            form.after,
+            |a| edit(FormEdit::After(a)),
+        );
+
+        let valid = form.validate();
+        let preview = valid.as_ref().ok().and_then(|defaults| {
+            let first = sheet
+                .ids
+                .first()
+                .and_then(|&id| self.library.asset(id).zip(self.library.meta(id)));
+            let items = export::items(first.into_iter(), defaults);
+            export::preview_name(items.first(), defaults)
+        });
+        let name = column![
+            text_input("{name}", &form.pattern)
+                .on_input(|t| edit(FormEdit::Pattern(t)))
+                .size(12)
+                .padding([4, 6])
+                .style(style::search),
+            muted("{name}  {n}  {date}  {rating}"),
+        ]
+        .spacing(4);
+        let status: Element<'a, Message> = match &valid {
+            Err(e) => text(e.to_string()).size(12).color(style::REJECT).into(),
+            Ok(_) => muted(&preview.map_or_else(String::new, |p| format!("First file: {p}"))),
+        };
+        let mut start = button(text(format!("Export {count} {noun}")).size(13))
+            .padding([5, 14])
+            .style(style::secondary_small);
+        if valid.is_ok() {
+            start = start.on_press(Message::Action(Action::Confirm));
+        }
+        column![
+            text(format!("Export {count} {noun}")).size(15),
+            field("Format", format),
+            field("Quality", quality),
+            field("Size", size.into()),
+            field("Color", text("sRGB").size(12).into()),
+            field("Metadata", metadata),
+            field(
+                "Folder",
+                text_input("~/Pictures/Exports", &form.folder)
+                    .on_input(|t| edit(FormEdit::Folder(t)))
+                    .size(12)
+                    .padding([4, 6])
+                    .style(style::search)
+                    .into(),
+            ),
+            field("File name", name.into()),
+            field("After export", after),
+            status,
+            row![
+                Space::new().width(Fill),
+                button(text("Cancel").size(13))
+                    .on_press(Message::Action(Action::Cancel))
+                    .padding([5, 14])
+                    .style(style::secondary),
+                start,
+            ]
+            .spacing(8),
+        ]
+        .spacing(12)
+        .into()
+    }
+
+    pub(super) fn help_card(&self) -> Element<'_, Message> {
+        let sections = keymap::help();
+        let total: usize = sections.iter().map(|s| s.rows.len() + 2).sum();
+        let mut columns: [Vec<Element<'_, Message>>; 2] = [Vec::new(), Vec::new()];
+        let mut filled = 0;
+        for section in sections {
+            let side = usize::from(filled >= total / 2);
+            filled += section.rows.len() + 2;
+            columns[side].push(help_section(section));
+        }
+        let [left, right] = columns;
+        let body = row![
+            Column::with_children(left).spacing(16).width(Fill),
+            Column::with_children(right).spacing(16).width(Fill),
+        ]
+        .spacing(28);
+        container(
+            column![
+                text("Keyboard Shortcuts").size(15),
+                scrollable(body).height(iced::Shrink),
+                row![
+                    muted("? or Esc closes this"),
+                    Space::new().width(Fill),
+                    button(text("Done").size(13))
+                        .on_press(Message::Action(Action::Help))
+                        .padding([5, 14])
+                        .style(style::secondary),
+                ]
+                .align_y(Alignment::Center),
+            ]
+            .spacing(14),
+        )
+        .padding(20)
+        .width(700)
+        .max_height(self.window.height - 40.0)
+        .style(style::dialog)
+        .into()
+    }
+}
+
+fn help_section<'a>(section: HelpSection) -> Element<'a, Message> {
+    let rows = section.rows.into_iter().map(|row| {
+        let keys = row
+            .keys
+            .iter()
+            .map(|&(key, mods)| keymap::chord(key, mods))
+            .collect::<Vec<_>>()
+            .join("  ");
+        Row::new()
+            .push(
+                text(keys)
+                    .size(12)
+                    .color(style::ACCENT)
+                    .width(120)
+                    .wrapping(Wrapping::WordOrGlyph),
+            )
+            .push(text(row.action.describe()).size(12))
+            .spacing(10)
+            .into()
+    });
+    column![
+        text(section.scope.title()).size(12).color(style::MUTED),
+        Column::with_children(rows).spacing(4),
+    ]
+    .spacing(6)
+    .into()
+}
+
+fn running<'a>(progress: &Progress, cancelling: bool, noun: &str) -> Element<'a, Message> {
+    let mut stop = button(text(if cancelling { "Stopping…" } else { "Stop" }).size(13))
+        .padding([5, 14])
+        .style(style::secondary_small);
+    if !cancelling {
+        stop = stop.on_press(Message::Action(Action::Cancel));
+    }
+    column![
+        text(format!("Exporting {} {noun}", progress.total)).size(15),
+        progress_bar(0.0..=progress.total.max(1) as f32, progress.done() as f32).girth(8),
+        muted(&format!(
+            "{} of {} done{}",
+            progress.done(),
+            progress.total,
+            failures_note(progress)
+        )),
+        row![Space::new().width(Fill), stop],
+    ]
+    .spacing(12)
+    .into()
+}
+
+fn finished<'a>(progress: &Progress, cancelled: bool, folder: &str) -> Element<'a, Message> {
+    let title = if cancelled {
+        "Export Stopped"
+    } else {
+        "Export Complete"
+    };
+    let files = if progress.written.len() == 1 {
+        "file"
+    } else {
+        "files"
+    };
+    let failures = progress
+        .failed
+        .iter()
+        .map(|reason| {
+            text(reason.clone())
+                .size(11)
+                .color(style::REJECT)
+                .wrapping(Wrapping::WordOrGlyph)
+                .into()
+        })
+        .collect::<Vec<Element<'a, Message>>>();
+    let mut body = column![
+        text(title).size(15),
+        text(format!(
+            "Wrote {} {files} to {folder}{}",
+            progress.written.len(),
+            failures_note(progress)
+        ))
+        .size(12)
+        .wrapping(Wrapping::WordOrGlyph),
+    ]
+    .spacing(12);
+    if !failures.is_empty() {
+        body = body.push(
+            container(scrollable(Column::with_children(failures).spacing(4))).max_height(160),
+        );
+    }
+    body.push(row![
+        Space::new().width(Fill),
+        button(text("Done").size(13))
+            .on_press(Message::Action(Action::Confirm))
+            .padding([5, 14])
+            .style(style::secondary),
+    ])
+    .into()
+}
+
+fn edit(change: FormEdit) -> Message {
+    Message::ExportForm(change)
+}
+
+fn failures_note(progress: &Progress) -> String {
+    match progress.failed.len() {
+        0 => String::new(),
+        1 => "; 1 failed".into(),
+        n => format!("; {n} failed"),
+    }
+}
+
+fn field<'a>(label: &'static str, control: Element<'a, Message>) -> Element<'a, Message> {
+    row![
+        text(label).size(12).color(style::MUTED).width(LABEL_W),
+        container(control).width(Fill),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn segments<'a, T: Copy + PartialEq + 'a>(
+    options: &[(T, &'static str)],
+    current: T,
+    on: impl Fn(T) -> Message,
+) -> Element<'a, Message> {
+    Row::with_children(options.iter().map(|&(value, label)| {
+        button(text(label).size(12))
+            .on_press(on(value))
+            .padding([3, 10])
+            .style(style::segment(value == current))
+            .into()
+    }))
+    .spacing(4)
+    .into()
+}
+
+fn muted<'a>(label: &str) -> Element<'a, Message> {
+    text(label.to_owned()).size(11).color(style::MUTED).into()
+}
