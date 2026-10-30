@@ -212,16 +212,15 @@ fn run<J, R>(
                 state = shared.ready.wait(state).expect("pool state lock");
             }
         };
-        let result = panic::catch_unwind(AssertUnwindSafe(|| work(&job))).map_err(|payload| {
-            JobPanicked {
+        let result =
+            panic::catch_unwind(AssertUnwindSafe(|| work(&job))).map_err(|payload| JobPanicked {
                 job,
                 message: payload
                     .downcast_ref::<&str>()
                     .map(|s| (*s).to_string())
                     .or_else(|| payload.downcast_ref::<String>().cloned())
                     .unwrap_or_else(|| "no message".to_string()),
-            }
-        });
+            });
         if tx.send((id, result)).is_err() {
             return;
         }

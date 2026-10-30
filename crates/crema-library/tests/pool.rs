@@ -71,11 +71,7 @@ fn parked(workers: usize) -> (PriorityPool<usize>, PoolResults<usize, usize>, Ar
     (pool, results, gate)
 }
 
-fn drain(
-    pool: PriorityPool<usize>,
-    results: PoolResults<usize, usize>,
-    gate: &Gate,
-) -> Vec<usize> {
+fn drain(pool: PriorityPool<usize>, results: PoolResults<usize, usize>, gate: &Gate) -> Vec<usize> {
     gate.open();
     pool.finish();
     results
@@ -274,10 +270,10 @@ fn the_thumbnail_pool_delivers_each_asset_by_id() {
         })
         .collect();
     let cache = ThumbCache::new(cache_dir.path().join("thumbs"));
-    let (pool, results) =
-        PriorityPool::new(THUMB_WORKERS, move |(asset, edits): &(Asset, EditParams)| {
-            cache.thumbnail(asset, edits)
-        });
+    let (pool, results) = PriorityPool::new(
+        THUMB_WORKERS,
+        move |(asset, edits): &(Asset, EditParams)| cache.thumbnail(asset, edits),
+    );
     for (index, asset) in assets.iter().enumerate() {
         pool.request(asset.id(), index, (asset.clone(), EditParams::default()));
     }
