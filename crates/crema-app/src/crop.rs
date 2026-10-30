@@ -244,7 +244,7 @@ impl CropSession {
     /// Sets the angle, refitting `basis` to the new canvas. Returns whether it changed.
     fn turn_to(&mut self, degrees: f32, basis: Rect) -> bool {
         let degrees = if degrees.is_finite() {
-            (degrees * 10.0).round() / 10.0
+            (degrees * 100.0).round() / 100.0
         } else {
             0.0
         }

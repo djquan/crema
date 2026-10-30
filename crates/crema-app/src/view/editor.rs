@@ -604,7 +604,7 @@ fn crop_panel(session: &CropSession) -> Element<'_, Message> {
             row![
                 text("Angle").size(11).width(Fill),
                 step("◂", -0.1),
-                text(format!("{angle:.1}°")).size(11).width(64).center(),
+                text(format!("{angle:.2}°")).size(11).width(64).center(),
                 step("▸", 0.1),
             ]
             .align_y(Alignment::Center),

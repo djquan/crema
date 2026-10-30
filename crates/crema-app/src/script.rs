@@ -327,10 +327,11 @@ struct StageDragLog {
     released: Option<Instant>,
     /// When each frame was drawn while the pointer moved.
     ticks: Vec<Instant>,
-    /// The generations of the frames on screen when last looked at, and each new frame's
-    /// arrival.
-    seen: Vec<u64>,
+    /// The generation and render time of each frame on screen when last looked at, and
+    /// each new frame's arrival and render time.
+    seen: Vec<(u64, Duration)>,
     shown: Vec<Instant>,
+    rendering: Vec<Duration>,
 }
 
 struct DragLog {
@@ -564,6 +565,7 @@ impl Script {
             ticks: Vec::new(),
             seen: on_screen(app),
             shown: Vec::new(),
+            rendering: Vec::new(),
         });
         let (ops, done) = stage_drag(
             log,
@@ -598,6 +600,7 @@ impl Script {
             ticks: Vec::new(),
             seen: on_screen(app),
             shown: Vec::new(),
+            rendering: Vec::new(),
         });
         let message = move |pointer| Message::PanePointer(pane, pointer);
         let (ops, done) = stage_drag(log, app, now, message, &format!("pan {pane:?}"));
@@ -610,8 +613,12 @@ impl Script {
 }
 
 /// The generations of the frames on screen: the viewer's, or each side's in compare.
-fn on_screen(app: &App) -> Vec<u64> {
-    let generation = |v: &crate::viewer::Viewer| v.frame.as_ref().map_or(0, |f| f.generation);
+fn on_screen(app: &App) -> Vec<(u64, Duration)> {
+    let generation = |v: &crate::viewer::Viewer| {
+        v.frame
+            .as_ref()
+            .map_or((0, Duration::ZERO), |f| (f.generation, f.elapsed))
+    };
     match (app.viewer(), app.compare()) {
         (Some(viewer), _) => vec![generation(viewer)],
         (None, Some(compare)) => vec![generation(&compare.left), generation(&compare.right)],
@@ -660,8 +667,10 @@ fn stage_drag(
     name: &str,
 ) -> (Vec<Op>, bool) {
     let frames = on_screen(app);
-    let new = frames.iter().zip(&log.seen).filter(|(a, b)| a != b).count();
-    log.shown.extend(std::iter::repeat_n(now, new));
+    for (frame, _) in frames.iter().zip(&log.seen).filter(|(a, b)| a.0 != b.0) {
+        log.shown.push(now);
+        log.rendering.push(frame.1);
+    }
     log.seen = frames;
     let pointer = |p: (f32, f32), first: bool| {
         Op::Dispatch(message(if first {
@@ -708,12 +717,19 @@ fn stage_report(log: &StageDragLog, released: Instant, name: &str) -> String {
     let renders = log.shown.iter().filter(|at| **at <= released).count();
     format!(
         "{name}: {} moves over {span:.0} ms ({fps:.1} fps), frame interval ms p50 {:.1} \
-         p95 {:.1} max {:.1}; {renders} renders shown while moving ({:.1} fps a side)",
+         p95 {:.1} max {:.1}; {renders} renders shown while moving ({:.1} fps a side), \
+         render ms mean {:.1} max {:.1}",
         log.path.len() - 1,
         at(0.5),
         at(0.95),
         at(1.0),
         renders as f64 / log.seen.len().max(1) as f64 / (span / 1000.0).max(1e-9),
+        if log.rendering.is_empty() {
+            0.0
+        } else {
+            log.rendering.iter().map(|d| ms(*d)).sum::<f64>() / log.rendering.len() as f64
+        },
+        log.rendering.iter().map(|d| ms(*d)).fold(0.0, f64::max),
     )
 }
 
