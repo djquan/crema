@@ -519,3 +519,77 @@ fn embedded_xmp_packets() {
         assert_eq!(embedded_xmp(&raw_fixture(name)).unwrap(), None, "{name}");
     }
 }
+
+/// A 26-byte TIFF whose one IFD (a DNGVersion entry) names itself as the next IFD.
+fn cyclic_tiff() -> Vec<u8> {
+    let mut bytes = b"II".to_vec();
+    bytes.extend(42u16.to_le_bytes());
+    bytes.extend(8u32.to_le_bytes());
+    bytes.extend(1u16.to_le_bytes());
+    bytes.extend([0x12, 0xC6, 1, 0, 4, 0, 0, 0, 1, 4, 0, 0]);
+    bytes.extend(8u32.to_le_bytes());
+    assert_eq!(bytes.len(), 26);
+    bytes
+}
+
+/// Runs `read` on its own thread and fails the test if it has not returned within 10 s.
+fn returns<T: Send + 'static>(what: &str, read: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(read()));
+    rx.recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap_or_else(|_| panic!("{what} hung"))
+}
+
+#[test]
+fn a_file_whose_ifd_chain_loops_is_an_error_not_a_hang() {
+    let dir = common::TempDir::new("cyclic");
+    for name in ["cycle.DNG", "cycle.ARW", "cycle.ORF", "cycle.TIF"] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, cyclic_tiff()).unwrap();
+        let raw = !name.ends_with("TIF");
+        let p = path.clone();
+        let decoded = returns(&format!("decode {name}"), move || decode(&p));
+        assert!(decoded.is_err(), "{name}: {decoded:?}");
+        if raw {
+            assert!(
+                matches!(decoded, Err(DecodeError::Damaged { .. })),
+                "{name}: {decoded:?}"
+            );
+        }
+        let p = path.clone();
+        let scaled = returns(&format!("decode_scaled {name}"), move || {
+            decode_scaled(&p, 64).is_err()
+        });
+        assert!(scaled, "{name}");
+        let p = path.clone();
+        let info = returns(&format!("read_shot_info {name}"), move || {
+            read_shot_info(&p).map_err(|e| e.to_string())
+        });
+        let p = path.clone();
+        let exif = returns(&format!("read_exif {name}"), move || {
+            read_exif(&p).map_err(|e| e.to_string())
+        });
+        if raw {
+            let expected = format!("{}: its IFD chain loops back on itself", path.display());
+            assert_eq!(info, Err(expected.clone()), "{name}");
+            assert_eq!(exif, Err(expected), "{name}");
+        }
+        let p = path.clone();
+        let preview = returns(&format!("embedded_preview {name}"), move || {
+            embedded_preview(&p).map(|p| p.is_some())
+        });
+        if raw {
+            assert!(
+                matches!(preview, Err(DecodeError::Damaged { .. })),
+                "{name}: {preview:?}"
+            );
+        } else {
+            assert!(matches!(preview, Ok(false)), "{name}: {preview:?}");
+        }
+        let p = path.clone();
+        let packet = returns(&format!("embedded_xmp {name}"), move || {
+            embedded_xmp(&p).ok().flatten()
+        });
+        assert_eq!(packet, None, "{name}");
+    }
+}

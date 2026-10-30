@@ -1,5 +1,6 @@
+use std::collections::HashSet;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -7,8 +8,9 @@ use std::sync::Arc;
 use crema_core::{BaseLook, Format, LinearImage, Orientation, Referred};
 use image::{DynamicImage, ImageReader, RgbImage};
 use rawler::RawImage;
+use rawler::bits::Endian;
 use rawler::decoders::{Decoder, RawDecodeParams, WellKnownIFD};
-use rawler::formats::tiff::Value;
+use rawler::formats::tiff::{IFD, Value};
 use rawler::imgop::develop::{Intermediate, ProcessingStep, RawDevelop};
 use rawler::imgop::sensor::bayer::superpixel::Superpixel3Channel;
 use rawler::imgop::sensor::{Demosaic, SensorType};
@@ -46,6 +48,10 @@ pub enum DecodeError {
     NotRgb(PathBuf),
     #[error("{}: the decoder crashed reading it: {message}", path.display())]
     Panicked { path: PathBuf, message: String },
+    #[error("{}: {reason}", path.display())]
+    Damaged { path: PathBuf, reason: &'static str },
+    #[error("{}: the decoder does not read this kind of file yet ({message})", path.display())]
+    Unimplemented { path: PathBuf, message: String },
 }
 
 /// A decoded image in the working space, plus what the file says about it. The pixels are
@@ -120,7 +126,7 @@ fn embedded_preview_with_head(path: &Path, head: u64) -> Result<Option<Preview>,
     }
     contain(path, || {
         let source = open_raw(path)?;
-        let decoder = rawler::get_decoder(&source).map_err(|e| raw_error(path, e))?;
+        let decoder = raw_decoder(path, &source)?;
         let Some(image) = decoder
             .preview_image(&source, &RawDecodeParams::default())
             .map_err(|e| raw_error(path, e))?
@@ -140,7 +146,7 @@ fn embedded_preview_with_head(path: &Path, head: u64) -> Result<Option<Preview>,
 /// `None` unless the first `len` bytes hold both the preview and an EXIF orientation.
 fn preview_from_head(path: &Path, len: u64) -> Option<Preview> {
     let source = head_source(path, len)?;
-    let decoder = rawler::get_decoder(&source).ok()?;
+    let decoder = raw_decoder(path, &source).ok()?;
     let params = RawDecodeParams::default();
     let image = decoder.preview_image(&source, &params).ok()??;
     let orientation = decoder
@@ -155,8 +161,9 @@ fn preview_from_head(path: &Path, len: u64) -> Option<Preview> {
 }
 
 /// Runs a decoder on `path`, turning a panic into `DecodeError::Panicked`. rawler indexes
-/// unchecked and has `todo!` paths that a damaged file reaches (a truncated ARW panics), and
-/// the `image` and `tiff` crates have panicked on malformed input before.
+/// unchecked (a truncated ARW panics), and the `image` and `tiff` crates have panicked on
+/// malformed input before. rawler's `todo!` and `unimplemented!` paths mark files it does not
+/// support, such as a monochrome DNG, and become `DecodeError::Unimplemented`.
 pub(crate) fn contain<T>(
     path: &Path,
     read: impl FnOnce() -> Result<T, DecodeError>,
@@ -167,10 +174,12 @@ pub(crate) fn contain<T>(
             .map(|s| (*s).to_string())
             .or_else(|| payload.downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "no message".to_string());
-        Err(DecodeError::Panicked {
-            path: path.to_path_buf(),
-            message,
-        })
+        let path = path.to_path_buf();
+        if message.starts_with("not yet implemented") || message.starts_with("not implemented") {
+            Err(DecodeError::Unimplemented { path, message })
+        } else {
+            Err(DecodeError::Panicked { path, message })
+        }
     })
 }
 
@@ -198,6 +207,59 @@ pub(crate) fn open_raw(path: &Path) -> Result<RawSource, DecodeError> {
     })
 }
 
+/// rawler's decoder for `source`, once its IFD chain is known to end. rawler follows a TIFF's
+/// chain until a next offset of 0 with no bound and no record of where it has been, so a
+/// damaged file whose chain comes back on itself would hang it while memory grows.
+pub(crate) fn raw_decoder(
+    path: &Path,
+    source: &RawSource,
+) -> Result<Box<dyn Decoder>, DecodeError> {
+    if ifd_chain_loops(source.reader()) {
+        return Err(DecodeError::Damaged {
+            path: path.to_path_buf(),
+            reason: "its IFD chain loops back on itself",
+        });
+    }
+    rawler::get_decoder(source).map_err(|e| raw_error(path, e))
+}
+
+/// Whether the chain of IFDs from the header comes back to one it has passed. It is walked
+/// with rawler's own IFD parser, which reads each next offset exactly as rawler's reader will,
+/// and the same header magics. `false` for a file rawler would not read as TIFF.
+pub(crate) fn ifd_chain_loops(mut reader: impl Read + Seek) -> bool {
+    let mut header = [0; 8];
+    if reader.seek(SeekFrom::Start(0)).is_err() || reader.read_exact(&mut header).is_err() {
+        return false;
+    }
+    let (endian, magic, mut next) = match &header[..2] {
+        b"II" => (
+            Endian::Little,
+            u16::from_le_bytes([header[2], header[3]]),
+            u32::from_le_bytes([header[4], header[5], header[6], header[7]]),
+        ),
+        b"MM" => (
+            Endian::Big,
+            u16::from_be_bytes([header[2], header[3]]),
+            u32::from_be_bytes([header[4], header[5], header[6], header[7]]),
+        ),
+        _ => return false,
+    };
+    if !matches!(magic, 42 | 85 | 0x4f52 | 0x5352) {
+        return false;
+    }
+    let mut seen = HashSet::new();
+    while next != 0 {
+        if !seen.insert(next) {
+            return true;
+        }
+        match IFD::new(&mut reader, next, 0, 0, endian, &[]) {
+            Ok(ifd) if !ifd.entries().is_empty() => next = ifd.next_ifd,
+            _ => return false,
+        }
+    }
+    false
+}
+
 pub(crate) fn raw_error(path: &Path, source: rawler::RawlerError) -> DecodeError {
     DecodeError::Raw {
         path: path.to_path_buf(),
@@ -219,7 +281,7 @@ const LINEAR_DEVELOP: &[ProcessingStep] = &[
 
 fn decode_raw(path: &Path, min_edge: Option<u32>) -> Result<Decoded, DecodeError> {
     let source = open_raw(path)?;
-    let decoder = rawler::get_decoder(&source).map_err(|e| raw_error(path, e))?;
+    let decoder = raw_decoder(path, &source)?;
     let params = RawDecodeParams::default();
     let mut raw = decoder
         .raw_image(&source, &params, false)
@@ -524,6 +586,93 @@ fn box_downsample(src: &LinearImage, factor: u32) -> LinearImage {
 mod tests {
     use super::*;
     use crate::fixture;
+    use std::io::Cursor;
+
+    /// A TIFF with `magic` whose IFDs, one entry each, sit at 8, 26, 44, ... and name the
+    /// next IFDs in `next`.
+    fn chained(big: bool, magic: u16, next: &[u32]) -> Vec<u8> {
+        let u16b = |v: u16| {
+            if big {
+                v.to_be_bytes()
+            } else {
+                v.to_le_bytes()
+            }
+        };
+        let u32b = |v: u32| {
+            if big {
+                v.to_be_bytes()
+            } else {
+                v.to_le_bytes()
+            }
+        };
+        let mut out = if big { b"MM".to_vec() } else { b"II".to_vec() };
+        out.extend(u16b(magic));
+        out.extend(u32b(8));
+        for n in next {
+            out.extend(u16b(1));
+            out.extend(u16b(0x0100));
+            out.extend(u16b(4));
+            out.extend(u32b(1));
+            out.extend(u32b(64));
+            out.extend(u32b(*n));
+        }
+        out
+    }
+
+    #[test]
+    fn a_todo_in_the_decoder_is_unimplemented_and_other_panics_are_crashes() {
+        let path = Path::new("/photos/mono.DNG");
+        // The payloads of `todo!()`, `unimplemented!()`, and `unimplemented!("..")`.
+        let unimplemented: [fn() -> Result<(), DecodeError>; 3] = [
+            || panic!("not yet implemented"),
+            || panic!("not implemented"),
+            || {
+                panic!(
+                    "not implemented: JPEG-XL bit-depth {} not supported yet",
+                    12
+                )
+            },
+        ];
+        for read in unimplemented {
+            match contain(path, read) {
+                Err(e @ DecodeError::Unimplemented { .. }) => assert!(
+                    e.to_string()
+                        .starts_with("/photos/mono.DNG: the decoder does not read this kind"),
+                    "{e}"
+                ),
+                other => panic!("{other:?}"),
+            }
+        }
+        let crashed = contain(path, || -> Result<(), DecodeError> {
+            let v: Vec<u8> = Vec::new();
+            let _ = v[3];
+            Ok(())
+        });
+        assert!(
+            matches!(crashed, Err(DecodeError::Panicked { .. })),
+            "{crashed:?}"
+        );
+    }
+
+    #[test]
+    fn a_chain_that_comes_back_on_itself_loops() {
+        for big in [false, true] {
+            for magic in [42, 85, 0x4f52, 0x5352] {
+                let loops = |next: &[u32]| ifd_chain_loops(Cursor::new(chained(big, magic, next)));
+                assert!(loops(&[8]), "an IFD naming itself, big {big} magic {magic}");
+                assert!(loops(&[26, 44, 26]), "a later IFD naming an earlier one");
+                assert!(!loops(&[26, 44, 0]), "a chain that ends");
+                assert!(!loops(&[0]), "one IFD");
+                assert!(!loops(&[26, 4000]), "a chain that runs off the file");
+            }
+        }
+        assert!(!ifd_chain_loops(Cursor::new(chained(false, 43, &[8]))));
+        assert!(!ifd_chain_loops(Cursor::new(b"GIF89a".to_vec())));
+        for name in RAWS {
+            let source = open_raw(&fixture(name)).unwrap();
+            assert!(!ifd_chain_loops(source.reader()), "{name}");
+        }
+    }
 
     #[test]
     fn srgb_eotf_matches_reference_points() {

@@ -15,7 +15,9 @@ use rawler::formats::tiff::{GenericTiffReader, Rational, SRational};
 use rawler::rawsource::RawSource;
 use rawler::tags::{DngTag, TiffCommonTag};
 
-use crate::decode::{DecodeError, HEAD, classify, contain, open_raw, raw_error};
+use crate::decode::{
+    DecodeError, HEAD, classify, contain, ifd_chain_loops, open_raw, raw_decoder, raw_error,
+};
 
 /// The info-panel facts about a file. Every field is optional because cameras and editors
 /// omit them freely.
@@ -64,7 +66,7 @@ pub fn read_exif(path: &Path) -> Result<ExifSummary, ExifError> {
     if classify(path)?.is_raw() {
         return Ok(contain(path, || {
             let source = open_raw(path)?;
-            let decoder = rawler::get_decoder(&source).map_err(|e| raw_error(path, e))?;
+            let decoder = raw_decoder(path, &source)?;
             read_raw(path, decoder.as_ref(), &source).map_err(|e| raw_error(path, e))
         })?);
     }
@@ -132,7 +134,7 @@ fn head_shot_info(path: &Path) -> Option<ShotInfo> {
 }
 
 fn shot_from_source(path: &Path, source: &RawSource) -> Option<ShotInfo> {
-    let decoder = rawler::get_decoder(source).ok()?;
+    let decoder = raw_decoder(path, source).ok()?;
     shot_from_raw(path, decoder.as_ref(), source).ok()?
 }
 
@@ -140,6 +142,10 @@ fn shot_from_source(path: &Path, source: &RawSource) -> Option<ShotInfo> {
 /// bytes, so the IFDs are parsed through `file`, reading only them, and the decoder is handed
 /// an empty source. `None` when `file` is not a DNG.
 fn dng_shot_info(path: &Path, mut file: impl Read + Seek) -> Option<ShotInfo> {
+    if ifd_chain_loops(&mut file) {
+        return None;
+    }
+    file.seek(SeekFrom::Start(0)).ok()?;
     let tiff = GenericTiffReader::new(&mut file, 0, 0, None, &[]).ok()?;
     if !tiff.has_entry(DngTag::DNGVersion) {
         return None;
@@ -151,7 +157,7 @@ fn dng_shot_info(path: &Path, mut file: impl Read + Seek) -> Option<ShotInfo> {
 
 fn whole_shot_info(path: &Path) -> Result<ShotInfo, DecodeError> {
     let source = open_raw(path)?;
-    let decoder = rawler::get_decoder(&source).map_err(|e| raw_error(path, e))?;
+    let decoder = raw_decoder(path, &source)?;
     let decoder = decoder.as_ref();
     match shot_from_raw(path, decoder, &source).map_err(|e| raw_error(path, e))? {
         Some(info) => Ok(info),
