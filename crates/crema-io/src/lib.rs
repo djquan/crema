@@ -15,7 +15,7 @@ pub use embedded::embedded_xmp;
 pub use exif::{ExifError, ExifSummary, ShotInfo, read_exif, read_shot_info};
 pub use export::{
     Copyright, CopyrightError, Dpi, ExportError, ExportFormat, JpegQuality, KeptMetadata,
-    Rgb16Image, Tags, encode, export,
+    Rgb16Image, Tags, encode, encode_to, export,
 };
 pub use image::RgbImage;
 pub use xmp::write_atomically;

@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::fmt;
-use std::io::Cursor;
+use std::io::{self, Cursor, Seek, SeekFrom, Write};
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 
@@ -233,11 +233,10 @@ pub enum ExportError {
     Encode(#[from] image::ImageError),
     #[error("could not write EXIF: {0}")]
     Exif(#[from] exif::Error),
+    #[error("could not write: {0}")]
+    Write(#[from] io::Error),
     #[error("{}: {source}", path.display())]
-    Io {
-        path: PathBuf,
-        source: std::io::Error,
-    },
+    Io { path: PathBuf, source: io::Error },
     /// A JPEG holds XMP in one APP1 segment of at most 64 KB.
     #[error(
         "the keywords make an XMP packet of {bytes} bytes, more than a JPEG holds; export as \
@@ -272,10 +271,23 @@ pub struct Tags<'a> {
 /// Encodes `img` with `tags`. Pixels are written as given: resizing and the transfer curve
 /// are the pipeline's job.
 pub fn encode(img: &Rgb16Image, format: ExportFormat, tags: &Tags) -> Result<Vec<u8>, ExportError> {
+    let mut encoded = Vec::new();
+    encode_to(&mut encoded, img, format, tags)?;
+    Ok(encoded)
+}
+
+/// [`encode`] into `out`. A TIFF's pixels stream into it a strip at a time; the other formats
+/// are encoded in memory first.
+pub fn encode_to(
+    out: &mut impl Write,
+    img: &Rgb16Image,
+    format: ExportFormat,
+    tags: &Tags,
+) -> Result<(), ExportError> {
     let mut fields = exif_fields(tags, format, img.width, img.height);
     let packet = xmp_packet(tags);
     let quality = match format {
-        ExportFormat::Tiff16 => return tiff(img, tags.dpi, fields, packet.as_deref()),
+        ExportFormat::Tiff16 => return tiff(out, img, tags.dpi, fields, packet.as_deref()),
         ExportFormat::Jpeg(quality) => Some(quality),
         ExportFormat::Png => None,
     };
@@ -321,7 +333,8 @@ pub fn encode(img: &Rgb16Image, format: ExportFormat, tags: &Tags) -> Result<Vec
             encoded = insert_png_chunk(encoded, b"iTXt", &itxt);
         }
     }
-    Ok(encoded)
+    out.write_all(&encoded)?;
+    Ok(())
 }
 
 /// Encodes `img` and writes it atomically to `dest`, replacing any file there.
@@ -486,44 +499,130 @@ fn exif_blob(fields: &[Field]) -> Result<Vec<u8>, ExportError> {
 }
 
 /// A 16-bit RGB TIFF, uncompressed in strips of about a megabyte, with the resolution, the
-/// EXIF `fields` in IFD0 and its EXIF IFD, and `packet` as the XMP tag.
+/// EXIF `fields` in IFD0 and its EXIF IFD, and `packet` as the XMP tag. The EXIF writer lays
+/// out the header and puts the strips after it, back to back, so the pixels stream into
+/// `out` behind the header instead of being copied into memory first.
 fn tiff(
+    out: &mut impl Write,
     img: &Rgb16Image,
     dpi: Dpi,
     fields: Vec<Field>,
     packet: Option<&str>,
-) -> Result<Vec<u8>, ExportError> {
-    let row = img.width as usize * 6;
-    let rows_per_strip = ((1 << 20) / row.max(1)).max(1);
-    let bytes: Vec<u8> = img.samples.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let strips: Vec<&[u8]> = bytes.chunks((rows_per_strip * row).max(1)).collect();
-    let mut all = vec![
-        field(Tag::ImageWidth, Value::Long(vec![img.width])),
-        field(Tag::ImageLength, Value::Long(vec![img.height])),
-        field(Tag::BitsPerSample, Value::Short(vec![16; 3])),
-        field(Tag::Compression, short(1)),
-        field(Tag::PhotometricInterpretation, short(2)),
-        field(Tag::SamplesPerPixel, short(3)),
-        field(
-            Tag::RowsPerStrip,
-            Value::Long(vec![u32::try_from(rows_per_strip).unwrap_or(u32::MAX)]),
-        ),
-        field(Tag::PlanarConfiguration, short(1)),
-    ];
-    all.extend(resolution_fields(dpi));
-    all.push(field(ICC_PROFILE, Value::Undefined(SRGB.clone(), 0)));
-    all.extend(fields);
-    if let Some(packet) = packet {
-        all.push(field(TIFF_XMP, Value::Byte(packet.as_bytes().to_vec())));
+) -> Result<(), ExportError> {
+    let layout = TiffLayout::new(img, dpi, fields, packet);
+    let empty: Vec<&[u8]> = vec![&[]; layout.strips.len()];
+    let mut sized = Cursor::new(Vec::new());
+    layout.write_with(&empty, &mut sized)?;
+    let mut header = Head {
+        bytes: Vec::new(),
+        pos: 0,
+        end: sized.into_inner().len(),
+    };
+    let zeros = vec![0; layout.strip_bytes];
+    let placeholders: Vec<&[u8]> = layout.strips.iter().map(|&n| &zeros[..n]).collect();
+    layout.write_with(&placeholders, &mut header)?;
+    out.write_all(&header.bytes)?;
+    let mut strip = Vec::with_capacity(layout.strip_bytes);
+    for samples in img.samples.chunks(layout.strip_bytes / 2) {
+        strip.clear();
+        strip.extend(samples.iter().flat_map(|v| v.to_le_bytes()));
+        out.write_all(&strip)?;
     }
-    let mut writer = exif::experimental::Writer::new();
-    for f in &all {
-        writer.push_field(f);
+    Ok(())
+}
+
+/// A TIFF's tags and the byte length of each of its strips.
+struct TiffLayout {
+    tags: Vec<Field>,
+    strip_bytes: usize,
+    strips: Vec<usize>,
+}
+
+impl TiffLayout {
+    fn new(img: &Rgb16Image, dpi: Dpi, fields: Vec<Field>, packet: Option<&str>) -> TiffLayout {
+        let row = img.width as usize * 6;
+        let rows_per_strip = ((1 << 20) / row.max(1)).max(1);
+        let strip_bytes = (rows_per_strip * row).max(1);
+        let total = img.samples.len() * 2;
+        let strips = (0..total.div_ceil(strip_bytes))
+            .map(|i| strip_bytes.min(total - i * strip_bytes))
+            .collect();
+        let mut tags = vec![
+            field(Tag::ImageWidth, Value::Long(vec![img.width])),
+            field(Tag::ImageLength, Value::Long(vec![img.height])),
+            field(Tag::BitsPerSample, Value::Short(vec![16; 3])),
+            field(Tag::Compression, short(1)),
+            field(Tag::PhotometricInterpretation, short(2)),
+            field(Tag::SamplesPerPixel, short(3)),
+            field(
+                Tag::RowsPerStrip,
+                Value::Long(vec![u32::try_from(rows_per_strip).unwrap_or(u32::MAX)]),
+            ),
+            field(Tag::PlanarConfiguration, short(1)),
+        ];
+        tags.extend(resolution_fields(dpi));
+        tags.push(field(ICC_PROFILE, Value::Undefined(SRGB.clone(), 0)));
+        tags.extend(fields);
+        if let Some(packet) = packet {
+            tags.push(field(TIFF_XMP, Value::Byte(packet.as_bytes().to_vec())));
+        }
+        TiffLayout {
+            tags,
+            strip_bytes,
+            strips,
+        }
     }
-    writer.set_strips(&strips, In::PRIMARY);
-    let mut encoded = Cursor::new(Vec::new());
-    writer.write(&mut encoded, true)?;
-    Ok(encoded.into_inner())
+
+    /// The TIFF holding `strips`, as the EXIF writer lays it out.
+    fn write_with(&self, strips: &[&[u8]], w: &mut (impl Write + Seek)) -> Result<(), ExportError> {
+        let mut writer = exif::experimental::Writer::new();
+        for f in &self.tags {
+            writer.push_field(f);
+        }
+        writer.set_strips(strips, In::PRIMARY);
+        writer.write(w, true)?;
+        Ok(())
+    }
+}
+
+/// A seekable sink that keeps the bytes before `end` and drops the rest: a TIFF's header,
+/// with the placeholder strips the EXIF writer writes after it dropped.
+struct Head {
+    bytes: Vec<u8>,
+    pos: usize,
+    end: usize,
+}
+
+impl Write for Head {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let kept = buf.len().min(self.end.saturating_sub(self.pos));
+        if kept > 0 {
+            if self.bytes.len() < self.pos + kept {
+                self.bytes.resize(self.pos + kept, 0);
+            }
+            self.bytes[self.pos..self.pos + kept].copy_from_slice(&buf[..kept]);
+        }
+        self.pos += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Seek for Head {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let pos = match to {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::Current(d) => (self.pos as u64).checked_add_signed(d),
+            SeekFrom::End(_) => None,
+        };
+        self.pos = pos
+            .and_then(|p| usize::try_from(p).ok())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "bad seek"))?;
+        Ok(self.pos as u64)
+    }
 }
 
 /// The XMP packet: the kept rating and keywords, written as a sidecar holds them, and the
@@ -755,6 +854,53 @@ mod tests {
         .unwrap();
         assert!(rating.contains("xmp:Rating=\"2\""));
         assert!(!rating.contains("dc:rights") && !rating.contains("xmpRights"));
+    }
+
+    /// The streamed TIFF is byte for byte what the EXIF writer makes holding every strip in
+    /// memory, for one strip, several with a short last one, and rows longer than a strip.
+    #[test]
+    fn a_streamed_tiff_is_the_one_the_exif_writer_lays_out() {
+        let copyright = Copyright::new("© Dan").unwrap();
+        let kept = KeptMetadata {
+            rating: Rating::new(4).unwrap(),
+            captured: CaptureTime::from_civil(2026, 9, 2, 10, 15, 30),
+            ..KeptMetadata::default()
+        };
+        let tags = Tags {
+            dpi: Dpi::new(300).unwrap(),
+            copyright: Some(&copyright),
+            kept: Some(&kept),
+        };
+        for (w, h, tags) in [
+            (1, 1, Tags::default()),
+            (7, 5, tags),
+            (1000, 700, tags),
+            (200_000, 3, Tags::default()),
+        ] {
+            let samples = (0..u64::from(w * h * 3))
+                .map(|i| (i * 7919 % 65536) as u16)
+                .collect();
+            let img = Rgb16Image::new(w, h, samples).unwrap();
+            let fields = exif_fields(&tags, ExportFormat::Tiff16, w, h);
+            let packet = xmp_packet(&tags);
+            let layout = TiffLayout::new(&img, tags.dpi, fields, packet.as_deref());
+            let bytes: Vec<u8> = img.samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let strips: Vec<&[u8]> = bytes.chunks(layout.strip_bytes).collect();
+            assert_eq!(
+                strips.iter().map(|s| s.len()).collect::<Vec<_>>(),
+                layout.strips
+            );
+            let mut whole = Cursor::new(Vec::new());
+            layout.write_with(&strips, &mut whole).unwrap();
+            let streamed = encode(&img, ExportFormat::Tiff16, &tags).unwrap();
+            assert!(streamed == whole.into_inner(), "{w}x{h}");
+            let mut sink = Vec::new();
+            encode_to(&mut sink, &img, ExportFormat::Tiff16, &tags).unwrap();
+            assert!(
+                sink == streamed,
+                "{w}x{h}: encode_to writes what encode returns"
+            );
+        }
     }
 
     #[test]
