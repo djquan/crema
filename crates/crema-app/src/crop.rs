@@ -283,12 +283,12 @@ impl CropSession {
     }
 
     pub fn type_field(&mut self, field: Field, text: String) {
-        self.fields[field_index(field)] = text;
+        self.fields[field.index()] = text;
     }
 
     /// Applies what was typed in `field`, as dragging would, then shows the result.
     pub fn submit_field(&mut self, field: Field) {
-        let text = self.fields[field_index(field)].trim();
+        let text = self.fields[field.index()].trim();
         match text.parse::<f64>() {
             Ok(value) if value.is_finite() => {
                 let rect =
@@ -303,10 +303,6 @@ impl CropSession {
     pub fn result(&self) -> Geometry {
         self.geometry.clone()
     }
-}
-
-fn field_index(field: Field) -> usize {
-    Field::ALL.iter().position(|f| *f == field).unwrap_or(0)
 }
 
 /// Between the canvas and the stage: canvas pixels to logical pixels from the stage's

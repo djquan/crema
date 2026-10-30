@@ -28,9 +28,6 @@ use crate::geometry::Shape;
 
 /// Slack for points that are on an edge up to rounding.
 const EPS: f64 = 1e-6;
-/// How far outside the image a corner may be and still count as inside: the pipeline rounds
-/// its frame to whole pixels, so its own frame can poke out by half of one.
-const SLACK: f64 = 0.5;
 /// The shortest crop side, as a fraction of the turned image's shorter side.
 const MIN_SIDE: f64 = 0.02;
 
@@ -92,6 +89,10 @@ pub struct Canvas {
     half: (f64, f64),
     sin: f64,
     cos: f64,
+    /// How far outside the image a corner may be and still count as inside. The pipeline
+    /// rounds its frame to whole pixels, half a pixel at most on each canvas axis, which
+    /// is up to `(|cos| + |sin|) / 2` along the image's own axes.
+    slack: f64,
     /// The pipeline's straightened frame, which a `CropRect` is a fraction of.
     frame: (f64, f64),
     bounds: Rect,
@@ -110,6 +111,7 @@ impl Canvas {
             half: (w / 2.0, h / 2.0),
             sin,
             cos,
+            slack: (sin.abs() + cos.abs()) / 2.0,
             frame,
             bounds: Rect {
                 x: x0 as f64 - frame.0 / 2.0,
@@ -192,7 +194,7 @@ impl Canvas {
 
     pub fn contains(&self, p: (f64, f64)) -> bool {
         let (u, v) = self.upright(p);
-        u.abs() <= self.half.0 + SLACK && v.abs() <= self.half.1 + SLACK
+        u.abs() <= self.half.0 + self.slack && v.abs() <= self.half.1 + self.slack
     }
 
     /// Every corner of `rect` lies inside the image.
@@ -521,26 +523,52 @@ pub fn translate(canvas: &Canvas, start: Rect, by: (f64, f64)) -> Rect {
 }
 
 /// `rect` kept inside the image, as after the angle changes: shrunk about its center,
-/// keeping its shape, after its center moves inside if it fell out.
+/// keeping its shape, after its center moves inside if it fell out. Neither side ends up
+/// shorter than `canvas.min_side()`.
 pub fn refit(canvas: &Canvas, rect: Rect) -> Rect {
-    if canvas.fits(rect) {
+    let min = canvas.min_side();
+    if canvas.fits(rect) && rect.width.min(rect.height) >= min {
         return rect;
     }
-    let min = canvas.min_side();
     let center = canvas.nearest_inside(rect.center(), min / 2.0);
     let ratio = rect.width / rect.height.max(EPS);
     let largest = canvas.largest_at(center, ratio);
-    if largest.width < rect.width {
+    let fitted = if largest.width < rect.width {
         largest
     } else {
         Rect::around(center, rect.width, rect.height)
-    }
+    };
+    at_least(canvas, fitted, min)
 }
 
 /// The largest crop of `ratio` around `rect`'s center, as picking an aspect preset makes.
 pub fn with_ratio(canvas: &Canvas, rect: Rect, ratio: f64) -> Rect {
     let center = canvas.nearest_inside(rect.center(), canvas.min_side() / 2.0);
-    canvas.largest_at(center, ratio)
+    at_least(canvas, canvas.largest_at(center, ratio), canvas.min_side())
+}
+
+/// `rect`, which fits, grown about its center until neither side is shorter than `min`,
+/// keeping its shape, then moved as little as keeps it inside. Near an edge the largest
+/// rectangle of a long thin shape is a sliver; grown, it needs room further in. A shape too
+/// long to fit anywhere at that size gives up length instead.
+fn at_least(canvas: &Canvas, rect: Rect, min: f64) -> Rect {
+    let short = rect.width.min(rect.height);
+    if short >= min {
+        return rect;
+    }
+    let k = min / short.max(EPS);
+    let (mut width, mut height) = (rect.width * k, rect.height * k);
+    loop {
+        let moved = translate(canvas, Rect::around(rect.center(), width, height), (0.0, 0.0));
+        if canvas.fits(moved) || width.max(height) <= min {
+            return moved;
+        }
+        if width > height {
+            width = (width * 0.9).max(min);
+        } else {
+            height = (height * 0.9).max(min);
+        }
+    }
 }
 
 /// `rect` turned from landscape to portrait or back about its center, shrunk to fit.
@@ -593,6 +621,16 @@ pub enum Field {
 
 impl Field {
     pub const ALL: [Field; 4] = [Field::X, Field::Y, Field::Width, Field::Height];
+
+    /// Where the field is in `ALL` and in `numbers`.
+    pub fn index(self) -> usize {
+        match self {
+            Field::X => 0,
+            Field::Y => 1,
+            Field::Width => 2,
+            Field::Height => 3,
+        }
+    }
 }
 
 /// The numeric fields for `rect`, rounded to whole pixels.
@@ -608,7 +646,8 @@ pub fn numbers(canvas: &Canvas, rect: Rect) -> [i64; 4] {
 
 /// `rect` with one numeric field typed in. Each field behaves as dragging would: the origin
 /// moves the crop, the size drags the right or bottom edge (the bottom-right corner under
-/// a lock, keeping the top-left corner), all kept inside the image.
+/// a lock, keeping the top-left corner), all kept inside the image. The number the field
+/// already shows changes nothing, though the crop behind it is a fraction of a pixel off.
 pub fn with_number(
     canvas: &Canvas,
     rect: Rect,
@@ -616,6 +655,9 @@ pub fn with_number(
     value: f64,
     ratio: Option<f64>,
 ) -> Rect {
+    if value == numbers(canvas, rect)[field.index()] as f64 {
+        return rect;
+    }
     let b = canvas.bounds;
     match field {
         Field::X => translate(canvas, rect, (b.x + value - rect.x, 0.0)),
@@ -751,6 +793,20 @@ mod tests {
                         && p.1 <= b.bottom() + 0.5,
                     "{angle}: corner {p:?} outside {b:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn the_full_frame_fits_at_every_size_and_angle() {
+        let sides = [1, 2, 3, 5, 7, 13, 50, 101, 601, 4032, 9504];
+        for w in sides {
+            for h in sides {
+                for step in -36..=36 {
+                    let angle = step as f32 * 1.25;
+                    let c = Canvas::new(w, h, &tilted(angle));
+                    assert!(c.fits(c.full()), "{w}x{h} at {angle}: {:?}", c.full());
+                }
             }
         }
     }
@@ -959,6 +1015,41 @@ mod tests {
         );
     }
 
+    /// Strips and specks along every edge and corner of the upright image.
+    fn awkward_crops() -> Vec<Rect> {
+        let mut out = Vec::new();
+        for (w, h) in [(500.0, 10.0), (10.0, 380.0), (590.0, 8.0), (9.0, 9.0), (0.5, 0.25)] {
+            for (cx, cy) in [(0.0, 0.0), (-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 0.0)] {
+                let x = cx * (300.0 - w / 2.0);
+                let y = cy * (200.0 - h / 2.0);
+                out.push(Rect::around((x, y), w, h));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn refits_keep_both_sides_at_least_the_minimum() {
+        for angle in ANGLES {
+            let c = canvas(angle);
+            let min = c.min_side() - 1e-9;
+            for start in awkward_crops() {
+                let ratio = start.width / start.height;
+                for (how, r) in [
+                    ("refit", refit(&c, start)),
+                    ("swap", swap(&c, start)),
+                    ("ratio", with_ratio(&c, start, ratio)),
+                ] {
+                    assert!(
+                        c.fits(r) && r.width >= min && r.height >= min,
+                        "{angle} {how} {start:?}: {r:?}, min {}",
+                        c.min_side()
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_preset_takes_the_largest_crop_of_its_ratio_around_the_crop() {
         for angle in ANGLES {
@@ -1066,6 +1157,37 @@ mod tests {
         }
         let c = canvas(0.0);
         assert_eq!(numbers(&c, c.full()), [0, 0, 600, 400]);
+    }
+
+    #[test]
+    fn submitting_a_field_with_the_number_it_shows_changes_nothing() {
+        let sizes = [(601, 401), (3023, 4031), (1001, 7), (9503, 6335), (13, 13), (W, H)];
+        for (w, h) in sizes {
+            for angle in [-45.0, -44.9, -17.3, 0.0, 0.7, 29.99, 45.0] {
+                for rotation in [Rotation::Deg0, Rotation::Deg90] {
+                    let c = Canvas::new(w, h, &Geometry { rotation, ..tilted(angle) });
+                    let full = c.full();
+                    let starts = [
+                        full,
+                        with_ratio(&c, full, 1.4),
+                        refit(&c, Rect::around((full.x * 0.3, full.y * 0.6), full.width * 0.6, full.height * 0.3)),
+                    ];
+                    for start in starts {
+                        let n = numbers(&c, start);
+                        for (field, value) in Field::ALL.into_iter().zip(n) {
+                            for ratio in [None, Some(start.width / start.height)] {
+                                let r = with_number(&c, start, field, value as f64, ratio);
+                                assert_eq!(
+                                    numbers(&c, r),
+                                    n,
+                                    "{w}x{h} {angle} {rotation:?} {field:?}={value} {ratio:?}: {start:?} became {r:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
