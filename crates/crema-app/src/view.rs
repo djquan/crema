@@ -270,7 +270,7 @@ impl App {
                 .width(Fill)
                 .height(Fill)
                 .into(),
-            Some(Thumb::Failed(reason)) => tooltip(
+            Some(Thumb::Failed { reason, .. }) => tooltip(
                 center(text(format_label(asset)).size(14).color(style::MUTED)),
                 container(text(reason.clone()).size(11))
                     .padding(6)

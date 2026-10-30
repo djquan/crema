@@ -53,8 +53,19 @@ pub enum Thumb {
         stale: Option<ThumbImage>,
     },
     Ready(ThumbImage),
-    /// Why there is no thumbnail, shown on hover.
-    Failed(String),
+    /// Why there is no thumbnail, shown on hover. A change to what it was made from asks
+    /// again.
+    Failed {
+        reason: String,
+        from: Box<ThumbSource>,
+    },
+}
+
+/// What a thumbnail is made from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThumbSource {
+    pub asset: Asset,
+    pub edits: EditParams,
 }
 
 pub enum Route {
@@ -483,10 +494,18 @@ impl App {
             Message::Thumb { ticket, id, result } => {
                 if let Some(thumb) = self.thumbs.get_mut(&id)
                     && matches!(thumb, Thumb::Pending { ticket: t, .. } if *t == ticket)
+                    && let (Some(asset), Some(meta)) =
+                        (self.library.asset(id), self.library.meta(id))
                 {
                     *thumb = match result {
                         Ok(image) => Thumb::Ready(image),
-                        Err(reason) => Thumb::Failed(reason),
+                        Err(reason) => Thumb::Failed {
+                            reason,
+                            from: Box::new(ThumbSource {
+                                asset: asset.clone(),
+                                edits: meta.edits.clone(),
+                            }),
+                        },
                     };
                 }
                 Vec::new()
@@ -802,7 +821,7 @@ impl App {
             let id = self.library.shown()[i];
             matches!(
                 self.thumbs.get(&id),
-                Some(Thumb::Ready(_) | Thumb::Failed(_))
+                Some(Thumb::Ready(_) | Thumb::Failed { .. })
             )
         })
     }
@@ -987,7 +1006,10 @@ impl App {
             match thumb {
                 Thumb::Ready(_) => keep.contains(&index),
                 Thumb::Pending { .. } => want.contains(&index),
-                Thumb::Failed(_) => true,
+                Thumb::Failed { from, .. } => {
+                    library.asset(id) == Some(&from.asset)
+                        && library.meta(id).is_some_and(|m| m.edits == from.edits)
+                }
             }
         });
         let mut requests = Vec::new();

@@ -937,7 +937,7 @@ fn stale_scan_batches_and_thumbnails_are_ignored() {
     });
     assert!(matches!(
         h.app.thumbs.get(&heic),
-        Some(Thumb::Failed(reason)) if reason.contains("Heic")
+        Some(Thumb::Failed { reason, .. }) if reason.contains("Heic")
     ));
 
     let current = h.app.scan_generation;
@@ -948,6 +948,66 @@ fn stale_scan_batches_and_thumbnails_are_ignored() {
         warnings: vec!["old".into()],
     });
     assert_eq!(h.app.scan_warnings, warnings);
+}
+
+#[test]
+fn a_failed_thumbnail_is_asked_for_again_when_its_asset_changes() {
+    let dir = TempDir::new("app-thumb-retry");
+    let raw = dir.path().join("IMG_1.ORF");
+    fs::copy(crate::testing::fixture("P8020007.ORF"), &raw).unwrap();
+    let mut h = Harness::open(dir);
+    let id = h.id("IMG_1.ORF");
+    h.send(Message::Thumb {
+        ticket: h.ticket(id),
+        id,
+        result: Err("unreadable".into()),
+    });
+    assert!(matches!(h.app.thumbs.get(&id), Some(Thumb::Failed { .. })));
+
+    let rescan = |h: &mut Harness| {
+        let root = h.app.config.roots[0].clone();
+        let mut arrivals = Vec::new();
+        crema_library::scan(&[root], |batch| arrivals.extend(disk::arrivals(batch).0));
+        h.send(Message::Scanned {
+            generation: h.app.scan_generation,
+            arrivals,
+            warnings: Vec::new(),
+        });
+    };
+    rescan(&mut h);
+    assert!(
+        matches!(h.app.thumbs.get(&id), Some(Thumb::Failed { .. })),
+        "the same files fail the same way, so no second try"
+    );
+
+    fs::copy(crate::testing::fixture("IMG_4002.JPG"), h.path("IMG_1.JPG")).unwrap();
+    rescan(&mut h);
+    assert!(matches!(h.app.library.asset(id), Some(Asset::Pair { .. })));
+    let ticket = h.ticket(id);
+    assert!(
+        h.thumbs.iter().any(|e| matches!(
+            e,
+            Effect::Thumbs { requests, .. } if requests.iter().any(|r| r.ticket == ticket)
+        )),
+        "the pair is asked for"
+    );
+
+    h.send(Message::Thumb {
+        ticket,
+        id,
+        result: Err("still unreadable".into()),
+    });
+    h.send(Message::SetKnob(Knob::Exposure, 1.0));
+    assert!(
+        matches!(h.app.thumbs.get(&id), Some(Thumb::Failed { .. })),
+        "SetKnob without a viewer edits nothing"
+    );
+    h.send(Message::CellOpened(id));
+    h.send(Message::SetKnob(Knob::Exposure, 1.0));
+    assert!(
+        matches!(h.app.thumbs.get(&id), Some(Thumb::Pending { .. })),
+        "new edits are asked for again"
+    );
 }
 
 #[test]
@@ -976,7 +1036,7 @@ fn a_panicked_thumbnail_job_fails_only_the_request_it_was() {
     );
     h.send(panicked(ticket));
     assert!(
-        matches!(h.app.thumbs.get(&id), Some(Thumb::Failed(r)) if r == "the job panicked: boom")
+        matches!(h.app.thumbs.get(&id), Some(Thumb::Failed { reason, .. }) if reason == "the job panicked: boom")
     );
 }
 
