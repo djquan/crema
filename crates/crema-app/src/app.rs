@@ -530,6 +530,12 @@ pub struct App {
     pub(crate) route: Route,
     pub(crate) dialog: Option<Dialog>,
     pub(crate) thumbs: HashMap<AssetId, Thumb>,
+    /// When each thumbnail was last wanted, for eviction, on `thumb_clock`.
+    thumb_seen: HashMap<AssetId, u64>,
+    thumb_clock: u64,
+    /// Tickets of thumbnails being decoded that the grid scrolled away from. The work is
+    /// done either way, so what they deliver is kept.
+    abandoned_thumbs: HashMap<AssetId, u64>,
     requested_visible: Option<Range<usize>>,
     pub(crate) window: Size,
     position: Option<Point>,
@@ -602,6 +608,9 @@ impl App {
             route: Route::Grid,
             dialog: None,
             thumbs: HashMap::new(),
+            thumb_seen: HashMap::new(),
+            thumb_clock: 0,
+            abandoned_thumbs: HashMap::new(),
             requested_visible: None,
             window,
             position: None,
@@ -668,6 +677,13 @@ impl App {
                 Vec::new()
             }
             Message::Thumb { ticket, id, result } => {
+                let abandoned = self.abandoned_thumbs.get(&id) == Some(&ticket);
+                if abandoned {
+                    self.abandoned_thumbs.remove(&id);
+                    if let (Ok(image), false) = (&result, self.thumbs.contains_key(&id)) {
+                        self.thumbs.insert(id, Thumb::Ready(image.clone()));
+                    }
+                }
                 if let Some(thumb) = self.thumbs.get_mut(&id)
                     && matches!(thumb, Thumb::Pending { ticket: t, .. } if *t == ticket)
                     && let (Some(asset), Some(meta)) =
@@ -1257,8 +1273,8 @@ impl App {
     }
 
     /// Requests thumbnails for the visible cells and one screen around them, reorders the
-    /// pool around the visible ones, and evicts decoded thumbnails more than three screens
-    /// away so memory stays bounded on a large folder.
+    /// pool around the visible ones, and evicts the decoded thumbnails seen longest ago past
+    /// `THUMBS_HELD`, so a sweep back finds its tiles while memory stays bounded.
     fn refresh_thumbs(&mut self) -> Vec<Effect> {
         self.refresh_with(HashMap::new())
     }
@@ -1286,6 +1302,7 @@ impl App {
         }
         let mut stale = HashMap::new();
         for id in ids {
+            self.abandoned_thumbs.remove(id);
             if let Some(
                 Thumb::Ready(picture)
                 | Thumb::Pending {
@@ -1305,21 +1322,34 @@ impl App {
         let count = self.library.shown().len();
         let margin = visible.len();
         let want = visible.start.saturating_sub(margin)..(visible.end + margin).min(count);
-        let keep = visible.start.saturating_sub(3 * margin)..(visible.end + 3 * margin).min(count);
+        self.thumb_clock += 1;
+        let clock = self.thumb_clock;
+        for &id in &self.library.shown()[want.clone()] {
+            self.thumb_seen.insert(id, clock);
+        }
         let library = &self.library;
+        let abandoned = &mut self.abandoned_thumbs;
         self.thumbs.retain(|&id, thumb| {
             let Some(index) = library.position(id) else {
                 return false;
             };
             match thumb {
-                Thumb::Ready(_) => keep.contains(&index),
-                Thumb::Pending { .. } => want.contains(&index),
+                Thumb::Ready(_) => true,
+                Thumb::Pending { ticket, .. } => {
+                    let kept = want.contains(&index);
+                    if !kept {
+                        abandoned.insert(id, *ticket);
+                    }
+                    kept
+                }
                 Thumb::Failed { from, .. } => {
                     library.asset(id) == Some(&from.asset)
                         && library.meta(id).is_some_and(|m| m.edits == from.edits)
                 }
             }
         });
+        self.evict_thumbs(margin * 3);
+        let library = &self.library;
         let mut requests = Vec::new();
         for index in want {
             let id = library.shown()[index];
@@ -1331,6 +1361,7 @@ impl App {
             };
             self.next_ticket += 1;
             let ticket = self.next_ticket;
+            self.abandoned_thumbs.remove(&id);
             self.thumbs.insert(
                 id,
                 Thumb::Pending {
@@ -1351,6 +1382,28 @@ impl App {
         }
         self.requested_visible = Some(visible.clone());
         vec![Effect::Thumbs { requests, visible }]
+    }
+
+    /// Drops the decoded thumbnails seen longest ago past `THUMBS_HELD`, or past `wanted`
+    /// when the grid wants more than that: what is on screen is seen just now, so it goes
+    /// last.
+    fn evict_thumbs(&mut self, wanted: usize) {
+        let held = THUMBS_HELD.max(wanted);
+        let mut ready: Vec<(u64, AssetId)> = self
+            .thumbs
+            .iter()
+            .filter(|(_, thumb)| matches!(thumb, Thumb::Ready(_)))
+            .map(|(&id, _)| (self.thumb_seen.get(&id).copied().unwrap_or(0), id))
+            .collect();
+        if ready.len() <= held {
+            return;
+        }
+        let over = ready.len() - held;
+        ready.select_nth_unstable(over - 1);
+        for (_, id) in &ready[..over] {
+            self.thumbs.remove(id);
+            self.thumb_seen.remove(id);
+        }
     }
 
     fn recheck(&self) -> Vec<Effect> {
@@ -1674,6 +1727,10 @@ pub fn thousands(n: usize) -> String {
 
 /// Why an asset Crema cannot decode can be rated, flagged, and keyworded but not edited or
 /// exported.
+/// Decoded thumbnails held at most, about 500 MB at 512 pixels: some twenty screens of the
+/// default grid, for a sweep back to find its tiles.
+pub(crate) const THUMBS_HELD: usize = 720;
+
 pub const NOT_DECODED: &str = "Crema does not decode HEIC, so it cannot edit or export it";
 
 /// Whether a scan warning about `path` is about one of `asset`'s files.

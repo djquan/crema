@@ -1412,28 +1412,100 @@ fn scrolling_asks_for_the_visible_rows_and_one_screen_around_them() {
     assert_eq!(more.len(), 5, "one row further needs one new row");
 }
 
-#[test]
-fn far_away_thumbnails_are_evicted() {
-    let mut app = big_library(3456);
+fn scroll_to_row(app: &mut App, row: usize) {
     let viewport = app.grid_size;
+    let offset_y = app.layout().row_top(row);
+    app.update(Message::Scrolled { offset_y, viewport });
+}
+
+/// Answers every thumbnail still pending.
+fn deliver_pending(app: &mut App) {
+    let pending: Vec<(AssetId, u64)> = app
+        .thumbs
+        .iter()
+        .filter_map(|(&id, thumb)| match thumb {
+            Thumb::Pending { ticket, .. } => Some((id, *ticket)),
+            _ => None,
+        })
+        .collect();
+    for (id, ticket) in pending {
+        app.update(Message::Thumb {
+            ticket,
+            id,
+            result: Ok(picture(0)),
+        });
+    }
+}
+
+fn ready(app: &App) -> usize {
+    let ready = |t: &&Thumb| matches!(t, Thumb::Ready(_));
+    app.thumbs.values().filter(ready).count()
+}
+
+#[test]
+fn thumbnails_scrolled_past_stay_for_the_way_back() {
+    let mut app = big_library(3456);
+    deliver_pending(&mut app);
     let first = app.library.shown()[0];
+    scroll_to_row(&mut app, 400);
+    assert!(
+        matches!(app.thumbs.get(&first), Some(Thumb::Ready(_))),
+        "400 rows away, and nothing has crowded it out"
+    );
+    scroll_to_row(&mut app, 0);
+    assert!(matches!(app.thumbs.get(&first), Some(Thumb::Ready(_))));
+}
+
+#[test]
+fn the_held_thumbnails_are_bounded_and_the_oldest_go_never_the_visible() {
+    let mut app = big_library(3456);
+    let rows = app.visible_range().len() / 5;
+    let mut row = 0;
+    while (row + 1) * 5 < 3456 {
+        scroll_to_row(&mut app, row);
+        assert!(ready(&app) <= THUMBS_HELD, "{} at row {row}", ready(&app));
+        deliver_pending(&mut app);
+        for index in app.visible_range() {
+            let id = app.library.shown()[index];
+            assert!(
+                matches!(app.thumbs.get(&id), Some(Thumb::Ready(_))),
+                "visible {index} at row {row}"
+            );
+        }
+        row += rows;
+    }
+    let first = app.library.shown()[0];
+    assert!(!app.thumbs.contains_key(&first), "the oldest went first");
+}
+
+#[test]
+fn a_thumbnail_finishing_after_the_grid_moved_on_is_kept() {
+    let mut app = big_library(3456);
+    let first = app.library.shown()[0];
+    let late = ticket(&app, first);
+    scroll_to_row(&mut app, 400);
+    assert!(!app.thumbs.contains_key(&first), "no longer waited for");
     app.update(Message::Thumb {
-        ticket: ticket(&app, first),
+        ticket: late,
         id: first,
         result: Ok(picture(0)),
     });
     assert!(matches!(app.thumbs.get(&first), Some(Thumb::Ready(_))));
-    let far = app.layout().row_top(400);
-    app.update(Message::Scrolled {
-        offset_y: far,
-        viewport,
+}
+
+#[test]
+fn a_thumbnail_of_edits_since_replaced_is_not_kept() {
+    let mut app = big_library(3456);
+    let first = app.library.shown()[0];
+    let late = ticket(&app, first);
+    scroll_to_row(&mut app, 400);
+    app.forget_thumbs(&[first]);
+    app.update(Message::Thumb {
+        ticket: late,
+        id: first,
+        result: Ok(picture(0)),
     });
-    assert!(!app.thumbs.contains_key(&first), "400 rows away");
-    assert!(
-        app.thumbs.len() <= 3 * 15 * 5,
-        "only visible ± a screen is pending: {}",
-        app.thumbs.len()
-    );
+    assert!(!app.thumbs.contains_key(&first));
 }
 
 #[test]
