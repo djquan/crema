@@ -19,6 +19,7 @@ use iced::window::{self, Screenshot};
 use iced::{Element, Point, Size, Subscription, Task, Theme, event, keyboard};
 
 use crate::app::{App, Effect, Message, ThumbImage};
+use crate::decoder::Decoder;
 use crate::disk;
 use crate::keymap::{self, KeySpec, Mods};
 use crate::script::{Op, Script};
@@ -60,6 +61,7 @@ pub(crate) fn thumb_message(
 pub struct Shell {
     app: App,
     pool: PriorityPool<ThumbJob>,
+    decoder: Decoder,
     writer: Option<SidecarWriter>,
     config_file: Option<PathBuf>,
     window: Option<window::Id>,
@@ -97,6 +99,10 @@ impl Shell {
                 }
             }
         });
+        let (decode_tx, decode_rx) = mpsc::unbounded();
+        let decoder = Decoder::new(move |message| {
+            let _ = decode_tx.unbounded_send(message);
+        });
         let (write_tx, write_rx) = mpsc::unbounded();
         let writer = SidecarWriter::new(WRITE_DEBOUNCE, move |written| {
             let _ = write_tx.unbounded_send(Message::Written(written));
@@ -106,6 +112,7 @@ impl Shell {
         let mut shell = Shell {
             app,
             pool,
+            decoder,
             writer: Some(writer),
             config_file: options.config_file,
             window: None,
@@ -115,6 +122,7 @@ impl Shell {
         };
         let mut tasks = vec![
             Task::run(thumb_rx, Event::App),
+            Task::run(decode_rx, Event::App),
             Task::run(write_rx, Event::App),
         ];
         tasks.extend(effects.into_iter().map(|e| shell.run(e)));
@@ -232,6 +240,7 @@ impl Shell {
 
     fn dispatch(&mut self, message: Message) -> Task<Event> {
         let effects = self.app.update(message);
+        self.decoder.watch(self.app.viewer().map(|v| v.session));
         Task::batch(effects.into_iter().map(|e| self.run(e)))
     }
 
@@ -309,23 +318,8 @@ impl Shell {
             },
             Effect::ScrollTo(y) => scroll_to(GRID, AbsoluteOffset { x: 0.0, y }),
             Effect::Open { session, path } => {
-                let (tx, rx) = mpsc::unbounded();
-                let send = move |tx: &mpsc::UnboundedSender<Message>, message| {
-                    let _ = tx.unbounded_send(message);
-                };
-                let (preview_tx, preview_path) = (tx.clone(), path.clone());
-                thread::spawn(move || {
-                    if let Some(preview) = disk::preview(&preview_path) {
-                        send(&preview_tx, Message::Previewed { session, preview });
-                    }
-                    let result = disk::info(&preview_path);
-                    send(&preview_tx, Message::Info { session, result });
-                });
-                thread::spawn(move || {
-                    let result = disk::load(&path);
-                    send(&tx, Message::Decoded { session, result });
-                });
-                Task::run(rx, Event::App)
+                self.decoder.open(session, path);
+                Task::none()
             }
             Effect::Render(job) => background(move || {
                 // A panic must still answer, or the viewer waits on this render forever.

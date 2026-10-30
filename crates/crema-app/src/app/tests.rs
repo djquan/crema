@@ -162,7 +162,7 @@ impl Harness {
             });
             self.send(Message::Decoded {
                 session,
-                result: disk::load(&path),
+                result: disk::decode_upright(&path).map(|image| Arc::new(Pyramid::build(image))),
             });
         }
     }
@@ -1406,7 +1406,7 @@ mod viewing {
         assert_eq!(old, first);
         h.send(Message::Decoded {
             session: old,
-            result: disk::load(&path),
+            result: disk::decode_upright(&path).map(|image| Arc::new(Pyramid::build(image))),
         });
         assert!(
             matches!(h.viewer().source, Source::Loading),

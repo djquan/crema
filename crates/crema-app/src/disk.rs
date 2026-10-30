@@ -3,7 +3,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::SystemTime;
 
 use crema_core::{Asset, AssetId, EditParams, LinearImage, WhiteBalance};
@@ -62,14 +61,13 @@ pub fn thumb_image(result: Result<Thumbnail, ThumbError>) -> Result<ThumbImage, 
     }
 }
 
-/// The file decoded upright, with its proxies.
-pub fn load(path: &Path) -> Result<Arc<Pyramid>, String> {
+/// The file decoded and turned upright.
+pub fn decode_upright(path: &Path) -> Result<LinearImage, String> {
     let decoded = decode(path).map_err(|e| e.to_string())?;
-    let upright = match decoded.exif.orientation {
+    Ok(match decoded.exif.orientation {
         crema_core::Orientation::Normal => decoded.image,
         orientation => orient(&decoded.image, orientation),
-    };
-    Ok(Arc::new(Pyramid::build(upright)))
+    })
 }
 
 /// A RAW's embedded preview, upright, to show while it decodes.
@@ -235,20 +233,18 @@ mod tests {
     }
 
     #[test]
-    fn load_turns_the_image_upright_and_builds_proxies() {
+    fn decoding_turns_the_image_upright() {
         let dir = TempDir::new("load");
         let jpeg = dir.copy("IMG_4002.JPG");
-        let pyramid = load(&jpeg).unwrap();
+        let image = decode_upright(&jpeg).unwrap();
         let exif = read_exif(&jpeg).unwrap();
         let (w, h) = exif.dimensions.unwrap();
-        let full = pyramid.full();
         let upright = match exif.orientation {
             crema_core::Orientation::Rotate90 | crema_core::Orientation::Rotate270 => (h, w),
             _ => (w, h),
         };
-        assert_eq!((full.width, full.height), upright);
-        assert_eq!(pyramid.levels().len(), 4);
-        assert!(load(&dir.path().join("missing.jpg")).is_err());
+        assert_eq!((image.width, image.height), upright);
+        assert!(decode_upright(&dir.path().join("missing.jpg")).is_err());
     }
 
     #[test]

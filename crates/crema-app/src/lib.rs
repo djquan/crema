@@ -3,11 +3,13 @@
 
 mod app;
 mod canvas;
+mod decoder;
 mod disk;
 mod export;
 mod grid;
 mod keymap;
 mod library;
+mod mailbox;
 mod panel;
 mod script;
 mod selection;
