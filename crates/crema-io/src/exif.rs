@@ -12,7 +12,7 @@ use rawler::rawsource::RawSource;
 use rawler::tags::{DngTag, TiffCommonTag};
 
 use crate::decode::{DecodeError, HEAD, classify, contain, head_source, open_raw, raw_error};
-use crate::skeleton::tiff_skeleton;
+use crate::tiff::tiff_skeleton;
 
 /// The info-panel facts about a file. Every field is optional because cameras and editors
 /// omit them freely.

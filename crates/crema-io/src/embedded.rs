@@ -5,6 +5,7 @@ use std::path::Path;
 use crema_core::Format;
 
 use crate::decode::classify;
+use crate::tiff::Tiff;
 use crate::xmp::XmpError;
 
 pub(crate) const JPEG_XMP_SIGNATURE: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
@@ -74,59 +75,21 @@ fn jpeg_xmp(reader: &mut (impl Read + Seek)) -> io::Result<Option<Vec<u8>>> {
 
 /// Reads tag 700 from IFD0 without loading the rest of the file.
 fn tiff_xmp(reader: &mut (impl Read + Seek)) -> io::Result<Option<Vec<u8>>> {
-    let mut header = [0u8; 8];
-    reader.read_exact(&mut header)?;
-    let little = match &header[..2] {
-        b"II" => true,
-        b"MM" => false,
-        _ => return Ok(None),
+    let Some(mut tiff) = Tiff::open(reader)? else {
+        return Ok(None);
     };
-    let u16_at = |b: [u8; 2]| {
-        if little {
-            u16::from_le_bytes(b)
-        } else {
-            u16::from_be_bytes(b)
-        }
+    let Some(ifd0) = tiff.ifd0() else {
+        return Ok(None);
     };
-    let u32_at = |b: [u8; 4]| {
-        if little {
-            u32::from_le_bytes(b)
-        } else {
-            u32::from_be_bytes(b)
-        }
+    let (entries, _) = tiff.entries(ifd0)?;
+    let Some(entry) = entries.iter().find(|e| e.tag == TIFF_XMP_TAG) else {
+        return Ok(None);
     };
-    if u16_at([header[2], header[3]]) != 42 {
+    // BYTE (1) and UNDEFINED (7) are one byte per count, as the XMP spec requires.
+    if entry.kind != 1 && entry.kind != 7 {
         return Ok(None);
     }
-    reader.seek(SeekFrom::Start(u64::from(u32_at([
-        header[4], header[5], header[6], header[7],
-    ]))))?;
-    let mut count = [0u8; 2];
-    reader.read_exact(&mut count)?;
-    for _ in 0..u16_at(count) {
-        let mut entry = [0u8; 12];
-        reader.read_exact(&mut entry)?;
-        if u16_at([entry[0], entry[1]]) != TIFF_XMP_TAG {
-            continue;
-        }
-        let field_type = u16_at([entry[2], entry[3]]);
-        // BYTE (1) and UNDEFINED (7) are one byte per count, as the XMP spec requires.
-        if field_type != 1 && field_type != 7 {
-            return Ok(None);
-        }
-        let len = u32_at([entry[4], entry[5], entry[6], entry[7]]) as usize;
-        let mut packet = vec![0u8; len];
-        if len <= 4 {
-            packet.copy_from_slice(&entry[8..8 + len]);
-        } else {
-            reader.seek(SeekFrom::Start(u64::from(u32_at([
-                entry[8], entry[9], entry[10], entry[11],
-            ]))))?;
-            reader.read_exact(&mut packet)?;
-        }
-        return Ok(Some(packet));
-    }
-    Ok(None)
+    Ok(tiff.value(entry)?.map(<[u8]>::to_vec))
 }
 
 #[cfg(test)]
@@ -219,6 +182,26 @@ mod tests {
                     "little={little} type={field_type}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_packet_claiming_more_bytes_than_the_file_has_is_none() {
+        let packet = b"<x:xmpmeta>packet</x:xmpmeta>";
+        let mut tiff = tiff_with_tag(true, 7, packet);
+        assert_eq!(
+            tiff_xmp(&mut Cursor::new(tiff.clone())).unwrap().as_deref(),
+            Some(&packet[..]),
+            "a packet that ends exactly at the end of the file"
+        );
+        let count_at = 8 + 2 + 12 + 4;
+        for claimed in [packet.len() as u32 + 1, 0xFFFF_FFF0] {
+            tiff[count_at..count_at + 4].copy_from_slice(&claimed.to_le_bytes());
+            assert_eq!(
+                tiff_xmp(&mut Cursor::new(tiff.clone())).unwrap(),
+                None,
+                "{claimed}"
+            );
         }
     }
 

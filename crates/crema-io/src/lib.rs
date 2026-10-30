@@ -5,7 +5,7 @@ mod decode;
 mod embedded;
 mod exif;
 mod export;
-mod skeleton;
+mod tiff;
 pub mod xmp;
 
 pub use decode::{DecodeError, Decoded, Preview, decode, decode_scaled, embedded_preview};
