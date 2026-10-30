@@ -227,6 +227,8 @@ pub enum Action {
     PasteKeywords,
     /// Shows or hides the keyboard help.
     Help,
+    /// Quits although some changes could not be saved.
+    QuitAnyway,
 }
 
 impl Action {
@@ -276,6 +278,7 @@ impl Action {
             Action::CopyKeywords => "Copy keywords".into(),
             Action::PasteKeywords => "Paste keywords".into(),
             Action::Help => "Keyboard help".into(),
+            Action::QuitAnyway => "Quit without the unsaved changes".into(),
         }
     }
 }
@@ -363,6 +366,7 @@ pub const KEYMAP: &[Binding] = {
         bind(ch('-'), M::COMMAND, Grid, Smaller),
         bind(named(Named::Enter), M::NONE, Dialog, Confirm),
         bind(named(Named::Escape), M::NONE, Dialog, Cancel),
+        bind(ch('d'), M::COMMAND, Dialog, QuitAnyway),
         bind(ch('z'), M::COMMAND, Viewer, Undo),
         bind(ch('z'), M::SHIFT_COMMAND, Viewer, Redo),
         bind(ch('c'), M::SHIFT_COMMAND, Browse, CopyEdits),

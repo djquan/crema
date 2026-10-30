@@ -183,7 +183,7 @@ impl App {
                 keywords: Some(keywords),
                 ..SidecarChange::default()
             };
-            effects.push(self.write(id, asset, change));
+            effects.extend(self.write(id, asset, change));
         }
         if !effects.is_empty() {
             effects.extend(self.requery());

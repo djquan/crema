@@ -373,14 +373,14 @@ impl App {
             return Vec::new();
         }
         meta.edits = edits.clone();
-        let mut effects = vec![self.write(
+        let mut effects = self.write(
             id,
             asset,
             SidecarChange {
                 edits: Some(edits),
                 ..SidecarChange::default()
             },
-        )];
+        );
         effects.extend(self.forget_thumbs(&[id]));
         effects
     }

@@ -17,7 +17,7 @@ use iced::widget::operation::{AbsoluteOffset, focus, scroll_to};
 use iced::window::{self, Screenshot};
 use iced::{Element, Point, Size, Subscription, Task, Theme, event, keyboard};
 
-use crate::app::{App, Effect, Message, ThumbImage};
+use crate::app::{App, Effect, Message, Quit, ThumbImage};
 use crate::disk;
 use crate::keymap::{self, KeySpec, Mods};
 use crate::script::{Op, Script};
@@ -182,23 +182,8 @@ impl Shell {
                 Task::none()
             }
             Event::CloseRequested(id) => {
-                for effect in self.app.update(Message::Closing) {
-                    match effect {
-                        Effect::SaveConfig(config) => {
-                            if let Some(path) = &self.config_file
-                                && let Err(e) = config.save(path)
-                            {
-                                eprintln!("crema: {e}");
-                            }
-                        }
-                        Effect::Write { .. } => {
-                            let _ = self.run(effect);
-                        }
-                        _ => {}
-                    }
-                }
-                self.finish();
-                window::close(id).chain(iced::exit())
+                self.window = Some(id);
+                self.close_requested()
             }
         }
     }
@@ -243,6 +228,27 @@ impl Shell {
             None => Subscription::none(),
         };
         Subscription::batch([input, frames])
+    }
+
+    /// Starts the quit: the window stays open, showing progress, until every change is
+    /// saved or the user quits anyway. The config is saved at once, since the program
+    /// may end before a background save would.
+    fn close_requested(&mut self) -> Task<Event> {
+        let effects = self.app.update(Message::Closing);
+        let mut tasks = Vec::new();
+        for effect in effects {
+            match effect {
+                Effect::SaveConfig(config) => {
+                    if let Some(path) = &self.config_file
+                        && let Err(e) = config.save(path)
+                    {
+                        eprintln!("crema: {e}");
+                    }
+                }
+                effect => tasks.push(self.run(effect)),
+            }
+        }
+        Task::batch(tasks)
     }
 
     fn dispatch(&mut self, message: Message) -> Task<Event> {
@@ -315,6 +321,26 @@ impl Shell {
                 }
                 Task::none()
             }
+            Effect::FlushWrites => {
+                if let Some(writer) = &self.writer {
+                    writer.flush();
+                }
+                Task::none()
+            }
+            Effect::RetryWrites { round, after } => background(move || {
+                thread::sleep(after);
+                Event::App(Message::RetryWrites(round))
+            }),
+            Effect::Exit => {
+                if let Some(writer) = self.writer.take() {
+                    writer.abandon();
+                }
+                self.stop_exports();
+                match self.window {
+                    Some(id) => window::close(id).chain(iced::exit()),
+                    None => iced::exit(),
+                }
+            }
             Effect::Trash(assets) => {
                 background(move || Event::App(Message::Trashed(disk::trash(assets))))
             }
@@ -377,11 +403,8 @@ impl Shell {
         }
     }
 
-    /// Lands pending sidecar writes and stops running exports after their current file.
-    fn finish(&mut self) {
-        if let Some(writer) = self.writer.take() {
-            writer.finish();
-        }
+    /// Stops running exports after their current file.
+    fn stop_exports(&mut self) {
         for cancel in self.exports.values() {
             cancel.store(true, Ordering::Relaxed);
         }
@@ -426,10 +449,17 @@ impl Shell {
                     eprintln!("crema: script failed: {reason}");
                     std::process::exit(1);
                 }
-                Op::Exit => {
-                    self.finish();
-                    tasks.push(iced::exit());
-                }
+                Op::Exit => match self.app.quit() {
+                    None => tasks.push(self.close_requested()),
+                    Some(Quit::Saving) => {}
+                    Some(Quit::Asking) => {
+                        eprintln!(
+                            "crema: quit blocked: {}",
+                            self.app.unsaved_notice().unwrap_or_default()
+                        );
+                        std::process::exit(1);
+                    }
+                },
             }
         }
         Task::batch(tasks)

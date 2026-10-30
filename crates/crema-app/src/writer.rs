@@ -1,5 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
@@ -7,21 +8,33 @@ use std::time::{Duration, Instant, SystemTime};
 use crema_core::{Asset, AssetId};
 use crema_io::xmp::{self, SidecarChange};
 
+/// Folders written at once. A folder whose lock another process holds, or whose disk
+/// stalls, holds up only its own writes while the others carry on.
+const WORKERS: usize = 4;
+
 /// The outcome of one sidecar write. `seq` is the newest request the write included.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Written {
     pub id: AssetId,
     pub seq: u64,
     /// The sidecar's mtime after the write.
-    pub result: Result<Option<SystemTime>, String>,
+    pub result: Result<Option<SystemTime>, WriteFailure>,
 }
 
-/// One thread that writes sidecars, keyed by asset. Requests for an asset that arrive within
+#[derive(Clone, Debug, PartialEq)]
+pub struct WriteFailure {
+    pub reason: String,
+    /// The sidecar's folder is gone, as when its volume was ejected.
+    pub folder_missing: bool,
+}
+
+/// Threads that write sidecars, keyed by asset. Requests for an asset that arrive within
 /// `debounce` of each other merge into one write, the newest value of each property winning.
-/// With a single writer, no two writes ever touch the same file at once.
+/// A folder is written by one thread at a time, so no two writes ever touch the same file at
+/// once.
 pub struct SidecarWriter {
     shared: Arc<Shared>,
-    thread: Option<JoinHandle<()>>,
+    threads: Vec<JoinHandle<()>>,
 }
 
 struct Shared {
@@ -33,31 +46,40 @@ struct Shared {
 #[derive(Default)]
 struct State {
     pending: HashMap<AssetId, Job>,
+    /// Folders a thread is writing now.
+    busy: HashSet<PathBuf>,
+    /// Every job is due at once, as while quitting.
+    urgent: bool,
     closing: bool,
 }
 
 struct Job {
     asset: Asset,
+    folder: PathBuf,
     change: SidecarChange,
     seq: u64,
     due: Instant,
 }
 
 impl SidecarWriter {
-    pub fn new(debounce: Duration, done: impl Fn(Written) + Send + 'static) -> SidecarWriter {
+    pub fn new(
+        debounce: Duration,
+        done: impl Fn(Written) + Send + Sync + 'static,
+    ) -> SidecarWriter {
         let shared = Arc::new(Shared {
             state: Mutex::new(State::default()),
             wake: Condvar::new(),
             debounce,
         });
-        let thread = {
-            let shared = Arc::clone(&shared);
-            thread::spawn(move || run(&shared, &done))
-        };
-        SidecarWriter {
-            shared,
-            thread: Some(thread),
-        }
+        let done = Arc::new(done);
+        let threads = (0..WORKERS)
+            .map(|_| {
+                let shared = Arc::clone(&shared);
+                let done = Arc::clone(&done);
+                thread::spawn(move || run(&shared, &*done))
+            })
+            .collect();
+        SidecarWriter { shared, threads }
     }
 
     pub fn submit(&self, id: AssetId, asset: Asset, change: SidecarChange, seq: u64) {
@@ -71,6 +93,7 @@ impl SidecarWriter {
                     keywords: change.keywords.or(job.change.keywords.take()),
                     edits: change.edits.or(job.change.edits.take()),
                 };
+                job.folder = folder_of(&asset);
                 job.asset = asset;
                 job.seq = job.seq.max(seq);
                 job.due = due;
@@ -79,6 +102,7 @@ impl SidecarWriter {
                 state.pending.insert(
                     id,
                     Job {
+                        folder: folder_of(&asset),
                         asset,
                         change,
                         seq,
@@ -88,7 +112,7 @@ impl SidecarWriter {
             }
         }
         drop(state);
-        self.shared.wake.notify_one();
+        self.shared.wake.notify_all();
     }
 
     /// Drops the writes waiting for `ids`, as for assets about to be trashed. A write
@@ -100,15 +124,30 @@ impl SidecarWriter {
         }
     }
 
-    /// Writes everything pending without waiting out the debounce, then stops.
-    pub fn finish(mut self) {
-        self.close();
+    /// Writes everything pending, and everything submitted from now on, without waiting
+    /// out the debounce.
+    pub fn flush(&self) {
+        lock(&self.shared).urgent = true;
+        self.shared.wake.notify_all();
+    }
+
+    /// Stops without writing what is pending or waiting for a write that is running. A
+    /// write cut short by the process ending leaves the old sidecar, since every write
+    /// replaces the file atomically.
+    pub fn abandon(mut self) {
+        {
+            let mut state = lock(&self.shared);
+            state.pending.clear();
+            state.closing = true;
+        }
+        self.shared.wake.notify_all();
+        self.threads.clear();
     }
 
     fn close(&mut self) {
         lock(&self.shared).closing = true;
-        self.shared.wake.notify_one();
-        if let Some(thread) = self.thread.take() {
+        self.shared.wake.notify_all();
+        for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
     }
@@ -125,21 +164,41 @@ fn lock(shared: &Shared) -> MutexGuard<'_, State> {
     shared.state.lock().expect("sidecar writer lock")
 }
 
-fn run(shared: &Shared, done: &impl Fn(Written)) {
+fn folder_of(asset: &Asset) -> PathBuf {
+    asset
+        .sidecar_path()
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default()
+}
+
+fn run(shared: &Shared, done: &(impl Fn(Written) + ?Sized)) {
     loop {
-        let (id, job) = {
+        let (folder, jobs) = {
             let mut state = lock(shared);
             loop {
                 let now = Instant::now();
+                let hurry = state.urgent || state.closing;
                 let next = state
                     .pending
-                    .iter()
-                    .min_by_key(|(_, job)| job.due)
-                    .map(|(&id, job)| (id, job.due));
+                    .values()
+                    .filter(|job| !state.busy.contains(&job.folder))
+                    .min_by_key(|job| job.due)
+                    .map(|job| (job.folder.clone(), job.due));
                 match next {
-                    Some((id, due)) if state.closing || due <= now => {
-                        let job = state.pending.remove(&id).expect("just found");
-                        break (id, job);
+                    Some((folder, due)) if hurry || due <= now => {
+                        let ids: Vec<AssetId> = state
+                            .pending
+                            .iter()
+                            .filter(|(_, job)| job.folder == folder && (hurry || job.due <= now))
+                            .map(|(&id, _)| id)
+                            .collect();
+                        let jobs: Vec<(AssetId, Job)> = ids
+                            .into_iter()
+                            .filter_map(|id| state.pending.remove(&id).map(|job| (id, job)))
+                            .collect();
+                        state.busy.insert(folder.clone());
+                        break (folder, jobs);
                     }
                     Some((_, due)) => {
                         state = shared
@@ -148,23 +207,41 @@ fn run(shared: &Shared, done: &impl Fn(Written)) {
                             .expect("sidecar writer lock")
                             .0;
                     }
-                    None if state.closing => return,
+                    None if state.closing && state.pending.is_empty() => return,
                     None => state = shared.wake.wait(state).expect("sidecar writer lock"),
                 }
             }
         };
-        let result = xmp::write(&job.asset, &job.change)
-            .map(|()| {
-                fs::metadata(job.asset.sidecar_path())
-                    .and_then(|m| m.modified())
-                    .ok()
-            })
-            .map_err(|e| e.to_string());
-        done(Written {
-            id,
-            seq: job.seq,
-            result,
-        });
+        for (id, job) in jobs {
+            done(Written {
+                id,
+                seq: job.seq,
+                result: write(&job),
+            });
+        }
+        lock(shared).busy.remove(&folder);
+        shared.wake.notify_all();
+    }
+}
+
+fn write(job: &Job) -> Result<Option<SystemTime>, WriteFailure> {
+    match xmp::write(&job.asset, &job.change) {
+        Ok(()) => Ok(fs::metadata(job.asset.sidecar_path())
+            .and_then(|m| m.modified())
+            .ok()),
+        Err(e) => Err(WriteFailure {
+            reason: reason(&e),
+            folder_missing: !job.folder.is_dir(),
+        }),
+    }
+}
+
+/// Why a write failed, without the sidecar's path: the file it was for is shown beside it,
+/// and failures with one cause read alike.
+fn reason(error: &xmp::XmpError) -> String {
+    match error {
+        xmp::XmpError::Io { source, .. } => source.to_string(),
+        other => other.to_string(),
     }
 }
 
@@ -198,7 +275,7 @@ mod tests {
         writer.submit(asset.id(), asset.clone(), rate(2), 1);
         writer.submit(asset.id(), asset.clone(), flag(Flag::Picked), 2);
         writer.submit(asset.id(), asset.clone(), rate(4), 3);
-        writer.finish();
+        drop(writer);
 
         let written: Vec<Written> = rx.into_iter().collect();
         assert_eq!(written.len(), 1, "{written:?}");
@@ -245,7 +322,7 @@ mod tests {
         writer.submit(asset.id(), asset.clone(), keywords(&["Beach", "Dog"]), 1);
         writer.submit(asset.id(), asset.clone(), rate(3), 2);
         writer.submit(asset.id(), asset.clone(), keywords(&["Animals > Dog"]), 3);
-        writer.finish();
+        drop(writer);
 
         assert_eq!(rx.into_iter().count(), 1, "one write");
         let sidecar = xmp::read(&asset).unwrap();
@@ -263,7 +340,7 @@ mod tests {
         let writer = SidecarWriter::new(Duration::ZERO, move |w| tx.send(w).unwrap());
         writer.submit(a.id(), a.clone(), rate(1), 1);
         writer.submit(b.id(), b.clone(), flag(Flag::Rejected), 2);
-        writer.finish();
+        drop(writer);
 
         let mut ids: Vec<AssetId> = rx.into_iter().map(|w| w.id).collect();
         ids.sort();
@@ -296,7 +373,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let writer = SidecarWriter::new(Duration::ZERO, move |w| tx.send(w).unwrap());
         writer.submit(asset.id(), asset.clone(), rate(3), 1);
-        writer.finish();
+        drop(writer);
         let written = rx.recv().unwrap();
         assert!(written.result.is_err(), "{written:?}");
     }
@@ -311,7 +388,7 @@ mod tests {
         writer.submit(a.id(), a.clone(), rate(2), 1);
         writer.submit(b.id(), b.clone(), rate(3), 2);
         writer.cancel(&[a.id()]);
-        writer.finish();
+        drop(writer);
         let ids: Vec<AssetId> = rx.into_iter().map(|w| w.id).collect();
         assert_eq!(ids, [b.id()]);
         assert!(
@@ -319,6 +396,102 @@ mod tests {
             "no sidecar for the cancelled write"
         );
         assert_eq!(xmp::read(&b).unwrap().rating, Rating::new(3).unwrap());
+    }
+
+    #[test]
+    fn a_folder_locked_by_another_process_holds_up_only_its_own_writes() {
+        let dir = TempDir::new("writer-locked");
+        let (x, y) = (dir.path().join("x"), dir.path().join("y"));
+        fs::create_dir(&x).unwrap();
+        fs::create_dir(&y).unwrap();
+        let a = asset_at(&copy_into(&x, "IMG_4002.JPG"));
+        let b = asset_at(&copy_into(&y, "IMG_4002.JPG"));
+        let (tx, rx) = mpsc::channel();
+        let writer = SidecarWriter::new(Duration::ZERO, move |w| tx.send(w).unwrap());
+        // Declared after the writer, so a failing assertion drops it first and the
+        // writer's flush on drop cannot wait on it forever.
+        let holder = fs::File::open(&x).unwrap();
+        holder.lock().unwrap();
+        writer.submit(a.id(), a.clone(), rate(1), 1);
+        writer.submit(b.id(), b.clone(), rate(2), 2);
+        let first = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(first.id, b.id(), "the unlocked folder is written first");
+        assert!(first.result.is_ok(), "{first:?}");
+        assert!(
+            rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "the locked folder waits for its lock"
+        );
+        assert!(!a.sidecar_path().exists());
+
+        holder.unlock().unwrap();
+        let second = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(second.id, a.id());
+        assert!(second.result.is_ok(), "{second:?}");
+        assert_eq!(xmp::read(&a).unwrap().rating, Rating::new(1).unwrap());
+        assert_eq!(xmp::read(&b).unwrap().rating, Rating::new(2).unwrap());
+    }
+
+    #[test]
+    fn a_write_into_a_vanished_folder_says_the_folder_is_missing() {
+        let dir = TempDir::new("writer-gone");
+        let folder = dir.path().join("volume");
+        fs::create_dir(&folder).unwrap();
+        let asset = asset_at(&copy_into(&folder, "IMG_4002.JPG"));
+        fs::remove_dir_all(&folder).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let writer = SidecarWriter::new(Duration::ZERO, move |w| tx.send(w).unwrap());
+        writer.submit(asset.id(), asset.clone(), rate(3), 1);
+        drop(writer);
+        let failure = rx.recv().unwrap().result.unwrap_err();
+        assert!(failure.folder_missing, "{failure:?}");
+
+        let read_only = TempDir::new("writer-dir-sidecar");
+        let asset = asset_at(&read_only.copy("IMG_4002.JPG"));
+        fs::create_dir(asset.sidecar_path()).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let writer = SidecarWriter::new(Duration::ZERO, move |w| tx.send(w).unwrap());
+        writer.submit(asset.id(), asset.clone(), rate(3), 1);
+        drop(writer);
+        let failure = rx.recv().unwrap().result.unwrap_err();
+        assert!(!failure.folder_missing, "the folder is there: {failure:?}");
+    }
+
+    #[test]
+    fn flush_writes_at_once_instead_of_after_the_debounce() {
+        let dir = TempDir::new("writer-flush");
+        let asset = asset_at(&dir.copy("IMG_4002.JPG"));
+        let (tx, rx) = mpsc::channel();
+        let writer = SidecarWriter::new(Duration::from_secs(600), move |w| tx.send(w).unwrap());
+        writer.submit(asset.id(), asset.clone(), rate(4), 1);
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+        writer.flush();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap().seq, 1);
+        writer.submit(asset.id(), asset.clone(), rate(5), 2);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(10)).unwrap().seq,
+            2,
+            "a write after a flush skips the debounce too"
+        );
+        assert_eq!(xmp::read(&asset).unwrap().rating, Rating::MAX);
+        drop(writer);
+    }
+
+    #[test]
+    fn abandoning_drops_pending_writes_without_writing_them() {
+        let dir = TempDir::new("writer-abandon");
+        let asset = asset_at(&dir.copy("IMG_4002.JPG"));
+        let (tx, rx) = mpsc::channel();
+        let writer = SidecarWriter::new(Duration::from_secs(600), move |w| tx.send(w).unwrap());
+        writer.submit(asset.id(), asset.clone(), rate(2), 1);
+        writer.abandon();
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+        assert!(!asset.sidecar_path().exists());
+    }
+
+    fn copy_into(folder: &Path, name: &str) -> PathBuf {
+        let dest = folder.join(name);
+        fs::copy(crate::testing::fixture(name), &dest).unwrap();
+        dest
     }
 
     #[test]

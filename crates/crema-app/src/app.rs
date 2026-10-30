@@ -33,9 +33,11 @@ pub use comparing::{CAPTION_H, COMPARE_BAR_H, PANE_GAP};
 mod cropping;
 mod exporting;
 mod keywording;
+mod saving;
 mod viewing;
 
 pub use keywording::{KEYWORD_FIELD, KeywordEdit, KeywordSheet};
+pub use saving::{Quit, Saves};
 
 pub const SIDEBAR_W: f32 = 200.0;
 pub const TOOLBAR_H: f32 = 38.0;
@@ -92,6 +94,8 @@ pub enum Dialog {
     Keywords(Box<KeywordSheet>),
     /// The keyboard help overlay.
     Help,
+    /// The changes that could not be saved, with Retry; when quitting, also Quit Anyway.
+    Unsaved,
 }
 
 /// The Filter menu.
@@ -200,6 +204,13 @@ pub enum Message {
         result: Result<ThumbImage, String>,
     },
     Written(Written),
+    /// The retry timer for failed writes of this round went off.
+    RetryWrites(u32),
+    /// Retry from the Unsaved dialog.
+    Retry,
+    /// Shows the Unsaved dialog.
+    ShowUnsaved,
+    QuitAnyway,
     Reread {
         generation: u64,
         rereads: Vec<Reread>,
@@ -309,7 +320,8 @@ pub enum Message {
     },
     /// The window's outer position, in logical pixels.
     WindowMoved(Point),
-    /// The window is about to close. A drag in progress is recorded and saved first.
+    /// The window was asked to close. A drag in progress is recorded, and the window
+    /// closes once every change is saved.
     Closing,
 }
 
@@ -371,6 +383,15 @@ pub enum Effect {
     },
     /// Forget the sidecar writes still waiting for these assets.
     DropWrites(Vec<AssetId>),
+    /// Write what is waiting now instead of after the debounce, as when quitting.
+    FlushWrites,
+    /// Send `Message::RetryWrites(round)` after `after`.
+    RetryWrites {
+        round: u32,
+        after: std::time::Duration,
+    },
+    /// Close the window and end the program.
+    Exit,
     Trash(Vec<(AssetId, Asset)>),
     SaveConfig(Config),
     ScrollTo(f32),
@@ -422,8 +443,8 @@ pub struct App {
     text_focus: bool,
     pub(crate) sidebar: bool,
     pub(crate) folder_input: String,
-    writes: HashMap<AssetId, u64>,
-    next_seq: u64,
+    saves: Saves,
+    quit: Option<Quit>,
     pub(crate) notice: Option<String>,
     next_ticket: u64,
     next_session: u64,
@@ -488,8 +509,8 @@ impl App {
             text_focus: false,
             sidebar: true,
             folder_input: String::new(),
-            writes: HashMap::new(),
-            next_seq: 0,
+            saves: Saves::default(),
+            quit: None,
             notice: None,
             next_ticket: 0,
             next_session: 0,
@@ -548,20 +569,21 @@ impl App {
                 }
                 Vec::new()
             }
-            Message::Written(written) => {
-                if self
-                    .writes
-                    .get(&written.id)
-                    .is_some_and(|&seq| seq <= written.seq)
-                {
-                    self.writes.remove(&written.id);
+            Message::Written(written) => self.written(written),
+            Message::RetryWrites(round) => self.retry_writes(round),
+            Message::Retry => {
+                if self.dialog == Some(Dialog::Unsaved) {
+                    self.dialog = None;
                 }
-                match written.result {
-                    Ok(mtime) => self.library.set_sidecar_mtime(written.id, mtime),
-                    Err(reason) => self.notice = Some(reason),
+                self.retry_now()
+            }
+            Message::ShowUnsaved => {
+                if self.dialog.is_none() && self.saves.failed().next().is_some() {
+                    self.dialog = Some(Dialog::Unsaved);
                 }
                 Vec::new()
             }
+            Message::QuitAnyway => self.quit_anyway(),
             Message::Reread {
                 generation,
                 rereads,
@@ -573,7 +595,7 @@ impl App {
                 let mut redo = Vec::new();
                 let mut effects = Vec::new();
                 for reread in rereads {
-                    if self.writes.contains_key(&reread.id) {
+                    if self.saves.contains(reread.id) {
                         continue;
                     }
                     if let Some(meta) = self.library.meta_mut(reread.id) {
@@ -606,8 +628,8 @@ impl App {
                 }
                 for id in &gone {
                     self.thumbs.remove(id);
-                    self.writes.remove(id);
                 }
+                self.saves.forget(&gone);
                 self.library.remove(&gone);
                 self.requery()
             }
@@ -786,6 +808,7 @@ impl App {
                     self.config.window = Some(placement);
                     effects.push(self.save());
                 }
+                effects.extend(self.request_quit());
                 effects
             }
             message @ (Message::ExportForm(_)
@@ -875,8 +898,9 @@ impl App {
         !self.scanning
     }
 
+    /// Writes on their way, not counting failed ones waiting for a retry.
     pub fn writes_pending(&self) -> usize {
-        self.writes.len()
+        self.saves.len() - self.saves.failed().count()
     }
 
     pub fn config(&self) -> &Config {
@@ -1123,7 +1147,7 @@ impl App {
             .assets()
             .iter()
             .map(|asset| (asset.id(), asset))
-            .filter(|(id, _)| !self.writes.contains_key(id))
+            .filter(|(id, _)| !self.saves.contains(*id))
             .map(|(id, asset)| Recheck {
                 id,
                 asset: asset.clone(),
@@ -1181,18 +1205,18 @@ impl App {
                         .iter()
                         .filter_map(|&id| self.library.asset(id).map(|a| (id, a.clone())))
                         .collect();
-                    for id in &ids {
-                        self.writes.remove(id);
-                    }
+                    self.saves.forget(&ids);
                     vec![Effect::DropWrites(ids), Effect::Trash(assets)]
                 }
                 Some(Dialog::Export(sheet)) => self.confirm_export(sheet),
                 Some(Dialog::Keywords(sheet)) => self.close_keyword_sheet(*sheet, true),
+                Some(Dialog::Unsaved) => self.retry_now(),
                 Some(Dialog::Help) | None => Vec::new(),
             },
             Action::Cancel => match self.dialog.take() {
                 Some(Dialog::Export(sheet)) => self.cancel_export(sheet),
                 Some(Dialog::Keywords(sheet)) => self.close_keyword_sheet(*sheet, false),
+                Some(Dialog::Unsaved) => self.stay(),
                 Some(Dialog::Trash(_) | Dialog::Help) | None => Vec::new(),
             },
             Action::Export => self.open_export(),
@@ -1203,6 +1227,7 @@ impl App {
                 Vec::new()
             }
             Action::PasteKeywords => self.paste_keywords(),
+            Action::QuitAnyway => self.quit_anyway(),
             Action::Help => {
                 match self.dialog {
                     None => self.dialog = Some(Dialog::Help),
@@ -1269,24 +1294,12 @@ impl App {
             if (meta.rating, meta.flag) == before {
                 continue;
             }
-            effects.push(self.write(id, asset, change.clone()));
+            effects.extend(self.write(id, asset, change.clone()));
         }
         if !effects.is_empty() {
             effects.extend(self.requery());
         }
         effects
-    }
-
-    /// A sidecar write, tracked until it lands so a reread cannot undo it.
-    fn write(&mut self, id: AssetId, asset: Asset, change: SidecarChange) -> Effect {
-        self.next_seq += 1;
-        self.writes.insert(id, self.next_seq);
-        Effect::Write {
-            id,
-            asset,
-            change: Box::new(change),
-            seq: self.next_seq,
-        }
     }
 
     fn step(&mut self, step: Step, extend: bool) -> Vec<Effect> {

@@ -28,7 +28,8 @@ environment:
                      export:name=PATTERN export:after=none|reveal
                      crop:free|original|W:H|swap|guides=none|thirds|grid|angle=DEG
                      crop-drag:tl|t|tr|r|br|b|bl|l|move=DX:DY/FRAMES
-                     crop-drag:rotate=DEGREES/FRAMES pan:left|right=DX:DY/FRAMES";
+                     crop-drag:rotate=DEGREES/FRAMES pan:left|right=DX:DY/FRAMES
+                     quit unsaved";
 
 fn main() -> ExitCode {
     match run() {

@@ -80,6 +80,11 @@ pub enum Step {
         by: (f32, f32),
         frames: u32,
     },
+    /// Asks the window to close, as its close button does. The run goes on while the
+    /// window stays open to save or to ask about unsaved changes.
+    Quit,
+    /// Shows the dialog listing the changes that could not be saved.
+    Unsaved,
 }
 
 /// What a scripted crop drag holds and how far it goes.
@@ -212,6 +217,8 @@ fn parse_step(word: &str) -> Result<Step, String> {
         }
         "wheel" => Step::Wheel(number(arg)?),
         "wait-export" => Step::WaitExport,
+        "quit" => Step::Quit,
+        "unsaved" => Step::Unsaved,
         "crop" => Step::Crop(crop_edit(word, arg)?),
         "pan" => {
             let bad = || format!("{word}: expected left|right=DX:DY/FRAMES");
@@ -466,6 +473,8 @@ impl Script {
             },
             Step::Scroll(y) => vec![Op::Dispatch(Message::ScrollTo(y))],
             Step::Focus => vec![Op::Dispatch(Message::WindowFocused)],
+            Step::Quit => vec![Op::Dispatch(Message::Closing)],
+            Step::Unsaved => vec![Op::Dispatch(Message::ShowUnsaved)],
             Step::Shot(path) => {
                 self.awaiting_shot = true;
                 vec![Op::Screenshot(path)]

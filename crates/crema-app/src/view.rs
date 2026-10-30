@@ -7,8 +7,8 @@ use iced::widget::{
 use iced::{Alignment, ContentFit, Element, Fill};
 
 use crate::app::{
-    App, Dialog, FILTER_BAR_H, FilterItem, Message, Route, SIDEBAR_W, STATUS_H, SortChoice,
-    TOOLBAR_H, Thumb,
+    App, Dialog, FILTER_BAR_H, FilterItem, Message, Quit, Route, SIDEBAR_W, STATUS_H,
+    SortChoice, TOOLBAR_H, Thumb,
 };
 use crate::grid::{self, GAP, LABEL, Layout, PADDING};
 use crate::keymap::Action;
@@ -40,9 +40,10 @@ impl App {
         } else {
             main.into()
         };
-        let page = match &self.dialog {
-            Some(dialog) => stack![body, self.dialog(dialog)].into(),
-            None => body,
+        let page = match (&self.dialog, self.quit()) {
+            (Some(dialog), _) => stack![body, self.dialog(dialog)].into(),
+            (None, Some(Quit::Saving)) => stack![body, self.saving_card()].into(),
+            (None, _) => body,
         };
         watch_text_focus(page, Message::TextFocus).into()
     }
@@ -325,6 +326,18 @@ impl App {
             Some(Flag::Rejected) => left.push(badge("✕", style::REJECT)),
             _ => {}
         }
+        if let Some(reason) = self.saves().failure(id) {
+            left.push(
+                tooltip(
+                    badge("Unsaved", style::REJECT),
+                    container(text(reason.to_owned()).size(11))
+                        .padding(6)
+                        .style(style::tooltip),
+                    tooltip::Position::FollowCursor,
+                )
+                .into(),
+            );
+        }
         let stars = meta.map_or(0, |m| m.rating.stars());
         let rating: Element<'_, Message> = if stars > 0 {
             badge(&format!("{stars}★"), style::BADGE_TEXT)
@@ -363,7 +376,9 @@ impl App {
     }
 
     fn status_bar(&self) -> Element<'_, Message> {
-        let activity = if self.scanning {
+        let activity = if let Some(Quit::Saving) = self.quit() {
+            format!("Saving {}…", changes(self.writes_pending()))
+        } else if self.scanning {
             format!("Scanning… {}", crate::app::thousands(self.library.total()))
         } else if self.scan_warnings > 0 {
             format!(
@@ -373,8 +388,18 @@ impl App {
         } else {
             String::new()
         };
-        let right: Element<'_, Message> = match &self.notice {
-            Some(notice) => button(
+        let right: Element<'_, Message> = match (self.unsaved_notice(), &self.notice) {
+            (Some(unsaved), _) => button(
+                text(unsaved)
+                    .size(11)
+                    .color(style::REJECT)
+                    .wrapping(Wrapping::None),
+            )
+            .on_press(Message::ShowUnsaved)
+            .padding([2, 6])
+            .style(style::flat)
+            .into(),
+            (None, Some(notice)) => button(
                 text(notice.clone())
                     .size(11)
                     .color(style::REJECT)
@@ -384,7 +409,7 @@ impl App {
             .padding([2, 6])
             .style(style::flat)
             .into(),
-            None => Space::new().into(),
+            (None, None) => Space::new().into(),
         };
         container(
             row![
@@ -418,9 +443,115 @@ impl App {
             Dialog::Export(sheet) => self.export_card(sheet),
             Dialog::Keywords(sheet) => self.keyword_card(sheet),
             Dialog::Help => self.help_card(),
+            Dialog::Unsaved => self.unsaved_card(),
         };
         opaque(center(card).style(style::backdrop))
     }
+}
+
+impl App {
+    /// While quitting: what is still being written.
+    fn saving_card(&self) -> Element<'_, Message> {
+        let card = container(
+            column![
+                text(format!("Saving {}…", changes(self.writes_pending()))).size(15),
+                text("Crema closes once they are in their sidecars.")
+                    .size(12)
+                    .color(style::MUTED),
+            ]
+            .spacing(8),
+        )
+        .padding(20)
+        .width(380)
+        .style(style::dialog);
+        opaque(center(card).style(style::backdrop))
+    }
+
+    /// The changes that could not be saved, each file with its reason.
+    fn unsaved_card(&self) -> Element<'_, Message> {
+        const LISTED: usize = 8;
+        let mut failed: Vec<_> = self
+            .saves()
+            .failed()
+            .map(|u| {
+                (
+                    u.asset.primary().name().to_string_lossy().into_owned(),
+                    u.failure.clone().unwrap_or_default(),
+                )
+            })
+            .collect();
+        failed.sort();
+        let quitting = self.quit().is_some();
+        let headline = format!("{} could not be saved", changes(failed.len()));
+        let mut rows: Vec<Element<'_, Message>> = failed
+            .iter()
+            .take(LISTED)
+            .map(|(name, reason)| {
+                column![
+                    text(name.clone()).size(12),
+                    text(reason.clone()).size(11).color(style::MUTED),
+                ]
+                .into()
+            })
+            .collect();
+        if failed.len() > LISTED {
+            rows.push(
+                text(format!("and {} more", crate::app::thousands(failed.len() - LISTED)))
+                    .size(11)
+                    .color(style::MUTED)
+                    .into(),
+            );
+        }
+        let explain = if quitting {
+            "Quitting now loses them. Their ratings, flags, keywords, and edits are only in memory."
+        } else {
+            "Crema keeps retrying. Until then they are only in memory."
+        };
+        let mut buttons: Vec<Element<'_, Message>> = vec![Space::new().width(Fill).into()];
+        if quitting {
+            buttons.push(
+                button(text("Quit Anyway").size(13))
+                    .on_press(Message::QuitAnyway)
+                    .padding([5, 14])
+                    .style(style::danger)
+                    .into(),
+            );
+        }
+        buttons.push(
+            button(text(if quitting { "Don't Quit" } else { "Close" }).size(13))
+                .on_press(Message::Action(Action::Cancel))
+                .padding([5, 14])
+                .style(style::secondary)
+                .into(),
+        );
+        buttons.push(
+            button(text("Retry").size(13))
+                .on_press(Message::Retry)
+                .padding([5, 14])
+                .style(style::secondary)
+                .into(),
+        );
+        container(
+            column![
+                text(headline).size(15),
+                text(explain).size(12).color(style::MUTED),
+                scrollable(Column::with_children(rows).spacing(6)).height(iced::Shrink),
+                Row::with_children(buttons).spacing(8),
+            ]
+            .spacing(12),
+        )
+        .padding(20)
+        .width(440)
+        .max_height(520)
+        .style(style::dialog)
+        .into()
+    }
+}
+
+/// `1 change`, `3 changes`.
+fn changes(count: usize) -> String {
+    let noun = if count == 1 { "change" } else { "changes" };
+    format!("{} {noun}", crate::app::thousands(count))
 }
 
 fn trash_card<'a>(ids: &[AssetId]) -> Element<'a, Message> {

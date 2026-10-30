@@ -36,6 +36,10 @@ struct Harness {
     reveals: Vec<Vec<PathBuf>>,
     /// Text fields the app asked to focus.
     focuses: Vec<&'static str>,
+    /// Retry timers the app set, as (round, delay); flushes and exits it asked for.
+    retries: Vec<(u32, Duration)>,
+    flushes: usize,
+    exits: usize,
 }
 
 impl Harness {
@@ -61,6 +65,9 @@ impl Harness {
             cancels: Vec::new(),
             reveals: Vec::new(),
             focuses: Vec::new(),
+            retries: Vec::new(),
+            flushes: 0,
+            exits: 0,
         };
         harness.perform(effects);
         harness
@@ -136,6 +143,9 @@ impl Harness {
                 Effect::CancelExport(batch) => self.cancels.push(batch),
                 Effect::Reveal(paths) => self.reveals.push(paths),
                 Effect::Focus(id) => self.focuses.push(id),
+                Effect::RetryWrites { round, after } => self.retries.push((round, after)),
+                Effect::FlushWrites => self.flushes += 1,
+                Effect::Exit => self.exits += 1,
             }
         }
     }
@@ -217,7 +227,7 @@ impl Harness {
                 writer.submit(id, asset, *change, seq);
             }
         }
-        writer.finish();
+        drop(writer);
         for written in rx {
             self.send(Message::Written(written));
         }
@@ -1959,4 +1969,5 @@ mod cropping;
 mod editing;
 mod exporting;
 mod keywording;
+mod saving;
 mod settings;

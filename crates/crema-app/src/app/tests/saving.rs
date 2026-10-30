@@ -1,0 +1,259 @@
+//! Saving through `update`: failed writes stay unsaved and on screen, retry with backoff,
+//! survive a missing folder, and keep the window open at quit until they land or the user
+//! drops them. Writes go through the real writer onto real files.
+
+use super::*;
+use crate::writer::Written;
+
+const A: &str = "IMG_4002.JPG";
+const B: &str = "IMG_4095.DNG";
+
+fn sidecar(h: &Harness, name: &str) -> PathBuf {
+    h.app.library.asset(h.id(name)).unwrap().sidecar_path()
+}
+
+/// Makes `name`'s sidecar unwritable: a directory stands where the file would go.
+fn block(h: &Harness, name: &str) {
+    let path = sidecar(h, name);
+    let _ = fs::remove_file(&path);
+    fs::create_dir(&path).unwrap();
+}
+
+fn unblock(h: &Harness, name: &str) {
+    fs::remove_dir(sidecar(h, name)).unwrap();
+}
+
+fn rating_on_disk(h: &Harness, name: &str) -> u8 {
+    xmp::read(h.app.library.asset(h.id(name)).unwrap())
+        .unwrap()
+        .rating
+        .stars()
+}
+
+fn rate(h: &mut Harness, names: &[&str], key: &str) {
+    h.send(Message::CellPressed(h.id(names[0])));
+    for name in &names[1..] {
+        h.send(Message::Modifiers(Mods::COMMAND));
+        h.send(Message::CellPressed(h.id(name)));
+        h.send(Message::Modifiers(Mods::NONE));
+    }
+    h.key(key);
+}
+
+#[test]
+fn failed_writes_stay_unsaved_on_screen_with_one_notice_for_all() {
+    let mut h = Harness::fixtures();
+    block(&h, A);
+    block(&h, B);
+    rate(&mut h, &[A, B], "4");
+    h.flush_writes();
+
+    for name in [A, B] {
+        assert_eq!(h.meta(name).rating.stars(), 4, "{name} shows what was asked");
+        let failure = h.app.saves().failure(h.id(name)).map(str::to_owned);
+        assert!(failure.is_some(), "{name} is marked unsaved");
+    }
+    assert_eq!(h.app.saves().len(), 2);
+    assert_eq!(h.app.writes_pending(), 0, "nothing is on its way");
+    let notice = h.app.unsaved_notice().expect("the status bar says so");
+    assert!(
+        notice.starts_with("2 changes not saved: Is a directory"),
+        "one cause, named once, without a path: {notice}"
+    );
+    assert_eq!(h.app.saves().reasons().len(), 1);
+    assert_eq!(h.app.notice, None, "no one-file, last-wins notice");
+    assert_eq!(h.retries, [(0, Duration::from_secs(1))], "one retry, armed once");
+
+    h.send(Message::WindowFocused);
+    assert_eq!(
+        h.meta(A).rating.stars(),
+        4,
+        "a focus recheck does not read an unsaved asset back"
+    );
+}
+
+#[test]
+fn a_retry_saves_once_the_cause_is_gone() {
+    let mut h = Harness::fixtures();
+    block(&h, A);
+    rate(&mut h, &[A], "3");
+    h.flush_writes();
+    assert!(h.app.saves().failure(h.id(A)).is_some());
+
+    h.send(Message::RetryWrites(7));
+    assert!(h.writes.is_empty(), "a timer from another round does nothing");
+    h.send(Message::RetryWrites(0));
+    h.flush_writes();
+    assert_eq!(h.retries.last(), Some(&(1, Duration::from_secs(2))), "backs off");
+
+    unblock(&h, A);
+    h.send(Message::RetryWrites(1));
+    h.flush_writes();
+    assert!(h.app.saves().is_empty(), "saved");
+    assert_eq!(h.app.unsaved_notice(), None);
+    assert_eq!(rating_on_disk(&h, A), 3);
+    assert_eq!(h.retries.len(), 2, "no retry after it saved");
+}
+
+#[test]
+fn retries_back_off_to_a_minute() {
+    let delays: Vec<u64> = (0..9).map(|round| crate::app::saving::backoff(round).as_secs()).collect();
+    assert_eq!(delays, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
+}
+
+#[test]
+fn a_newer_write_carries_what_an_older_failed_one_held() {
+    let mut h = Harness::fixtures();
+    block(&h, A);
+    rate(&mut h, &[A], "5");
+    h.flush_writes();
+    unblock(&h, A);
+    h.key("p");
+    h.flush_writes();
+    assert!(h.app.saves().is_empty());
+    let sidecar = xmp::read(h.app.library.asset(h.id(A)).unwrap()).unwrap();
+    assert_eq!(sidecar.rating.stars(), 5, "the failed rating rode along");
+    assert_eq!(sidecar.flag, Flag::Picked);
+}
+
+#[test]
+fn a_success_for_an_older_request_leaves_the_newer_one_unsaved() {
+    let mut h = Harness::fixtures();
+    rate(&mut h, &[A], "2");
+    let first = std::mem::take(&mut h.writes);
+    h.key("3");
+    let Effect::Write { id, seq, .. } = first[0] else {
+        panic!("a write");
+    };
+    h.send(Message::Written(Written {
+        id,
+        seq,
+        result: Ok(None),
+    }));
+    assert!(h.app.saves().contains(id), "the 3-star write is still on its way");
+    h.flush_writes();
+    assert!(h.app.saves().is_empty());
+    assert_eq!(rating_on_disk(&h, A), 3);
+}
+
+#[test]
+fn quitting_waits_for_pending_writes_then_exits() {
+    let mut h = Harness::fixtures();
+    rate(&mut h, &[A], "4");
+    h.send(Message::Closing);
+    assert_eq!(h.app.quit(), Some(Quit::Saving));
+    assert_eq!(h.exits, 0, "the window stays open while a write is pending");
+    assert_eq!(h.flushes, 1, "the debounce is skipped");
+    assert_eq!(h.app.writes_pending(), 1);
+    h.flush_writes();
+    assert_eq!(h.exits, 1);
+    assert_eq!(rating_on_disk(&h, A), 4);
+}
+
+#[test]
+fn quitting_with_nothing_unsaved_exits_at_once() {
+    let mut h = Harness::fixtures();
+    h.send(Message::Closing);
+    assert_eq!(h.exits, 1);
+}
+
+#[test]
+fn quitting_with_a_failed_write_asks_instead_of_exiting() {
+    let mut h = Harness::fixtures();
+    block(&h, A);
+    rate(&mut h, &[A], "2");
+    h.send(Message::Closing);
+    h.flush_writes();
+    assert_eq!(h.exits, 0, "never a silent quit");
+    assert_eq!(h.app.quit(), Some(Quit::Asking));
+    assert_eq!(h.app.dialog, Some(Dialog::Unsaved));
+    assert_eq!(h.app.scope(), Scope::Dialog);
+
+    h.key("Enter");
+    assert_eq!(h.app.quit(), Some(Quit::Saving), "Retry tries again");
+    assert_eq!(h.app.dialog, None);
+    h.flush_writes();
+    assert_eq!(h.app.dialog, Some(Dialog::Unsaved), "and asks again");
+
+    h.key("Escape");
+    assert_eq!(h.app.quit(), None, "Don't Quit keeps the window");
+    assert_eq!(h.app.dialog, None);
+    assert_eq!(h.exits, 0);
+    assert!(h.app.saves().failure(h.id(A)).is_some());
+
+    h.send(Message::Closing);
+    h.flush_writes();
+    h.key("cmd+d");
+    assert_eq!(h.exits, 1, "Quit Anyway");
+}
+
+#[test]
+fn a_retry_during_quit_that_saves_exits() {
+    let mut h = Harness::fixtures();
+    block(&h, A);
+    rate(&mut h, &[A], "1");
+    h.send(Message::Closing);
+    h.flush_writes();
+    unblock(&h, A);
+    h.send(Message::Retry);
+    h.flush_writes();
+    assert_eq!(h.exits, 1);
+    assert_eq!(rating_on_disk(&h, A), 1);
+}
+
+#[test]
+fn a_vanished_folder_holds_changes_until_it_returns() {
+    let mut h = Harness::fixtures();
+    let root = h.dir.path().to_path_buf();
+    let away = root.with_extension("ejected");
+    rate(&mut h, &[A], "4");
+    fs::rename(&root, &away).unwrap();
+    h.flush_writes();
+    let notice = h.app.unsaved_notice().unwrap();
+    assert!(
+        notice.starts_with(&format!("{} is unavailable", root.display())),
+        "{notice}"
+    );
+
+    rate(&mut h, &[B], "5");
+    assert!(h.writes.is_empty(), "no writes into a missing folder");
+    assert!(h.app.saves().failure(h.id(B)).is_some(), "B waits, marked unsaved");
+
+    fs::rename(&away, &root).unwrap();
+    h.send(Message::RetryWrites(0));
+    h.flush_writes();
+    assert!(h.app.saves().is_empty(), "{:?}", h.app.unsaved_notice());
+    assert_eq!(rating_on_disk(&h, A), 4);
+    assert_eq!(rating_on_disk(&h, B), 5);
+}
+
+#[test]
+fn the_unsaved_dialog_opens_from_the_status_bar_and_closes() {
+    let mut h = Harness::fixtures();
+    h.send(Message::ShowUnsaved);
+    assert_eq!(h.app.dialog, None, "nothing to show");
+    block(&h, A);
+    rate(&mut h, &[A], "2");
+    h.flush_writes();
+    h.send(Message::ShowUnsaved);
+    assert_eq!(h.app.dialog, Some(Dialog::Unsaved));
+    h.key("Escape");
+    assert_eq!(h.app.dialog, None);
+    assert_eq!(h.exits, 0);
+    h.key("cmd+d");
+    assert_eq!(h.exits, 0, "Quit Anyway does nothing outside a quit");
+}
+
+#[test]
+fn trashing_an_unsaved_asset_forgets_its_changes() {
+    let mut h = Harness::fixtures();
+    block(&h, A);
+    rate(&mut h, &[A], "2");
+    h.flush_writes();
+    let id = h.id(A);
+    h.key("Delete");
+    h.key("Enter");
+    h.send(Message::Trashed(vec![(id, Ok(()))]));
+    assert!(h.app.saves().is_empty());
+    assert_eq!(h.app.unsaved_notice(), None);
+}
