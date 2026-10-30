@@ -287,7 +287,7 @@ fn a_truncated_jpeg_is_still_an_error() {
 
 #[test]
 fn raw_exif_without_decoding_matches_the_decode() {
-    for name in ["DSC00294.ARW", "IMG_4095.DNG", "P8050110.ORF"] {
+    for name in ["DSC00294.ARW", "IMG_4095.DNG", "IMG_4103.DNG", "P8050110.ORF"] {
         let path = raw_fixture(name);
         assert_eq!(read_exif(&path).unwrap(), decode(&path).unwrap().exif, "{name}");
     }

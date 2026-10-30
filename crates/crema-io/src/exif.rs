@@ -2,10 +2,11 @@ use std::fs;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
-use crema_core::{CameraInfo, CaptureTime, ExposureInfo, Orientation};
+use crema_core::{CameraInfo, CaptureTime, ExposureInfo, Format, Orientation, RawKind};
 use exif::{In, Tag, Value};
 use rawler::RawImage;
-use rawler::decoders::{Decoder, RawDecodeParams};
+use rawler::decoders::{Decoder, RawDecodeParams, WellKnownIFD};
+use rawler::tags::{DngTag, TiffCommonTag};
 use rawler::formats::tiff::{Rational, SRational};
 use rawler::rawsource::RawSource;
 
@@ -37,10 +38,15 @@ pub fn read_exif(path: &Path) -> Result<ExifSummary, ExifError> {
     if classify(path)?.is_raw() {
         let source = open_raw(path)?;
         let decoder = rawler::get_decoder(&source).map_err(|e| raw_error(path, e))?;
-        let raw = decoder
-            .raw_image(&source, &RawDecodeParams::default(), true)
-            .map_err(|e| raw_error(path, e))?;
-        return Ok(from_raw(decoder.as_ref(), &source, &raw).map_err(|e| raw_error(path, e))?);
+        let frame = if classify(path)? == Format::Raw(RawKind::Dng) {
+            dng_frame(decoder.as_ref())
+        } else {
+            decoder
+                .raw_image(&source, &RawDecodeParams::default(), true)
+                .map(|raw| Frame::of(&raw))
+        }
+        .map_err(|e| raw_error(path, e))?;
+        return Ok(from_raw(decoder.as_ref(), &source, frame).map_err(|e| raw_error(path, e))?);
     }
     let exif_error = |source| ExifError::Exif {
         path: path.to_path_buf(),
@@ -60,10 +66,58 @@ pub fn read_exif(path: &Path) -> Result<ExifSummary, ExifError> {
     })
 }
 
+/// The developed size and orientation of a RAW, which rawler keeps on its `RawImage`.
+pub(crate) struct Frame {
+    dimensions: (usize, usize),
+    orientation: Orientation,
+}
+
+impl Frame {
+    pub(crate) fn of(raw: &RawImage) -> Frame {
+        let area = raw.crop_area.or(raw.active_area);
+        Frame {
+            dimensions: area.map_or((raw.width, raw.height), |a| (a.d.w, a.d.h)),
+            orientation: Orientation::from_exif(u32::from(raw.orientation.to_u16())),
+        }
+    }
+}
+
+/// rawler's DNG decoder decompresses the whole image even when asked for a dummy, which
+/// costs 400 ms on a 60 MP Leica file, so DNG frames come from the tags: DefaultCropSize,
+/// else ActiveArea, else the raw IFD's size, and the root IFD's Orientation.
+fn dng_frame(decoder: &dyn Decoder) -> rawler::Result<Frame> {
+    let raw = decoder.ifd(WellKnownIFD::Raw)?;
+    let root = decoder.ifd(WellKnownIFD::Root)?;
+    let entry = |ifd: &Option<std::rc::Rc<rawler::formats::tiff::IFD>>, tag: u16| {
+        ifd.as_ref().and_then(|ifd| ifd.get_entry(tag).cloned())
+    };
+    let crop = entry(&raw, DngTag::DefaultCropOrigin as u16)
+        .and(entry(&raw, DngTag::DefaultCropSize as u16))
+        .map(|size| (size.force_usize(0), size.force_usize(1)));
+    let active = entry(&raw, DngTag::ActiveArea as u16).map(|a| {
+        let (top, left, bottom, right) = (
+            a.force_usize(0),
+            a.force_usize(1),
+            a.force_usize(2),
+            a.force_usize(3),
+        );
+        (right.saturating_sub(left), bottom.saturating_sub(top))
+    });
+    let full = entry(&raw, TiffCommonTag::ImageWidth as u16)
+        .zip(entry(&raw, TiffCommonTag::ImageLength as u16))
+        .map(|(w, h)| (w.force_usize(0), h.force_usize(0)));
+    let orientation = entry(&root, TiffCommonTag::Orientation as u16)
+        .map_or(Orientation::Normal, |o| Orientation::from_exif(u32::from(o.force_u16(0))));
+    Ok(Frame {
+        dimensions: crop.or(active).or(full).unwrap_or_default(),
+        orientation,
+    })
+}
+
 pub(crate) fn from_raw(
     decoder: &dyn Decoder,
     source: &RawSource,
-    raw: &RawImage,
+    frame: Frame,
 ) -> rawler::Result<ExifSummary> {
     let metadata = decoder.raw_metadata(source, &RawDecodeParams::default())?;
     let exif = &metadata.exif;
@@ -84,8 +138,7 @@ pub(crate) fn from_raw(
         exposure_bias_ev: exif.exposure_bias.and_then(signed_ratio).map(|v| v as f32),
         focal_length_mm: exif.focal_length.and_then(ratio).map(|v| v as f32),
     });
-    let area = raw.crop_area.or(raw.active_area);
-    let dimensions = area.map_or((raw.width, raw.height), |a| (a.d.w, a.d.h));
+    let dimensions = frame.dimensions;
     Ok(ExifSummary {
         camera,
         exposure,
@@ -98,7 +151,7 @@ pub(crate) fn from_raw(
             u32::try_from(dimensions.0).unwrap_or(u32::MAX),
             u32::try_from(dimensions.1).unwrap_or(u32::MAX),
         )),
-        orientation: Orientation::from_exif(u32::from(raw.orientation.to_u16())),
+        orientation: frame.orientation,
     })
 }
 

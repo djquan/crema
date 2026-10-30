@@ -121,7 +121,8 @@ fn decode_raw(path: &Path) -> Result<Decoded, DecodeError> {
     let raw = decoder
         .raw_image(&source, &params, false)
         .map_err(|e| raw_error(path, e))?;
-    let summary = exif::from_raw(decoder.as_ref(), &source, &raw).map_err(|e| raw_error(path, e))?;
+    let summary = exif::from_raw(decoder.as_ref(), &source, exif::Frame::of(&raw))
+        .map_err(|e| raw_error(path, e))?;
 
     let developed = RawDevelop::new_with(LINEAR_DEVELOP)
         .develop_intermediate(&raw)
