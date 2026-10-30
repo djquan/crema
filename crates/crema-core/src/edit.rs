@@ -31,6 +31,30 @@ pub struct EditParams {
     pub vignette: Module<Vignette>,
 }
 
+impl EditParams {
+    /// Each module's enable checkbox, in panel order.
+    pub fn enabled(&self) -> [bool; 11] {
+        [
+            self.geometry.enabled,
+            self.white_balance.enabled,
+            self.tone.enabled,
+            self.enhance.enabled,
+            self.detail.enabled,
+            self.levels.enabled,
+            self.curves.enabled,
+            self.hsl.enabled,
+            self.black_white.enabled,
+            self.split_toning.enabled,
+            self.vignette.enabled,
+        ]
+    }
+
+    /// False when every module is disabled, so rendering leaves the image as decoded.
+    pub fn any_enabled(&self) -> bool {
+        self.enabled().contains(&true)
+    }
+}
+
 fn is_default<T: Default + PartialEq>(value: &T) -> bool {
     *value == T::default()
 }
@@ -269,22 +293,6 @@ impl Default for Vignette {
 mod tests {
     use super::*;
 
-    fn enabled_flags(edits: &EditParams) -> [bool; 11] {
-        [
-            edits.geometry.enabled,
-            edits.white_balance.enabled,
-            edits.tone.enabled,
-            edits.enhance.enabled,
-            edits.detail.enabled,
-            edits.levels.enabled,
-            edits.curves.enabled,
-            edits.hsl.enabled,
-            edits.black_white.enabled,
-            edits.split_toning.enabled,
-            edits.vignette.enabled,
-        ]
-    }
-
     fn edited() -> EditParams {
         let mut edits = EditParams {
             geometry: Module {
@@ -329,7 +337,19 @@ mod tests {
 
     #[test]
     fn default_disables_every_module() {
-        assert_eq!(enabled_flags(&EditParams::default()), [false; 11]);
+        assert_eq!(EditParams::default().enabled(), [false; 11]);
+        assert!(!EditParams::default().any_enabled());
+    }
+
+    #[test]
+    fn any_enabled_follows_the_checkboxes_not_the_parameters() {
+        let mut edits = EditParams::default();
+        edits.tone.params.exposure_ev = 2.0;
+        assert!(!edits.any_enabled());
+        edits.vignette.enabled = true;
+        assert!(edits.any_enabled());
+        assert_eq!(edits.enabled().iter().filter(|e| **e).count(), 1);
+        assert!(edits.enabled()[10]);
     }
 
     #[test]
