@@ -75,6 +75,70 @@ fn write_new_reports_a_missing_folder_and_leaves_nothing() {
     assert!(names(dir.path()).is_empty());
 }
 
+#[test]
+fn write_new_shortens_a_name_too_long_for_the_filesystem() {
+    let dir = TempDir::new("write-new-long");
+    for stem in ["a".repeat(251), "é".repeat(140), "b".repeat(400)] {
+        let mut written = Vec::new();
+        for n in 0..3 {
+            let path = write_new(dir.path(), &stem, "jpg", &[n]).unwrap();
+            let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+            assert!(name.len() <= 255, "{} bytes", name.len());
+            assert!(name.ends_with(".jpg"));
+            assert_eq!(fs::read(&path).unwrap(), [n], "{name}");
+            written.push(name);
+        }
+        let prefix = &written[0][..written[0].len() - 4];
+        assert!(stem.starts_with(prefix), "the stem is cut, not changed");
+        assert!(written[1].ends_with("-1.jpg") && written[2].ends_with("-2.jpg"));
+        written.dedup();
+        assert_eq!(written.len(), 3);
+    }
+    assert!(!names(dir.path()).iter().any(|n| n.starts_with('.')));
+}
+
+#[test]
+fn write_new_never_writes_a_hidden_file() {
+    let dir = TempDir::new("write-new-hidden");
+    for (stem, want) in [
+        (".", "export.jpg"),
+        ("..", "export-1.jpg"),
+        (".hidden", "hidden.jpg"),
+        ("...x", "x.jpg"),
+    ] {
+        let path = write_new(dir.path(), stem, "jpg", b"x").unwrap();
+        assert_eq!(path, dir.path().join(want), "{stem:?}");
+    }
+}
+
+#[test]
+fn write_new_clears_temp_files_a_killed_export_left() {
+    let dir = TempDir::new("write-new-stale");
+    let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let stale = dir.write(".crema-export.99999.0.tmp", &[0; 64]);
+    fs::File::options()
+        .write(true)
+        .open(&stale)
+        .unwrap()
+        .set_modified(hour_ago)
+        .unwrap();
+    let fresh = dir.write(".crema-export.99999.1.tmp", b"being written");
+    let unrelated = dir.write(".other.tmp", b"not ours");
+    fs::File::options()
+        .write(true)
+        .open(&unrelated)
+        .unwrap()
+        .set_modified(hour_ago)
+        .unwrap();
+    write_new(dir.path(), "out", "jpg", b"x").unwrap();
+    assert!(!stale.exists(), "an hour-old temp is a dead export's");
+    assert!(
+        fresh.exists(),
+        "a fresh one may be another export's in flight"
+    );
+    assert!(unrelated.exists());
+}
+
 /// A 20 MB exFAT RAM disk mounted on a temp dir, ejected on drop. exFAT has no hard links,
 /// like FAT32 and most SMB shares, which is what an SD card or USB stick export lands on.
 #[cfg(target_os = "macos")]

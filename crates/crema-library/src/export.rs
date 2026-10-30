@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
+use std::time::Duration;
 
 use crema_core::{CaptureTime, EditParams, Rating};
 use crema_io::{
@@ -76,6 +77,8 @@ pub enum PatternError {
     Unclosed,
     #[error("a file name cannot contain {0:?}")]
     Forbidden(char),
+    #[error("a file name starting with a dot is hidden")]
+    Hidden,
 }
 
 /// What a name pattern fills its tokens from.
@@ -97,6 +100,9 @@ impl NamePattern {
         }
         if let Some(c) = text.chars().find(|c| matches!(c, '/' | '\\' | '\0' | ':')) {
             return Err(PatternError::Forbidden(c));
+        }
+        if text.starts_with('.') {
+            return Err(PatternError::Hidden);
         }
         let mut pieces = Vec::new();
         let mut rest = text;
@@ -175,11 +181,18 @@ impl From<NamePattern> for String {
 /// name is taken. Never replaces a file, even one that appears while this runs: a name is
 /// claimed by creating it exclusively (`O_EXCL`), which every filesystem honors, then the
 /// bytes, written and synced to a temporary file, are renamed over the empty claim. The final
-/// name holds either nothing or every byte, never a prefix.
+/// name holds either nothing or every byte, never a prefix. Leading dots are dropped from
+/// `stem` so the file is never hidden, and a name too long for the filesystem is cut short.
+/// Temporary files an export killed mid-write left in `dir` are removed first.
 pub fn write_new(dir: &Path, stem: &str, ext: &str, bytes: &[u8]) -> io::Result<PathBuf> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
+    remove_stale_temps(dir);
+    let stem = match stem.trim_start_matches('.') {
+        "" => "export",
+        stem => stem,
+    };
     let tmp = dir.join(format!(
-        ".crema-export.{}.{}.tmp",
+        "{TEMP_PREFIX}{}.{}.tmp",
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
@@ -204,12 +217,45 @@ pub fn write_new(dir: &Path, stem: &str, ext: &str, bytes: &[u8]) -> io::Result<
     result
 }
 
+const TEMP_PREFIX: &str = ".crema-export.";
+
+/// How long a temporary file goes untouched before it counts as a killed export's: a write
+/// in flight touches its file far more often than this.
+const STALE_TEMP: Duration = Duration::from_secs(10 * 60);
+
+fn remove_stale_temps(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let ours = name
+            .to_str()
+            .is_some_and(|n| n.starts_with(TEMP_PREFIX) && n.ends_with(".tmp"));
+        let stale = || {
+            let modified = entry.metadata().and_then(|m| m.modified()).ok()?;
+            Some(modified.elapsed().ok()? > STALE_TEMP)
+        };
+        if ours && stale() == Some(true) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// The longest file name, in bytes, that APFS, HFS+, and exFAT all take.
+const NAME_MAX: usize = 255;
+
 fn claim(dir: &Path, stem: &str, ext: &str) -> io::Result<PathBuf> {
     for n in 0u32.. {
-        let dest = dir.join(match n {
-            0 => format!("{stem}.{ext}"),
-            n => format!("{stem}-{n}.{ext}"),
-        });
+        let suffix = match n {
+            0 => format!(".{ext}"),
+            n => format!("-{n}.{ext}"),
+        };
+        let mut end = stem.len().min(NAME_MAX.saturating_sub(suffix.len()));
+        while !stem.is_char_boundary(end) {
+            end -= 1;
+        }
+        let dest = dir.join(format!("{}{suffix}", &stem[..end]));
         match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -388,6 +434,14 @@ mod tests {
             Err(PatternError::Forbidden('/'))
         );
         assert_eq!(NamePattern::parse("a:b"), Err(PatternError::Forbidden(':')));
+        for hidden in [".", "..", ".{name}", "..x"] {
+            assert_eq!(
+                NamePattern::parse(hidden),
+                Err(PatternError::Hidden),
+                "{hidden}"
+            );
+        }
+        assert!(NamePattern::parse("{name}.").is_ok());
         assert!(
             PatternError::UnknownToken("x".into())
                 .to_string()
