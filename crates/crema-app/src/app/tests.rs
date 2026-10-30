@@ -107,9 +107,9 @@ impl Harness {
                 }),
                 Effect::Write { .. } => self.writes.push(effect),
                 Effect::Thumbs { .. } => self.thumbs.push(effect),
-                Effect::DropWrites(ids) => self.writes.retain(
-                    |write| !matches!(write, Effect::Write { id, .. } if ids.contains(id)),
-                ),
+                Effect::DropWrites(ids) => self
+                    .writes
+                    .retain(|write| !matches!(write, Effect::Write { id, .. } if ids.contains(id))),
                 Effect::Trash(assets) => self.trash.push(assets),
                 Effect::SaveConfig(config) => self.saved.push(config),
                 Effect::ScrollTo(y) => self.scrolls.push(y),
@@ -705,7 +705,14 @@ fn a_focused_text_field_keeps_the_keys_it_passes_on() {
     h.send(Message::TextFocus(true));
     h.key("cmd+z");
     assert_eq!(
-        h.app.viewer().unwrap().history().current().tone.params.exposure_ev,
+        h.app
+            .viewer()
+            .unwrap()
+            .history()
+            .current()
+            .tone
+            .params
+            .exposure_ev,
         1.0,
         "Cmd+Z in the folder field undoes nothing in the viewer"
     );
@@ -725,13 +732,19 @@ fn rate_then_trash(h: &mut Harness, name: &str, sidecar: &str) {
     h.key("Delete");
     h.key("Enter");
     assert_eq!(h.trash.len(), 1);
-    assert_eq!(h.app.writes_pending(), 1, "only the other asset's write is left");
+    assert_eq!(
+        h.app.writes_pending(),
+        1,
+        "only the other asset's write is left"
+    );
     fs::remove_file(h.path(name)).unwrap();
     h.flush_writes();
     assert_eq!(h.app.notice, None, "no error for a file the trash took");
     assert!(!h.path(sidecar).exists(), "no sidecar left behind");
     assert_eq!(
-        xmp::read(h.app.library.asset(other).unwrap()).unwrap().rating,
+        xmp::read(h.app.library.asset(other).unwrap())
+            .unwrap()
+            .rating,
         Rating::new(2).unwrap(),
         "the other asset's write still lands"
     );
@@ -762,7 +775,11 @@ fn a_write_asked_for_while_the_trash_runs_is_forgotten_with_the_asset() {
     h.key("3");
     assert_eq!(h.app.writes_pending(), 2);
     h.send(Message::Trashed(vec![(id, Ok(()))]));
-    assert_eq!(h.app.writes_pending(), 1, "only the other asset's write is tracked");
+    assert_eq!(
+        h.app.writes_pending(),
+        1,
+        "only the other asset's write is tracked"
+    );
 }
 
 #[test]
@@ -1690,18 +1707,39 @@ mod viewing {
         h.send(Message::CurveMoved([0.3, 0.2]));
         h.send(Message::CurveReleased);
         assert_eq!(
-            h.viewer().history().current().curves.params.rgb.points.len(),
+            h.viewer()
+                .history()
+                .current()
+                .curves
+                .params
+                .rgb
+                .points
+                .len(),
             3,
             "pressing near a point grabs it instead of adding one"
         );
         h.send(Message::CurveRemove([0.3, 0.2]));
         assert_eq!(
-            h.viewer().history().current().curves.params.rgb.points.len(),
+            h.viewer()
+                .history()
+                .current()
+                .curves
+                .params
+                .rgb
+                .points
+                .len(),
             2
         );
         h.send(Message::CurveRemove([0.0, 0.0]));
         assert_eq!(
-            h.viewer().history().current().curves.params.rgb.points.len(),
+            h.viewer()
+                .history()
+                .current()
+                .curves
+                .params
+                .rgb
+                .points
+                .len(),
             2,
             "the end points stay"
         );
@@ -1763,26 +1801,39 @@ mod viewing {
     }
 
     #[test]
-    fn clipping_overlay_and_the_info_panel_toggle() {
+    fn clipping_marks_and_the_info_panel_toggle() {
         let mut h = Harness::fixtures();
         h.view(JPEG);
-        assert!(on_screen(&h).clip.is_none());
-        h.key("j");
-        h.render_all();
-        let marked = |h: &Harness| {
-            let Some(Handle::Rgba { pixels, .. }) = on_screen(h).clip.as_ref() else {
-                panic!("an RGBA overlay");
+        let pixels = |h: &Harness| {
+            let Handle::Rgba { pixels, .. } = &on_screen(h).image else {
+                panic!("an RGBA picture");
             };
-            pixels.chunks(4).filter(|p| p[3] > 0).count()
+            pixels.clone()
         };
-        let before = marked(&h);
+        let red = |p: &[u8]| p[0] > 180 && p[1] < 100 && p[2] < 100;
+        let plain = pixels(&h);
+        assert!(!h.viewer().clipping);
+        h.key("j");
+        assert!(h.viewer().clipping);
+        h.render_all();
+        let marked = pixels(&h);
+        assert_eq!(marked.len(), plain.len());
+        let before = marked.chunks(4).filter(|p| red(p)).count();
         h.send(Message::SetKnob(Knob::Exposure, 5.0));
         h.render_all();
-        let blown = marked(&h);
+        let blown = pixels(&h);
+        let count = blown.chunks(4).filter(|p| red(p)).count();
         let frame = on_screen(&h);
         assert!(
-            blown > before && blown > (frame.width * frame.height / 4) as usize,
-            "+5 EV clips much of the picture: {before} -> {blown}"
+            count > before && count > (frame.width * frame.height / 4) as usize,
+            "+5 EV paints much of the picture red: {before} -> {count}"
+        );
+        h.key("j");
+        h.render_all();
+        let unmarked = pixels(&h);
+        assert!(
+            unmarked.chunks(4).filter(|p| red(p)).count() < count / 4,
+            "the marks go when clipping is off"
         );
         h.key("i");
         assert_eq!(h.viewer().panel, Panel::Info);

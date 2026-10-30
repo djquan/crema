@@ -237,23 +237,25 @@ pub fn render_linear(src: &LinearImage, edits: &EditParams, spec: OutputSpec) ->
 
 /// An 8-bit display render with its histogram and highlight clip mask.
 pub fn render(src: &LinearImage, edits: &EditParams, spec: OutputSpec) -> RenderOutput {
-    encode8(&whole(src, edits, spec))
+    encode8(&whole(src, edits, spec), false)
 }
 
 /// `window` of the frame `render(src, edits, OutputSpec::Exact { width, height })` makes,
 /// where `frame` is `(width, height)`: the same pixels, computed only where asked. The
-/// histogram and clip mask cover the window.
+/// histogram and clip mask cover the window. With `mark_clipping`, clipped highlights are
+/// painted red and crushed shadows blue in the pixels, over what the histogram counted.
 pub fn render_window(
     src: &LinearImage,
     edits: &EditParams,
     frame: (u32, u32),
     window: Window,
+    mark_clipping: bool,
 ) -> RenderOutput {
-    encode8(&linear(src, edits, frame, window))
+    encode8(&linear(src, edits, frame, window), mark_clipping)
 }
 
-fn encode8(image: &LinearImage) -> RenderOutput {
-    let out = output::rgba8(image);
+fn encode8(image: &LinearImage, mark_clipping: bool) -> RenderOutput {
+    let out = output::rgba8(image, mark_clipping);
     RenderOutput {
         width: image.width,
         height: image.height,

@@ -14,10 +14,10 @@ use crate::canvas::{CurveEditor, HistogramChart, Stage};
 use crate::keymap::Action;
 use crate::panel::{AspectChoice, BANDS, Knob, Section};
 use crate::style;
-use crate::widget::release_after_keys;
 use crate::viewer::{
     Channel, Panel, Picker, Side, Source, Viewer, Zoom, ZoomTo, film_range, info_rows, shutter,
 };
+use crate::widget::release_after_keys;
 
 impl App {
     pub(super) fn viewer_page<'a>(&'a self, viewer: &'a Viewer) -> Element<'a, Message> {
@@ -108,7 +108,6 @@ impl App {
         let image = frame.zip(viewer.frame_rect(self.viewport()).map(logical));
         let stage = canvas(Stage {
             image: image.map(|(f, rect)| (&f.image, rect)),
-            overlay: frame.and_then(|f| f.clip.as_ref()),
             picking: viewer.picker.is_some(),
             zoomed: viewer.zoom != Zoom::Fit,
         })

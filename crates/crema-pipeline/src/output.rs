@@ -85,12 +85,14 @@ pub struct Encoded<T> {
     pub clipped: ClipMask,
 }
 
-/// Encodes to `C` samples per pixel: RGB, then `alpha` when `C` is 4.
+/// Encodes to `C` samples per pixel: RGB, then `alpha` when `C` is 4. `paint` gets each
+/// encoded pixel and whether it clipped, after the histogram counted it.
 fn finish<T: Copy + Send + Sync, const C: usize>(
     image: &LinearImage,
     quantize: impl Fn(f32) -> T + Sync,
     bin: impl Fn(T) -> usize + Sync,
     alpha: T,
+    paint: impl Fn(&mut [T; C], bool) + Sync,
 ) -> Encoded<T> {
     let (w, h) = (image.width as usize, image.height as usize);
     let words_per_row = w.div_ceil(64);
@@ -117,6 +119,7 @@ fn finish<T: Copy + Send + Sync, const C: usize>(
                         }
                         let clipped = p[0] >= 1.0 || p[1] >= 1.0 || p[2] >= 1.0;
                         mask[x / 64] |= u64::from(clipped) << (x % 64);
+                        paint(o, clipped);
                     }
                     hist
                 },
@@ -142,8 +145,38 @@ fn finish<T: Copy + Send + Sync, const C: usize>(
     }
 }
 
-pub fn rgba8(image: &LinearImage) -> Encoded<u8> {
-    finish::<u8, 4>(image, |v| (v * 255.0 + 0.5) as u8, usize::from, u8::MAX)
+/// Warning colors painted over the picture when `mark_clipping` is on: red where a
+/// channel clips to white, blue where all three encode to black.
+const CLIP_HIGH: [u8; 3] = [255, 40, 40];
+const CLIP_LOW: [u8; 3] = [40, 110, 255];
+const CLIP_ALPHA: u32 = 200;
+
+fn mark(o: &mut [u8; 4], clipped: bool) {
+    let color = if clipped {
+        CLIP_HIGH
+    } else if o[..3] == [0, 0, 0] {
+        CLIP_LOW
+    } else {
+        return;
+    };
+    for (v, c) in o.iter_mut().zip(color) {
+        *v = ((u32::from(c) * CLIP_ALPHA + u32::from(*v) * (255 - CLIP_ALPHA) + 127) / 255) as u8;
+    }
+}
+
+pub fn rgba8(image: &LinearImage, mark_clipping: bool) -> Encoded<u8> {
+    let paint = |o: &mut [u8; 4], clipped: bool| {
+        if mark_clipping {
+            mark(o, clipped);
+        }
+    };
+    finish::<u8, 4>(
+        image,
+        |v| (v * 255.0 + 0.5) as u8,
+        usize::from,
+        u8::MAX,
+        paint,
+    )
 }
 
 pub fn rgb16(image: &LinearImage) -> Encoded<u16> {
@@ -152,6 +185,7 @@ pub fn rgb16(image: &LinearImage) -> Encoded<u16> {
         |v| (v * 65535.0 + 0.5) as u16,
         |q| ((u32::from(q) * 255 + 32767) / 65535) as usize,
         0,
+        |_, _| {},
     )
 }
 
@@ -208,9 +242,36 @@ mod tests {
     }
 
     #[test]
+    fn clipping_marks_paint_blown_and_crushed_pixels_and_leave_the_histogram_alone() {
+        let img = LinearImage::new(3, 1, vec![[0.0; 3], [0.2, 0.3, 0.4], [1.0, 0.5, 0.5]]).unwrap();
+        let plain = rgba8(&img, false);
+        let marked = rgba8(&img, true);
+        assert_eq!(marked.histogram, plain.histogram);
+        assert_eq!(marked.clipped, plain.clipped);
+        assert_eq!(
+            marked.samples[4..8],
+            plain.samples[4..8],
+            "an unclipped pixel is untouched"
+        );
+        assert_eq!(
+            marked.samples[..4],
+            [31, 86, 200, 255],
+            "crushed shadows go blue"
+        );
+        let want: Vec<u8> = (0..3)
+            .map(|c| {
+                ((u32::from(CLIP_HIGH[c]) * 200 + u32::from(plain.samples[8 + c]) * 55 + 127) / 255)
+                    as u8
+            })
+            .collect();
+        assert_eq!(marked.samples[8..11], want[..], "blown highlights go red");
+        assert_eq!(marked.samples[11], 255, "alpha stays opaque");
+    }
+
+    #[test]
     fn empty_image_encodes_to_nothing() {
         let img = LinearImage::new(0, 4, Vec::new()).unwrap();
-        let out = rgba8(&img);
+        let out = rgba8(&img, true);
         assert!(out.samples.is_empty());
         assert_eq!(out.clipped.count(), 0);
         assert_eq!(out.histogram, Histogram::empty());

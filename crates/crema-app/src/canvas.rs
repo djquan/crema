@@ -10,10 +10,9 @@ use iced::{Color, Point, Rectangle, Renderer, Size, Theme};
 use crate::app::Message;
 use crate::viewer::{Channel, Pointer};
 
-/// The picture, with the clipping overlay on top when it is on.
+/// The picture.
 pub struct Stage<'a> {
     pub image: Option<(&'a iced::widget::image::Handle, Rectangle)>,
-    pub overlay: Option<&'a iced::widget::image::Handle>,
     pub picking: bool,
     pub zoomed: bool,
 }
@@ -70,9 +69,6 @@ impl Program<Message> for Stage<'_> {
         let mut frame = Frame::new(renderer, bounds.size());
         if let Some((handle, rect)) = self.image {
             frame.draw_image(rect, Image::new(handle.clone()));
-            if let Some(overlay) = self.overlay {
-                frame.draw_image(rect, Image::new(overlay.clone()));
-            }
         }
         vec![frame.into_geometry()]
     }

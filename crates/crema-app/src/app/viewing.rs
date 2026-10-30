@@ -7,8 +7,8 @@ use crema_pipeline::{OutputSpec, frame_size};
 use super::{App, Effect, FILM_H, Message, PANEL_W, RAIL_W, Route, STATUS_H, TOOLBAR_H, Thumb};
 use crate::panel::Section;
 use crate::viewer::{
-    Channel, Drag, Frame, Picker, Placement, Pointer, Quality, Side, Source, Viewer, WHEEL_STEP, ZoomTo,
-    pan, zoom_at, zoom_to,
+    Channel, Drag, Frame, Picker, Placement, Pointer, Quality, Side, Source, Viewer, WHEEL_STEP,
+    ZoomTo, pan, zoom_at, zoom_to,
 };
 
 /// How close, in curve units, a press must be to grab a point.
@@ -171,7 +171,10 @@ impl App {
             Message::CurvePressed(at) => self.curve_press(at),
             Message::CurveMoved(at) => self.curve_move(at),
             Message::CurveReleased => {
-                if matches!(self.viewer().and_then(Viewer::drag), Some(Drag::CurvePoint(_))) {
+                if matches!(
+                    self.viewer().and_then(Viewer::drag),
+                    Some(Drag::CurvePoint(_))
+                ) {
                     self.release()
                 } else {
                     Vec::new()
@@ -613,7 +616,6 @@ fn stand_in(picture: super::ThumbImage) -> Frame {
         height: picture.height,
         placement: Placement::Fit,
         histogram: None,
-        clip: None,
         quality: Quality::Draft,
         elapsed: std::time::Duration::ZERO,
     }
@@ -717,7 +719,11 @@ mod tests {
         let mut points = identity();
         assert_eq!(insertion(&points, 0.5), Some(1));
         assert_eq!(insertion(&points, 1.0), Some(1), "not after the end point");
-        assert_eq!(insertion(&points, -0.3), Some(1), "not before the start point");
+        assert_eq!(
+            insertion(&points, -0.3),
+            Some(1),
+            "not before the start point"
+        );
         points.insert(1, CurvePoint { x: 0.5, y: 0.5 });
         points.insert(2, CurvePoint { x: 0.53, y: 0.5 });
         assert_eq!(insertion(&points, 0.51), Some(2));

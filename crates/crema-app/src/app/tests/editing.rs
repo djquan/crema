@@ -9,7 +9,14 @@ use crate::viewer::Drag;
 const JPEG: &str = "IMG_4002.JPG";
 
 fn rgb_points(h: &Harness) -> Vec<CurvePoint> {
-    h.viewer().history().current().curves.params.rgb.points.clone()
+    h.viewer()
+        .history()
+        .current()
+        .curves
+        .params
+        .rgb
+        .points
+        .clone()
 }
 
 fn point(x: f32, y: f32) -> CurvePoint {
@@ -39,7 +46,11 @@ fn a_press_between_two_points_one_gap_apart_adds_nothing() {
     let before = rgb_points(&h);
     let entries = h.writes.len();
     h.send(Message::CurvePressed([0.505, 0.9]));
-    assert_eq!(rgb_points(&h), before, "no room for a point, so none is added");
+    assert_eq!(
+        rgb_points(&h),
+        before,
+        "no room for a point, so none is added"
+    );
     h.send(Message::CurveMoved([0.505, 0.95]));
     h.send(Message::CurveReleased);
     assert_eq!(rgb_points(&h), before, "and nothing is dragged");
@@ -87,7 +98,11 @@ fn undo_mid_curve_drag_ends_the_drag() {
     h.send(Message::CurvePressed([0.3, 0.9]));
     assert_eq!(rgb_points(&h).len(), 4);
     h.key("cmd+z");
-    assert_eq!(rgb_points(&h), committed, "undo reverted the inserted point");
+    assert_eq!(
+        rgb_points(&h),
+        committed,
+        "undo reverted the inserted point"
+    );
     assert_eq!(h.viewer().drag(), None);
     h.send(Message::CurveMoved([0.35, 0.95]));
     h.send(Message::CurveReleased);
@@ -211,7 +226,15 @@ fn the_eyedropper_samples_the_spot_clicked_while_the_original_shows() {
     let mut h = Harness::fixtures();
     h.view(JPEG);
     h.send(Message::Aspect(AspectChoice::Ratio(1, 1)));
-    assert!(h.viewer().history().current().geometry.params.crop.is_some());
+    assert!(
+        h.viewer()
+            .history()
+            .current()
+            .geometry
+            .params
+            .crop
+            .is_some()
+    );
     h.send(Message::Before(true));
     let spot = [0.85, 0.85];
     let expected = disk::sample_white(
@@ -224,7 +247,10 @@ fn the_eyedropper_samples_the_spot_clicked_while_the_original_shows() {
         h.viewer().history().current(),
         Some(spot),
     );
-    assert_ne!(expected, cropped, "the crop moves what sits at that fraction");
+    assert_ne!(
+        expected, cropped,
+        "the crop moves what sits at that fraction"
+    );
     h.send(Message::Pick(Picker::WhiteBalance));
     let (x, y) = cursor_at(&h, spot);
     h.send(Message::Pointer(Pointer::Pressed(x, y)));

@@ -277,7 +277,7 @@ fn scene_referred_outputs_agree_across_paths_and_differ_from_display() {
             ..exposure(0.3)
         };
         let whole = render(&src, &edits, OutputSpec::Full);
-        let part = render_window(&src, &edits, (70, 50), Window::whole(70, 50));
+        let part = render_window(&src, &edits, (70, 50), Window::whole(70, 50), false);
         assert_eq!(whole.rgba8, part.rgba8, "{look:?}");
         let out16 = render16(&src, &edits, OutputSpec::Full);
         for (p8, p16) in whole.rgba8.chunks(4).zip(out16.rgb16.chunks(3)) {
@@ -1149,7 +1149,7 @@ fn a_window_renders_the_same_pixels_as_the_whole_frame() {
             width: 1 + rng.below(frame.0 - x),
             height: 1 + rng.below(frame.1 - y),
         };
-        let part = render_window(&src, &edits, frame, window);
+        let part = render_window(&src, &edits, frame, window, false);
         assert_eq!((part.width, part.height), (window.width, window.height));
         let mut worst = 0;
         for py in 0..window.height {
@@ -1232,7 +1232,7 @@ fn a_window_under_every_geometry_is_exact_at_every_size() {
                                 height: 1,
                             },
                         ] {
-                            let part = render_window(&src, &edits, frame, window);
+                            let part = render_window(&src, &edits, frame, window, false);
                             assert_eq!((part.width, part.height), (window.width, window.height));
                             for py in 0..window.height {
                                 let start = (((py + window.y) * frame.0 + window.x) * 4) as usize;
@@ -1281,7 +1281,7 @@ fn a_window_without_neighbourhood_ops_is_exact() {
         width: 30,
         height: 20,
     };
-    let part = render_window(&src, &edits, frame, window);
+    let part = render_window(&src, &edits, frame, window, false);
     for py in 0..window.height {
         let start = (((py + window.y) * frame.0 + window.x) * 4) as usize;
         let row = &whole.rgba8[start..start + (window.width * 4) as usize];
@@ -1313,6 +1313,7 @@ fn a_window_reaching_past_the_frame_is_cut_to_it() {
             width: 50,
             height: 50,
         },
+        false,
     );
     assert_eq!((out.width, out.height), (5, 2));
     let out = render_window(
@@ -1325,6 +1326,7 @@ fn a_window_reaching_past_the_frame_is_cut_to_it() {
             width: 5,
             height: 5,
         },
+        false,
     );
     assert_eq!((out.width, out.height), (0, 5));
 }

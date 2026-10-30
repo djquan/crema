@@ -119,8 +119,6 @@ pub struct Frame {
     pub height: u32,
     pub placement: Placement,
     pub histogram: Option<Box<Histogram>>,
-    /// Clipped highlights in red and crushed shadows in blue, transparent elsewhere.
-    pub clip: Option<Handle>,
     pub quality: Quality,
     /// How long the render took on its worker.
     pub elapsed: Duration,
@@ -356,6 +354,7 @@ pub struct RenderJob {
     pub edits: EditParams,
     pub plan: Plan,
     pub quality: Quality,
+    /// Paint clipped highlights red and crushed shadows blue into the picture.
     pub clipping: bool,
 }
 
@@ -364,26 +363,13 @@ impl RenderJob {
     pub fn run(&self) -> Frame {
         let started = std::time::Instant::now();
         let level = &self.source.levels()[self.plan.level.min(self.source.levels().len() - 1)];
-        let out = render_window(level, &self.edits, self.plan.frame, self.plan.window);
-        let clip = self.clipping.then(|| {
-            let mut overlay = vec![0u8; out.rgba8.len()];
-            for y in 0..out.height {
-                for x in 0..out.width {
-                    let i = ((y * out.width + x) * 4) as usize;
-                    let color = if out.clipped.is_clipped(x, y) {
-                        Some([255, 40, 40])
-                    } else if out.rgba8[i..i + 3] == [0, 0, 0] {
-                        Some([40, 110, 255])
-                    } else {
-                        None
-                    };
-                    if let Some([r, g, b]) = color {
-                        overlay[i..i + 4].copy_from_slice(&[r, g, b, 200]);
-                    }
-                }
-            }
-            Handle::from_rgba(out.width, out.height, overlay)
-        });
+        let out = render_window(
+            level,
+            &self.edits,
+            self.plan.frame,
+            self.plan.window,
+            self.clipping,
+        );
         Frame {
             generation: self.generation,
             image: Handle::from_rgba(out.width, out.height, out.rgba8),
@@ -391,7 +377,6 @@ impl RenderJob {
             height: out.height,
             placement: self.plan.placement,
             histogram: Some(Box::new(out.histogram)),
-            clip,
             quality: self.quality,
             elapsed: started.elapsed(),
         }
