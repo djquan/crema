@@ -10,7 +10,7 @@ use crema_core::{
     Asset, AssetId, Direction, EditParams, Flag, Format, KeywordPath, Query, Rating, RatingFilter,
     SortKey,
 };
-use crema_io::xmp::SidecarChange;
+use crema_io::xmp::{EditsLock, SidecarChange};
 use crema_library::{Config, ExportItem, ExportSettings, Root, WindowPlacement};
 use crema_pipeline::Pyramid;
 use crema_pipeline::crop::Field;
@@ -194,6 +194,8 @@ pub struct Reread {
     pub keywords: BTreeSet<KeywordPath>,
     /// `None` when the sidecar's edits cannot be read: what is shown stays.
     pub edits: Option<EditParams>,
+    /// Why this version must leave the sidecar's edits as they are, if it must.
+    pub edits_lock: Option<EditsLock>,
 }
 
 #[derive(Clone, Debug)]
@@ -571,6 +573,11 @@ impl App {
                     self.notice = warnings.first().cloned().or(self.notice.take());
                 }
                 self.scan_warnings += warnings.len();
+                for arrival in &arrivals {
+                    let id = arrival.scanned.asset.id();
+                    self.saves
+                        .set_edits_lock(id, arrival.scanned.edits_lock.as_ref());
+                }
                 self.library.add(arrivals);
                 self.requery()
             }
@@ -882,6 +889,8 @@ impl App {
         let mut redo = Vec::new();
         let mut effects = Vec::new();
         for reread in rereads {
+            self.saves
+                .set_edits_lock(reread.id, reread.edits_lock.as_ref());
             if self.saves.contains(reread.id) {
                 continue;
             }

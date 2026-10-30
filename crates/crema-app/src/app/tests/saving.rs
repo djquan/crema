@@ -363,3 +363,110 @@ fn edits_a_newer_crema_wrote_lock_while_the_rating_still_saves() {
     h.send(Message::SetKnob(Knob::Exposure, -1.0));
     assert!(h.writes.is_empty(), "a locked asset takes no more edits");
 }
+
+/// The fixtures, scanned with `name`'s sidecar holding `doc`.
+fn scanned_with(name: &str, doc: &str) -> Harness {
+    let h = Harness::fixtures();
+    fs::write(sidecar(&h, name), doc).unwrap();
+    Harness::open(h.dir)
+}
+
+fn edit_writes(h: &Harness, name: &str) -> usize {
+    h.writes
+        .iter()
+        .filter(|w| matches!(w, Effect::Write { id, change, .. } if *id == h.id(name) && change.edits.is_some()))
+        .count()
+}
+
+#[test]
+fn edits_a_newer_crema_wrote_are_locked_from_the_scan() {
+    let mut h = scanned_with(A, NEWER_EDITS);
+    let locked = h.app.saves().edits_locked(h.id(A)).map(str::to_owned);
+    assert!(
+        locked
+            .as_deref()
+            .is_some_and(|r| r.contains("newer Crema (version 2)")),
+        "known before any write: {locked:?}"
+    );
+    assert_eq!(h.app.saves().edits_locked(h.id(B)), None);
+
+    h.view(A);
+    h.send(Message::SetKnob(Knob::Exposure, 1.0));
+    h.key("3");
+    h.key("Escape");
+    assert_eq!(
+        edit_writes(&h, A),
+        0,
+        "no edit is made, so none fails to save"
+    );
+    h.flush_writes();
+    assert_eq!(rating_on_disk(&h, A), 3, "the rating still saves");
+    assert!(h.app.saves().is_empty());
+
+    h.view(B);
+    h.send(Message::SetKnob(Knob::Exposure, 1.0));
+    h.key("Escape");
+    h.flush_writes();
+    h.send(Message::CellPressed(h.id(A)));
+    h.key("shift+cmd+r");
+    assert_eq!(edit_writes(&h, A), 0, "a paste leaves it alone too");
+    let text = fs::read_to_string(sidecar(&h, A)).unwrap();
+    assert!(text.contains(r#"crema:Edits="{}""#), "{text}");
+}
+
+#[test]
+fn edits_this_version_cannot_read_are_locked_from_the_scan() {
+    let broken = NEWER_EDITS
+        .replace(r#"crema:Version="2""#, r#"crema:Version="1""#)
+        .replace(r#"crema:Edits="{}""#, r#"crema:Edits="= broken""#);
+    let mut h = scanned_with(A, &broken);
+    let locked = h.app.saves().edits_locked(h.id(A)).map(str::to_owned);
+    assert!(
+        locked
+            .as_deref()
+            .is_some_and(|r| r.contains("cannot be changed by this version")),
+        "{locked:?}"
+    );
+    h.view(A);
+    h.send(Message::SetKnob(Knob::Exposure, 1.0));
+    h.key("Escape");
+    assert_eq!(edit_writes(&h, A), 0);
+}
+
+#[test]
+fn a_locked_sidecar_another_app_rewrites_readable_unlocks_on_focus() {
+    let mut h = scanned_with(A, NEWER_EDITS);
+    assert!(h.app.saves().edits_locked(h.id(A)).is_some());
+    let readable = NEWER_EDITS
+        .replace(r#"crema:Version="2""#, r#"crema:Version="1""#)
+        .replace(r#"crema:Edits="{}""#, r#"crema:Edits="""#);
+    let path = sidecar(&h, A);
+    fs::write(&path, readable).unwrap();
+    let later = SystemTime::now() + Duration::from_secs(5);
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(later)
+        .unwrap();
+    h.send(Message::WindowFocused);
+    assert_eq!(h.app.saves().edits_locked(h.id(A)), None);
+    h.view(A);
+    h.send(Message::SetKnob(Knob::Exposure, 1.0));
+    h.key("Escape");
+    assert_eq!(edit_writes(&h, A), 1, "its edits save again");
+    h.flush_writes();
+
+    fs::write(&path, NEWER_EDITS).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(later + Duration::from_secs(5))
+        .unwrap();
+    h.send(Message::WindowFocused);
+    assert!(
+        h.app.saves().edits_locked(h.id(A)).is_some(),
+        "and lock again"
+    );
+}

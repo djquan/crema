@@ -272,7 +272,6 @@ impl App {
         }
     }
 
-    /// The viewer, when what it shows can be edited.
     /// The viewer, when its picture can be edited: its RAW side, of a file Crema decodes,
     /// whose sidecar edits this version may replace.
     pub(super) fn editor(&mut self) -> Option<&mut Viewer> {

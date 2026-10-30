@@ -249,7 +249,7 @@ fn outcome(
         Err(e) => Err(WriteFailure {
             reason: reason(&e),
             cause: match e {
-                XmpError::UnreadableEdits(_) | XmpError::NewerEdits(_) => Cause::EditsLocked,
+                XmpError::EditsLocked(_) => Cause::EditsLocked,
                 _ if !job.folder.is_dir() => Cause::FolderMissing,
                 _ => Cause::Failed,
             },
@@ -273,11 +273,6 @@ fn reason(error: &XmpError) -> String {
         XmpError::NotUtf8(_) => "the sidecar is not UTF-8 text".into(),
         XmpError::Empty(_) => {
             "the sidecar is empty; another program may be writing it, else delete it".into()
-        }
-        XmpError::UnreadableEdits(_) | XmpError::NewerEdits(_) => {
-            let text = error.to_string();
-            text.strip_prefix("its ")
-                .map_or(text.clone(), |rest| format!("the sidecar's {rest}"))
         }
         other => other.to_string(),
     }

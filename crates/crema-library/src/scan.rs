@@ -4,7 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crema_core::{Asset, AssetMeta, EditParams, fold_name, group_into_assets};
-use crema_io::xmp::{self, EditsError, XmpError};
+use crema_io::xmp::{self, EditsError, EditsLock, XmpError};
 use crema_io::{ExifError, read_shot_info};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -56,6 +56,8 @@ pub struct ScanWarning {
 pub struct Scanned {
     pub asset: Asset,
     pub meta: AssetMeta,
+    /// Why this version must leave the sidecar's edits as they are, if it must.
+    pub edits_lock: Option<EditsLock>,
 }
 
 /// Assets of one directory with their metadata. A large directory arrives as several batches
@@ -234,6 +236,7 @@ fn read_asset(asset: Asset) -> (Option<Scanned>, Vec<ScanWarning>) {
         });
         xmp::Sidecar::default()
     });
+    let edits_lock = sidecar.edits_lock();
     let edits = sidecar.edits.unwrap_or_else(|e| {
         warnings.push(ScanWarning {
             path: asset.sidecar_path(),
@@ -259,5 +262,12 @@ fn read_asset(asset: Asset) -> (Option<Scanned>, Vec<ScanWarning>) {
         camera: exif.camera,
         exposure: exif.exposure,
     };
-    (Some(Scanned { asset, meta }), warnings)
+    (
+        Some(Scanned {
+            asset,
+            meta,
+            edits_lock,
+        }),
+        warnings,
+    )
 }

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crema_core::{Asset, AssetId};
-use crema_io::xmp::SidecarChange;
+use crema_io::xmp::{EditsLock, SidecarChange};
 
 use super::{App, Dialog, Effect, Reread};
 use crate::writer::{Cause, Written};
@@ -68,6 +68,14 @@ impl Saves {
     /// cannot read or a newer version wrote.
     pub fn edits_locked(&self, id: AssetId) -> Option<&str> {
         self.locked.get(&id).map(String::as_str)
+    }
+
+    /// Locks or unlocks `id`'s edits as its sidecar on disk says.
+    pub(super) fn set_edits_lock(&mut self, id: AssetId, lock: Option<&EditsLock>) {
+        match lock {
+            Some(lock) => self.locked.insert(id, lock.to_string()),
+            None => self.locked.remove(&id),
+        };
     }
 
     /// Why this asset's last write failed, while it stays unsaved.
@@ -244,6 +252,7 @@ impl App {
             effects.extend(self.adopt(vec![Reread {
                 id: written.id,
                 sidecar_mtime: mtime,
+                edits_lock: sidecar.edits_lock(),
                 rating: sidecar.rating,
                 flag: sidecar.flag,
                 keywords: sidecar.keywords,

@@ -141,6 +141,7 @@ pub fn recheck(entries: Vec<Recheck>) -> Vec<Reread> {
                 sidecar_mtime: mtime,
                 rating: sidecar.rating,
                 flag: sidecar.flag,
+                edits_lock: sidecar.edits_lock(),
                 keywords: sidecar.keywords,
                 edits: sidecar.edits.ok(),
             })

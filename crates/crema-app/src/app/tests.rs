@@ -1182,6 +1182,7 @@ fn big_library(count: usize) -> App {
                     camera: None,
                     exposure: None,
                 },
+                edits_lock: None,
             },
             sidecar_mtime: None,
         })

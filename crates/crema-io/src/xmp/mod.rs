@@ -38,12 +38,18 @@ pub enum XmpError {
     NoDescription,
     #[error("could not encode edits: {0}")]
     EncodeEdits(#[from] toml::ser::Error),
-    /// Writing edits over a `crema:Edits` this version cannot read would lose the edit it
-    /// holds, so the sidecar's edits can only be read.
-    #[error("its edits cannot be changed by this version of Crema: {0}")]
-    UnreadableEdits(EditsError),
-    #[error("its edits were written by a newer Crema (version {0}) and can only be read")]
-    NewerEdits(String),
+    #[error(transparent)]
+    EditsLocked(EditsLock),
+}
+
+/// Why this version must leave a sidecar's edits as they are: writing over them would lose
+/// an edit it cannot read, or one a newer Crema made.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum EditsLock {
+    #[error("the sidecar's edits were written by a newer Crema (version {0}) and can only be read")]
+    Newer(String),
+    #[error("the sidecar's edits cannot be changed by this version of Crema: {0}")]
+    Unreadable(EditsError),
 }
 
 /// What Crema reads from a sidecar. A missing property reads as its default.
@@ -55,6 +61,20 @@ pub struct Sidecar {
     pub keywords: BTreeSet<KeywordPath>,
     /// `Err` when `crema:Edits` is present but unreadable; callers use default edits then.
     pub edits: Result<EditParams, EditsError>,
+    /// `crema:Version` when a newer Crema wrote it.
+    pub newer_version: Option<String>,
+}
+
+impl Sidecar {
+    /// Why this version must leave the sidecar's edits as they are, if it must. A write of
+    /// edits refuses with the same lock.
+    pub fn edits_lock(&self) -> Option<EditsLock> {
+        match (&self.newer_version, &self.edits) {
+            (Some(version), _) => Some(EditsLock::Newer(version.clone())),
+            (None, Err(e)) => Some(EditsLock::Unreadable(e.clone())),
+            (None, Ok(_)) => None,
+        }
+    }
 }
 
 impl Default for Sidecar {
@@ -64,6 +84,7 @@ impl Default for Sidecar {
             flag: Flag::None,
             keywords: BTreeSet::new(),
             edits: Ok(EditParams::default()),
+            newer_version: None,
         }
     }
 }
@@ -162,7 +183,21 @@ pub fn parse(doc: &str) -> Result<Sidecar, XmpError> {
             Some(Value::Text(text)) => decode_edits(text),
             Some(Value::Markup | Value::Items(_)) => Err(EditsError::NotText),
         },
+        newer_version: newer_version(&scan),
     })
+}
+
+/// `crema:Version` when it is not one this build or an older one wrote: a number above
+/// [`CREMA_VERSION`], or anything that is not a number.
+fn newer_version(scan: &scan::Scan) -> Option<String> {
+    let version = scan.found.iter().find_map(|f| match &f.value {
+        Value::Text(text) if f.prop == Prop::Version => Some(text.trim()),
+        _ => None,
+    })?;
+    match version.parse::<u32>() {
+        Ok(n) if n <= CREMA_VERSION => None,
+        _ => Some(version.to_string()),
+    }
 }
 
 /// The items of every bag found for `prop`, in document order.
@@ -291,18 +326,17 @@ pub fn patch(doc: &str, change: &SidecarChange) -> Result<String, XmpError> {
     let edits = change
         .edits
         .as_ref()
-        .map(|ours| match &version {
-            Some(Ok(n)) if *n > CREMA_VERSION => Err(XmpError::NewerEdits(n.to_string())),
-            Some(Err(text)) => Err(XmpError::NewerEdits(text.clone())),
-            _ => match value(Prop::Edits) {
+        .map(|ours| match newer_version(&scan) {
+            Some(version) => Err(XmpError::EditsLocked(EditsLock::Newer(version))),
+            None => match value(Prop::Edits) {
                 None => Ok(encode_edits(ours)?),
                 Some(Value::Text(stored)) => merge_edits(stored, ours).map_err(|e| match e {
-                    MergeError::Unreadable(e) => XmpError::UnreadableEdits(e),
+                    MergeError::Unreadable(e) => XmpError::EditsLocked(EditsLock::Unreadable(e)),
                     MergeError::Encode(e) => XmpError::EncodeEdits(e),
                 }),
-                Some(Value::Markup | Value::Items(_)) => {
-                    Err(XmpError::UnreadableEdits(EditsError::NotText))
-                }
+                Some(Value::Markup | Value::Items(_)) => Err(XmpError::EditsLocked(
+                    EditsLock::Unreadable(EditsError::NotText),
+                )),
             },
         })
         .transpose()?;

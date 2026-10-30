@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 use common::{TempDir, raw_fixture, xmp_fixture};
 use crema_core::{Asset, EditParams, File, Flag, KeywordPath, Rating, SidecarName};
 use crema_io::embedded_xmp;
-use crema_io::xmp::{self, EditsError, KeywordChange, SidecarChange, XmpError};
+use crema_io::xmp::{self, EditsError, EditsLock, KeywordChange, SidecarChange, XmpError};
 
 const LIGHTROOM: &str = "lightroom-attribute-form.xmp";
 
@@ -1171,7 +1171,7 @@ fn edits_this_version_cannot_read_are_never_overwritten() {
     )
     .unwrap_err();
     assert!(
-        matches!(refused, XmpError::NewerEdits(ref v) if v == "2"),
+        matches!(refused, XmpError::EditsLocked(EditsLock::Newer(ref v)) if v == "2"),
         "{refused}"
     );
     assert_eq!(
@@ -1222,7 +1222,10 @@ fn edits_this_version_cannot_read_are_never_overwritten() {
     )
     .unwrap_err();
     assert!(
-        matches!(refused, XmpError::UnreadableEdits(EditsError::Malformed(_))),
+        matches!(
+            refused,
+            XmpError::EditsLocked(EditsLock::Unreadable(EditsError::Malformed(_)))
+        ),
         "{refused}"
     );
     assert!(
@@ -1308,7 +1311,7 @@ fn a_version_this_build_cannot_parse_is_kept_and_locks_edits() {
     assert!(patched.contains("<c:Flag>picked</c:Flag>"), "{patched}");
     let refused = xmp::patch(&doc, &full_change()).unwrap_err();
     assert!(
-        matches!(refused, XmpError::NewerEdits(ref v) if v == "2.1-beta"),
+        matches!(refused, XmpError::EditsLocked(EditsLock::Newer(ref v)) if v == "2.1-beta"),
         "{refused}"
     );
 }
@@ -2281,4 +2284,39 @@ fn keywords_read_from_the_embedded_packet_without_a_sidecar() {
     let asset = single(jpeg);
     assert!(!asset.sidecar_path().exists());
     assert_eq!(shown(&xmp::read(&asset).unwrap()), ["Trips > Embedded"]);
+}
+
+#[test]
+fn reading_a_sidecar_says_whether_its_edits_may_be_replaced() {
+    assert_eq!(xmp::parse(ELEMENT_FORM).unwrap().edits_lock(), None);
+
+    let newer = xmp::parse(&ELEMENT_FORM.replace("<c:Version>1<", "<c:Version>2<")).unwrap();
+    assert_eq!(newer.edits_lock(), Some(EditsLock::Newer("2".into())));
+    assert_eq!(
+        newer.edits.as_ref().unwrap().tone.params.exposure_ev,
+        0.5,
+        "a newer Crema's edits still show as far as this version reads them"
+    );
+    let named = xmp::parse(&ELEMENT_FORM.replace("<c:Version>1<", "<c:Version>2.1-beta<"))
+        .unwrap()
+        .edits_lock();
+    assert_eq!(named, Some(EditsLock::Newer("2.1-beta".into())));
+
+    let broken = ELEMENT_FORM.replace("exposure_ev = 0.5", "exposure_ev = = broken");
+    let lock = xmp::parse(&broken).unwrap().edits_lock();
+    assert!(
+        matches!(lock, Some(EditsLock::Unreadable(EditsError::Malformed(_)))),
+        "{lock:?}"
+    );
+
+    for doc in [
+        ELEMENT_FORM.replace("<c:Version>1<", "<c:Version>2<"),
+        broken,
+    ] {
+        let lock = xmp::parse(&doc).unwrap().edits_lock().unwrap();
+        let XmpError::EditsLocked(refused) = xmp::patch(&doc, &full_change()).unwrap_err() else {
+            panic!("a refusal of the edits");
+        };
+        assert_eq!(refused, lock, "reading and writing agree on the lock");
+    }
 }
