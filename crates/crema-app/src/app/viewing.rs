@@ -290,7 +290,13 @@ impl App {
             _ => asset.primary().path().to_path_buf(),
         };
         self.next_session += 1;
-        let mut viewer = Viewer::new(id, self.next_session, side, meta.edits.clone());
+        let mut viewer = Viewer::new(
+            id,
+            self.next_session,
+            side,
+            meta.edits.clone(),
+            self.panel_layout,
+        );
         if let Some(
             Thumb::Ready(thumb)
             | Thumb::Pending {
@@ -312,6 +318,9 @@ impl App {
     pub(super) fn close_viewer(&mut self) -> Vec<Effect> {
         let mut effects = self.end_drag();
         effects.extend(self.finish_crop());
+        if let Some(viewer) = self.viewer() {
+            self.panel_layout = viewer.layout();
+        }
         self.route = Route::Grid;
         effects
     }

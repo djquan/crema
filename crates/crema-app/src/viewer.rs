@@ -446,6 +446,25 @@ pub enum Panel {
     Keywords,
 }
 
+/// How the side panel was left: its tab and which edit sections are open. The next
+/// picture opens with the panel the same way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PanelLayout {
+    pub panel: Panel,
+    pub expanded: [bool; Section::ALL.len()],
+}
+
+impl Default for PanelLayout {
+    fn default() -> PanelLayout {
+        let mut expanded = [false; Section::ALL.len()];
+        expanded[Section::Tone.index()] = true;
+        PanelLayout {
+            panel: Panel::Edit,
+            expanded,
+        }
+    }
+}
+
 /// Curves editor channel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Channel {
@@ -514,9 +533,13 @@ pub struct Viewer {
 }
 
 impl Viewer {
-    pub fn new(asset: AssetId, session: u64, side: Side, edits: EditParams) -> Viewer {
-        let mut expanded = [false; Section::ALL.len()];
-        expanded[Section::Tone.index()] = true;
+    pub fn new(
+        asset: AssetId,
+        session: u64,
+        side: Side,
+        edits: EditParams,
+        layout: PanelLayout,
+    ) -> Viewer {
         Viewer {
             asset,
             session,
@@ -528,8 +551,8 @@ impl Viewer {
             zoom: Zoom::Fit,
             before: false,
             clipping: false,
-            panel: Panel::Edit,
-            expanded,
+            panel: layout.panel,
+            expanded: layout.expanded,
             hsl_band: 0,
             curve_channel: Channel::Rgb,
             histogram_channels: [true; 3],
@@ -540,6 +563,13 @@ impl Viewer {
             panning: None,
             crop: None,
             crop_press: None,
+        }
+    }
+
+    pub fn layout(&self) -> PanelLayout {
+        PanelLayout {
+            panel: self.panel,
+            expanded: self.expanded,
         }
     }
 

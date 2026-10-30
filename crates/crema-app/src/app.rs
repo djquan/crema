@@ -26,7 +26,9 @@ use crate::keymap::{self, Action, KeySpec, Mods, Scope, Step};
 use crate::library::{Arrival, Library};
 use crate::panel::{Knob, Section};
 use crate::selection::Selection;
-use crate::viewer::{Channel, Frame, Info, Panel, Picker, Pointer, RenderJob, Viewer, ZoomTo};
+use crate::viewer::{
+    Channel, Frame, Info, Panel, PanelLayout, Picker, Pointer, RenderJob, Viewer, ZoomTo,
+};
 use crate::writer::Written;
 
 mod comparing;
@@ -460,6 +462,8 @@ pub struct App {
     pub(crate) notice: Option<String>,
     next_ticket: u64,
     next_session: u64,
+    /// The side panel as the last viewer left it.
+    panel_layout: PanelLayout,
     /// Physical pixels per logical pixel.
     pub(crate) scale_factor: f32,
     pub(crate) clipboard: Option<EditParams>,
@@ -526,6 +530,7 @@ impl App {
             notice: None,
             next_ticket: 0,
             next_session: 0,
+            panel_layout: PanelLayout::default(),
             scale_factor: 1.0,
             clipboard: None,
             keyword_clipboard: None,

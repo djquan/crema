@@ -1970,6 +1970,25 @@ mod viewing {
     }
 
     #[test]
+    fn the_panel_tab_and_open_sections_stay_while_moving_through_pictures() {
+        let mut h = Harness::fixtures();
+        h.view(JPEG);
+        h.send(Message::Panel(Panel::Info));
+        h.send(Message::Expand(Section::Hsl));
+        let expanded = h.viewer().expanded;
+        let first = h.viewing();
+        h.key("Right");
+        assert_ne!(h.viewing(), first, "moved on");
+        assert_eq!(h.viewer().panel, Panel::Info);
+        assert_eq!(h.viewer().expanded, expanded);
+        h.key("Left");
+        assert_eq!(h.viewer().panel, Panel::Info);
+        h.send(Message::Action(Action::Close));
+        h.view(JPEG);
+        assert_eq!(h.viewer().panel, Panel::Info, "and back in from the grid");
+    }
+
+    #[test]
     fn a_pair_shows_its_jpeg_unedited_and_read_only() {
         let mut h = Harness::fixtures();
         h.send(Message::CellOpened(h.id("P8050110.ORF")));
