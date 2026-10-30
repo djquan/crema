@@ -11,11 +11,15 @@ impl Rating {
     pub const UNRATED: Rating = Rating(0);
     pub const MAX: Rating = Rating(5);
 
-    pub fn new(stars: u8) -> Option<Rating> {
-        (stars <= Self::MAX.0).then_some(Rating(stars))
+    pub const fn new(stars: u8) -> Option<Rating> {
+        if stars <= Self::MAX.0 {
+            Some(Rating(stars))
+        } else {
+            None
+        }
     }
 
-    pub fn stars(self) -> u8 {
+    pub const fn stars(self) -> u8 {
         self.0
     }
 }
