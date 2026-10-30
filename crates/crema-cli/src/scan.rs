@@ -80,10 +80,14 @@ impl Report {
             }
         }
 
-        for path in paths.iter().filter(|p| File::new(p.to_path_buf()).is_none()) {
-            let ext = path
-                .extension()
-                .map_or_else(|| "(none)".to_string(), |e| e.to_string_lossy().to_lowercase());
+        for path in paths
+            .iter()
+            .filter(|p| File::new(p.to_path_buf()).is_none())
+        {
+            let ext = path.extension().map_or_else(
+                || "(none)".to_string(),
+                |e| e.to_string_lossy().to_lowercase(),
+            );
             if ext == "xmp" && !sidecars.contains(path) {
                 self.orphan_sidecars += 1;
             }
@@ -110,7 +114,11 @@ fn label(file: &File) -> String {
 impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "{}", self.root.display())?;
-        writeln!(f, "{:<8}{:>7}{:>9}{:>14}", "format", "files", "sidecar", "embedded xmp")?;
+        writeln!(
+            f,
+            "{:<8}{:>7}{:>9}{:>14}",
+            "format", "files", "sidecar", "embedded xmp"
+        )?;
         for (label, row) in &self.formats {
             writeln!(
                 f,
@@ -132,7 +140,11 @@ impl fmt::Display for Report {
             self.assets, self.pairs, self.assets_with_sidecar
         )?;
         writeln!(f, "sidecars with no asset: {}", self.orphan_sidecars)?;
-        writeln!(f, "sidecars shared by several assets: {}", self.shared_sidecars)?;
+        writeln!(
+            f,
+            "sidecars shared by several assets: {}",
+            self.shared_sidecars
+        )?;
         if !self.unreadable.is_empty() {
             writeln!(f, "unreadable: {}", self.unreadable.len())?;
             for reason in &self.unreadable {
@@ -156,8 +168,8 @@ mod tests {
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
-            let path = std::env::temp_dir()
-                .join(format!("crema-cli-scan-{}-{nanos}", std::process::id()));
+            let path =
+                std::env::temp_dir().join(format!("crema-cli-scan-{}-{nanos}", std::process::id()));
             fs::create_dir_all(path.join("sub")).unwrap();
             TempDir(path)
         }
@@ -217,15 +229,24 @@ mod tests {
             BTreeMap::from([("acr".into(), 1), ("mp4".into(), 1), ("xmp".into(), 3)])
         );
         assert_eq!((report.assets, report.pairs), (7, 1));
-        assert_eq!(report.shared_sidecars, 1, "Q.HEIC and Q.JPG both map to Q.xmp");
+        assert_eq!(
+            report.shared_sidecars, 1,
+            "Q.HEIC and Q.JPG both map to Q.xmp"
+        );
         assert_eq!(report.assets_with_sidecar, 2);
         assert_eq!(report.orphan_sidecars, 1);
         assert!(report.unreadable.is_empty(), "{:?}", report.unreadable);
 
         let text = report.to_string();
-        assert!(text.contains("assets 7 (1 RAW+JPEG pairs), 2 with a STEM.xmp sidecar"), "{text}");
+        assert!(
+            text.contains("assets 7 (1 RAW+JPEG pairs), 2 with a STEM.xmp sidecar"),
+            "{text}"
+        );
         assert!(text.contains("sidecars with no asset: 1"), "{text}");
-        assert!(text.contains("sidecars shared by several assets: 1"), "{text}");
+        assert!(
+            text.contains("sidecars shared by several assets: 1"),
+            "{text}"
+        );
     }
 
     #[test]
