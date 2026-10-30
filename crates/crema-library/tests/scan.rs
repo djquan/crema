@@ -426,3 +426,58 @@ fn asset_of_finds_the_whole_pair_from_either_file() {
     assert!(crema_library::asset_of(&dir.path().join("sub/missing.ORF")).is_err());
     assert!(crema_library::asset_of(&dir.path().join("nowhere/P1.ORF")).is_err());
 }
+
+#[test]
+fn a_large_directory_arrives_in_bounded_batches_in_name_order() {
+    let dir = TempDir::new("chunks");
+    let mut png = Vec::new();
+    image::RgbImage::new(1, 1)
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let total = 2 * crema_library::BATCH_ASSETS + 88;
+    for n in 0..total {
+        dir.write(&format!("{n:04}.png"), &png);
+    }
+    dir.write("0000.jpg", &png);
+
+    let batches = scan_all(&[root(dir.path(), false)]);
+    let sizes: Vec<usize> = batches.iter().map(|b| b.assets.len()).collect();
+    assert_eq!(sizes, vec![256, 256, 89]);
+    assert!(batches.iter().all(|b| b.dir == dir.path()));
+    let warned: Vec<usize> = batches
+        .iter()
+        .map(|b| {
+            b.warnings
+                .iter()
+                .filter(|w| matches!(w.problem, Problem::SidecarCollision(_)))
+                .count()
+        })
+        .collect();
+    assert_eq!(
+        warned,
+        vec![1, 0, 0],
+        "0000.jpg and 0000.png share 0000.xmp"
+    );
+    let names: Vec<PathBuf> = batches
+        .iter()
+        .flat_map(|b| &b.assets)
+        .map(|s| s.asset.primary().path().to_path_buf())
+        .collect();
+    let mut sorted = names.clone();
+    sorted.sort();
+    assert_eq!(names, sorted);
+    assert_eq!(names.len(), total + 1);
+}
+
+#[test]
+fn a_directory_with_no_images_produces_no_batch() {
+    let dir = TempDir::new("no-images");
+    dir.write("notes.txt", b"x");
+    dir.write("clip.MP4", b"x");
+    dir.write("photos/a.png", b"x");
+    let dirs: Vec<PathBuf> = scan_all(&[root(dir.path(), true)])
+        .into_iter()
+        .map(|b| b.dir)
+        .collect();
+    assert_eq!(dirs, vec![dir.path().join("photos")]);
+}

@@ -60,7 +60,8 @@ pub struct Scanned {
     pub meta: AssetMeta,
 }
 
-/// One directory's assets with their metadata, delivered as soon as the directory is read.
+/// Assets of one directory with their metadata. A large directory arrives as several batches
+/// with the same `dir`.
 #[derive(Debug)]
 pub struct DirBatch {
     pub dir: PathBuf,
@@ -158,13 +159,13 @@ pub fn asset_of(path: &Path) -> io::Result<Option<Asset>> {
         .find(|asset| asset.files().any(|f| f.path() == path)))
 }
 
-/// Walks `roots` and hands each directory's assets to `on_batch` as it finishes, so a caller
-/// can show results before the whole library is read. Metadata within a directory is read
-/// in parallel.
+/// Walks `roots` and hands each directory's assets to `on_batch` as they are read, at most
+/// `BATCH_ASSETS` at a time, so a caller can show results before the whole library is read.
+/// Metadata within a batch is read in parallel. An empty directory produces no batch.
 pub fn scan(roots: &[Root], mut on_batch: impl FnMut(DirBatch)) {
     for listing in walk(roots) {
         match listing {
-            Ok(listing) => on_batch(scan_dir(listing)),
+            Ok(listing) => scan_dir(listing, &mut on_batch),
             Err(warning) => on_batch(DirBatch {
                 dir: warning.path.clone(),
                 assets: Vec::new(),
@@ -174,20 +175,28 @@ pub fn scan(roots: &[Root], mut on_batch: impl FnMut(DirBatch)) {
     }
 }
 
-fn scan_dir(listing: Listing) -> DirBatch {
+/// A camera folder can hold thousands of files, so a directory is delivered in batches of
+/// this many assets rather than all at once.
+pub const BATCH_ASSETS: usize = 256;
+
+fn scan_dir(listing: Listing, on_batch: &mut impl FnMut(DirBatch)) {
     let assets = group_into_assets(listing.files);
     let mut warnings = sidecar_collisions(&assets);
-    let read: Vec<(Option<Scanned>, Vec<ScanWarning>)> =
-        assets.into_par_iter().map(read_asset).collect();
-    let mut scanned = Vec::with_capacity(read.len());
-    for (asset, asset_warnings) in read {
-        scanned.extend(asset);
-        warnings.extend(asset_warnings);
-    }
-    DirBatch {
-        dir: listing.dir,
-        assets: scanned,
-        warnings,
+    let mut assets = assets.into_iter().peekable();
+    while assets.peek().is_some() || !warnings.is_empty() {
+        let chunk: Vec<Asset> = assets.by_ref().take(BATCH_ASSETS).collect();
+        let read: Vec<(Option<Scanned>, Vec<ScanWarning>)> =
+            chunk.into_par_iter().map(read_asset).collect();
+        let mut scanned = Vec::with_capacity(read.len());
+        for (asset, asset_warnings) in read {
+            scanned.extend(asset);
+            warnings.extend(asset_warnings);
+        }
+        on_batch(DirBatch {
+            dir: listing.dir.clone(),
+            assets: scanned,
+            warnings: std::mem::take(&mut warnings),
+        });
     }
 }
 
