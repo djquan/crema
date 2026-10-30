@@ -478,6 +478,14 @@ pub(crate) fn raw_error(path: &Path, source: rawler::RawlerError) -> DecodeError
     }
 }
 
+/// Scaling a sample to black 0 and white 1 divides by the distance between them, so a RAW
+/// without one could only develop to NaN.
+fn has_tonal_range(raw: &RawImage) -> bool {
+    let highest_black = raw.blacklevel.as_vec().into_iter().fold(0.0, f32::max);
+    let lowest_white = raw.whitelevel.as_vec().into_iter().fold(f32::MAX, f32::min);
+    highest_black < lowest_white
+}
+
 /// rawler's default develop minus its final sRGB gamma: rescale to the white level, demosaic,
 /// crop, as-shot white balance, camera matrix to linear sRGB primaries, default crop.
 const LINEAR_DEVELOP: &[ProcessingStep] = &[
@@ -498,6 +506,12 @@ fn decode_raw(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
     let mut raw = decoder
         .raw_image(&source, &params, false)
         .map_err(|e| raw_error(path, e))?;
+    if !has_tonal_range(&raw) {
+        return Err(DecodeError::Damaged {
+            path: path.to_path_buf(),
+            reason: "its white level is not above its black level",
+        });
+    }
     let summary = exif::from_raw(decoder.as_ref(), &source, exif::Frame::of(&raw))
         .map_err(|e| raw_error(path, e))?;
     drop(source);
@@ -1064,6 +1078,19 @@ mod tests {
             Some(rawler::rawimage::WhiteLevel::new(vec![65535; 3])),
             false,
         )
+    }
+
+    #[test]
+    fn a_raw_whose_white_level_is_not_above_its_black_level_has_no_range() {
+        let mut raw = linear_raw((0, 0), (4, 4));
+        assert!(has_tonal_range(&raw));
+        raw.blacklevel = rawler::rawimage::BlackLevel::new(&[100u16, 100, 100], 1, 1, 3);
+        raw.whitelevel = rawler::rawimage::WhiteLevel::new(vec![101, 101, 101]);
+        assert!(has_tonal_range(&raw));
+        raw.whitelevel = rawler::rawimage::WhiteLevel::new(vec![100, 101, 101]);
+        assert!(!has_tonal_range(&raw));
+        raw.whitelevel = rawler::rawimage::WhiteLevel::new(vec![50, 50, 50]);
+        assert!(!has_tonal_range(&raw));
     }
 
     #[test]
