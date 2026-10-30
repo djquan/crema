@@ -5,7 +5,7 @@ use std::num::NonZeroU32;
 use std::path::PathBuf;
 
 use common::TempDir;
-use crema_core::{Direction, Flag, Query, Rating, RatingFilter, SortKey};
+use crema_core::{Direction, Flag, KeywordPath, Query, Rating, RatingFilter, SortKey};
 use crema_io::{Copyright, Dpi, ExportFormat, JpegQuality};
 use crema_library::{
     AfterExport, Border, BorderWidth, Config, ConfigError, Dirs, ExportDefaults, ExportKind,
@@ -36,6 +36,7 @@ fn customized() -> Config {
             rating: RatingFilter::AtLeast(Rating::new(2).unwrap()),
             flag: Some(Flag::Rejected),
             name_prefix: "P9".into(),
+            keywords: [KeywordPath::parse("Animals > Dog").unwrap()].into(),
             sort: SortKey::Captured,
             dir: Direction::Descending,
         },

@@ -1115,6 +1115,7 @@ fn big_library(count: usize) -> App {
                 meta: AssetMeta {
                     rating: Rating::UNRATED,
                     flag: Flag::None,
+                    keywords: Default::default(),
                     edits: EditParams::default(),
                     captured: None,
                     modified: SystemTime::UNIX_EPOCH,

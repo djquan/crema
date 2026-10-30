@@ -239,6 +239,7 @@ fn read_asset(asset: Asset) -> (Option<Scanned>, Vec<ScanWarning>) {
     let meta = AssetMeta {
         rating: sidecar.rating,
         flag: sidecar.flag,
+        keywords: Default::default(),
         edits,
         captured: exif.captured,
         modified,

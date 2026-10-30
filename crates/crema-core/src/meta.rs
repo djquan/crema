@@ -1,7 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::time::SystemTime;
 
-use crate::{AssetId, EditParams, Flag, Rating};
+use crate::{AssetId, EditParams, Flag, KeywordPath, Rating};
 
 pub type Metadata = HashMap<AssetId, AssetMeta>;
 
@@ -11,6 +11,8 @@ pub type Metadata = HashMap<AssetId, AssetMeta>;
 pub struct AssetMeta {
     pub rating: Rating,
     pub flag: Flag,
+    /// In display order.
+    pub keywords: BTreeSet<KeywordPath>,
     pub edits: EditParams,
     pub captured: Option<CaptureTime>,
     pub modified: SystemTime,

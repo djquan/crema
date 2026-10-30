@@ -1,10 +1,11 @@
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Asset, AssetId, CaptureTime, Flag, Metadata, Rating};
+use crate::{Asset, AssetId, CaptureTime, Flag, KeywordPath, Metadata, Rating};
 
 /// The rating half of the filter menu. "Unrated or Better" is `AtLeast(Rating::UNRATED)`,
 /// which keeps everything, and "★★★★★" is `AtLeast(Rating::MAX)`.
@@ -64,6 +65,10 @@ pub struct Query {
     pub flag: Option<Flag>,
     /// Matches the start of a file name, ignoring case. Empty keeps everything.
     pub name_prefix: String,
+    /// Keeps assets that have every one of these keywords or a keyword below it. Empty
+    /// keeps everything.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub keywords: BTreeSet<KeywordPath>,
     pub sort: SortKey,
     pub dir: Direction,
 }
@@ -77,7 +82,7 @@ struct Row<'a> {
 }
 
 /// Filters and sorts `assets`. An asset with no entry in `metadata` counts as unrated,
-/// unflagged, and undated. Undated assets sort last in either direction. Ties fall back to
+/// unflagged, without keywords, and undated. Undated assets sort last in either direction. Ties fall back to
 /// name, then path, both ascending, so the order is total.
 pub fn select(assets: &[Asset], metadata: &Metadata, query: &Query) -> Vec<AssetId> {
     let prefix = query.name_prefix.to_lowercase();
@@ -94,9 +99,13 @@ pub fn select(assets: &[Asset], metadata: &Metadata, query: &Query) -> Vec<Asset
                     .to_lowercase()
                     .starts_with(&prefix)
             });
+            let tagged = query.keywords.iter().all(|wanted| {
+                meta.is_some_and(|m| m.keywords.iter().any(|k| k.is_within(wanted)))
+            });
             let keep = query.rating.matches(rating)
                 && query.flag.is_none_or(|wanted| wanted == flag)
-                && named;
+                && named
+                && tagged;
             keep.then(|| Row {
                 id,
                 name: asset.primary().name().to_string_lossy().to_lowercase(),
@@ -179,6 +188,7 @@ mod tests {
         AssetMeta {
             rating: Rating::new(stars).unwrap(),
             flag,
+            keywords: BTreeSet::new(),
             edits: EditParams::default(),
             captured: None,
             modified: SystemTime::UNIX_EPOCH,
@@ -474,6 +484,7 @@ mod tests {
             rating: RatingFilter::AtLeast(Rating::new(3).unwrap()),
             flag: Some(Flag::Picked),
             name_prefix: "P90".into(),
+            keywords: [path("Animals > Dog"), path("Sunset")].into(),
             sort: SortKey::Captured,
             dir: Direction::Descending,
         };
@@ -486,6 +497,7 @@ mod tests {
         };
         let text = toml::to_string(&unflagged).unwrap();
         assert!(!text.contains("flag"), "{text}");
+        assert!(!text.contains("keywords"), "{text}");
         assert_eq!(toml::from_str::<Query>(&text).unwrap(), unflagged);
     }
 
@@ -500,6 +512,127 @@ mod tests {
                 ..Query::default()
             }
         );
+    }
+
+    fn path(text: &str) -> KeywordPath {
+        KeywordPath::parse(text).unwrap()
+    }
+
+    fn keyworded_library() -> Library {
+        let mut library = Library::new();
+        for (name, stars, flag, keywords) in [
+            ("a.jpg", 3, Flag::Picked, &["Animals > Dog", "Beach"][..]),
+            ("b.jpg", 1, Flag::None, &["Animals > Cat", "Beach"][..]),
+            ("c.jpg", 4, Flag::Picked, &["Animals"][..]),
+            ("d.jpg", 5, Flag::None, &["Dog", "Beach"][..]),
+            ("e.jpg", 0, Flag::None, &[][..]),
+            ("IMG_1.jpg", 4, Flag::Picked, &["Animals > Dog > Puppy", "Beach"][..]),
+        ] {
+            let mut meta = meta(stars, flag);
+            meta.keywords = keywords.iter().copied().map(path).collect();
+            library.add(single(name), Some(meta));
+        }
+        library.add(single("n.jpg"), None);
+        library
+    }
+
+    fn with_keywords(keywords: &[&str]) -> Query {
+        Query {
+            keywords: keywords.iter().copied().map(path).collect(),
+            ..Query::default()
+        }
+    }
+
+    #[test]
+    fn a_keyword_filter_keeps_assets_with_that_keyword_or_one_below_it() {
+        let library = keyworded_library();
+        assert_eq!(
+            library.names(&with_keywords(&["Animals"])),
+            ["a.jpg", "b.jpg", "c.jpg", "IMG_1.jpg"]
+        );
+        assert_eq!(
+            library.names(&with_keywords(&["Animals > Dog"])),
+            ["a.jpg", "IMG_1.jpg"],
+            "a flat Dog is not Animals > Dog"
+        );
+        assert_eq!(library.names(&with_keywords(&["Dog"])), ["d.jpg"]);
+        assert_eq!(
+            library.names(&with_keywords(&["Animals > Dog > Puppy"])),
+            ["IMG_1.jpg"]
+        );
+        assert!(
+            library.names(&with_keywords(&["animals"])).is_empty(),
+            "keywords match exactly"
+        );
+        assert!(library.names(&with_keywords(&["Nowhere"])).is_empty());
+    }
+
+    #[test]
+    fn several_keywords_must_all_match() {
+        let library = keyworded_library();
+        assert_eq!(
+            library.names(&with_keywords(&["Animals", "Beach"])),
+            ["a.jpg", "b.jpg", "IMG_1.jpg"]
+        );
+        assert_eq!(
+            library.names(&with_keywords(&["Animals > Dog", "Beach"])),
+            ["a.jpg", "IMG_1.jpg"]
+        );
+        assert_eq!(
+            library.names(&with_keywords(&["Dog", "Beach"])),
+            ["d.jpg"]
+        );
+        assert!(
+            library
+                .names(&with_keywords(&["Animals > Cat", "Animals > Dog"]))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn keyword_rating_flag_and_name_filters_combine() {
+        let library = keyworded_library();
+        let query = Query {
+            rating: at_least(3),
+            ..with_keywords(&["Beach"])
+        };
+        assert_eq!(library.names(&query), ["a.jpg", "d.jpg", "IMG_1.jpg"]);
+        let query = Query {
+            rating: at_least(3),
+            flag: Some(Flag::Picked),
+            ..with_keywords(&["Beach"])
+        };
+        assert_eq!(library.names(&query), ["a.jpg", "IMG_1.jpg"]);
+        let query = Query {
+            rating: at_least(3),
+            flag: Some(Flag::Picked),
+            name_prefix: "img".into(),
+            ..with_keywords(&["Animals > Dog", "Beach"])
+        };
+        assert_eq!(library.names(&query), ["IMG_1.jpg"]);
+        let query = Query {
+            rating: RatingFilter::Unrated,
+            ..with_keywords(&["Beach"])
+        };
+        assert!(library.names(&query).is_empty());
+        let query = Query {
+            sort: SortKey::Name,
+            dir: Direction::Descending,
+            ..with_keywords(&["Beach"])
+        };
+        assert_eq!(
+            library.names(&query),
+            ["IMG_1.jpg", "d.jpg", "b.jpg", "a.jpg"],
+            "filtering keeps the sort"
+        );
+    }
+
+    #[test]
+    fn no_keyword_filter_keeps_assets_without_keywords_or_metadata() {
+        let library = keyworded_library();
+        assert_eq!(library.names(&Query::default()).len(), 7);
+        assert!(!library.names(&with_keywords(&["Beach"])).contains(&"n.jpg".to_string()));
+        assert!(!library.names(&with_keywords(&["Beach"])).contains(&"e.jpg".to_string()));
     }
 
     #[test]
