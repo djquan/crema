@@ -7,7 +7,7 @@ src="${CREMA_LIBRARY:-$HOME/Pictures/Photos}"
 dest="$(dirname "$0")/../fixtures/raw"
 mkdir -p "$dest"
 
-for name in DSC00294.ARW DSC00294.xmp IMG_4095.DNG IMG_4103.DNG P8050110.ORF P8050110.JPG P8050110.xmp IMG_4002.JPG IMG_3324.HEIC; do
+for name in DSC00294.ARW DSC00294.xmp IMG_4095.DNG IMG_4103.DNG P8020007.ORF P8050110.ORF P8050110.JPG P8050110.xmp IMG_4002.JPG IMG_3324.HEIC; do
   if [ -f "$src/$name" ]; then
     cp -p "$src/$name" "$dest/$name"
   else

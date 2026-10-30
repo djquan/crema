@@ -286,8 +286,27 @@ fn a_truncated_jpeg_is_still_an_error() {
 }
 
 #[test]
+fn rotated_raws_report_their_exif_orientation() {
+    for (name, orientation) in [
+        ("P8020007.ORF", Orientation::Rotate90),
+        ("IMG_4103.DNG", Orientation::Rotate90),
+        ("P8050110.ORF", Orientation::Normal),
+    ] {
+        let path = raw_fixture(name);
+        assert_eq!(read_exif(&path).unwrap().orientation, orientation, "{name}");
+        assert_eq!(decode(&path).unwrap().exif.orientation, orientation, "{name}");
+    }
+}
+
+#[test]
 fn raw_exif_without_decoding_matches_the_decode() {
-    for name in ["DSC00294.ARW", "IMG_4095.DNG", "IMG_4103.DNG", "P8050110.ORF"] {
+    for name in [
+        "DSC00294.ARW",
+        "IMG_4095.DNG",
+        "IMG_4103.DNG",
+        "P8020007.ORF",
+        "P8050110.ORF",
+    ] {
         let path = raw_fixture(name);
         assert_eq!(read_exif(&path).unwrap(), decode(&path).unwrap().exif, "{name}");
     }

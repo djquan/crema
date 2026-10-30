@@ -66,7 +66,8 @@ pub fn read_exif(path: &Path) -> Result<ExifSummary, ExifError> {
     })
 }
 
-/// The developed size and orientation of a RAW, which rawler keeps on its `RawImage`.
+/// The developed size and orientation of a RAW, which rawler keeps on its `RawImage`. rawler
+/// only fills in the orientation for DNG, so the EXIF tag takes precedence over it.
 pub(crate) struct Frame {
     dimensions: (usize, usize),
     orientation: Orientation,
@@ -151,7 +152,9 @@ pub(crate) fn from_raw(
             u32::try_from(dimensions.0).unwrap_or(u32::MAX),
             u32::try_from(dimensions.1).unwrap_or(u32::MAX),
         )),
-        orientation: frame.orientation,
+        orientation: exif.orientation.map_or(frame.orientation, |o| {
+            Orientation::from_exif(u32::from(o))
+        }),
     })
 }
 
