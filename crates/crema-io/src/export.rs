@@ -8,7 +8,7 @@ use image::codecs::jpeg::{JpegEncoder, PixelDensity};
 use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageEncoder};
 
-use crema_core::{CameraInfo, CaptureTime, ExposureInfo, KeywordPath, Rating};
+use crema_core::{CameraInfo, CaptureTime, ExposureInfo, KeywordPath, Rating, is_invisible};
 use exif::{Context, Field, In, Rational, SRational, Tag, Value};
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
@@ -172,6 +172,8 @@ pub enum CopyrightError {
     Blank,
     #[error("the copyright must be one line")]
     Control,
+    #[error("the copyright holds an invisible character, U+{:04X}", u32::from(*.0))]
+    Invisible(char),
     #[error("the copyright is longer than {} bytes", Copyright::MAX_BYTES)]
     TooLong,
 }
@@ -183,8 +185,13 @@ impl Copyright {
         let text = text.trim();
         if text.is_empty() {
             Err(CopyrightError::Blank)
-        } else if text.chars().any(char::is_control) {
+        } else if text
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        {
             Err(CopyrightError::Control)
+        } else if let Some(c) = text.chars().find(|&c| is_invisible(c)) {
+            Err(CopyrightError::Invisible(c))
         } else if text.len() > Copyright::MAX_BYTES {
             Err(CopyrightError::TooLong)
         } else {
@@ -618,6 +625,29 @@ mod tests {
         for (w, h) in [(0, 3), (3, 0), (0, 0)] {
             assert!(Rgb16Image::new(w, h, vec![]).is_none(), "{w}x{h}");
         }
+    }
+
+    #[test]
+    fn a_copyright_is_one_visible_line() {
+        assert_eq!(Copyright::new(" © Dan ").unwrap().as_str(), "© Dan");
+        for text in ["a\nb", "a\u{85}b", "a\u{2028}b", "a\u{2029}b"] {
+            assert_eq!(
+                Copyright::new(text),
+                Err(CopyrightError::Control),
+                "{text:?}"
+            );
+        }
+        for c in ['\u{200b}', '\u{200d}', '\u{feff}', '\u{202e}', '\u{2060}'] {
+            assert_eq!(
+                Copyright::new(&format!("© {c}Dan")),
+                Err(CopyrightError::Invisible(c)),
+                "{c:?}"
+            );
+        }
+        assert_eq!(
+            CopyrightError::Invisible('\u{feff}').to_string(),
+            "the copyright holds an invisible character, U+FEFF"
+        );
     }
 
     #[test]

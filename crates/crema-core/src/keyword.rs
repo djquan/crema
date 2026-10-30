@@ -40,7 +40,7 @@ impl std::error::Error for KeywordError {}
 /// Format and separator characters that leave no mark on screen: zero-width spaces and
 /// joiners, direction marks and overrides, the soft hyphen, the byte order mark, and the
 /// line and paragraph separators.
-fn is_invisible(c: char) -> bool {
+pub fn is_invisible(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}'

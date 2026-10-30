@@ -15,7 +15,7 @@ pub use edit::{
 };
 pub use history::History;
 pub use image::{BaseLook, LinearImage, Referred};
-pub use keyword::{Keyword, KeywordError, KeywordPath};
+pub use keyword::{Keyword, KeywordError, KeywordPath, is_invisible};
 pub use meta::{AssetMeta, CameraInfo, CaptureTime, ExposureInfo, Metadata};
 pub use orientation::Orientation;
 pub use query::{Direction, Query, RatingFilter, SortKey, select};
