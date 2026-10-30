@@ -62,7 +62,11 @@ fn parse(args: &[String]) -> Result<Command, String> {
                     }
                     ["--dpi", n] => {
                         options.dpi = n.parse().ok().and_then(Dpi::new).ok_or_else(|| {
-                            format!("--dpi wants a number from 1 to 65535, not {n}")
+                            format!(
+                                "--dpi wants a number from {} to {}, not {n}",
+                                Dpi::MIN,
+                                Dpi::MAX
+                            )
                         })?
                     }
                     ["--copyright", text] => {
@@ -347,6 +351,8 @@ mod tests {
             "render a.ORF --out b.jpg --long-edge big",
             "render a.ORF --out b.jpg --size 3",
             "render a.ORF --out b.jpg --dpi 0",
+            "render a.ORF --out b.jpg --dpi 9",
+            "render a.ORF --out b.jpg --dpi 9600",
             "render a.ORF --out b.jpg --dpi 70000",
             "render a.ORF --out b.jpg --dpi high",
             "render a.ORF --out b.jpg --copyright",

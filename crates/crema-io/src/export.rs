@@ -95,7 +95,8 @@ impl From<JpegQuality> for u8 {
     }
 }
 
-/// Print resolution in dots per inch, from 1 to 65535 (the JFIF density's range).
+/// Print resolution in dots per inch, from 10 to 4800: macOS reads a JPEG's or PNG's density
+/// outside that range as 72.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(try_from = "u16", into = "u16")]
 pub struct Dpi(NonZeroU16);
@@ -115,8 +116,13 @@ impl Dpi {
         Dpi(NonZeroU16::new(dpi).expect("a preset is positive"))
     }
 
+    pub const MIN: u16 = 10;
+    pub const MAX: u16 = 4800;
+
     pub fn new(dpi: u16) -> Option<Dpi> {
-        NonZeroU16::new(dpi).map(Dpi)
+        NonZeroU16::new(dpi)
+            .filter(|_| (Dpi::MIN..=Dpi::MAX).contains(&dpi))
+            .map(Dpi)
     }
 
     pub fn get(self) -> u16 {
@@ -145,7 +151,7 @@ impl TryFrom<u16> for Dpi {
     type Error = String;
 
     fn try_from(dpi: u16) -> Result<Dpi, String> {
-        Dpi::new(dpi).ok_or_else(|| "DPI must be positive".to_owned())
+        Dpi::new(dpi).ok_or_else(|| format!("DPI is {} to {}, not {dpi}", Dpi::MIN, Dpi::MAX))
     }
 }
 
@@ -664,11 +670,25 @@ mod tests {
         );
         for bad in [
             "dpi = 0\ncopyright = \"x\"",
+            "dpi = 9\ncopyright = \"x\"",
+            "dpi = 4801\ncopyright = \"x\"",
             "dpi = 70000\ncopyright = \"x\"",
             "dpi = 72\ncopyright = \" \"",
         ] {
             assert!(toml::from_str::<Doc>(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn dpi_is_what_macos_reads_back() {
+        for dpi in [10, 72, 4800] {
+            assert_eq!(Dpi::new(dpi).map(Dpi::get), Some(dpi));
+        }
+        for dpi in [0, 1, 9, 4801, 9600, u16::MAX] {
+            assert_eq!(Dpi::new(dpi), None, "{dpi}");
+        }
+        assert!(Dpi::PRESETS.iter().all(|d| Dpi::new(d.get()) == Some(*d)));
+        assert_eq!(Dpi::try_from(5).unwrap_err(), "DPI is 10 to 4800, not 5");
     }
 
     #[test]
