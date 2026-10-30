@@ -6,7 +6,10 @@
 //! waits, and at each costly step (the decode, then the pyramid) checks that its session
 //! is still on screen; a request that was replaced or closed is skipped, and a decode that
 //! finished for a closed session is dropped before its pyramid is built. So at most one
-//! pyramid is built per session on screen, and memory holds two at most.
+//! pyramid is built per session on screen, and memory holds two at most. The decode itself
+//! cannot be stopped (rawler has no cancellation), so a picture opened while another
+//! decodes waits for that one to finish: up to one extra decode of latency, the price of
+//! never holding two full decodes at once.
 //!
 //! The renderer runs whatever waits as soon as the last render is done, without a round
 //! trip through the UI thread, so drafts pipeline at the display's frame rate.
