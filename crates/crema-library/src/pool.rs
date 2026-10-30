@@ -6,9 +6,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 
-use crema_core::{Asset, AssetId, EditParams};
-
-use crate::thumbs::{ThumbCache, ThumbError, Thumbnail};
+use crema_core::AssetId;
 
 /// Jobs keyed by asset, run on a fixed set of threads nearest-the-viewport first. Results
 /// arrive on the receiver returned by `new`, tagged with the asset's id. A job that panics
@@ -220,13 +218,3 @@ fn run<J, R>(
 }
 
 pub const THUMB_WORKERS: usize = 2;
-
-pub type ThumbResult = Result<Thumbnail, ThumbError>;
-pub type ThumbPool = PriorityPool<(Asset, EditParams)>;
-
-/// Two workers making thumbnails through `cache`, each job using rayon inside.
-pub fn thumb_pool(cache: ThumbCache) -> (ThumbPool, PoolResults<ThumbResult>) {
-    PriorityPool::new(THUMB_WORKERS, move |(asset, edits)| {
-        cache.thumbnail(&asset, &edits)
-    })
-}

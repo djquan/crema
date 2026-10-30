@@ -7,9 +7,7 @@ mod scan;
 mod thumbs;
 
 pub use config::{Config, ConfigError, Dirs, ExportDefaults, ExportKind};
-pub use pool::{
-    JobPanicked, PoolResults, PriorityPool, THUMB_WORKERS, ThumbPool, ThumbResult, thumb_pool,
-};
+pub use pool::{JobPanicked, PoolResults, PriorityPool, THUMB_WORKERS};
 pub use scan::{
     BATCH_ASSETS, DirBatch, Listing, Problem, Root, ScanWarning, Scanned, Walk, asset_of, scan,
     walk,
