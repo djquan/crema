@@ -48,7 +48,8 @@ impl Rgb16Image {
 }
 
 /// JPEG quality from 1 to 100.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "u8", into = "u8")]
 pub struct JpegQuality(u8);
 
 impl JpegQuality {
@@ -58,6 +59,20 @@ impl JpegQuality {
 
     pub fn get(self) -> u8 {
         self.0
+    }
+}
+
+impl TryFrom<u8> for JpegQuality {
+    type Error = String;
+
+    fn try_from(quality: u8) -> Result<JpegQuality, String> {
+        JpegQuality::new(quality).ok_or_else(|| format!("JPEG quality is 1 to 100, not {quality}"))
+    }
+}
+
+impl From<JpegQuality> for u8 {
+    fn from(quality: JpegQuality) -> u8 {
+        quality.0
     }
 }
 
@@ -127,6 +142,21 @@ mod tests {
         assert_eq!(JpegQuality::new(1).map(JpegQuality::get), Some(1));
         assert_eq!(JpegQuality::new(100).map(JpegQuality::get), Some(100));
         assert_eq!(JpegQuality::new(101), None);
+    }
+
+    #[test]
+    fn quality_deserializes_only_in_range() {
+        #[derive(Debug, serde::Deserialize, serde::Serialize)]
+        struct Doc {
+            quality: JpegQuality,
+        }
+        let doc: Doc = toml::from_str("quality = 90").unwrap();
+        assert_eq!(doc.quality.get(), 90);
+        assert_eq!(toml::to_string(&doc).unwrap(), "quality = 90\n");
+        for bad in ["quality = 0", "quality = 101"] {
+            let err = toml::from_str::<Doc>(bad).unwrap_err();
+            assert!(err.to_string().contains("1 to 100"), "{err}");
+        }
     }
 
     #[test]

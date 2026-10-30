@@ -10,10 +10,12 @@ crema-core.workspace = true
 crema-io.workspace = true
 crema-pipeline.workspace = true
 blake3.workspace = true
+directories.workspace = true
 image.workspace = true
 rayon.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+toml.workspace = true
 
 [lints]
 workspace = true

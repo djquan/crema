@@ -1,10 +1,12 @@
 //! The library on disk: folder roots scanned into assets with their metadata, and cached
-//! thumbnails.
+//! thumbnails, and the config file.
 
+mod config;
 mod pool;
 mod scan;
 mod thumbs;
 
+pub use config::{Config, ConfigError, Dirs, ExportDefaults, ExportKind};
 pub use pool::{PriorityPool, THUMB_WORKERS, ThumbPool, ThumbResult, thumb_pool};
 pub use scan::{
     DirBatch, Listing, Problem, Root, ScanWarning, Scanned, Walk, scan, sidecar_collisions, walk,
