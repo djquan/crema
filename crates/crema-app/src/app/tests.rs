@@ -1673,15 +1673,20 @@ mod viewing {
         h.key("cmd+a");
         h.key("shift+cmd+v");
         let copied = h.meta(JPEG).edits.clone();
-        for name in FIXTURES {
+        for name in FIXTURES.iter().filter(|&&n| n != "IMG_3324.HEIC") {
             let edits = &h.meta(name).edits;
             assert_eq!(edits.tone, copied.tone, "{name}");
             assert_eq!(edits.hsl, copied.hsl, "{name}");
         }
         assert_eq!(h.meta("IMG_4103.DNG").edits.geometry.params.crop, crop);
         let written: Vec<String> = written_edits(&h).into_iter().map(|(n, _)| n).collect();
-        assert_eq!(written.len(), 6, "all but the source changed: {written:?}");
+        assert_eq!(
+            written.len(),
+            5,
+            "all but the source and the HEIC changed: {written:?}"
+        );
         assert!(!written.contains(&JPEG.to_string()));
+        assert!(!written.contains(&"IMG_3324.HEIC".to_string()));
     }
 
     #[test]
@@ -2014,3 +2019,4 @@ mod exporting;
 mod keywording;
 mod saving;
 mod settings;
+mod undecoded;

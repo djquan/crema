@@ -7,7 +7,8 @@ use std::time::SystemTime;
 
 use crema_core::WhiteBalance;
 use crema_core::{
-    Asset, AssetId, Direction, EditParams, Flag, KeywordPath, Query, Rating, RatingFilter, SortKey,
+    Asset, AssetId, Direction, EditParams, Flag, Format, KeywordPath, Query, Rating,
+    RatingFilter, SortKey,
 };
 use crema_io::xmp::SidecarChange;
 use crema_library::{Config, ExportItem, ExportSettings, Root, WindowPlacement};
@@ -1443,6 +1444,15 @@ pub fn thousands(n: usize) -> String {
         out.push(c);
     }
     out
+}
+
+/// Why an asset Crema cannot decode can be rated, flagged, and keyworded but not edited or
+/// exported.
+pub const NOT_DECODED: &str = "Crema does not decode HEIC, so it cannot edit or export it";
+
+/// Whether Crema decodes the asset's picture, so it can be edited and exported.
+pub fn develops(asset: &Asset) -> bool {
+    asset.primary().format() != Format::Heic
 }
 
 #[cfg(test)]

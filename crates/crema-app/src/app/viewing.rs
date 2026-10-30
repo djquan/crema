@@ -247,8 +247,13 @@ impl App {
     }
 
     /// The viewer, when what it shows can be edited.
+    /// The viewer, when its picture can be edited: its RAW side, of a file Crema decodes.
     pub(super) fn editor(&mut self) -> Option<&mut Viewer> {
-        self.viewer_mut().filter(|v| v.editable())
+        let develops = self
+            .viewer()
+            .and_then(|v| self.library.asset(v.asset))
+            .is_some_and(super::develops);
+        self.viewer_mut().filter(|v| develops && v.editable())
     }
 
     pub(super) fn open_viewer(&mut self, id: AssetId) -> Vec<Effect> {
@@ -438,7 +443,12 @@ impl App {
             return Vec::new();
         };
         let mut effects = Vec::new();
+        let mut skipped = 0;
         for id in self.selection.in_order(self.library.shown()) {
+            if !self.library.asset(id).is_some_and(super::develops) {
+                skipped += 1;
+                continue;
+            }
             let Some(meta) = self.library.meta(id) else {
                 continue;
             };
@@ -453,6 +463,13 @@ impl App {
                 }
                 None => effects.extend(self.save_edits(id, edits)),
             }
+        }
+        if skipped > 0 {
+            self.notice = Some(format!(
+                "Edits not pasted onto {} HEIC: {}",
+                super::thousands(skipped),
+                super::NOT_DECODED
+            ));
         }
         effects
     }

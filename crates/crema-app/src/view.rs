@@ -295,7 +295,20 @@ impl App {
                 .height(Fill)
                 .into(),
             Some(Thumb::Failed { reason, .. }) => tooltip(
-                center(text(format_label(asset)).size(14).color(style::MUTED)),
+                center(
+                    column![
+                        text(format_label(asset)).size(14).color(style::MUTED),
+                        text(if crate::app::develops(asset) {
+                            "No preview"
+                        } else {
+                            "Not decoded; rate, flag, and keyword only"
+                        })
+                        .size(10)
+                        .color(style::MUTED),
+                    ]
+                    .spacing(4)
+                    .align_x(Alignment::Center),
+                ),
                 container(text(reason.clone()).size(11))
                     .padding(6)
                     .style(style::tooltip),

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use crema_core::{Asset, AssetId, EditParams, LinearImage, WhiteBalance};
-use crema_io::{decode, embedded_preview, read_exif, xmp};
+use crema_io::{DecodeError, decode, embedded_preview, read_exif, xmp};
 use crema_library::{DirBatch, ThumbError, Thumbnail, image_orientation};
 use crema_pipeline::{
     OutputSpec, Pyramid, auto_white_balance, neutral_white_balance, orient, render_linear,
@@ -54,16 +54,17 @@ pub fn thumb_image(result: Result<Thumbnail, ThumbError>) -> Result<ThumbImage, 
                 height,
             })
         }
-        Err(ThumbError::Unsupported { format, .. }) => {
-            Err(format!("{format:?} thumbnails are not supported yet"))
-        }
+        Err(ThumbError::Unsupported { .. }) => Err(crate::app::NOT_DECODED.into()),
         Err(e) => Err(e.to_string()),
     }
 }
 
 /// The file decoded and turned upright.
 pub fn decode_upright(path: &Path) -> Result<LinearImage, String> {
-    let decoded = decode(path).map_err(|e| e.to_string())?;
+    let decoded = decode(path).map_err(|e| match e {
+        DecodeError::Unsupported { .. } => crate::app::NOT_DECODED.to_owned(),
+        e => e.to_string(),
+    })?;
     Ok(match decoded.exif.orientation {
         crema_core::Orientation::Normal => decoded.image,
         orientation => orient(&decoded.image, orientation),
@@ -326,6 +327,11 @@ mod tests {
         };
         assert_eq!((image.width, image.height), upright);
         assert!(decode_upright(&dir.path().join("missing.jpg")).is_err());
+        assert_eq!(
+            decode_upright(&dir.copy("IMG_3324.HEIC")).unwrap_err(),
+            crate::app::NOT_DECODED,
+            "the viewer says why a HEIC shows nothing"
+        );
     }
 
     #[test]

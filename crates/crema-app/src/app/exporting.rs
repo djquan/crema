@@ -1,6 +1,6 @@
 //! The export sheet half of `App::update`.
 
-use super::{App, Dialog, Effect, Message};
+use super::{App, Dialog, Effect, Message, NOT_DECODED, develops};
 use crate::export::{self, ExportSheet, Phase, Progress};
 use crema_library::AfterExport;
 
@@ -19,12 +19,25 @@ impl App {
         }
     }
 
+    /// Opens the sheet over the selection, leaving out what Crema cannot decode and saying
+    /// so before anything is written.
     pub(super) fn open_export(&mut self) -> Vec<Effect> {
-        let ids = self.selection.in_order(self.library.shown());
-        if self.dialog.is_none() && !ids.is_empty() {
-            let sheet = ExportSheet::new(ids, &self.config.export);
-            self.dialog = Some(Dialog::Export(Box::new(sheet)));
+        if self.dialog.is_some() {
+            return Vec::new();
         }
+        let (ids, skipped): (Vec<_>, Vec<_>) = self
+            .selection
+            .in_order(self.library.shown())
+            .into_iter()
+            .partition(|&id| self.library.asset(id).is_some_and(develops));
+        if ids.is_empty() {
+            if !skipped.is_empty() {
+                self.notice = Some(format!("Nothing to export: {NOT_DECODED}"));
+            }
+            return Vec::new();
+        }
+        let sheet = ExportSheet::new(ids, skipped.len(), &self.config.export);
+        self.dialog = Some(Dialog::Export(Box::new(sheet)));
         Vec::new()
     }
 

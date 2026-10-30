@@ -297,7 +297,8 @@ fn a_batch_reports_progress_failures_and_never_overwrites() {
     let out = h.dir.path().join("out");
     fs::create_dir_all(&out).unwrap();
     fs::write(out.join("0.jpg"), b"already here").unwrap();
-    open_over(&mut h, &[1, 2, 5], &out);
+    fs::write(h.path("IMG_4095.DNG"), b"not a DNG").unwrap();
+    open_over(&mut h, &[1, 2, 3, 5], &out);
     edit(&mut h, FormEdit::Pattern("{rating}".into()));
     edit(&mut h, FormEdit::Resize(true));
     edit(&mut h, FormEdit::LongEdge("200".into()));
@@ -313,11 +314,11 @@ fn a_batch_reports_progress_failures_and_never_overwrites() {
         panic!("finished: {:?}", phase(&h));
     };
     assert!(!cancelled);
-    assert_eq!(progress.total, 3);
+    assert_eq!(progress.total, 3, "the HEIC was left out before the start");
     assert_eq!(progress.written, [out.join("0-1.jpg"), out.join("0-2.jpg")]);
-    assert_eq!(progress.failed.len(), 1, "the HEIC cannot be decoded");
+    assert_eq!(progress.failed.len(), 1, "the broken DNG cannot be decoded");
     assert!(
-        progress.failed[0].contains("IMG_3324.HEIC"),
+        progress.failed[0].contains("IMG_4095.DNG"),
         "{}",
         progress.failed[0]
     );
