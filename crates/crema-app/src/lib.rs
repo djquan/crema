@@ -1,0 +1,12 @@
+//! Crema's GUI.
+
+#[allow(dead_code)]
+mod grid;
+#[allow(dead_code)]
+mod keymap;
+#[allow(dead_code)]
+mod selection;
+#[cfg(test)]
+mod testing;
+#[allow(dead_code)]
+mod writer;

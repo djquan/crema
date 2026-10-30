@@ -7,9 +7,11 @@ publish.workspace = true
 
 [dependencies]
 crema-core.workspace = true
-crema-pipeline.workspace = true
 crema-io.workspace = true
 crema-library.workspace = true
+iced = { workspace = true, features = ["image"] }
+image.workspace = true
+trash.workspace = true
 
 [lints]
 workspace = true
