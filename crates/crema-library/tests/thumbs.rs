@@ -162,6 +162,15 @@ fn developed_raws_are_turned_upright() {
 }
 
 #[test]
+fn a_portrait_orf_is_developed_upright() {
+    let setup = Setup::new();
+    let asset = setup.asset(&[("P8020007.ORF", "P8020007.ORF")]);
+    let thumb = make(&setup.cache(), &asset, &EditParams::default());
+    assert_eq!(thumb.source, ThumbSource::Develop);
+    assert_eq!(thumb.image.dimensions(), (384, 512));
+}
+
+#[test]
 fn heic_is_unsupported_and_caches_nothing() {
     let setup = Setup::new();
     let asset = setup.asset(&[("IMG_3324.HEIC", "IMG_3324.HEIC")]);

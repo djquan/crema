@@ -7,7 +7,7 @@ mod exif;
 mod export;
 pub mod xmp;
 
-pub use decode::{DecodeError, Decoded, decode, decode_scaled, embedded_preview};
+pub use decode::{DecodeError, Decoded, Preview, decode, decode_scaled, embedded_preview};
 pub use embedded::embedded_xmp;
 pub use exif::{ExifError, ExifSummary, read_exif};
 pub use export::{ExportError, ExportFormat, JpegQuality, Rgb16Image, export};

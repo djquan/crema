@@ -1,6 +1,9 @@
+use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use crema_core::{Format, LinearImage};
+use crema_core::{Format, LinearImage, Orientation};
 use image::{DynamicImage, ImageReader, RgbImage};
 use rawler::decoders::{Decoder, RawDecodeParams, WellKnownIFD};
 use rawler::imgop::develop::{Intermediate, ProcessingStep, RawDevelop};
@@ -68,18 +71,70 @@ pub fn decode_scaled(path: &Path, max_edge: u32) -> Result<Decoded, DecodeError>
     Ok(decoded)
 }
 
-/// The camera-made JPEG preview inside a RAW, when rawler can find one. ORF has none.
-/// Non-RAW formats return `None`: decoding them is already cheap, or (HEIC) not possible.
-pub fn embedded_preview(path: &Path) -> Result<Option<RgbImage>, DecodeError> {
+/// The camera-made JPEG inside a RAW. It is stored as the sensor saw it, so it carries the
+/// RAW's orientation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Preview {
+    pub image: RgbImage,
+    pub orientation: Orientation,
+}
+
+/// rawler maps and prefetches the whole file to open it, ten times the cost of the preview
+/// for a 60 to 135 MB ARW. Most RAWs keep the preview and EXIF in their first megabytes, so
+/// those bytes are tried alone first; anything they cannot answer falls back to the file.
+const PREVIEW_HEAD: u64 = 4 << 20;
+
+/// The RAW's embedded preview, when rawler can find one. ORF has none. Non-RAW formats
+/// return `None`: decoding them is already cheap, or (HEIC) not possible.
+pub fn embedded_preview(path: &Path) -> Result<Option<Preview>, DecodeError> {
+    embedded_preview_with_head(path, PREVIEW_HEAD)
+}
+
+fn embedded_preview_with_head(path: &Path, head: u64) -> Result<Option<Preview>, DecodeError> {
     if !classify(path)?.is_raw() {
         return Ok(None);
     }
+    if let Some(preview) = preview_from_head(path, head) {
+        return Ok(Some(preview));
+    }
     let source = open_raw(path)?;
     let decoder = rawler::get_decoder(&source).map_err(|e| raw_error(path, e))?;
-    let preview = decoder
+    let Some(image) = decoder
         .preview_image(&source, &RawDecodeParams::default())
-        .map_err(|e| raw_error(path, e))?;
-    Ok(preview.map(|image| image.to_rgb8()))
+        .map_err(|e| raw_error(path, e))?
+    else {
+        return Ok(None);
+    };
+    let orientation = exif::read_raw(path, decoder.as_ref(), &source)
+        .map_err(|e| raw_error(path, e))?
+        .orientation;
+    Ok(Some(Preview {
+        image: image.to_rgb8(),
+        orientation,
+    }))
+}
+
+/// `None` unless the first `len` bytes hold both the preview and an EXIF orientation.
+fn preview_from_head(path: &Path, len: u64) -> Option<Preview> {
+    let mut head = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take(len)
+        .read_to_end(&mut head)
+        .ok()?;
+    let source = RawSource::new_from_shared_vec(Arc::new(head)).with_path(path);
+    let decoder = rawler::get_decoder(&source).ok()?;
+    let params = RawDecodeParams::default();
+    let image = decoder.preview_image(&source, &params).ok()??;
+    let orientation = decoder
+        .raw_metadata(&source, &params)
+        .ok()?
+        .exif
+        .orientation?;
+    Some(Preview {
+        image: image.to_rgb8(),
+        orientation: Orientation::from_exif(u32::from(orientation)),
+    })
 }
 
 pub(crate) fn classify(path: &Path) -> Result<Format, DecodeError> {
@@ -314,6 +369,78 @@ mod tests {
         assert!((r - srgb_eotf(32768.0 / 65535.0)).abs() < 1e-7);
         assert_eq!(g, (1.0 / 65535.0) / 12.92, "one code value survives");
         assert_eq!(b, 1.0);
+    }
+
+    fn fixture(name: &str) -> PathBuf {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/raw")
+            .join(name);
+        assert!(
+            path.is_file(),
+            "missing {}: run scripts/fetch-fixtures.sh",
+            path.display()
+        );
+        path
+    }
+
+    #[test]
+    fn an_arw_preview_comes_from_the_head_alone() {
+        let arw = fixture("DSC00294.ARW");
+        let whole = embedded_preview_with_head(&arw, 0).unwrap().unwrap();
+        let head = preview_from_head(&arw, PREVIEW_HEAD).expect("found in the first 4 MB");
+        assert_eq!(head, whole);
+        assert_eq!(embedded_preview(&arw).unwrap(), Some(whole));
+    }
+
+    #[test]
+    fn a_head_too_short_falls_back_to_the_whole_file() {
+        let arw = fixture("DSC00294.ARW");
+        assert_eq!(
+            preview_from_head(&arw, 64 << 10),
+            None,
+            "the preview starts past 64 KB"
+        );
+        let whole = embedded_preview_with_head(&arw, 0).unwrap().unwrap();
+        for len in [64 << 10, 1 << 20] {
+            assert_eq!(
+                embedded_preview_with_head(&arw, len).unwrap().as_ref(),
+                Some(&whole),
+                "{len}"
+            );
+        }
+    }
+
+    #[test]
+    fn rotated_raws_without_a_head_preview_still_report_none() {
+        for name in ["P8020007.ORF", "IMG_4103.DNG"] {
+            assert_eq!(embedded_preview(&fixture(name)).unwrap(), None, "{name}");
+        }
+    }
+
+    /// Read-only. Run with `CREMA_LIBRARY=~/Pictures/Photos cargo test --release -p crema-io
+    /// -- --ignored head_previews` to check every RAW in a folder.
+    #[test]
+    #[ignore]
+    fn head_previews_match_whole_file_previews_across_a_library() {
+        let dir = std::env::var_os("CREMA_LIBRARY").expect("set CREMA_LIBRARY");
+        let mut checked = 0;
+        let mut from_head = 0;
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if !classify(&path).is_ok_and(Format::is_raw) {
+                continue;
+            }
+            let whole = embedded_preview_with_head(&path, 0);
+            let head = preview_from_head(&path, PREVIEW_HEAD);
+            if let Some(head) = head {
+                from_head += 1;
+                let whole = whole.unwrap().unwrap();
+                assert_eq!(head.orientation, whole.orientation, "{}", path.display());
+                assert!(head.image == whole.image, "{}", path.display());
+            }
+            checked += 1;
+        }
+        println!("{checked} RAWs, {from_head} previews found in the first {PREVIEW_HEAD} bytes");
     }
 
     #[test]

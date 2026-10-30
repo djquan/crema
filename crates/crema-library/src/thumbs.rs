@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use crema_core::{Asset, EditParams, File, Format, Orientation};
-use crema_io::{DecodeError, decode_scaled, embedded_preview, read_exif, write_atomically};
+use crema_io::{DecodeError, decode_scaled, embedded_preview, write_atomically};
 use crema_pipeline::{OutputSpec, orient, render};
 use image::codecs::jpeg::JpegEncoder;
 use image::{DynamicImage, ImageReader, RgbImage, RgbaImage, metadata};
@@ -145,10 +145,10 @@ fn make(asset: &Asset, edits: &EditParams) -> Result<Thumbnail, ThumbError> {
     }
     if primary.format().is_raw() {
         if let Some(preview) = embedded_preview(primary.path())? {
-            let orientation = read_exif(primary.path())
-                .map(|exif| exif.orientation)
-                .unwrap_or_default();
-            let image = upright(shrink(DynamicImage::ImageRgb8(preview)), orientation);
+            let image = upright(
+                shrink(DynamicImage::ImageRgb8(preview.image)),
+                preview.orientation,
+            );
             return Ok(Thumbnail {
                 image,
                 source: ThumbSource::EmbeddedPreview,

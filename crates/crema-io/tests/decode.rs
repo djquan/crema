@@ -315,8 +315,15 @@ fn raw_exif_without_decoding_matches_the_decode() {
 #[test]
 fn embedded_previews() {
     let arw = embedded_preview(&raw_fixture("DSC00294.ARW")).unwrap().unwrap();
-    assert_eq!(arw.dimensions(), (1616, 1080));
-    for name in ["P8050110.ORF", "P8050110.JPG", "IMG_3324.HEIC"] {
+    assert_eq!(arw.image.dimensions(), (1616, 1080));
+    assert_eq!(arw.orientation, Orientation::Normal);
+    for name in [
+        "P8050110.ORF",
+        "P8020007.ORF",
+        "IMG_4095.DNG",
+        "P8050110.JPG",
+        "IMG_3324.HEIC",
+    ] {
         assert!(embedded_preview(&raw_fixture(name)).unwrap().is_none(), "{name}");
     }
 }

@@ -38,15 +38,7 @@ pub fn read_exif(path: &Path) -> Result<ExifSummary, ExifError> {
     if classify(path)?.is_raw() {
         let source = open_raw(path)?;
         let decoder = rawler::get_decoder(&source).map_err(|e| raw_error(path, e))?;
-        let frame = if classify(path)? == Format::Raw(RawKind::Dng) {
-            dng_frame(decoder.as_ref())
-        } else {
-            decoder
-                .raw_image(&source, &RawDecodeParams::default(), true)
-                .map(|raw| Frame::of(&raw))
-        }
-        .map_err(|e| raw_error(path, e))?;
-        return Ok(from_raw(decoder.as_ref(), &source, frame).map_err(|e| raw_error(path, e))?);
+        return Ok(read_raw(path, decoder.as_ref(), &source).map_err(|e| raw_error(path, e))?);
     }
     let exif_error = |source| ExifError::Exif {
         path: path.to_path_buf(),
@@ -64,6 +56,21 @@ pub fn read_exif(path: &Path) -> Result<ExifSummary, ExifError> {
             .or_else(|| image::image_dimensions(path).ok()),
         ..summary
     })
+}
+
+/// The summary of an opened RAW without developing it.
+pub(crate) fn read_raw(
+    path: &Path,
+    decoder: &dyn Decoder,
+    source: &RawSource,
+) -> rawler::Result<ExifSummary> {
+    let frame =
+        if path.extension().and_then(Format::from_extension) == Some(Format::Raw(RawKind::Dng)) {
+            dng_frame(decoder)?
+        } else {
+            Frame::of(&decoder.raw_image(source, &RawDecodeParams::default(), true)?)
+        };
+    from_raw(decoder, source, frame)
 }
 
 /// The developed size and orientation of a RAW, which rawler keeps on its `RawImage`. rawler
