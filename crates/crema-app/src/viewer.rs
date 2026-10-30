@@ -1322,6 +1322,7 @@ mod tests {
                 captured: CaptureTime::from_civil(2025, 3, 30, 10, 34, 22),
                 dimensions: Some((9504, 6336)),
                 orientation: Orientation::Rotate90,
+                gps: None,
             },
             file_size: Some(63_959_040),
         };

@@ -16,7 +16,7 @@ use std::time::Duration;
 use crema_core::{CaptureTime, EditParams, LinearImage, Orientation, Rating};
 use crema_io::{
     Copyright, DecodeError, Dpi, ExportError, ExportFormat, KeptMetadata, Rgb16Image, Tags, decode,
-    encode_to,
+    encode_to, read_exif,
 };
 use crema_pipeline::{OutputSpec, orient, render16};
 
@@ -427,10 +427,17 @@ fn encode_temp(
     image: &Rgb16Image,
 ) -> Result<Temp, String> {
     let in_folder = |e: &dyn fmt::Display| format!("{}: {e}", settings.folder.display());
+    let kept = item.metadata.clone().map(|kept| KeptMetadata {
+        gps: read_exif(&item.source)
+            .ok()
+            .and_then(|exif| exif.gps)
+            .map(|gps| *gps),
+        ..kept
+    });
     let tags = Tags {
         dpi: settings.dpi,
         copyright: settings.copyright.as_ref(),
-        kept: item.metadata.as_ref(),
+        kept: kept.as_ref(),
     };
     fs::create_dir_all(&settings.folder).map_err(|e| in_folder(&e))?;
     let (temp, mut file) = Temp::new(&settings.folder).map_err(|e| in_folder(&e))?;

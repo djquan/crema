@@ -720,3 +720,31 @@ fn a_jpeg_cut_short_decodes_what_is_there_and_says_the_rest_is_missing() {
     assert_eq!(decode(&raw_fixture("IMG_4002.JPG")).unwrap().damage, None);
     assert_eq!(decode(&raw_fixture("DSC00294.ARW")).unwrap().damage, None);
 }
+
+#[test]
+fn a_position_reads_from_a_raw_as_its_file_stores_it() {
+    let gps = read_exif(&raw_fixture("IMG_4095.DNG"))
+        .unwrap()
+        .gps
+        .unwrap();
+    assert_eq!(gps.latitude.hemisphere, 'N');
+    assert_eq!(gps.longitude.hemisphere, 'W');
+    let degrees = |angle: [(u32, u32); 3]| {
+        let [d, m, s] = angle.map(|(n, d)| f64::from(n) / f64::from(d));
+        d + m / 60.0 + s / 3600.0
+    };
+    assert!((degrees(gps.latitude.angle) - 33.099631).abs() < 1e-6);
+    assert!((degrees(gps.longitude.angle) - 116.999461).abs() < 1e-6);
+    let altitude = gps.altitude.unwrap();
+    assert!(!altitude.below_sea_level);
+    assert_eq!(
+        f64::from(altitude.meters.0) / f64::from(altitude.meters.1),
+        167.4
+    );
+    assert_eq!(
+        read_exif(&raw_fixture("P8020007.ORF")).unwrap().gps,
+        None,
+        "a GPS IFD holding only its version is no position"
+    );
+    assert_eq!(read_exif(&raw_fixture("IMG_4002.JPG")).unwrap().gps, None);
+}

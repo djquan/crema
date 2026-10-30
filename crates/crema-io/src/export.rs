@@ -14,6 +14,7 @@ use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 
 use crate::embedded::JPEG_XMP_SIGNATURE;
+use crate::exif::{Coordinate, Fraction, Gps};
 use crate::icc::SRGB;
 use crate::xmp::{Descriptive, escape_text, keyword_bags, write_atomically};
 
@@ -245,14 +246,15 @@ pub enum ExportError {
     XmpTooLarge { bytes: usize },
 }
 
-/// What an export keeps of its source's metadata: the camera, exposure, and capture time as
-/// EXIF, and the rating and keywords as an XMP packet. Orientation is not kept, because the
+/// What an export keeps of its source's metadata: the camera, exposure, capture time, and
+/// location as EXIF, and the rating and keywords as an XMP packet. Orientation is not kept, because the
 /// pixels are already upright.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct KeptMetadata {
     pub camera: Option<CameraInfo>,
     pub exposure: Option<ExposureInfo>,
     pub captured: Option<CaptureTime>,
+    pub gps: Option<Gps>,
     pub rating: Rating,
     pub keywords: BTreeSet<KeywordPath>,
     pub descriptive: Descriptive,
@@ -485,6 +487,36 @@ fn kept_fields(metadata: &KeptMetadata) -> Vec<Field> {
             let text = format!("{sign}{h:02}:{m:02}");
             fields.push(field(Tag::OffsetTimeOriginal, ascii(&text)));
         }
+    }
+    fields.extend(metadata.gps.iter().flat_map(gps_fields));
+    fields
+}
+
+/// The GPS IFD for `gps`. Speed, heading, and accuracy are not read, so not written.
+fn gps_fields(gps: &Gps) -> Vec<Field> {
+    let fractions = |parts: &[Fraction]| {
+        Value::Rational(parts.iter().map(|&part| Rational::from(part)).collect())
+    };
+    let hemisphere = |c: &Coordinate| ascii(&c.hemisphere.to_string());
+    let mut fields = vec![
+        field(Tag::GPSVersionID, Value::Byte(vec![2, 3, 0, 0])),
+        field(Tag::GPSLatitudeRef, hemisphere(&gps.latitude)),
+        field(Tag::GPSLatitude, fractions(&gps.latitude.angle)),
+        field(Tag::GPSLongitudeRef, hemisphere(&gps.longitude)),
+        field(Tag::GPSLongitude, fractions(&gps.longitude.angle)),
+    ];
+    if let Some(altitude) = gps.altitude {
+        let below = u8::from(altitude.below_sea_level);
+        fields.push(field(Tag::GPSAltitudeRef, Value::Byte(vec![below])));
+        fields.push(field(Tag::GPSAltitude, fractions(&[altitude.meters])));
+    }
+    if let Some(time) = &gps.time {
+        fields.push(field(Tag::GPSTimeStamp, fractions(&time.time)));
+        fields.extend(
+            time.date
+                .as_deref()
+                .and_then(|date| ascii_field(Tag::GPSDateStamp, date)),
+        );
     }
     fields
 }

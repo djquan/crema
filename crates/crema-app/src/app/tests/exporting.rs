@@ -286,6 +286,7 @@ fn starting_saves_the_defaults_and_names_each_item_by_the_pattern() {
             camera: meta.camera.clone(),
             exposure: meta.exposure.clone(),
             captured: meta.captured,
+            gps: None,
             rating: Rating::new(4).unwrap(),
             keywords,
             descriptive: Default::default(),

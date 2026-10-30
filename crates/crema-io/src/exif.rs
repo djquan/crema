@@ -29,6 +29,69 @@ pub struct ExifSummary {
     /// Width and height of the image as decoded, before orientation is applied.
     pub dimensions: Option<(u32, u32)>,
     pub orientation: Orientation,
+    pub gps: Option<Box<Gps>>,
+}
+
+/// A numerator and denominator as the file stores them, never with a zero denominator.
+pub type Fraction = (u32, u32);
+
+/// Degrees, minutes, and seconds.
+pub type Sexagesimal = [Fraction; 3];
+
+/// Where a picture was taken. Values stay the file's own fractions, so an export writes the
+/// numbers it read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Gps {
+    pub latitude: Coordinate,
+    pub longitude: Coordinate,
+    pub altitude: Option<Altitude>,
+    pub time: Option<GpsTime>,
+}
+
+/// `hemisphere` is N or S for a latitude, E or W for a longitude.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Coordinate {
+    pub hemisphere: char,
+    pub angle: Sexagesimal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Altitude {
+    pub below_sea_level: bool,
+    pub meters: Fraction,
+}
+
+/// UTC, as the receiver reported it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpsTime {
+    pub date: Option<String>,
+    pub time: Sexagesimal,
+}
+
+fn coordinate(
+    reference: Option<&str>,
+    angle: Option<Sexagesimal>,
+    hemispheres: [char; 2],
+) -> Option<Coordinate> {
+    let hemisphere = reference?.trim().chars().next()?;
+    let angle = angle.filter(|parts| parts.iter().all(|&(_, d)| d != 0))?;
+    hemispheres
+        .contains(&hemisphere)
+        .then_some(Coordinate { hemisphere, angle })
+}
+
+fn altitude(reference: Option<u8>, meters: Option<Fraction>) -> Option<Altitude> {
+    Some(Altitude {
+        below_sea_level: reference == Some(1),
+        meters: meters.filter(|&(_, d)| d != 0)?,
+    })
+}
+
+fn gps_time(date: Option<String>, time: Option<Sexagesimal>) -> Option<GpsTime> {
+    Some(GpsTime {
+        date,
+        time: time.filter(|parts| parts.iter().all(|&(_, d)| d != 0))?,
+    })
 }
 
 /// What the library lists an asset by: an `ExifSummary` without the dimensions, which for a
@@ -352,6 +415,34 @@ pub(crate) fn from_raw(
             u32::try_from(height).unwrap_or(u32::MAX),
         )),
         orientation: shot.orientation,
+        gps: metadata
+            .exif
+            .gps
+            .as_ref()
+            .and_then(gps_of_raw)
+            .map(Box::new),
+    })
+}
+
+fn gps_of_raw(gps: &rawler::exif::ExifGPS) -> Option<Gps> {
+    let fraction = |r: &Rational| (r.n, r.d);
+    let angle = |parts: &Option<[Rational; 3]>| parts.as_ref().map(|p| p.each_ref().map(fraction));
+    Some(Gps {
+        latitude: coordinate(
+            gps.gps_latitude_ref.as_deref(),
+            angle(&gps.gps_latitude),
+            ['N', 'S'],
+        )?,
+        longitude: coordinate(
+            gps.gps_longitude_ref.as_deref(),
+            angle(&gps.gps_longitude),
+            ['E', 'W'],
+        )?,
+        altitude: altitude(
+            gps.gps_altitude_ref,
+            gps.gps_altitude.as_ref().map(fraction),
+        ),
+        time: gps_time(gps.gps_date_stamp.clone(), angle(&gps.gps_timestamp)),
     })
 }
 
@@ -437,7 +528,39 @@ fn from_kamadak(exif: &exif::Exif) -> ExifSummary {
         dimensions,
         orientation: uint(Tag::Orientation)
             .map_or_else(Orientation::default, Orientation::from_exif),
+        gps: gps_of_kamadak(exif).map(Box::new),
     }
+}
+
+fn gps_of_kamadak(exif: &exif::Exif) -> Option<Gps> {
+    let field = |tag| exif.get_field(tag, In::PRIMARY).map(|f| &f.value);
+    let text = |tag| field(tag).and_then(ascii);
+    let fractions = |tag| match field(tag) {
+        Some(Value::Rational(r)) => Some(r.iter().map(|r| (r.num, r.denom)).collect::<Vec<_>>()),
+        _ => None,
+    };
+    let angle = |tag| fractions(tag).and_then(|parts| Sexagesimal::try_from(parts).ok());
+    let altitude_ref = match field(Tag::GPSAltitudeRef) {
+        Some(Value::Byte(b)) => b.first().copied(),
+        _ => None,
+    };
+    Some(Gps {
+        latitude: coordinate(
+            text(Tag::GPSLatitudeRef).as_deref(),
+            angle(Tag::GPSLatitude),
+            ['N', 'S'],
+        )?,
+        longitude: coordinate(
+            text(Tag::GPSLongitudeRef).as_deref(),
+            angle(Tag::GPSLongitude),
+            ['E', 'W'],
+        )?,
+        altitude: altitude(
+            altitude_ref,
+            fractions(Tag::GPSAltitude).and_then(|parts| parts.first().copied()),
+        ),
+        time: gps_time(text(Tag::GPSDateStamp), angle(Tag::GPSTimeStamp)),
+    })
 }
 
 fn ascii(value: &Value) -> Option<String> {

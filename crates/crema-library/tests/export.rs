@@ -411,6 +411,38 @@ fn a_jpeg_cut_short_fails_its_export_by_name() {
 }
 
 #[test]
+fn keeping_metadata_keeps_the_sources_position_and_stripping_drops_it() {
+    let dir = TempDir::new("batch-gps");
+    let source = dir.copy_fixture("IMG_4095.DNG", "IMG_4095.DNG");
+    let settings = ExportSettings {
+        format: ExportFormat::Jpeg(JpegQuality::new(80).unwrap()),
+        long_edge: NonZeroU32::new(100),
+        border: None,
+        dpi: Dpi::default(),
+        copyright: None,
+        folder: dir.path().join("out"),
+    };
+    let item = |stem: &str, metadata| ExportItem {
+        source: source.clone(),
+        edits: EditParams::default(),
+        stem: stem.into(),
+        metadata,
+    };
+    let items = [
+        item("kept", Some(KeptMetadata::default())),
+        item("strip", None),
+    ];
+    let mut written = Vec::new();
+    export_batch(&items, &settings, &AtomicBool::new(false), |_, r| {
+        written.push(r.unwrap());
+    });
+    let position = read_exif(&source).unwrap().gps;
+    assert!(position.is_some());
+    assert_eq!(read_exif(&written[0]).unwrap().gps, position);
+    assert_eq!(read_exif(&written[1]).unwrap().gps, None);
+}
+
+#[test]
 fn a_cancel_after_the_last_write_is_not_a_cancelled_batch() {
     let dir = TempDir::new("batch-cancel-last");
     let source = dir.copy_fixture("IMG_4002.JPG", "IMG_4002.JPG");

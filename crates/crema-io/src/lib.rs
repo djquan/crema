@@ -15,7 +15,10 @@ pub use decode::{
     raw_cut_short, silence_contained_panics,
 };
 pub use embedded::embedded_xmp;
-pub use exif::{ExifError, ExifSummary, ShotInfo, read_exif, read_shot_info};
+pub use exif::{
+    Altitude, Coordinate, ExifError, ExifSummary, Fraction, Gps, GpsTime, Sexagesimal, ShotInfo,
+    read_exif, read_shot_info,
+};
 pub use export::{
     Copyright, CopyrightError, Dpi, ExportError, ExportFormat, JpegQuality, KeptMetadata,
     Rgb16Image, Tags, encode, encode_to, export,

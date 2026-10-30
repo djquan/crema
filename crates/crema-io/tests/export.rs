@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 use common::TempDir;
 use crema_core::{CameraInfo, CaptureTime, ExposureInfo, KeywordPath, Orientation, Rating};
 use crema_io::{
-    Copyright, Dpi, ExportFormat, JpegQuality, KeptMetadata, Rgb16Image, Tags, embedded_xmp,
-    encode, export, read_exif, xmp,
+    Altitude, Coordinate, Copyright, Dpi, ExportFormat, Gps, GpsTime, JpegQuality, KeptMetadata,
+    Rgb16Image, Tags, embedded_xmp, encode, export, read_exif, xmp,
 };
 
 /// A 7x5 gradient with distinct channels, so a swapped or transposed write shows up.
@@ -391,6 +391,92 @@ fn every_format_embeds_the_srgb_profile_kept_or_stripped() {
         profiles.windows(2).all(|w| w[0] == w[1]),
         "one profile everywhere"
     );
+}
+
+#[test]
+fn a_kept_position_reaches_every_format_exactly() {
+    let dir = TempDir::new("gps");
+    let gps = Gps {
+        latitude: Coordinate {
+            hemisphere: 'N',
+            angle: [(33, 1), (5, 1), (3882, 100)],
+        },
+        longitude: Coordinate {
+            hemisphere: 'W',
+            angle: [(116, 1), (59, 1), (4156, 100)],
+        },
+        altitude: Some(Altitude {
+            below_sea_level: true,
+            meters: (1674, 10),
+        }),
+        time: Some(GpsTime {
+            date: Some("2026:09:02".into()),
+            time: [(17, 1), (45, 1), (305, 10)],
+        }),
+    };
+    let metadata = KeptMetadata {
+        gps: Some(gps.clone()),
+        ..kept()
+    };
+    for (format, ext) in formats() {
+        let path = dir.path().join(format!("g.{ext}"));
+        let bytes = encode(&gradient(), format, &keeping(&metadata)).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            read_exif(&path).unwrap().gps.as_deref(),
+            Some(&gps),
+            "{ext}"
+        );
+        assert_eq!(
+            exiftool(
+                &path,
+                &[
+                    "GPS:GPSVersionID",
+                    "GPS:GPSLatitudeRef",
+                    "GPS:GPSLatitude",
+                    "GPS:GPSLongitudeRef",
+                    "GPS:GPSLongitude",
+                    "GPS:GPSAltitudeRef",
+                    "GPS:GPSAltitude",
+                    "GPS:GPSTimeStamp",
+                    "GPS:GPSDateStamp",
+                ]
+            ),
+            [
+                "2 3 0 0",
+                "N",
+                "33.0941166666667",
+                "W",
+                "116.994877777778",
+                "1",
+                "167.4",
+                "17:45:30.5",
+                "2026:09:02",
+            ],
+            "{ext}"
+        );
+    }
+
+    let bare = KeptMetadata {
+        gps: Some(Gps {
+            altitude: None,
+            time: None,
+            ..gps
+        }),
+        ..kept()
+    };
+    let bytes = encode(&gradient(), jpeg90(), &keeping(&bare)).unwrap();
+    let path = dir.path().join("bare.jpg");
+    std::fs::write(&path, &bytes).unwrap();
+    assert_eq!(read_exif(&path).unwrap().gps.as_deref(), bare.gps.as_ref());
+    assert_eq!(
+        exiftool(&path, &["GPS:GPSAltitude", "GPS:GPSTimeStamp"]),
+        ["-", "-"]
+    );
+
+    let bytes = encode(&gradient(), jpeg90(), &keeping(&kept())).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    assert_eq!(exiftool(&path, &["GPS:GPSVersionID"]), ["-"]);
 }
 
 #[test]

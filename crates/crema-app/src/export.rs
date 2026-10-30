@@ -268,6 +268,7 @@ pub fn items<'a>(
                 camera: meta.camera.clone(),
                 exposure: meta.exposure.clone(),
                 captured: meta.captured,
+                gps: None,
                 rating: meta.rating,
                 keywords: meta.keywords.clone(),
                 descriptive: crema_io::xmp::read_descriptive(asset),
