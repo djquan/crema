@@ -14,6 +14,11 @@ pub(crate) struct Entry {
 }
 
 impl Entry {
+    /// Where the value sits in the file, when it is too big to sit within the entry.
+    pub(crate) fn offset(&self) -> Option<u32> {
+        (self.value_len > 4).then_some(self.value_at as u32)
+    }
+
     /// Where the entry's value ends in the file: 0 when it sits within the entry.
     #[cfg(test)]
     pub(crate) fn end(&self) -> u64 {
@@ -35,7 +40,13 @@ pub(crate) struct Tiff<R> {
 impl<R: Read + Seek> Tiff<R> {
     /// Reads the header. `None` when `reader` does not hold a TIFF, or its IFD0 offset points
     /// into the header.
-    pub(crate) fn open(mut reader: R) -> io::Result<Option<Tiff<R>>> {
+    pub(crate) fn open(reader: R) -> io::Result<Option<Tiff<R>>> {
+        Tiff::open_with_magics(reader, &[42])
+    }
+
+    /// `open` for a file whose header carries one of `magics` where TIFF's has 42, as
+    /// Panasonic's and Olympus's RAWs do.
+    pub(crate) fn open_with_magics(mut reader: R, magics: &[u16]) -> io::Result<Option<Tiff<R>>> {
         let len = reader.seek(SeekFrom::End(0))?;
         if len < 8 {
             return Ok(None);
@@ -54,7 +65,7 @@ impl<R: Read + Seek> Tiff<R> {
             little,
             ifd0: 0,
         };
-        if tiff.u16(&header[2..4]) != 42 {
+        if !magics.contains(&tiff.u16(&header[2..4])) {
             return Ok(None);
         }
         let ifd0 = tiff.u32(&header[4..8]);
@@ -63,6 +74,10 @@ impl<R: Read + Seek> Tiff<R> {
 
     pub(crate) fn ifd0(&self) -> u32 {
         self.ifd0
+    }
+
+    pub(crate) fn len(&self) -> u64 {
+        self.len
     }
 
     /// The entries of the IFD at `offset`, stopping at the first that lies past the end of the
@@ -118,6 +133,26 @@ impl<R: Read + Seek> Tiff<R> {
             3 => b.get(..2).map(|b| u32::from(self.u16(b))),
             _ => b.get(..4).map(|b| self.u32(b)),
         }))
+    }
+
+    /// Every value of a SHORT, LONG, or IFD entry; none when it runs past the end of the
+    /// file or holds another type.
+    pub(crate) fn numbers(&mut self, entry: &Entry) -> io::Result<Vec<u32>> {
+        let size = match entry.kind {
+            3 => 2,
+            4 | 13 => 4,
+            _ => return Ok(Vec::new()),
+        };
+        let Some(bytes) = self.value(entry)? else {
+            return Ok(Vec::new());
+        };
+        Ok(bytes
+            .chunks_exact(size)
+            .map(|b| match size {
+                2 => u32::from(self.u16(b)),
+                _ => self.u32(b),
+            })
+            .collect())
     }
 
     /// The `len` bytes at `offset`, or `None` when they run past the end of the file.

@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -8,9 +8,8 @@ use std::sync::Arc;
 use crema_core::{BaseLook, Format, LinearImage, Orientation, Referred};
 use image::{DynamicImage, ImageReader, RgbImage};
 use rawler::RawImage;
-use rawler::bits::Endian;
 use rawler::decoders::{Decoder, RawDecodeParams, WellKnownIFD};
-use rawler::formats::tiff::{IFD, Value};
+use rawler::formats::tiff::Value;
 use rawler::imgop::develop::{Intermediate, ProcessingStep, RawDevelop};
 use rawler::imgop::sensor::bayer::superpixel::Superpixel3Channel;
 use rawler::imgop::sensor::{Demosaic, SensorType};
@@ -23,6 +22,7 @@ use rawler::tags::DngTag;
 use crate::embedded;
 use crate::exif::{self, ExifSummary};
 use crate::opcode::{Shading, Target, shading};
+use crate::tiff::{self, Tiff};
 
 #[derive(Debug, thiserror::Error)]
 pub enum DecodeError {
@@ -229,57 +229,91 @@ pub(crate) fn open_raw(path: &Path) -> Result<RawSource, DecodeError> {
     })
 }
 
-/// rawler's decoder for `source`, once its IFD chain is known to end. rawler follows a TIFF's
-/// chain until a next offset of 0 with no bound and no record of where it has been, so a
-/// damaged file whose chain comes back on itself would hang it while memory grows.
+/// rawler's decoder for `source`, once its IFDs are known to be safe to parse (see
+/// [`tiff_damage`]).
 pub(crate) fn raw_decoder(
     path: &Path,
     source: &RawSource,
 ) -> Result<Box<dyn Decoder>, DecodeError> {
-    if ifd_chain_loops(source.reader()) {
+    if let Some(reason) = tiff_damage(source.reader()) {
         return Err(DecodeError::Damaged {
             path: path.to_path_buf(),
-            reason: "its IFD chain loops back on itself",
+            reason,
         });
     }
     rawler::get_decoder(source).map_err(|e| raw_error(path, e))
 }
 
-/// Whether the chain of IFDs from the header comes back to one it has passed. It is walked
-/// with rawler's own IFD parser, which reads each next offset exactly as rawler's reader will,
-/// and the same header magics. `false` for a file rawler would not read as TIFF.
-pub(crate) fn ifd_chain_loops(mut reader: impl Read + Seek) -> bool {
-    let mut header = [0; 8];
-    if reader.seek(SeekFrom::Start(0)).is_err() || reader.read_exact(&mut header).is_err() {
-        return false;
-    }
-    let (endian, magic, mut next) = match &header[..2] {
-        b"II" => (
-            Endian::Little,
-            u16::from_le_bytes([header[2], header[3]]),
-            u32::from_le_bytes([header[4], header[5], header[6], header[7]]),
-        ),
-        b"MM" => (
-            Endian::Big,
-            u16::from_be_bytes([header[2], header[3]]),
-            u32::from_be_bytes([header[4], header[5], header[6], header[7]]),
-        ),
-        _ => return false,
+/// The sub-IFD pointer tags rawler follows from each IFD of the chain: SubIFDs, the EXIF
+/// IFD, GPS, and the ICC profile.
+const SUB_IFD_TAGS: [u16; 4] = [0x014A, 0x8769, 0x8825, 0x8773];
+/// Sub-IFDs one pointer may name. Cameras write a handful; DNG previews add a few more.
+const MAX_SUB_IFDS: u32 = 64;
+
+/// Why rawler must not parse this TIFF-shaped file, as its first parse would read it.
+/// rawler follows the IFD chain with no record of where it has been, follows every offset
+/// a sub-IFD pointer names, and sizes a buffer for each entry by its count before reading
+/// it. So a chain that comes back on itself, a pointer naming thousands of sub-IFDs, or
+/// entries that claim more bytes than the file holds would hang it or allocate gigabytes.
+/// The walk reads only what lies inside the file. `None` for a file rawler would not read
+/// as TIFF.
+///
+/// ```text
+///   IFD0 -> IFD1 -> ... -> 0          the chain: each IFD once
+///    |- SubIFDs / Exif / GPS / ICC    at most MAX_SUB_IFDS each, one level deep
+///   every entry's count x size, summed over all of them, within twice the file
+/// ```
+pub(crate) fn tiff_damage(reader: impl Read + Seek) -> Option<&'static str> {
+    let mut tiff = Tiff::open_with_magics(reader, &[42, 85, 0x4f52, 0x5352]).ok()??;
+    let mut budget = tiff.len().saturating_mul(2);
+    let mut claim = |entries: &[tiff::Entry]| {
+        let claimed = entries.iter().map(rawler_value_size).sum::<u64>();
+        budget = budget.checked_sub(claimed)?;
+        Some(())
     };
-    if !matches!(magic, 42 | 85 | 0x4f52 | 0x5352) {
-        return false;
-    }
     let mut seen = HashSet::new();
+    let mut next = tiff.ifd0();
     while next != 0 {
         if !seen.insert(next) {
-            return true;
+            return Some("its IFD chain loops back on itself");
         }
-        match IFD::new(&mut reader, next, 0, 0, endian, &[]) {
-            Ok(ifd) if !ifd.entries().is_empty() => next = ifd.next_ifd,
-            _ => return false,
+        let (entries, following) = tiff.entries(next).ok()?;
+        if entries.is_empty() {
+            return None;
         }
+        if claim(&entries).is_none() {
+            return Some("its IFDs claim more data than the file holds");
+        }
+        for pointer in entries.iter().filter(|e| SUB_IFD_TAGS.contains(&e.tag)) {
+            if pointer.count > MAX_SUB_IFDS {
+                return Some("its IFDs point to more sub-IFDs than any camera writes");
+            }
+            let offsets = match pointer.kind {
+                4 | 13 => tiff.numbers(pointer).ok()?,
+                7 => pointer.offset().into_iter().collect(),
+                _ => Vec::new(),
+            };
+            for offset in offsets {
+                let (sub, _) = tiff.entries(offset).ok()?;
+                if claim(&sub).is_none() {
+                    return Some("its IFDs claim more data than the file holds");
+                }
+            }
+        }
+        next = following.unwrap_or(0);
     }
-    false
+    None
+}
+
+/// The bytes rawler allocates for an entry's value: an unknown type counts one byte each.
+fn rawler_value_size(entry: &tiff::Entry) -> u64 {
+    let shift = match entry.kind {
+        3 | 8 => 1,
+        4 | 9 | 11 => 2,
+        5 | 10 | 12 => 3,
+        _ => 0,
+    };
+    u64::from(entry.count) << shift
 }
 
 pub(crate) fn raw_error(path: &Path, source: rawler::RawlerError) -> DecodeError {
@@ -768,6 +802,12 @@ mod tests {
         );
     }
 
+    const LOOPS: Option<&str> = Some("its IFD chain loops back on itself");
+
+    fn ifd_chain_loops(reader: impl Read + Seek) -> bool {
+        tiff_damage(reader) == LOOPS
+    }
+
     #[test]
     fn a_chain_that_comes_back_on_itself_loops() {
         for big in [false, true] {
@@ -784,8 +824,77 @@ mod tests {
         assert!(!ifd_chain_loops(Cursor::new(b"GIF89a".to_vec())));
         for name in RAWS {
             let source = open_raw(&fixture(name)).unwrap();
-            assert!(!ifd_chain_loops(source.reader()), "{name}");
+            assert_eq!(tiff_damage(source.reader()), None, "{name}");
         }
+    }
+
+    /// A little-endian TIFF whose IFD0 holds one LONG entry `tag` of `count` values, each
+    /// naming one small IFD after them.
+    fn pointing(tag: u16, count: u32) -> Vec<u8> {
+        let small = 26 + 4 * count;
+        let mut out = b"II".to_vec();
+        out.extend(42u16.to_le_bytes());
+        out.extend(8u32.to_le_bytes());
+        out.extend(1u16.to_le_bytes());
+        out.extend(tag.to_le_bytes());
+        out.extend(4u16.to_le_bytes());
+        out.extend(count.to_le_bytes());
+        out.extend(26u32.to_le_bytes());
+        out.extend(0u32.to_le_bytes());
+        for _ in 0..count {
+            out.extend(small.to_le_bytes());
+        }
+        out.extend(1u16.to_le_bytes());
+        out.extend([0, 1, 3, 0, 1, 0, 0, 0, 64, 0, 0, 0]);
+        out.extend(0u32.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn a_pointer_to_thousands_of_sub_ifds_is_damage() {
+        for tag in SUB_IFD_TAGS.into_iter().filter(|&t| t != 0x8773) {
+            assert_eq!(
+                tiff_damage(Cursor::new(pointing(tag, MAX_SUB_IFDS))),
+                None,
+                "{tag:#x}"
+            );
+            assert_eq!(
+                tiff_damage(Cursor::new(pointing(tag, MAX_SUB_IFDS + 1))),
+                Some("its IFDs point to more sub-IFDs than any camera writes"),
+                "{tag:#x}"
+            );
+        }
+        assert_eq!(
+            tiff_damage(Cursor::new(pointing(0x0100, 40_000))),
+            None,
+            "a long array under another tag names no IFDs"
+        );
+    }
+
+    #[test]
+    fn entries_claiming_more_than_twice_the_file_are_damage() {
+        let claiming = |count: u32| {
+            let mut out = b"II".to_vec();
+            out.extend(42u16.to_le_bytes());
+            out.extend(8u32.to_le_bytes());
+            out.extend(1u16.to_le_bytes());
+            out.extend([0x0F, 0x01, 1, 0]);
+            out.extend(count.to_le_bytes());
+            out.extend(26u32.to_le_bytes());
+            out.extend(0u32.to_le_bytes());
+            out.resize(1000, 0);
+            out
+        };
+        assert_eq!(tiff_damage(Cursor::new(claiming(2000))), None);
+        assert_eq!(
+            tiff_damage(Cursor::new(claiming(2001))),
+            Some("its IFDs claim more data than the file holds")
+        );
+        assert_eq!(
+            tiff_damage(Cursor::new(claiming(u32::MAX))),
+            Some("its IFDs claim more data than the file holds"),
+            "a count no file could hold"
+        );
     }
 
     #[test]

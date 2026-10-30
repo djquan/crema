@@ -16,7 +16,7 @@ use rawler::rawsource::RawSource;
 use rawler::tags::{DngTag, TiffCommonTag};
 
 use crate::decode::{
-    DecodeError, HEAD, classify, contain, ifd_chain_loops, open_raw, raw_decoder, raw_error,
+    DecodeError, HEAD, classify, contain, open_raw, raw_decoder, raw_error, tiff_damage,
 };
 
 /// The info-panel facts about a file. Every field is optional because cameras and editors
@@ -142,7 +142,7 @@ fn shot_from_source(path: &Path, source: &RawSource) -> Option<ShotInfo> {
 /// bytes, so the IFDs are parsed through `file`, reading only them, and the decoder is handed
 /// an empty source. `None` when `file` is not a DNG.
 fn dng_shot_info(path: &Path, mut file: impl Read + Seek) -> Option<ShotInfo> {
-    if ifd_chain_loops(&mut file) {
+    if tiff_damage(&mut file).is_some() {
         return None;
     }
     file.seek(SeekFrom::Start(0)).ok()?;

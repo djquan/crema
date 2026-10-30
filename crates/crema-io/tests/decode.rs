@@ -576,6 +576,59 @@ fn returns<T: Send + 'static>(what: &str, read: impl FnOnce() -> T + Send + 'sta
         .unwrap_or_else(|_| panic!("{what} hung"))
 }
 
+/// The first 8 MB of the 61 MP ARW with one bit-rotted byte: the second count byte of
+/// IFD0's Exif-IFD pointer, so the pointer names 42241 sub-IFDs of garbage.
+fn bit_rotted_arw() -> Vec<u8> {
+    let mut bytes = std::fs::read(raw_fixture("DSC00294.ARW")).unwrap();
+    bytes.truncate(8 << 20);
+    assert_eq!(bytes[207], 0, "the Exif pointer's count is 1");
+    bytes[207] = 0xA5;
+    bytes
+}
+
+#[test]
+fn a_raw_whose_ifds_claim_more_than_the_file_is_refused_at_once() {
+    let dir = common::TempDir::new("bit-rot");
+    let path = dir.path().join("rot.ARW");
+    std::fs::write(&path, bit_rotted_arw()).unwrap();
+    let started = std::time::Instant::now();
+    let p = path.clone();
+    let info = returns("read_shot_info", move || {
+        read_shot_info(&p).map_err(|e| e.to_string())
+    });
+    let p = path.clone();
+    let exif = returns("read_exif", move || {
+        read_exif(&p).map_err(|e| e.to_string())
+    });
+    let p = path.clone();
+    let preview = returns("embedded_preview", move || embedded_preview(&p));
+    let p = path.clone();
+    let decoded = returns("decode", move || decode(&p).map(|_| ()));
+    let p = path.clone();
+    let scaled = returns("decode_scaled", move || decode_scaled(&p, 64).map(|_| ()));
+    let took = started.elapsed();
+    let expected = format!(
+        "{}: its IFDs point to more sub-IFDs than any camera writes",
+        path.display()
+    );
+    assert_eq!(info, Err(expected.clone()));
+    assert_eq!(exif, Err(expected));
+    for (what, result) in [
+        ("preview", preview.map(|_| ())),
+        ("decode", decoded),
+        ("decode_scaled", scaled),
+    ] {
+        assert!(
+            matches!(result, Err(DecodeError::Damaged { .. })),
+            "{what}: {result:?}"
+        );
+    }
+    assert!(
+        took < std::time::Duration::from_secs(2),
+        "refused before rawler allocates for it: {took:?}"
+    );
+}
+
 #[test]
 fn a_file_whose_ifd_chain_loops_is_an_error_not_a_hang() {
     let dir = common::TempDir::new("cyclic");
