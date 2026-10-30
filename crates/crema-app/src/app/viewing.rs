@@ -509,7 +509,7 @@ impl App {
                 match (viewer.picker.take(), point) {
                     (Some(Picker::WhiteBalance), Some(point)) => self.sample_white(Some(point)),
                     (Some(Picker::HslBand), Some(point)) => {
-                        if let Some(band) = viewer.band_at(point, viewport) {
+                        if let Some(band) = viewer.band_at(point) {
                             viewer.hsl_band = band;
                             viewer.expanded[Section::Hsl.index()] = true;
                         }

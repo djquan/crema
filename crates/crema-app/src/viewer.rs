@@ -103,8 +103,9 @@ pub enum Quality {
 pub enum Placement {
     /// A stand-in, the thumbnail or embedded preview, fitted to the viewport.
     Fit,
-    /// `window` of a frame at `scale` frame pixels per full-resolution pixel.
-    At { scale: f32, x: u32, y: u32 },
+    /// The window at `(x, y)` of the whole picture rendered `frame` big. A draft's frame
+    /// is about half the view's, rounded, so each axis scales by its own ratio.
+    At { frame: (u32, u32), x: u32, y: u32 },
 }
 
 /// A picture ready to draw.
@@ -186,13 +187,14 @@ impl View {
     pub fn rect(&self, placement: Placement, size: (u32, u32), viewport: (f32, f32)) -> Rectangle {
         match placement {
             Placement::Fit => fit_rect(size, viewport),
-            Placement::At { scale, x, y } => {
-                let k = self.scale / scale;
+            Placement::At { frame, x, y } => {
+                let kx = self.frame.0 as f32 / frame.0 as f32;
+                let ky = self.frame.1 as f32 / frame.1 as f32;
                 Rectangle {
-                    x: x as f32 * k - self.window.x as f32 + self.offset.0,
-                    y: y as f32 * k - self.window.y as f32 + self.offset.1,
-                    width: size.0 as f32 * k,
-                    height: size.1 as f32 * k,
+                    x: x as f32 * kx - self.window.x as f32 + self.offset.0,
+                    y: y as f32 * ky - self.window.y as f32 + self.offset.1,
+                    width: size.0 as f32 * kx,
+                    height: size.1 as f32 * ky,
                 }
             }
         }
@@ -305,8 +307,8 @@ pub struct Plan {
 /// The smallest pyramid level that still covers the frame, and the frame and window at
 /// the quality asked for. `levels` are the pyramid's sizes, largest first.
 pub fn plan(levels: &[(u32, u32)], edits: &EditParams, view: &View, quality: Quality) -> Plan {
-    let (scale, frame, window) = match quality {
-        Quality::Full => (view.scale, view.frame, view.window),
+    let (frame, window) = match quality {
+        Quality::Full => (view.frame, view.window),
         Quality::Draft => {
             let d = DRAFT_DIVISOR;
             let frame = (
@@ -321,7 +323,7 @@ pub fn plan(levels: &[(u32, u32)], edits: &EditParams, view: &View, quality: Qua
                 width: ((view.window.width as f32 / d).ceil() as u32).clamp(1, frame.0 - x),
                 height: ((view.window.height as f32 / d).ceil() as u32).clamp(1, frame.1 - y),
             };
-            (view.scale / d, frame, window)
+            (frame, window)
         }
     };
     let level = (0..levels.len())
@@ -336,7 +338,7 @@ pub fn plan(levels: &[(u32, u32)], edits: &EditParams, view: &View, quality: Qua
         frame,
         window,
         placement: Placement::At {
-            scale,
+            frame,
             x: window.x,
             y: window.y,
         },
@@ -649,15 +651,13 @@ impl Viewer {
     }
 
     /// The band whose hue the presented frame shows at `point`, a fraction of the frame.
-    pub fn band_at(&self, point: [f32; 2], viewport: (f32, f32)) -> Option<u8> {
+    pub fn band_at(&self, point: [f32; 2]) -> Option<u8> {
         let frame = self.frame.as_ref()?;
-        let view = self.view(viewport)?;
-        let Placement::At { scale, x, y } = frame.placement else {
+        let Placement::At { frame: whole, x, y } = frame.placement else {
             return None;
         };
-        let k = scale / view.scale;
-        let px = (point[0] * view.frame.0 as f32 * k) as i64 - i64::from(x);
-        let py = (point[1] * view.frame.1 as f32 * k) as i64 - i64::from(y);
+        let px = (point[0] * whole.0 as f32) as i64 - i64::from(x);
+        let py = (point[1] * whole.1 as f32) as i64 - i64::from(y);
         let rgb = rgb_at(&frame.image, px, py)?;
         hue(rgb).map(nearest_band)
     }
@@ -918,7 +918,7 @@ mod tests {
         let v = view(Zoom::Fit, FULL, PORT);
         let full = v.rect(
             Placement::At {
-                scale: v.scale,
+                frame: v.frame,
                 x: 0,
                 y: 0,
             },
@@ -931,17 +931,14 @@ mod tests {
         );
         let draft = v.rect(
             Placement::At {
-                scale: v.scale / 2.0,
+                frame: (500, 334),
                 x: 0,
                 y: 0,
             },
             (500, 334),
             PORT,
         );
-        assert_eq!(
-            draft.width, 1000.0,
-            "a half-size draft is stretched to fill"
-        );
+        assert_eq!(draft, full, "a half-size draft is stretched to fill");
         let preview = v.rect(Placement::Fit, (1616, 1080), PORT);
         assert!((preview.width - 1000.0).abs() < 1e-3);
         assert!((preview.y - (800.0 - 1080.0 * 1000.0 / 1616.0) / 2.0).abs() < 1e-3);
@@ -955,7 +952,7 @@ mod tests {
         );
         let stale = zoomed.rect(
             Placement::At {
-                scale: 1.0,
+                frame: zoomed.frame,
                 x: zoomed.window.x + 10,
                 y: zoomed.window.y,
             },
@@ -974,6 +971,44 @@ mod tests {
     }
 
     #[test]
+    fn a_draft_frame_lands_exactly_on_the_full_frame() {
+        let edits = EditParams::default();
+        let zooms = [
+            Zoom::Fit,
+            Zoom::Scale {
+                scale: 0.33375,
+                center: [0.71, 0.29],
+            },
+        ];
+        for zoom in zooms {
+            let v = view(zoom, FULL, PORT);
+            assert!(v.frame.1 % 2 == 1, "an odd frame side: {:?}", v.frame);
+            for quality in [Quality::Full, Quality::Draft] {
+                let p = plan(&levels(), &edits, &v, quality);
+                let size = (p.window.width, p.window.height);
+                let rect = v.rect(p.placement, size, PORT);
+                let at = |x: u32, y: u32| {
+                    (
+                        rect.x + (x as f32 - p.window.x as f32) * rect.width / size.0 as f32,
+                        rect.y + (y as f32 - p.window.y as f32) * rect.height / size.1 as f32,
+                    )
+                };
+                let start = (
+                    v.offset.0 - v.window.x as f32,
+                    v.offset.1 - v.window.y as f32,
+                );
+                let end = (start.0 + v.frame.0 as f32, start.1 + v.frame.1 as f32);
+                for (got, want) in [(at(0, 0), start), (at(p.frame.0, p.frame.1), end)] {
+                    assert!(
+                        (got.0 - want.0).abs() < 1e-2 && (got.1 - want.1).abs() < 1e-2,
+                        "{zoom:?} {quality:?}: {got:?} should be {want:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn plans_take_the_smallest_level_that_covers_the_frame() {
         let edits = EditParams::default();
         let fit = view(Zoom::Fit, FULL, (2200.0, 1500.0));
@@ -989,7 +1024,7 @@ mod tests {
         assert_eq!(
             draft.placement,
             Placement::At {
-                scale: fit.scale / 2.0,
+                frame: (1100, 734),
                 x: 0,
                 y: 0
             }
