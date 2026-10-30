@@ -294,14 +294,15 @@ pub struct ExportSettings {
 /// Exports `items` in order, calling `done` with each one's index and outcome. The next item
 /// renders while the last one encodes and writes, so at most two rendered images are held at
 /// once, and files are written in order. Stops before writing the next item once `cancel` is
-/// set, dropping a render in flight; returns whether it was. A panic fails only the item it
-/// happened in.
+/// set, dropping a render in flight; returns whether that left any item undone. A panic
+/// fails only the item it happened in.
 pub fn export_batch(
     items: &[ExportItem],
     settings: &ExportSettings,
     cancel: &AtomicBool,
     mut done: impl FnMut(usize, Result<PathBuf, String>),
 ) -> bool {
+    let mut finished = 0;
     thread::scope(|scope| {
         let (rendered, renders) = mpsc::sync_channel(0);
         scope.spawn(move || {
@@ -318,9 +319,10 @@ pub fn export_batch(
             }
             let outcome = image.and_then(|image| contained(item, || write(item, settings, &image)));
             done(index, outcome);
+            finished += 1;
         }
     });
-    cancel.load(Ordering::Relaxed)
+    finished < items.len()
 }
 
 fn render(item: &ExportItem, settings: &ExportSettings) -> Result<Rgb16Image, String> {
@@ -348,7 +350,8 @@ fn write(
         kept: item.metadata.as_ref(),
     };
     let bytes = encode(image, settings.format, &tags).map_err(|e| label(&e))?;
-    fs::create_dir_all(&settings.folder).map_err(|e| label(&e))?;
+    fs::create_dir_all(&settings.folder)
+        .map_err(|e| format!("{}: {e}", settings.folder.display()))?;
     write_new(
         &settings.folder,
         &item.stem,

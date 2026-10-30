@@ -343,6 +343,71 @@ fn cancelling_stops_before_the_next_item() {
 }
 
 #[test]
+fn a_cancel_after_the_last_write_is_not_a_cancelled_batch() {
+    let dir = TempDir::new("batch-cancel-last");
+    let source = dir.copy_fixture("IMG_4002.JPG", "IMG_4002.JPG");
+    let settings = ExportSettings {
+        format: ExportFormat::Jpeg(JpegQuality::new(80).unwrap()),
+        long_edge: NonZeroU32::new(100),
+        border: None,
+        dpi: Dpi::default(),
+        copyright: None,
+        folder: dir.path().join("out"),
+    };
+    let items: Vec<ExportItem> = (0..2)
+        .map(|i| ExportItem {
+            source: source.clone(),
+            edits: EditParams::default(),
+            stem: format!("n{i}"),
+            metadata: None,
+        })
+        .collect();
+    let cancel = AtomicBool::new(false);
+    let mut done = Vec::new();
+    let cancelled = export_batch(&items, &settings, &cancel, |i, r| {
+        assert!(r.is_ok());
+        done.push(i);
+        if i == 1 {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    });
+    assert_eq!(done, [0, 1]);
+    assert!(!cancelled, "every item was written");
+}
+
+#[test]
+fn a_folder_that_cannot_be_made_is_reported_against_the_folder() {
+    let dir = TempDir::new("batch-folder");
+    let source = dir.copy_fixture("IMG_4002.JPG", "photos/IMG_4002.JPG");
+    let blocker = dir.write("file", b"not a folder");
+    let folder = blocker.join("exports");
+    let settings = ExportSettings {
+        format: ExportFormat::Png,
+        long_edge: NonZeroU32::new(50),
+        border: None,
+        dpi: Dpi::default(),
+        copyright: None,
+        folder: folder.clone(),
+    };
+    let items = [ExportItem {
+        source: source.clone(),
+        edits: EditParams::default(),
+        stem: "x".into(),
+        metadata: None,
+    }];
+    let mut results = Vec::new();
+    export_batch(&items, &settings, &AtomicBool::new(false), |_, r| {
+        results.push(r)
+    });
+    let error = results[0].as_ref().unwrap_err();
+    assert!(
+        error.starts_with(&format!("{}: ", folder.display())),
+        "{error}"
+    );
+    assert!(!error.contains("IMG_4002"), "{error}");
+}
+
+#[test]
 fn a_batch_cancelled_before_it_starts_writes_nothing() {
     let dir = TempDir::new("batch-cancel-first");
     let source = dir.copy_fixture("IMG_4002.JPG", "IMG_4002.JPG");
