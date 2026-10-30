@@ -131,6 +131,20 @@ pub struct Frame {
     pub elapsed: Duration,
 }
 
+/// iced_wgpu uploads an RGBA image this big or bigger on its one background thread, an
+/// image at a time and each waiting on the GPU, and draws nothing for it until then. A
+/// smaller one it uploads within the frame that first draws it.
+const BACKGROUND_UPLOAD_BYTES: usize = 2 * 1024 * 1024;
+
+impl Frame {
+    /// The renderer draws this frame the first time it is on screen, without an
+    /// allocation first. Allocating one anyway would queue it behind every other
+    /// side's upload on iced's background thread.
+    pub fn draws_at_once(&self) -> bool {
+        self.width as usize * self.height as usize * 4 < BACKGROUND_UPLOAD_BYTES
+    }
+}
+
 /// What the viewer shows of the frame at its current zoom.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct View {

@@ -19,6 +19,36 @@ const CURVE_GRAB: f32 = 0.04;
 const CURVE_GAP: f32 = 0.01;
 
 impl App {
+    /// Puts `frame` on screen now when the renderer can draw it at once, or has the
+    /// renderer take it into memory first so the picture before it stays up meanwhile.
+    fn offer(&mut self, session: u64, frame: Frame) -> Vec<Effect> {
+        if frame.draws_at_once() {
+            self.present(session, frame);
+            Vec::new()
+        } else {
+            vec![Effect::Present {
+                session,
+                frame: Box::new(frame),
+            }]
+        }
+    }
+
+    fn present(&mut self, session: u64, frame: Frame) {
+        let Some(viewer) = self.session_mut(session) else {
+            return;
+        };
+        let show = match frame.placement {
+            Placement::Fit => viewer
+                .frame
+                .as_ref()
+                .is_none_or(|f| f.placement == Placement::Fit && f.width < frame.width),
+            Placement::At { .. } => viewer.renders.finished(frame.generation),
+        };
+        if show {
+            viewer.show(frame);
+        }
+    }
+
     /// The messages `App::update` routes to the viewer.
     pub(super) fn update_viewer(&mut self, message: Message) -> Vec<Effect> {
         match message {
@@ -33,10 +63,7 @@ impl App {
                     Vec::new()
                 }
             }
-            Message::Previewed { session, preview } => vec![Effect::Present {
-                session,
-                frame: Box::new(stand_in(preview)),
-            }],
+            Message::Previewed { session, preview } => self.offer(session, stand_in(preview)),
             Message::Decoded { session, result } => {
                 let Some(viewer) = self.session_mut(session) else {
                     return Vec::new();
@@ -62,10 +89,7 @@ impl App {
                     return Vec::new();
                 };
                 match result {
-                    Ok(frame) if viewer.renders.newer(generation) => vec![Effect::Present {
-                        session,
-                        frame: Box::new(frame),
-                    }],
+                    Ok(frame) if viewer.renders.newer(generation) => self.offer(session, frame),
                     Ok(_) => Vec::new(),
                     Err(reason) => {
                         viewer.renders.finished(generation);
@@ -75,18 +99,7 @@ impl App {
                 }
             }
             Message::Presented { session, frame } => {
-                if let Some(viewer) = self.session_mut(session) {
-                    let show = match frame.placement {
-                        Placement::Fit => viewer
-                            .frame
-                            .as_ref()
-                            .is_none_or(|f| f.placement == Placement::Fit && f.width < frame.width),
-                        Placement::At { .. } => viewer.renders.finished(frame.generation),
-                    };
-                    if show {
-                        viewer.show(*frame);
-                    }
-                }
+                self.present(session, *frame);
                 Vec::new()
             }
             Message::Sampled {

@@ -1444,14 +1444,20 @@ mod viewing {
     #[test]
     fn a_render_goes_on_screen_only_once_the_renderer_holds_it() {
         let mut h = Harness::fixtures();
+        h.send(Message::ScaleFactor(2.0));
         h.view(JPEG);
         let before = on_screen(&h).generation;
         h.send(Message::Zoom(ZoomTo::Scale(1.0)));
         let job = h.renders.pop().expect("a render for the zoom");
+        let frame = job.run();
+        assert!(
+            !frame.draws_at_once(),
+            "a retina render uploads in the background"
+        );
         let effects = h.app.update(Message::Rendered {
             session: job.session,
             generation: job.generation,
-            result: Ok(job.run()),
+            result: Ok(frame),
         });
         assert_eq!(
             on_screen(&h).generation,
@@ -1469,8 +1475,30 @@ mod viewing {
     }
 
     #[test]
+    fn a_render_the_renderer_draws_at_once_goes_on_screen_at_once() {
+        let mut h = Harness::fixtures();
+        h.view(JPEG);
+        h.send(Message::Zoom(ZoomTo::Scale(1.0)));
+        let job = h.renders.pop().expect("a render for the zoom");
+        let frame = job.run();
+        assert!(frame.draws_at_once(), "{}x{}", frame.width, frame.height);
+        let effects = h.app.update(Message::Rendered {
+            session: job.session,
+            generation: job.generation,
+            result: Ok(frame),
+        });
+        assert!(
+            effects.is_empty(),
+            "no allocation queues it behind other uploads: {effects:?}"
+        );
+        assert_eq!(on_screen(&h).generation, job.generation);
+        assert!(h.viewer().settled());
+    }
+
+    #[test]
     fn an_older_render_uploaded_late_never_covers_a_newer_one() {
         let mut h = Harness::fixtures();
+        h.send(Message::ScaleFactor(2.0));
         h.view(JPEG);
         h.send(Message::Zoom(ZoomTo::Scale(1.0)));
         h.send(Message::Zoom(ZoomTo::Fit));
@@ -1485,6 +1513,10 @@ mod viewing {
         };
         let late = present(&mut h, &older);
         let early = present(&mut h, &newer);
+        assert!(
+            !late.is_empty() && !early.is_empty(),
+            "both wait on an upload"
+        );
         h.perform(early);
         h.perform(late);
         assert_eq!(on_screen(&h).generation, newer.generation);
