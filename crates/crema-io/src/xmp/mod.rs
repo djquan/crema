@@ -241,19 +241,16 @@ pub fn read(asset: &Asset) -> Result<Sidecar, XmpError> {
     }
 }
 
-/// Patches the asset's sidecar, creating it from the embedded packet (or a minimal document)
-/// when it does not exist. The write is atomic and skipped when nothing would change.
+/// Patches the asset's current document (see [`read`]) into its sidecar, starting from a
+/// minimal document when there is none. The write is atomic and skipped when the document
+/// would not change.
 pub fn write(asset: &Asset, change: &SidecarChange) -> Result<(), XmpError> {
-    let path = asset.sidecar_path();
-    let existing = read_sidecar(&path)?;
-    let base = match &existing {
-        Some(doc) => doc.clone(),
-        None => embedded_document(asset)?.unwrap_or_else(|| MINIMAL_DOCUMENT.to_string()),
-    };
-    let patched = patch(&base, change)?;
-    if existing.as_deref() == Some(patched.as_str()) {
+    let current = current_document(asset)?;
+    let patched = patch(current.as_deref().unwrap_or(MINIMAL_DOCUMENT), change)?;
+    if current.as_deref() == Some(patched.as_str()) {
         return Ok(());
     }
+    let path = asset.sidecar_path();
     write_atomically(&path, patched.as_bytes()).map_err(|source| XmpError::Io { path, source })
 }
 
@@ -264,8 +261,11 @@ fn current_document(asset: &Asset) -> Result<Option<String>, XmpError> {
     }
 }
 
+/// The sidecar's text, or `None` when there is no sidecar. An empty or blank file counts as
+/// none, since another app may have created it and crashed before writing a document.
 fn read_sidecar(path: &Path) -> Result<Option<String>, XmpError> {
     match fs::read(path) {
+        Ok(bytes) if bytes.iter().all(u8::is_ascii_whitespace) => Ok(None),
         Ok(bytes) => String::from_utf8(bytes)
             .map(Some)
             .map_err(|_| XmpError::NotUtf8(path.to_path_buf())),

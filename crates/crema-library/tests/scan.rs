@@ -347,6 +347,23 @@ fn malformed_sidecar_and_exif_are_warnings_not_failures() {
 }
 
 #[test]
+fn a_damaged_image_without_a_sidecar_warns_only_about_its_exif() {
+    let dir = TempDir::new("damaged");
+    dir.write("empty.jpg", b"");
+    dir.write("cut.jpg", &[0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x40, b'E', b'x']);
+    let batches = scan_all(&[root(dir.path(), false)]);
+    assert_eq!(by_name(&batches).len(), 2);
+    let warnings = &batches[0].warnings;
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(
+        warnings
+            .iter()
+            .all(|w| matches!(w.problem, Problem::Exif(_))),
+        "no warning names a sidecar that does not exist: {warnings:?}"
+    );
+}
+
+#[test]
 fn assets_sharing_a_stem_each_read_their_own_sidecar() {
     let dir = TempDir::new("shared-stem");
     dir.copy_fixture("IMG_3324.HEIC", "X.HEIC");

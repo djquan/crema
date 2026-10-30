@@ -500,6 +500,90 @@ fn write_starts_from_a_minimal_document_without_any_packet() {
 }
 
 #[test]
+fn a_damaged_original_still_takes_a_flag() {
+    let dir = TempDir::new("damaged");
+    let arw = fs::read(raw_fixture("DSC00294.ARW")).unwrap();
+    let jpeg = fs::read(raw_fixture("IMG_4002.JPG")).unwrap();
+    for (name, bytes) in [
+        ("empty.jpg", &[][..]),
+        ("short.ARW", &arw[..64]),
+        ("cut.jpg", &jpeg[..40]),
+    ] {
+        let path = dir.path().join(name);
+        fs::write(&path, bytes).unwrap();
+        let asset = single(path);
+        let before = xmp::read(&asset).unwrap();
+        assert_eq!(
+            (before.rating, before.flag),
+            (Rating::UNRATED, Flag::None),
+            "{name}"
+        );
+
+        xmp::write(
+            &asset,
+            &SidecarChange {
+                flag: Some(Flag::Rejected),
+                ..SidecarChange::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let doc = fs::read_to_string(asset.sidecar_path()).unwrap();
+        assert!(
+            doc.starts_with("<x:xmpmeta"),
+            "{name}: seeded from the minimal document"
+        );
+        assert_eq!(xmp::read(&asset).unwrap().flag, Flag::Rejected, "{name}");
+    }
+}
+
+#[test]
+fn an_empty_sidecar_reads_as_absent_and_takes_a_write() {
+    let dir = TempDir::new("empty-sidecar");
+    for blank in ["", " \n\t\r\n"] {
+        let raw = single(dir.copy_raw_fixture("P8020007.ORF"));
+        fs::write(raw.sidecar_path(), blank).unwrap();
+        assert_eq!(xmp::read(&raw).unwrap().rating, Rating::UNRATED);
+        xmp::write(
+            &raw,
+            &SidecarChange {
+                rating: Some(rating(3)),
+                ..SidecarChange::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(xmp::read(&raw).unwrap().rating, rating(3), "{blank:?}");
+
+        let jpeg = dir.copy_raw_fixture("IMG_4002.JPG");
+        let asset = single(jpeg.clone());
+        fs::write(asset.sidecar_path(), blank).unwrap();
+        let packet = embedded_xmp(&jpeg).unwrap().unwrap();
+        assert_eq!(
+            xmp::read(&asset).unwrap().rating,
+            xmp::parse(&packet).unwrap().rating,
+            "an empty sidecar falls back to the embedded packet"
+        );
+        xmp::write(
+            &asset,
+            &SidecarChange {
+                rating: Some(rating(2)),
+                ..SidecarChange::default()
+            },
+        )
+        .unwrap();
+        let sidecar = fs::read_to_string(asset.sidecar_path()).unwrap();
+        assert_eq!(inserted_text(&packet, &sidecar), " xmp:Rating=\"2\"");
+    }
+}
+
+#[test]
+fn a_change_that_leaves_the_document_as_it_is_writes_nothing() {
+    let dir = TempDir::new("noop");
+    let asset = single(dir.copy_raw_fixture("IMG_4002.JPG"));
+    xmp::write(&asset, &SidecarChange::default()).unwrap();
+    assert_eq!(dir.entries(), ["IMG_4002.JPG"]);
+}
+
+#[test]
 fn read_prefers_the_sidecar_over_the_embedded_packet() {
     let dir = TempDir::new("prefer");
     let asset = single(dir.copy_raw_fixture("DSC00294.ARW"));

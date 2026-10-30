@@ -12,23 +12,22 @@ const TIFF_XMP_TAG: u16 = 700;
 
 /// The XMP packet a file carries inside itself: the APP1 segment of a JPEG, or TIFF tag 700
 /// in IFD0 of a TIFF, DNG, or other TIFF-based RAW. PNG, HEIC, and non-TIFF RAWs (ORF's
-/// header is not TIFF's) return `None`.
+/// header is not TIFF's) return `None`, and so does a file cut off before its packet ends.
 pub fn embedded_xmp(path: &Path) -> Result<Option<String>, XmpError> {
     let format = classify(path).map_err(|_| XmpError::UnknownFormat(path.to_path_buf()))?;
     let io_error = |source| XmpError::Io {
         path: path.to_path_buf(),
         source,
     };
-    let packet = match format {
-        Format::Jpeg => {
-            let mut reader = BufReader::new(fs::File::open(path).map_err(io_error)?);
-            jpeg_xmp(&mut reader).map_err(io_error)?
-        }
-        Format::Tiff | Format::Raw(_) => {
-            let mut reader = BufReader::new(fs::File::open(path).map_err(io_error)?);
-            tiff_xmp(&mut reader).map_err(io_error)?
-        }
-        Format::Png | Format::Heic => None,
+    let find: fn(&mut BufReader<fs::File>) -> io::Result<Option<Vec<u8>>> = match format {
+        Format::Jpeg => jpeg_xmp,
+        Format::Tiff | Format::Raw(_) => tiff_xmp,
+        Format::Png | Format::Heic => return Ok(None),
+    };
+    let mut reader = BufReader::new(fs::File::open(path).map_err(io_error)?);
+    let packet = match find(&mut reader) {
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => None,
+        found => found.map_err(io_error)?,
     };
     packet
         .map(|bytes| String::from_utf8(bytes).map_err(|_| XmpError::NotUtf8(path.to_path_buf())))
@@ -221,6 +220,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_file_cut_off_before_its_packet_has_none() {
+        let mut jpeg = vec![0xFF, 0xD8];
+        jpeg.extend(segment(
+            0xE1,
+            &[JPEG_XMP_SIGNATURE, b"<x:xmpmeta/>"].concat(),
+        ));
+        let tiff = tiff_with_tag(true, 1, b"<x:xmpmeta>packet</x:xmpmeta>");
+        let dir = std::env::temp_dir().join(format!("crema-io-cut-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for (name, bytes) in [("cut.jpg", &jpeg), ("cut.tif", &tiff)] {
+            for len in 0..bytes.len() - 1 {
+                let path = dir.join(name);
+                fs::write(&path, &bytes[..len]).unwrap();
+                assert_eq!(
+                    embedded_xmp(&path).unwrap(),
+                    None,
+                    "{name} cut to {len} bytes"
+                );
+            }
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
