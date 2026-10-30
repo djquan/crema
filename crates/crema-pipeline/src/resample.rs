@@ -28,10 +28,46 @@ pub fn resize(src: &LinearImage, width: u32, height: u32) -> LinearImage {
 /// The `window` of `resize(src, width, height)`, computing only its pixels and reading only
 /// the source rows under it.
 pub fn resize_window(src: &LinearImage, width: u32, height: u32, window: Window) -> LinearImage {
-    let (sw, sh) = (src.width as usize, src.height as usize);
+    let whole = Window::whole(src.width, src.height);
+    resize_part(src, whole, (src.width, src.height), width, height, window)
+}
+
+/// The rectangle of a `source`-sized image that `resize_window(.., width, height, window)`
+/// reads.
+pub fn source_rect(source: (u32, u32), width: u32, height: u32, window: Window) -> Window {
+    let span = |src: u32, dst: u32, start: u32, len: u32| {
+        if src == 0 || dst == 0 || len == 0 {
+            return (0, 0);
+        }
+        let prints = &footprints(src as usize, dst as usize)[start as usize..][..len as usize];
+        let first = prints[0].0;
+        let end = prints.last().map_or(first, |(f, w)| f + w.len());
+        (first as u32, (end - first) as u32)
+    };
+    let (x, w) = span(source.0, width, window.x, window.width);
+    let (y, h) = span(source.1, height, window.y, window.height);
+    Window {
+        x,
+        y,
+        width: w,
+        height: h,
+    }
+}
+
+/// `resize_window` for a `source`-sized image of which only `part`, its `rect`, is at
+/// hand. `rect` must cover `source_rect(source, width, height, window)`.
+pub fn resize_part(
+    part: &LinearImage,
+    rect: Window,
+    source: (u32, u32),
+    width: u32,
+    height: u32,
+    window: Window,
+) -> LinearImage {
+    let (sw, sh) = (source.0 as usize, source.1 as usize);
     let (ww, wh) = (window.width as usize, window.height as usize);
     if sw == 0 || sh == 0 || ww == 0 || wh == 0 {
-        return src
+        return part
             .with_pixels(window.width, window.height, vec![[0.0; 3]; ww * wh])
             .expect("sized to match");
     }
@@ -41,13 +77,14 @@ pub fn resize_window(src: &LinearImage, width: u32, height: u32, window: Window)
     let bottom = ys
         .last()
         .map_or(top, |(first, weights)| first + weights.len());
+    let (px, py, pw) = (rect.x as usize, rect.y as usize, part.width as usize);
     let mut wide = vec![[0.0f32; 3]; ww * (bottom - top)];
     wide.par_chunks_mut(ww).enumerate().for_each(|(i, row)| {
-        let y = top + i;
-        let src_row = &src.pixels[y * sw..(y + 1) * sw];
+        let y = top + i - py;
+        let src_row = &part.pixels[y * pw..(y + 1) * pw];
         for (p, (first, weights)) in row.iter_mut().zip(xs) {
             *p = weights.iter().enumerate().fold([0.0; 3], |acc, (k, wt)| {
-                let s = src_row[first + k];
+                let s = src_row[first + k - px];
                 std::array::from_fn(|c| acc[c] + s[c] * wt)
             });
         }
@@ -65,7 +102,7 @@ pub fn resize_window(src: &LinearImage, width: u32, height: u32, window: Window)
                 }
             }
         });
-    src.with_pixels(window.width, window.height, pixels)
+    part.with_pixels(window.width, window.height, pixels)
         .expect("sized to match")
 }
 
@@ -171,7 +208,70 @@ mod tests {
                         assert_eq!(got, want, "{dw}x{dh} {window:?} at ({x}, {y})");
                     }
                 }
+                let rect = source_rect((w, h), dw, dh, window);
+                let cut = LinearImage::new(
+                    rect.width,
+                    rect.height,
+                    (rect.y..rect.y + rect.height)
+                        .flat_map(|y| {
+                            src.pixels
+                                [(y * w + rect.x) as usize..(y * w + rect.x + rect.width) as usize]
+                                .iter()
+                                .copied()
+                        })
+                        .collect(),
+                )
+                .unwrap();
+                assert_eq!(
+                    resize_part(&cut, rect, (w, h), dw, dh, window),
+                    part,
+                    "{dw}x{dh} {window:?} from its source rect {rect:?} alone"
+                );
             }
         }
+    }
+
+    #[test]
+    fn the_source_rect_is_only_what_the_window_covers() {
+        let rect = source_rect(
+            (100, 50),
+            10,
+            5,
+            Window {
+                x: 2,
+                y: 1,
+                width: 3,
+                height: 2,
+            },
+        );
+        assert_eq!(
+            rect,
+            Window {
+                x: 20,
+                y: 10,
+                width: 30,
+                height: 20
+            }
+        );
+        let up = source_rect(
+            (10, 10),
+            30,
+            30,
+            Window {
+                x: 4,
+                y: 4,
+                width: 1,
+                height: 1,
+            },
+        );
+        assert_eq!(
+            (up.x, up.y, up.width, up.height),
+            (1, 1, 1, 1),
+            "enlarging reads one pixel"
+        );
+        assert_eq!(
+            source_rect((0, 5), 3, 3, Window::whole(3, 3)),
+            Window::whole(0, 5)
+        );
     }
 }

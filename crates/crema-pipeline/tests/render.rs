@@ -1173,6 +1173,94 @@ fn a_window_renders_the_same_pixels_as_the_whole_frame() {
 }
 
 #[test]
+fn a_window_under_every_geometry_is_exact_at_every_size() {
+    let mut rng = Rng::new(0xC0FFEE);
+    let crops = [
+        None,
+        Some(CropRect {
+            x: 0.2,
+            y: 0.1,
+            width: 0.5,
+            height: 0.7,
+        }),
+    ];
+    let mut cases = 0;
+    for (w, h) in [(1, 1), (3, 2), (31, 47), (120, 80)] {
+        let src = noise_image(&mut rng, w, h);
+        for rotation in [
+            Rotation::Deg0,
+            Rotation::Deg90,
+            Rotation::Deg180,
+            Rotation::Deg270,
+        ] {
+            for straighten_deg in [0.0, 3.0, -12.5] {
+                for crop in crops {
+                    let mut edits = random_edits(&mut rng);
+                    edits.geometry = on(Geometry {
+                        rotation,
+                        straighten_deg,
+                        crop,
+                        ..Geometry::default()
+                    });
+                    edits.detail.enabled = false;
+                    let (sw, sh) = frame_size(w, h, &edits, OutputSpec::Full);
+                    for frame in [
+                        (sw, sh),
+                        (sw.div_ceil(3), sh.div_ceil(2)),
+                        (sw * 2 + 1, sh + 3),
+                    ] {
+                        let whole = render(
+                            &src,
+                            &edits,
+                            OutputSpec::Exact {
+                                width: frame.0,
+                                height: frame.1,
+                            },
+                        );
+                        for window in [
+                            Window::whole(frame.0, frame.1),
+                            Window {
+                                x: frame.0 / 3,
+                                y: frame.1 / 5,
+                                width: (frame.0 / 2).max(1),
+                                height: (frame.1 / 2).max(1),
+                            },
+                            Window {
+                                x: frame.0 - 1,
+                                y: frame.1 - 1,
+                                width: 1,
+                                height: 1,
+                            },
+                        ] {
+                            let part = render_window(&src, &edits, frame, window);
+                            assert_eq!((part.width, part.height), (window.width, window.height));
+                            for py in 0..window.height {
+                                let start = (((py + window.y) * frame.0 + window.x) * 4) as usize;
+                                let row = &whole.rgba8[start..start + (window.width * 4) as usize];
+                                let ours = &part.rgba8[(py * window.width * 4) as usize
+                                    ..((py + 1) * window.width * 4) as usize];
+                                assert_eq!(
+                                    ours, row,
+                                    "{w}x{h} {rotation:?} {straighten_deg} {crop:?} frame {frame:?} {window:?} row {py}"
+                                );
+                                for px in 0..window.width {
+                                    assert_eq!(
+                                        part.clipped.is_clipped(px, py),
+                                        whole.clipped.is_clipped(px + window.x, py + window.y)
+                                    );
+                                }
+                            }
+                            cases += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(cases, 4 * 4 * 3 * 2 * 3 * 3);
+}
+
+#[test]
 fn a_window_without_neighbourhood_ops_is_exact() {
     let mut rng = Rng::new(77);
     let src = noise_image(&mut rng, 90, 70);

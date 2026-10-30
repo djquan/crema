@@ -1,35 +1,31 @@
-use std::borrow::Cow;
+//! Quarter turn, then straighten, then crop, computed for one window of the result.
+//!
+//! ```text
+//!   source  --turn-->  turned (w x h)  --straighten-->  (sw x sh)  --crop-->  shaped
+//!                                                                              ^
+//!                                                             window: a rect of this
+//! ```
+//!
+//! Every output pixel maps back through the chain on its own, so a window costs only its
+//! own pixels: the turn is an index remap, straighten a bilinear sample of the turned
+//! image, the crop an offset.
 
-use crema_core::{CropRect, Geometry, LinearImage, Orientation, Rotation};
+use crema_core::{Geometry, LinearImage, Orientation, Rotation};
 use rayon::prelude::*;
 
+use crate::Window;
 use crate::param;
 
-/// Quarter turn, then straighten, then crop. An identity geometry borrows the source.
-pub fn apply<'a>(src: &'a LinearImage, geometry: &Geometry) -> Cow<'a, LinearImage> {
-    let mut image = Cow::Borrowed(src);
-    if geometry.rotation != Rotation::Deg0 {
-        image = Cow::Owned(rotate_quarter(&image, geometry.rotation));
-    }
-    if image.pixels.is_empty() {
-        return image;
-    }
-    let angle = param::straighten_deg(geometry.straighten_deg);
-    if angle != 0.0 {
-        image = Cow::Owned(straighten(&image, angle));
-    }
-    if let Some(rect) = geometry.crop {
-        image = Cow::Owned(crop(&image, rect));
-    }
-    image
+/// Nothing to do: the turn is none, the angle rounds to 0, and there is no crop.
+pub fn is_identity(geometry: &Geometry) -> bool {
+    geometry.rotation == Rotation::Deg0
+        && param::straighten_deg(geometry.straighten_deg) == 0.0
+        && geometry.crop.is_none()
 }
 
-/// The size `apply` gives a `width` by `height` source, without touching pixels.
+/// The size `window(src, geometry, ..)` works in, without touching pixels.
 pub fn shaped_size(width: u32, height: u32, geometry: &Geometry) -> (u32, u32) {
-    let (mut w, mut h) = match geometry.rotation {
-        Rotation::Deg0 | Rotation::Deg180 => (width as usize, height as usize),
-        Rotation::Deg90 | Rotation::Deg270 => (height as usize, width as usize),
-    };
+    let (mut w, mut h) = turned_size(width as usize, height as usize, geometry.rotation);
     if w == 0 || h == 0 {
         return (w as u32, h as u32);
     }
@@ -45,22 +41,109 @@ pub fn shaped_size(width: u32, height: u32, geometry: &Geometry) -> (u32, u32) {
     (w as u32, h as u32)
 }
 
-fn image(src: &LinearImage, width: usize, height: usize, pixels: Vec<[f32; 3]>) -> LinearImage {
-    src.with_pixels(width as u32, height as u32, pixels)
+/// `window` of the shaped image. A window reaching past it is cut to it.
+pub fn window(src: &LinearImage, geometry: &Geometry, window: Window) -> LinearImage {
+    let turned = Turned::new(src, geometry.rotation);
+    let (w, h) = (turned.width, turned.height);
+    let angle = param::straighten_deg(geometry.straighten_deg);
+    let (sw, sh) = if angle != 0.0 && w > 0 && h > 0 {
+        straightened_size(w, h, angle)
+    } else {
+        (w, h)
+    };
+    let (cx, cy, shaped) = match geometry.crop {
+        Some(rect) if sw > 0 && sh > 0 => {
+            let (x0, x1) = span(rect.x, rect.width, sw);
+            let (y0, y1) = span(rect.y, rect.height, sh);
+            (x0, y0, (x1 - x0, y1 - y0))
+        }
+        _ => (0, 0, (sw, sh)),
+    };
+    let window = window.clamp(shaped.0 as u32, shaped.1 as u32);
+    let (ww, wh) = (window.width as usize, window.height as usize);
+    let mut pixels = vec![[0.0f32; 3]; ww * wh];
+    let (sin, cos) = angle.to_radians().sin_cos();
+    pixels
+        .par_chunks_mut(ww.max(1))
+        .enumerate()
+        .for_each(|(y, row)| {
+            let sy = window.y as usize + y + cy;
+            if angle == 0.0 {
+                for (x, p) in row.iter_mut().enumerate() {
+                    *p = turned.at(window.x as usize + x + cx, sy);
+                }
+            } else {
+                let v = sy as f64 + 0.5 - sh as f64 / 2.0;
+                for (x, p) in row.iter_mut().enumerate() {
+                    let u = (window.x as usize + x + cx) as f64 + 0.5 - sw as f64 / 2.0;
+                    *p = turned.bilinear(
+                        cos * u + sin * v + w as f64 / 2.0,
+                        -sin * u + cos * v + h as f64 / 2.0,
+                    );
+                }
+            }
+        });
+    src.with_pixels(window.width, window.height, pixels)
         .expect("sized to match")
 }
 
-/// Exact clockwise quarter turns.
-pub fn rotate_quarter(src: &LinearImage, rotation: Rotation) -> LinearImage {
-    orient(
-        src,
-        match rotation {
-            Rotation::Deg0 => Orientation::Normal,
-            Rotation::Deg90 => Orientation::Rotate90,
-            Rotation::Deg180 => Orientation::Rotate180,
-            Rotation::Deg270 => Orientation::Rotate270,
-        },
-    )
+/// The source read through its quarter turn, without copying it.
+struct Turned<'a> {
+    src: &'a LinearImage,
+    rotation: Rotation,
+    width: usize,
+    height: usize,
+}
+
+impl<'a> Turned<'a> {
+    fn new(src: &'a LinearImage, rotation: Rotation) -> Turned<'a> {
+        let (width, height) = turned_size(src.width as usize, src.height as usize, rotation);
+        Turned {
+            src,
+            rotation,
+            width,
+            height,
+        }
+    }
+
+    #[inline]
+    fn at(&self, x: usize, y: usize) -> [f32; 3] {
+        let (w, h) = (self.src.width as usize, self.src.height as usize);
+        let (sx, sy) = match self.rotation {
+            Rotation::Deg0 => (x, y),
+            Rotation::Deg90 => (y, h - 1 - x),
+            Rotation::Deg180 => (w - 1 - x, h - 1 - y),
+            Rotation::Deg270 => (w - 1 - y, x),
+        };
+        self.src.pixels[sy * w + sx]
+    }
+
+    fn bilinear(&self, x: f64, y: f64) -> [f32; 3] {
+        let (w, h) = (self.width, self.height);
+        let x = (x - 0.5).clamp(0.0, (w - 1) as f64);
+        let y = (y - 0.5).clamp(0.0, (h - 1) as f64);
+        let (x0, y0) = (x as usize, y as usize);
+        let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+        let (fx, fy) = ((x - x0 as f64) as f32, (y - y0 as f64) as f32);
+        let (a, b, c, d) = (
+            self.at(x0, y0),
+            self.at(x1, y0),
+            self.at(x0, y1),
+            self.at(x1, y1),
+        );
+        std::array::from_fn(|i| {
+            let top = a[i] + (b[i] - a[i]) * fx;
+            let bottom = c[i] + (d[i] - c[i]) * fx;
+            top + (bottom - top) * fy
+        })
+    }
+}
+
+fn turned_size(width: usize, height: usize, rotation: Rotation) -> (usize, usize) {
+    match rotation {
+        Rotation::Deg0 | Rotation::Deg180 => (width, height),
+        Rotation::Deg90 | Rotation::Deg270 => (height, width),
+    }
 }
 
 /// Turns stored pixels upright as their EXIF orientation says. Exact: pixels are moved,
@@ -95,7 +178,8 @@ pub fn orient(src: &LinearImage, orientation: Orientation) -> LinearImage {
             }
         });
     }
-    image(src, dw, dh, pixels)
+    src.with_pixels(dw as u32, dh as u32, pixels)
+        .expect("sized to match")
 }
 
 fn straightened_size(w: usize, h: usize, degrees: f64) -> (usize, usize) {
@@ -112,43 +196,6 @@ fn straightened_size(w: usize, h: usize, degrees: f64) -> (usize, usize) {
 fn inscribed_scale(w: f64, h: f64, angle: f64) -> f64 {
     let (sin, cos) = (angle.abs().sin(), angle.abs().cos());
     (w / (w * cos + h * sin)).min(h / (w * sin + h * cos))
-}
-
-fn bilinear(src: &LinearImage, x: f64, y: f64) -> [f32; 3] {
-    let (w, h) = (src.width as usize, src.height as usize);
-    let x = (x - 0.5).clamp(0.0, (w - 1) as f64);
-    let y = (y - 0.5).clamp(0.0, (h - 1) as f64);
-    let (x0, y0) = (x as usize, y as usize);
-    let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
-    let (fx, fy) = ((x - x0 as f64) as f32, (y - y0 as f64) as f32);
-    let at = |x: usize, y: usize| src.pixels[y * w + x];
-    let (a, b, c, d) = (at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1));
-    std::array::from_fn(|i| {
-        let top = a[i] + (b[i] - a[i]) * fx;
-        let bottom = c[i] + (d[i] - c[i]) * fx;
-        top + (bottom - top) * fy
-    })
-}
-
-/// Turns the image clockwise by `degrees` and keeps the largest same-aspect rectangle
-/// with no empty corners.
-pub fn straighten(src: &LinearImage, degrees: f64) -> LinearImage {
-    let (w, h) = (f64::from(src.width), f64::from(src.height));
-    let (dw, dh) = straightened_size(src.width as usize, src.height as usize, degrees);
-    let (sin, cos) = degrees.to_radians().sin_cos();
-    let mut pixels = vec![[0.0; 3]; dw * dh];
-    pixels.par_chunks_mut(dw).enumerate().for_each(|(y, row)| {
-        let v = y as f64 + 0.5 - dh as f64 / 2.0;
-        for (x, p) in row.iter_mut().enumerate() {
-            let u = x as f64 + 0.5 - dw as f64 / 2.0;
-            *p = bilinear(
-                src,
-                cos * u + sin * v + w / 2.0,
-                -sin * u + cos * v + h / 2.0,
-            );
-        }
-    });
-    image(src, dw, dh, pixels)
 }
 
 /// Pixel bounds `[start, end)` of a fractional span, at least one pixel wide.
@@ -168,18 +215,10 @@ fn span(start: f32, len: f32, size: usize) -> (usize, usize) {
     (s, e)
 }
 
-pub fn crop(src: &LinearImage, rect: CropRect) -> LinearImage {
-    let (w, h) = (src.width as usize, src.height as usize);
-    let (x0, x1) = span(rect.x, rect.width, w);
-    let (y0, y1) = span(rect.y, rect.height, h);
-    let pixels = (y0..y1)
-        .flat_map(|y| src.pixels[y * w + x0..y * w + x1].iter().copied())
-        .collect();
-    image(src, x1 - x0, y1 - y0, pixels)
-}
-
 #[cfg(test)]
 mod tests {
+    use crema_core::CropRect;
+
     use super::*;
 
     fn numbered(w: u32, h: u32) -> LinearImage {
@@ -187,25 +226,37 @@ mod tests {
         LinearImage::new(w, h, pixels).unwrap()
     }
 
+    fn turn(rotation: Rotation) -> Geometry {
+        Geometry {
+            rotation,
+            ..Geometry::default()
+        }
+    }
+
+    /// The whole shaped image.
+    fn apply(src: &LinearImage, g: &Geometry) -> LinearImage {
+        let (w, h) = shaped_size(src.width, src.height, g);
+        window(src, g, Window::whole(w, h))
+    }
+
+    fn values(img: &LinearImage) -> Vec<f32> {
+        img.pixels.iter().map(|p| p[0]).collect()
+    }
+
     #[test]
     fn quarter_turn_moves_corners_clockwise() {
         let src = numbered(3, 2);
-        let r = rotate_quarter(&src, Rotation::Deg90);
+        let r = apply(&src, &turn(Rotation::Deg90));
         assert_eq!((r.width, r.height), (2, 3));
-        let order: Vec<f32> = r.pixels.iter().map(|p| p[0]).collect();
-        assert_eq!(order, [3.0, 0.0, 4.0, 1.0, 5.0, 2.0]);
-        let r180: Vec<f32> = rotate_quarter(&src, Rotation::Deg180)
-            .pixels
-            .iter()
-            .map(|p| p[0])
-            .collect();
-        assert_eq!(r180, [5.0, 4.0, 3.0, 2.0, 1.0, 0.0]);
-        let r270: Vec<f32> = rotate_quarter(&src, Rotation::Deg270)
-            .pixels
-            .iter()
-            .map(|p| p[0])
-            .collect();
-        assert_eq!(r270, [2.0, 5.0, 1.0, 4.0, 0.0, 3.0]);
+        assert_eq!(values(&r), [3.0, 0.0, 4.0, 1.0, 5.0, 2.0]);
+        assert_eq!(
+            values(&apply(&src, &turn(Rotation::Deg180))),
+            [5.0, 4.0, 3.0, 2.0, 1.0, 0.0]
+        );
+        assert_eq!(
+            values(&apply(&src, &turn(Rotation::Deg270))),
+            [2.0, 5.0, 1.0, 4.0, 0.0, 3.0]
+        );
     }
 
     #[test]
@@ -213,17 +264,13 @@ mod tests {
         let src = numbered(7, 4);
         let mut img = src.clone();
         for _ in 0..4 {
-            img = rotate_quarter(&img, Rotation::Deg90);
+            img = apply(&img, &turn(Rotation::Deg90));
         }
         assert_eq!(img, src);
-        let twice = rotate_quarter(&rotate_quarter(&src, Rotation::Deg90), Rotation::Deg90);
-        assert_eq!(twice, rotate_quarter(&src, Rotation::Deg180));
-        let thrice = rotate_quarter(&twice, Rotation::Deg90);
-        assert_eq!(thrice, rotate_quarter(&src, Rotation::Deg270));
-    }
-
-    fn values(img: &LinearImage) -> Vec<f32> {
-        img.pixels.iter().map(|p| p[0]).collect()
+        let twice = apply(&apply(&src, &turn(Rotation::Deg90)), &turn(Rotation::Deg90));
+        assert_eq!(twice, apply(&src, &turn(Rotation::Deg180)));
+        let thrice = apply(&twice, &turn(Rotation::Deg90));
+        assert_eq!(thrice, apply(&src, &turn(Rotation::Deg270)));
     }
 
     // 0 1 2
@@ -300,12 +347,29 @@ mod tests {
     }
 
     #[test]
-    fn identity_geometry_borrows() {
-        let src = numbered(4, 4);
-        assert!(matches!(
-            apply(&src, &Geometry::default()),
-            Cow::Borrowed(_)
-        ));
+    fn only_a_default_geometry_is_the_identity() {
+        assert!(is_identity(&Geometry::default()));
+        assert!(
+            is_identity(&Geometry {
+                straighten_deg: f32::NAN,
+                ..Geometry::default()
+            }),
+            "an angle that is no angle"
+        );
+        assert!(!is_identity(&turn(Rotation::Deg180)));
+        assert!(!is_identity(&Geometry {
+            straighten_deg: 0.5,
+            ..Geometry::default()
+        }));
+        assert!(!is_identity(&Geometry {
+            crop: Some(CropRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+            }),
+            ..Geometry::default()
+        }));
     }
 
     #[test]
@@ -322,7 +386,10 @@ mod tests {
             }),
             ..Geometry::default()
         };
-        let out = apply(&src, &g);
+        assert_eq!(shaped_size(0, 3, &g), (3, 0));
+        let out = window(&src, &g, Window::whole(3, 0));
+        assert_eq!((out.width, out.height, out.pixels.len()), (3, 0, 0));
+        let out = window(&src, &g, Window::whole(10, 10));
         assert_eq!((out.width, out.height, out.pixels.len()), (3, 0, 0));
     }
 
@@ -332,7 +399,11 @@ mod tests {
         let mut pixels = vec![[0.0; 3]; (w * h) as usize];
         pixels[(50 * w + 140) as usize] = [1.0; 3];
         let src = LinearImage::new(w, h, pixels).unwrap();
-        let out = straighten(&src, 10.0);
+        let tilt = |degrees| Geometry {
+            straighten_deg: degrees,
+            ..Geometry::default()
+        };
+        let out = apply(&src, &tilt(10.0));
         assert!(out.width < w && out.height < h);
         let (ow, oh) = (out.width as usize, out.height as usize);
         let (idx, _) = out
@@ -350,7 +421,7 @@ mod tests {
 
         let flat = LinearImage::new(w, h, vec![[0.25, 0.5, 0.75]; (w * h) as usize]).unwrap();
         assert!(
-            straighten(&flat, -30.0)
+            apply(&flat, &tilt(-30.0))
                 .pixels
                 .iter()
                 .all(|p| *p == [0.25, 0.5, 0.75]),
@@ -373,27 +444,117 @@ mod tests {
     #[test]
     fn crop_selects_fractional_rect() {
         let src = numbered(10, 10);
-        let out = crop(
+        let cropped = |rect| Geometry {
+            crop: Some(rect),
+            ..Geometry::default()
+        };
+        let out = apply(
             &src,
-            CropRect {
+            &cropped(CropRect {
                 x: 0.2,
                 y: 0.5,
                 width: 0.3,
                 height: 0.2,
-            },
+            }),
         );
         assert_eq!((out.width, out.height), (3, 2));
         assert_eq!(out.pixels[0][0], 52.0);
         assert_eq!(out.pixels[5][0], 64.0);
-        let tiny = crop(
+        let tiny = apply(
             &src,
-            CropRect {
+            &cropped(CropRect {
                 x: 1.5,
                 y: f32::NAN,
                 width: 0.0,
                 height: -1.0,
-            },
+            }),
         );
         assert_eq!((tiny.width, tiny.height), (1, 1));
+    }
+
+    #[test]
+    fn a_window_is_the_same_pixels_as_the_whole_shaped_image() {
+        let crops = [
+            None,
+            Some(CropRect {
+                x: 0.15,
+                y: 0.3,
+                width: 0.6,
+                height: 0.55,
+            }),
+            Some(CropRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+            }),
+        ];
+        let rotations = [
+            Rotation::Deg0,
+            Rotation::Deg90,
+            Rotation::Deg180,
+            Rotation::Deg270,
+        ];
+        let mut cases = 0;
+        for (w, h) in [(1, 1), (2, 3), (17, 11), (40, 64), (101, 53)] {
+            let src = LinearImage::new(
+                w,
+                h,
+                (0..w * h)
+                    .map(|i| [(i % 13) as f32, (i / 7) as f32 * 0.5, 1.0 - i as f32 * 1e-3])
+                    .collect(),
+            )
+            .unwrap();
+            for rotation in rotations {
+                for straighten_deg in [0.0, 2.0, -7.5, 44.9] {
+                    for crop in crops {
+                        let g = Geometry {
+                            rotation,
+                            straighten_deg,
+                            crop,
+                            ..Geometry::default()
+                        };
+                        let (sw, sh) = shaped_size(w, h, &g);
+                        let whole = apply(&src, &g);
+                        assert_eq!((whole.width, whole.height), (sw, sh), "{g:?}");
+                        for win in [
+                            Window::whole(sw, sh),
+                            Window {
+                                x: sw / 3,
+                                y: sh / 4,
+                                width: (sw / 2).max(1),
+                                height: (sh / 3).max(1),
+                            },
+                            Window {
+                                x: sw - 1,
+                                y: sh - 1,
+                                width: 1,
+                                height: 1,
+                            },
+                            Window {
+                                x: 0,
+                                y: sh / 2,
+                                width: sw,
+                                height: sh,
+                            },
+                        ] {
+                            let part = window(&src, &g, win);
+                            let cut = win.clamp(sw, sh);
+                            assert_eq!((part.width, part.height), (cut.width, cut.height));
+                            for y in 0..cut.height {
+                                for x in 0..cut.width {
+                                    let got = part.pixels[(y * cut.width + x) as usize];
+                                    let want =
+                                        whole.pixels[((y + cut.y) * sw + x + cut.x) as usize];
+                                    assert_eq!(got, want, "{w}x{h} {g:?} {win:?} at ({x}, {y})");
+                                }
+                            }
+                            cases += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 5 * 4 * 4 * 3 * 4);
     }
 }

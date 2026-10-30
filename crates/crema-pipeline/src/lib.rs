@@ -139,10 +139,14 @@ fn linear<'a>(
     frame: (u32, u32),
     window: Window,
 ) -> Cow<'a, LinearImage> {
-    let shaped = if edits.geometry.enabled {
-        geometry::apply(src, &edits.geometry.params)
-    } else {
-        Cow::Borrowed(src)
+    let geometry = edits
+        .geometry
+        .enabled
+        .then_some(&edits.geometry.params)
+        .filter(|g| !geometry::is_identity(g));
+    let shaped = match geometry {
+        Some(g) => geometry::shaped_size(src.width, src.height, g),
+        None => (src.width, src.height),
     };
     let (fw, fh) = frame;
     let window = window.clamp(fw, fh);
@@ -154,10 +158,15 @@ fn linear<'a>(
         0
     };
     let outer = window.grow(margin, fw, fh);
-    let mut image = if (shaped.width, shaped.height) == frame && outer == Window::whole(fw, fh) {
-        shaped
-    } else {
-        Cow::Owned(resample::resize_window(&shaped, fw, fh, outer))
+    let mut image = match geometry {
+        None if shaped == frame && outer == Window::whole(fw, fh) => Cow::Borrowed(src),
+        None => Cow::Owned(resample::resize_window(src, fw, fh, outer)),
+        Some(g) if shaped == frame => Cow::Owned(geometry::window(src, g, outer)),
+        Some(g) => {
+            let rect = resample::source_rect(shaped, fw, fh, outer);
+            let part = geometry::window(src, g, rect);
+            Cow::Owned(resample::resize_part(&part, rect, shaped, fw, fh, outer))
+        }
     };
     let kernel = Kernel::compile(edits);
     if !kernel.is_identity() || detail || vignette {
