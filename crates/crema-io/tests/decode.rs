@@ -117,18 +117,19 @@ fn orf_color_balance_matches_its_camera_jpeg() {
     }
 }
 
-/// iPhone ProRAW stores BaselineExposure of about +2.64 EV. It goes into the look's
-/// exposure, not the pixels, so 1.0 stays sensor white for the clip mask.
+/// This iPhone DNG stores a BaselineExposure of +2.64 EV, and Apple's own rendering sits
+/// 0.9 EV below the base look on top of it. Both go into the look's exposure, not the pixels,
+/// so 1.0 stays sensor white for the clip mask.
 #[test]
 fn dng_baseline_exposure_goes_into_the_look() {
     let decoded = decode(&raw_fixture("IMG_4095.DNG")).unwrap();
     let Referred::Scene(look) = decoded.image.referred else {
         panic!("a DNG is scene-referred");
     };
-    let baseline = look.exposure_ev() - BaseLook::default().exposure_ev();
-    assert!((baseline - 2.64).abs() < 0.05, "baseline {baseline}");
+    let added = look.exposure_ev() - BaseLook::default().exposure_ev();
+    assert!((added - (2.64 - 0.9)).abs() < 0.05, "added {added}");
     assert_eq!(
-        BaseLook::default().plus_exposure(baseline),
+        BaseLook::default().plus_exposure(added),
         look,
         "only the exposure differs from the default look"
     );

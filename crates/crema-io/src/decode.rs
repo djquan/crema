@@ -8,6 +8,7 @@ use crema_core::{BaseLook, Format, LinearImage, Orientation, Referred};
 use image::{DynamicImage, ImageReader, RgbImage};
 use rawler::RawImage;
 use rawler::decoders::{Decoder, RawDecodeParams, WellKnownIFD};
+use rawler::formats::tiff::Value;
 use rawler::imgop::develop::{Intermediate, ProcessingStep, RawDevelop};
 use rawler::imgop::sensor::bayer::superpixel::Superpixel3Channel;
 use rawler::imgop::sensor::{Demosaic, SensorType};
@@ -18,6 +19,7 @@ use rawler::rawsource::RawSource;
 use rawler::tags::DngTag;
 
 use crate::exif::{self, ExifSummary};
+use crate::opcode::{Shading, Target, shading};
 
 #[derive(Debug, thiserror::Error)]
 pub enum DecodeError {
@@ -219,10 +221,12 @@ fn decode_raw(path: &Path, min_edge: Option<u32>) -> Result<Decoded, DecodeError
     let source = open_raw(path)?;
     let decoder = rawler::get_decoder(&source).map_err(|e| raw_error(path, e))?;
     let params = RawDecodeParams::default();
-    let raw = decoder
+    let mut raw = decoder
         .raw_image(&source, &params, false)
         .map_err(|e| raw_error(path, e))?;
     let summary = exif::from_raw(decoder.as_ref(), &source, exif::Frame::of(&raw))
+        .map_err(|e| raw_error(path, e))?;
+    correct_shading(&mut raw, &shading_opcodes(decoder.as_ref()))
         .map_err(|e| raw_error(path, e))?;
 
     let half = min_edge.and_then(|edge| HalfSize::of(&raw, edge));
@@ -231,7 +235,9 @@ fn decode_raw(path: &Path, min_edge: Option<u32>) -> Result<Decoded, DecodeError
         None => RawDevelop::new_with(LINEAR_DEVELOP).develop_intermediate(&raw),
     }
     .map_err(|e| raw_error(path, e))?;
-    let look = BaseLook::default().plus_exposure(baseline_exposure_ev(decoder.as_ref()));
+    let make = summary.camera.as_ref().map(|c| c.make.as_str());
+    let look = BaseLook::default()
+        .plus_exposure(baseline_exposure_ev(decoder.as_ref()) + maker_rendering_ev(make));
     let image = match developed {
         Intermediate::ThreeColor(rgb) => {
             LinearImage::new(dim_u32(rgb.width), dim_u32(rgb.height), rgb.into_inner())
@@ -311,9 +317,95 @@ impl HalfSize {
     }
 }
 
+/// Applies the file's shading opcodes to the scaled sensor data. Scaling leaves black at 0 and
+/// white at 1, so the develop's own rescale passes the corrected data through unchanged; a
+/// RAW without corrections stays unscaled and is not held twice as floats. OpcodeList3
+/// describes the demosaiced image; on a mosaic each site takes the correction of its own
+/// color's plane, which matches it wherever the correction is smooth, as lens shading is.
+fn correct_shading(raw: &mut RawImage, corrections: &[(Stage, Shading)]) -> rawler::Result<()> {
+    if corrections.is_empty() {
+        return Ok(());
+    }
+    raw.apply_scaling()?;
+    let area = raw
+        .active_area
+        .unwrap_or(Rect::new(Point::default(), raw.dim()));
+    let cfa = match &raw.photometric {
+        RawPhotometricInterpretation::Cfa(config) => Some(config.cfa.clone()),
+        _ => None,
+    };
+    let (width, cpp) = (raw.width, raw.cpp);
+    let RawImageData::Float(data) = &mut raw.data else {
+        unreachable!("apply_scaling leaves floats");
+    };
+    let fits = area.p.x + area.d.w <= width
+        && area.p.y + area.d.h <= raw.height
+        && data.len() == width * raw.height * cpp;
+    if !fits {
+        return Ok(());
+    }
+    for (stage, shading) in corrections {
+        let target = Target {
+            data: &mut *data,
+            width,
+            cpp,
+            origin: (area.p.x, area.p.y),
+            size: (area.d.w, area.d.h),
+        };
+        match (&cfa, stage) {
+            (Some(cfa), Stage::Demosaiced) => shading.apply(target, |row, col, _| {
+                cfa.color_at(area.p.y + row, area.p.x + col)
+            }),
+            (Some(_), Stage::Mosaic) => shading.apply(target, |_, _, _| 0),
+            (None, _) => shading.apply(target, |_, _, sample| sample),
+        }
+    }
+    Ok(())
+}
+
+/// Which image an opcode list describes: OpcodeList2 the mosaic, one plane, before
+/// demosaicing; OpcodeList3 the image after it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Stage {
+    Mosaic,
+    Demosaiced,
+}
+
+fn shading_opcodes(decoder: &dyn Decoder) -> Vec<(Stage, Shading)> {
+    let Some(ifd) = decoder.ifd(WellKnownIFD::Raw).ok().flatten() else {
+        return Vec::new();
+    };
+    [
+        (DngTag::OpcodeList2, Stage::Mosaic),
+        (DngTag::OpcodeList3, Stage::Demosaiced),
+    ]
+    .into_iter()
+    .filter_map(|(tag, stage)| {
+        let bytes = match &ifd.get_entry(tag)?.value {
+            Value::Undefined(bytes) | Value::Byte(bytes) => bytes,
+            _ => return None,
+        };
+        Some(shading(bytes).into_iter().map(move |s| (stage, s)))
+    })
+    .flatten()
+    .collect()
+}
+
+/// How far a maker's own rendering sits from the base look once the file's BaselineExposure
+/// is applied. The base look is tuned to Sony's and Leica's previews; Apple renders its DNGs
+/// darker by an amount that does not depend on BaselineExposure (`crema lookcheck` over
+/// iPhone 15 and 17 Pro Max DNGs from BaselineExposure 0.02 to 2.65 EV, main and telephoto:
+/// best fit -0.9 EV, mean luma within 3 code values of Apple's preview).
+fn maker_rendering_ev(make: Option<&str>) -> f32 {
+    match make {
+        Some("Apple") => -0.9,
+        _ => 0.0,
+    }
+}
+
 /// DNG's BaselineExposure: how far the file's own rendering raises exposure, added to the
-/// base look's. iPhone ProRAW stores about +2.6 EV here; ignoring it leaves those files that
-/// much too dark.
+/// base look's. An iPhone stores up to +2.7 EV here for a dim scene; ignoring it leaves those
+/// files that much too dark.
 fn baseline_exposure_ev(decoder: &dyn Decoder) -> f32 {
     decoder
         .ifd(WellKnownIFD::Root)
@@ -582,6 +674,39 @@ mod tests {
         }
         let scaled = decode_scaled(&path, 2017).unwrap();
         assert_eq!((scaled.image.width, scaled.image.height), (2016, 1512));
+    }
+
+    #[test]
+    fn an_iphone_dng_carries_its_lens_shading_as_a_gain_map() {
+        for name in ["IMG_4095.DNG", "IMG_4103.DNG"] {
+            let path = fixture(name);
+            let source = open_raw(&path).unwrap();
+            let decoder = rawler::get_decoder(&source).unwrap();
+            let found = shading_opcodes(decoder.as_ref());
+            assert!(
+                matches!(found[..], [(Stage::Demosaiced, Shading::Gain(_))]),
+                "{name}: {found:?}"
+            );
+        }
+        let source = open_raw(&fixture("DSC00294.ARW")).unwrap();
+        let decoder = rawler::get_decoder(&source).unwrap();
+        assert!(
+            shading_opcodes(decoder.as_ref()).is_empty(),
+            "an ARW has none"
+        );
+    }
+
+    #[test]
+    fn only_apple_renders_away_from_the_base_look() {
+        assert_eq!(maker_rendering_ev(Some("Apple")), -0.9);
+        for make in [
+            None,
+            Some("SONY"),
+            Some("LEICA CAMERA AG"),
+            Some("OM Digital Solutions"),
+        ] {
+            assert_eq!(maker_rendering_ev(make), 0.0, "{make:?}");
+        }
     }
 
     #[test]

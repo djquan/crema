@@ -175,26 +175,9 @@ fn reference(asset: &Asset, cache: Option<&Path>) -> Result<Option<Pair>, String
             Asset::Single { .. } => return Ok(None),
         },
     };
-    let decoded = decode_scaled(primary, EDGE * 2).map_err(|e| e.to_string())?;
-    let upright = orient(&decoded.image, decoded.exif.orientation);
-    let develop = render_linear(
-        &upright,
-        &EditParams::default(),
-        OutputSpec::Exact {
-            width: reference.width(),
-            height: reference.height(),
-        },
-    );
-    let baseline_ev = match decoded.image.referred {
-        Referred::Scene(look) => look.exposure_ev() - BaseLook::default().exposure_ev(),
-        Referred::Display => 0.0,
-    };
+    let (develop, camera, baseline_ev) = develop(primary, reference.dimensions())?;
     let pair = Pair {
-        camera: decoded
-            .exif
-            .camera
-            .map(|c| c.model)
-            .unwrap_or_else(|| "unknown".to_string()),
+        camera,
         source,
         reference,
         develop,
@@ -204,6 +187,31 @@ fn reference(asset: &Asset, cache: Option<&Path>) -> Result<Option<Pair>, String
         store_cached(key, &pair)?;
     }
     Ok(Some(pair))
+}
+
+/// The default scene-linear develop of a RAW, upright at `size`, with its camera model and
+/// the exposure its file adds to the base look.
+fn develop(path: &Path, size: (u32, u32)) -> Result<(LinearImage, String, f32), String> {
+    let decoded = decode_scaled(path, EDGE * 2).map_err(|e| e.to_string())?;
+    let upright = orient(&decoded.image, decoded.exif.orientation);
+    let develop = render_linear(
+        &upright,
+        &EditParams::default(),
+        OutputSpec::Exact {
+            width: size.0,
+            height: size.1,
+        },
+    );
+    let baseline_ev = match decoded.image.referred {
+        Referred::Scene(look) => look.exposure_ev() - BaseLook::default().exposure_ev(),
+        Referred::Display => 0.0,
+    };
+    let camera = decoded
+        .exif
+        .camera
+        .map(|c| c.model)
+        .unwrap_or_else(|| "unknown".to_string());
+    Ok((develop, camera, baseline_ev))
 }
 
 /// A JPEG decoded with its own EXIF orientation applied.
@@ -457,6 +465,7 @@ fn summary(rows: &[Row], without_reference: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crema_core::Orientation;
 
     #[test]
     fn stride_spreads_the_sample_over_the_whole_list() {
@@ -576,5 +585,120 @@ mod tests {
         assert_eq!(line("all")[1], "3");
         assert_eq!(line("all")[3], "-1.0");
         assert!(text.ends_with("no reference 2\n"));
+    }
+
+    fn fixture(name: &str) -> PathBuf {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/raw")
+            .join(name);
+        assert!(
+            path.is_file(),
+            "missing {}: run scripts/fetch-fixtures.sh",
+            path.display()
+        );
+        path
+    }
+
+    /// The full-size rendering Apple stores as an iPhone DNG's IFD0: one JPEG strip.
+    fn apple_rendering(path: &Path) -> RgbImage {
+        let bytes = fs::read(path).unwrap();
+        let big = match &bytes[..4] {
+            b"MM\0*" => true,
+            b"II*\0" => false,
+            other => panic!("not a TIFF: {other:?}"),
+        };
+        let u16_at = |at: usize| {
+            let b = [bytes[at], bytes[at + 1]];
+            if big {
+                u16::from_be_bytes(b)
+            } else {
+                u16::from_le_bytes(b)
+            }
+        };
+        let u32_at = |at: usize| {
+            let b: [u8; 4] = bytes[at..at + 4].try_into().unwrap();
+            if big {
+                u32::from_be_bytes(b)
+            } else {
+                u32::from_le_bytes(b)
+            }
+        };
+        let ifd0 = u32_at(4) as usize;
+        let entry = |tag: u16| {
+            let at = (0..usize::from(u16_at(ifd0)))
+                .map(|i| ifd0 + 2 + 12 * i)
+                .find(|&at| u16_at(at) == tag)
+                .unwrap();
+            match u16_at(at + 2) {
+                3 => usize::from(u16_at(at + 8)),
+                4 => u32_at(at + 8) as usize,
+                other => panic!("tag {tag} has type {other}"),
+            }
+        };
+        let (offset, length) = (entry(273), entry(279));
+        let mut image = image::load_from_memory(&bytes[offset..offset + length]).unwrap();
+        let orientation = crema_io::read_exif(path).unwrap().orientation;
+        image.apply_orientation(image_orientation(orientation));
+        shrink(image)
+    }
+
+    /// Mean luma of the develop minus Apple's rendering, in eight bands across the sensor's
+    /// rows. The DNG's lens shading correction makes these bands even.
+    fn bands_against_apple(name: &str) -> (Diff, Vec<f64>) {
+        let path = fixture(name);
+        let reference = apple_rendering(&path);
+        let (develop, _, baseline_ev) = develop(&path, reference.dimensions()).unwrap();
+        let develop = develop.with_referred(Look::Default.referred(baseline_ev));
+        let rendered = render(&develop, &EditParams::default(), OutputSpec::Full).rgba8;
+        let (width, height) = (reference.width() as usize, reference.height() as usize);
+        let sideways = matches!(
+            crema_io::read_exif(&path).unwrap().orientation,
+            Orientation::Rotate90
+                | Orientation::Rotate270
+                | Orientation::Transpose
+                | Orientation::Transverse
+        );
+        let band_of = |x: usize, y: usize| {
+            if sideways {
+                x * 8 / width
+            } else {
+                y * 8 / height
+            }
+        };
+        let mut sums = vec![(0.0, 0.0); 8];
+        for (i, (a, b)) in rendered
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(reference.as_raw().as_chunks::<3>().0)
+            .enumerate()
+        {
+            let band = &mut sums[band_of(i % width, i / width)];
+            band.0 += luma(a) - luma(b);
+            band.1 += 1.0;
+        }
+        let bands = sums.into_iter().map(|(sum, n)| sum / n).collect();
+        let diff = compare(&rendered, 4, reference.as_raw(), 3);
+        (diff, bands)
+    }
+
+    /// F4: iPhone DNGs developed far brighter than Apple's own rendering, and without the
+    /// lens shading their GainMap opcode corrects: the telephoto's frame edges came out 2 EV
+    /// darker than its center. IMG_4095 is an evenly lit scene, so its bands must agree;
+    /// IMG_4103's bright trunk is where Apple's local tone mapping differs.
+    #[test]
+    fn iphone_dngs_develop_close_to_apples_rendering() {
+        for (name, even) in [("IMG_4095.DNG", true), ("IMG_4103.DNG", false)] {
+            let (diff, bands) = bands_against_apple(name);
+            println!("{name}: {diff}, bands {bands:.1?}");
+            let spread = bands.iter().cloned().fold(f64::MIN, f64::max)
+                - bands.iter().cloned().fold(f64::MAX, f64::min);
+            assert!(
+                !even || spread < 15.0,
+                "{name}: the develop's brightness against Apple's varies {spread:.1} across the frame: {bands:.1?}"
+            );
+            assert!(diff.luma.abs() < 8.0, "{name}: {diff}");
+            assert!(diff.emd < 10.0, "{name}: {diff}");
+        }
     }
 }
