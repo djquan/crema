@@ -169,13 +169,17 @@ pub fn reveal(paths: &[PathBuf]) -> Result<(), String> {
     }
 }
 
-/// An asset's sidecar if it has one, then its files: everything that goes to the trash
-/// together, in the order it goes.
+/// The sidecar the asset reads, if it has one, then its files: everything that goes to the
+/// trash together, in the order it goes. A file not yet migrated from an older Crema reads
+/// its old `STEM.xmp`, which goes with it.
 pub fn trash_paths(asset: &Asset) -> Vec<PathBuf> {
-    let sidecar = asset.sidecar_path();
+    let current = asset.sidecar_path();
+    let sidecar = if current.is_file() {
+        Some(current)
+    } else {
+        asset.old_sidecar_path().filter(|old| old.is_file())
+    };
     sidecar
-        .is_file()
-        .then_some(sidecar)
         .into_iter()
         .chain(asset.files().map(|f| f.path().to_path_buf()))
         .collect()
@@ -269,6 +273,27 @@ mod tests {
         let mut expected = vec![jpeg, raw];
         expected.sort();
         assert_eq!(files, expected);
+    }
+
+    const OLD_SIDECAR: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="4"/></rdf:RDF></x:xmpmeta>"#;
+
+    #[test]
+    fn an_unmigrated_file_trashes_the_old_sidecar_it_reads() {
+        let dir = TempDir::new("trash-old-sidecar");
+        let file = dir.copy("IMG_4002.JPG");
+        let old = dir.path().join("IMG_4002.xmp");
+        fs::write(&old, OLD_SIDECAR).unwrap();
+        let asset = asset_at(&file);
+        assert_eq!(asset.old_sidecar_path().as_deref(), Some(old.as_path()));
+        assert_eq!(trash_paths(&asset), [old.clone(), file.clone()], "no orphan left");
+
+        let current = asset.sidecar_path();
+        fs::write(&current, OLD_SIDECAR).unwrap();
+        assert_eq!(
+            trash_paths(&asset),
+            [current, file],
+            "once migrated, the old file is left alone"
+        );
     }
 
     #[test]
