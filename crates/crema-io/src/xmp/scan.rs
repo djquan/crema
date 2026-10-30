@@ -94,12 +94,16 @@ pub(super) struct InsertionPoint {
 }
 
 impl InsertionPoint {
+    /// A prefix an attribute can use for `namespace`. The default namespace never applies to
+    /// attributes, so an empty prefix does not count.
     pub(super) fn prefix_for(&self, namespace: &str) -> Option<&str> {
         self.bindings
             .iter()
             .rev()
             .find(|(prefix, uri)| {
-                uri == namespace && self.binding(prefix).is_some_and(|bound| bound == namespace)
+                !prefix.is_empty()
+                    && uri == namespace
+                    && self.binding(prefix).is_some_and(|bound| bound == namespace)
             })
             .map(|(prefix, _)| prefix.as_str())
     }

@@ -384,6 +384,100 @@ fn empty_property_elements_gain_content() {
     assert_eq!(changed_run(&doc, &patched), ("/", ">3</xap:Rating"));
 }
 
+/// A description that binds the xmp namespace as its default namespace. Attributes never take
+/// the default namespace, so an inserted `xmp:Rating` needs a prefix of its own.
+const DEFAULT_NAMESPACE: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="" xmlns="http://ns.adobe.com/xap/1.0/" xmlns:crema="https://crema.photo/ns/1.0/">
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>
+"#;
+
+#[test]
+fn a_default_namespace_binding_is_not_used_as_a_prefix() {
+    let patched = xmp::patch(
+        DEFAULT_NAMESPACE,
+        &SidecarChange {
+            rating: Some(rating(4)),
+            ..SidecarChange::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        inserted_text(DEFAULT_NAMESPACE, &patched),
+        " xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmp:Rating=\"4\""
+    );
+    assert_well_formed(&patched);
+    assert_eq!(xmp::parse(&patched).unwrap().rating, rating(4));
+}
+
+/// Fails unless libxml2, a strict, namespace-aware parser other apps share, accepts `doc`.
+fn assert_well_formed(doc: &str) {
+    use std::io::Write;
+    let mut lint = Command::new("xmllint")
+        .args(["--noout", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("xmllint must be installed for the well-formedness test");
+    lint.stdin
+        .take()
+        .unwrap()
+        .write_all(doc.as_bytes())
+        .unwrap();
+    let output = lint.wait_with_output().unwrap();
+    // xmllint exits 0 on namespace errors such as an unprefixed `:Rating`, so any
+    // diagnostic counts as a rejection.
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "xmllint rejects the document: {}\n{doc}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Every document shape the tests know, patched with every property, is well-formed XML.
+#[test]
+fn every_patched_document_is_well_formed() {
+    let mut originals = vec![
+        xmp_fixture(LIGHTROOM),
+        ELEMENT_FORM.to_string(),
+        DEFAULT_NAMESPACE.to_string(),
+        format!("\u{FEFF}{ELEMENT_FORM}"),
+        r#"<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><rdf:Description rdf:about='' xmlns:xmp='http://ns.adobe.com/xap/1.0/' xmp:Rating='1'/></rdf:RDF></x:xmpmeta>"#.to_string(),
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="urn:not-xmp" xmlns:crema="urn:not-crema"/></rdf:RDF></x:xmpmeta>"#.to_string(),
+    ];
+    for name in ["P8050110.xmp", "DSC00294.xmp"] {
+        originals.push(fs::read_to_string(raw_fixture(name)).unwrap());
+    }
+    for name in ["IMG_4002.JPG", "DSC00294.ARW", "IMG_4095.DNG"] {
+        originals.push(embedded_xmp(&raw_fixture(name)).unwrap().unwrap());
+    }
+    for original in &originals {
+        assert_well_formed(original);
+        let once = xmp::patch(original, &full_change()).unwrap();
+        assert_well_formed(&once);
+        let read = xmp::parse(&once).unwrap();
+        assert_eq!((read.rating, read.flag), (rating(4), Flag::Picked));
+        assert_eq!(read.edits.unwrap(), sample_edits());
+        let again = xmp::patch(
+            &once,
+            &SidecarChange {
+                rating: Some(rating(1)),
+                flag: Some(Flag::Rejected),
+                edits: Some(EditParams::default()),
+            },
+        )
+        .unwrap();
+        assert_well_formed(&again);
+    }
+
+    let dir = TempDir::new("well-formed");
+    let asset = single(dir.path().join("fresh.png"));
+    xmp::write(&asset, &full_change()).unwrap();
+    assert_well_formed(&fs::read_to_string(asset.sidecar_path()).unwrap());
+}
+
 #[test]
 fn rating_only_change_leaves_crema_namespace_alone() {
     let original = xmp_fixture(LIGHTROOM);
