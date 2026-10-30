@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crema_core::{Asset, EditParams};
-use crema_library::{Config, PriorityPool, THUMB_WORKERS, ThumbCache};
+use crema_core::{Asset, AssetId, EditParams};
+use crema_library::{Config, JobPanicked, PriorityPool, THUMB_WORKERS, ThumbCache};
 use iced::futures::channel::{mpsc, oneshot};
 use iced::widget::operation::{AbsoluteOffset, scroll_to};
 use iced::window::{self, Screenshot};
@@ -33,13 +33,29 @@ pub struct Options {
     pub script: Option<Script>,
 }
 
-struct ThumbJob {
-    generation: u64,
-    asset: Asset,
-    edits: EditParams,
+pub(crate) struct ThumbJob {
+    pub generation: u64,
+    pub asset: Asset,
+    pub edits: EditParams,
 }
 
 type ThumbOutcome = (u64, Result<ThumbImage, String>);
+
+/// A pool result as the message `App` takes. A job that panicked fails the request it was.
+pub(crate) fn thumb_message(
+    id: AssetId,
+    outcome: Result<ThumbOutcome, JobPanicked<ThumbJob>>,
+) -> Message {
+    let (generation, result) = match outcome {
+        Ok(outcome) => outcome,
+        Err(panicked) => (panicked.job.generation, Err(panicked.to_string())),
+    };
+    Message::Thumb {
+        generation,
+        id,
+        result,
+    }
+}
 
 pub struct Shell {
     app: App,
@@ -65,7 +81,7 @@ impl Shell {
     pub fn new(options: Options, config: Config) -> (Shell, Task<Event>) {
         let cache = ThumbCache::new(options.thumbs);
         let (pool, results) =
-            PriorityPool::new(THUMB_WORKERS, move |job: ThumbJob| -> ThumbOutcome {
+            PriorityPool::new(THUMB_WORKERS, move |job: &ThumbJob| -> ThumbOutcome {
                 (
                     job.generation,
                     disk::thumb_image(cache.thumbnail(&job.asset, &job.edits)),
@@ -74,18 +90,7 @@ impl Shell {
         let (thumb_tx, thumb_rx) = mpsc::unbounded();
         thread::spawn(move || {
             for (id, outcome) in results {
-                let message = match outcome {
-                    Ok((generation, result)) => Message::Thumb {
-                        generation,
-                        id,
-                        result,
-                    },
-                    Err(panicked) => Message::ThumbPanicked {
-                        id,
-                        reason: panicked.to_string(),
-                    },
-                };
-                if thumb_tx.unbounded_send(message).is_err() {
+                if thumb_tx.unbounded_send(thumb_message(id, outcome)).is_err() {
                     break;
                 }
             }

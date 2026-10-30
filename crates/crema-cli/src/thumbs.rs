@@ -38,7 +38,7 @@ pub fn run(dir: &Path, cache: Option<&Path>) -> Result<(), String> {
     let cache = ThumbCache::new(thumbs.clone());
     let (pool, results) = PriorityPool::new(THUMB_WORKERS, move |(asset, edits)| {
         let started = Instant::now();
-        let result = cache.thumbnail(&asset, &edits);
+        let result = cache.thumbnail(asset, edits);
         (result, started.elapsed())
     });
     for (index, (asset, edits)) in jobs.into_iter().enumerate() {

@@ -4,11 +4,12 @@ use std::time::{Duration, SystemTime};
 
 use crema_core::{AssetMeta, Flag, Rating, group_into_assets};
 use crema_io::xmp;
-use crema_library::{Config, Root, Scanned};
+use crema_library::{Config, JobPanicked, Root, Scanned};
 use iced::keyboard::key::Named;
 
 use super::*;
 use crate::disk;
+use crate::shell::{ThumbJob, thumb_message};
 use crate::keymap::{KeySpec, Mods};
 use crate::testing::TempDir;
 use crate::writer::SidecarWriter;
@@ -738,31 +739,32 @@ fn stale_scan_batches_and_thumbnails_are_ignored() {
 }
 
 #[test]
-fn a_panicked_thumbnail_job_fails_only_a_pending_cell() {
+fn a_panicked_thumbnail_job_fails_only_the_request_it_was() {
     let mut h = Harness::fixtures();
     let id = h.id("IMG_4002.JPG");
-    assert!(matches!(h.app.thumbs.get(&id), Some(Thumb::Pending)));
-    h.send(Message::ThumbPanicked {
-        id,
-        reason: "the job panicked: boom".into(),
-    });
-    assert!(matches!(h.app.thumbs.get(&id), Some(Thumb::Failed(r)) if r.contains("boom")));
-
-    let ready = h.id("IMG_4095.DNG");
-    h.send(Message::Thumb {
-        generation: h.app.scan_generation,
-        id: ready,
-        result: Ok(ThumbImage {
-            handle: Handle::from_rgba(1, 1, vec![0; 4]),
-            width: 1,
-            height: 1,
-        }),
-    });
-    h.send(Message::ThumbPanicked {
-        id: ready,
-        reason: "late".into(),
-    });
-    assert!(matches!(h.app.thumbs.get(&ready), Some(Thumb::Ready(_))));
+    let asset = h.app.library.asset(id).unwrap().clone();
+    let panicked = |generation| {
+        thumb_message(
+            id,
+            Err(JobPanicked {
+                job: ThumbJob {
+                    generation,
+                    asset: asset.clone(),
+                    edits: EditParams::default(),
+                },
+                message: "boom".into(),
+            }),
+        )
+    };
+    h.send(panicked(h.app.scan_generation - 1));
+    assert!(
+        matches!(h.app.thumbs.get(&id), Some(Thumb::Pending)),
+        "a job from the last folder does not touch this one"
+    );
+    h.send(panicked(h.app.scan_generation));
+    assert!(
+        matches!(h.app.thumbs.get(&id), Some(Thumb::Failed(r)) if r == "the job panicked: boom")
+    );
 }
 
 #[test]

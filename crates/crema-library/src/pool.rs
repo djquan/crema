@@ -1,5 +1,6 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
+use std::fmt;
 use std::ops::Range;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -10,7 +11,8 @@ use crema_core::AssetId;
 
 /// Jobs keyed by asset, run on a fixed set of threads nearest-the-viewport first. Results
 /// arrive on the receiver returned by `new`, tagged with the asset's id. A job that panics
-/// arrives as `Err(JobPanicked)` and its worker carries on.
+/// arrives as `Err(JobPanicked)`, holding the job so the caller can tell which request it
+/// was, and its worker carries on.
 ///
 /// ```text
 ///   index:     6  7  8  9 [10 11] 12 13 14
@@ -23,12 +25,20 @@ pub struct PriorityPool<J> {
 }
 
 /// A job that panicked instead of returning a result.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("the job panicked: {0}")]
-pub struct JobPanicked(pub String);
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobPanicked<J> {
+    pub job: J,
+    pub message: String,
+}
+
+impl<J> fmt::Display for JobPanicked<J> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the job panicked: {}", self.message)
+    }
+}
 
 /// Where a pool's results arrive, tagged with their asset's id.
-pub type PoolResults<R> = Receiver<(AssetId, Result<R, JobPanicked>)>;
+pub type PoolResults<J, R> = Receiver<(AssetId, Result<R, JobPanicked<J>>)>;
 
 struct Shared<J> {
     state: Mutex<State<J>>,
@@ -87,8 +97,8 @@ impl<J> State<J> {
 impl<J: Send + 'static> PriorityPool<J> {
     pub fn new<R: Send + 'static>(
         workers: usize,
-        work: impl Fn(J) -> R + Send + Sync + 'static,
-    ) -> (PriorityPool<J>, PoolResults<R>) {
+        work: impl Fn(&J) -> R + Send + Sync + 'static,
+    ) -> (PriorityPool<J>, PoolResults<J, R>) {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 pending: HashMap::new(),
@@ -183,8 +193,8 @@ impl<J> Drop for PriorityPool<J> {
 
 fn run<J, R>(
     shared: &Shared<J>,
-    work: &impl Fn(J) -> R,
-    tx: &Sender<(AssetId, Result<R, JobPanicked>)>,
+    work: &impl Fn(&J) -> R,
+    tx: &Sender<(AssetId, Result<R, JobPanicked<J>>)>,
 ) {
     loop {
         let (id, job) = {
@@ -202,14 +212,15 @@ fn run<J, R>(
                 state = shared.ready.wait(state).expect("pool state lock");
             }
         };
-        let result = panic::catch_unwind(AssertUnwindSafe(|| work(job))).map_err(|payload| {
-            JobPanicked(
-                payload
+        let result = panic::catch_unwind(AssertUnwindSafe(|| work(&job))).map_err(|payload| {
+            JobPanicked {
+                job,
+                message: payload
                     .downcast_ref::<&str>()
                     .map(|s| (*s).to_string())
                     .or_else(|| payload.downcast_ref::<String>().cloned())
                     .unwrap_or_else(|| "no message".to_string()),
-            )
+            }
         });
         if tx.send((id, result)).is_err() {
             return;

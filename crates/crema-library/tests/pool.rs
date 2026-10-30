@@ -55,10 +55,10 @@ impl Gate {
 
 /// A pool whose `workers` threads are each parked inside a blocker job, so everything
 /// requested afterwards waits in the queue until the gate opens.
-fn parked(workers: usize) -> (PriorityPool<usize>, PoolResults<usize>, Arc<Gate>) {
+fn parked(workers: usize) -> (PriorityPool<usize>, PoolResults<usize, usize>, Arc<Gate>) {
     let (gate, started) = Gate::new();
     let worker_gate = Arc::clone(&gate);
-    let (pool, results) = PriorityPool::new(workers, move |n| worker_gate.pass(n));
+    let (pool, results) = PriorityPool::new(workers, move |&n: &usize| worker_gate.pass(n));
     for blocker in 0..workers {
         pool.request(id(1000 + blocker), 0, 1000 + blocker);
     }
@@ -71,7 +71,11 @@ fn parked(workers: usize) -> (PriorityPool<usize>, PoolResults<usize>, Arc<Gate>
     (pool, results, gate)
 }
 
-fn drain(pool: PriorityPool<usize>, results: PoolResults<usize>, gate: &Gate) -> Vec<usize> {
+fn drain(
+    pool: PriorityPool<usize>,
+    results: PoolResults<usize, usize>,
+    gate: &Gate,
+) -> Vec<usize> {
     gate.open();
     pool.finish();
     results
@@ -143,7 +147,7 @@ fn scrolling_back_and_forth_keeps_only_the_latest_window() {
 fn a_repeated_request_replaces_the_waiting_one() {
     let (gate, started) = Gate::new();
     let worker_gate = Arc::clone(&gate);
-    let (pool, results) = PriorityPool::new(1, move |(n, label): (usize, &'static str)| {
+    let (pool, results) = PriorityPool::new(1, move |&(n, label): &(usize, &'static str)| {
         (worker_gate.pass(n), label)
     });
     pool.request(id(1000), 0, (1000, "blocker"));
@@ -192,7 +196,7 @@ fn clear_and_drop_discard_jobs_that_have_not_started() {
 
 #[test]
 fn workers_stop_when_the_receiver_is_gone() {
-    let (pool, results) = PriorityPool::new(2, |n: usize| n);
+    let (pool, results) = PriorityPool::new(2, |&n: &usize| n);
     drop(results);
     for n in 0..10 {
         pool.request(id(n), n, n);
@@ -202,7 +206,7 @@ fn workers_stop_when_the_receiver_is_gone() {
 
 #[test]
 fn a_panicking_job_delivers_an_error_and_its_worker_carries_on() {
-    let (pool, results) = PriorityPool::new(1, |n: usize| {
+    let (pool, results) = PriorityPool::new(1, |&n: &usize| {
         if n == 3 {
             panic!("job 3 is broken");
         }
@@ -212,8 +216,11 @@ fn a_panicking_job_delivers_an_error_and_its_worker_carries_on() {
         pool.request(id(n), n, n);
     }
     pool.finish();
-    let got: Vec<(AssetId, Result<usize, JobPanicked>)> = results.iter().collect();
-    let broken = Err(JobPanicked("job 3 is broken".into()));
+    let got: Vec<(AssetId, Result<usize, JobPanicked<usize>>)> = results.iter().collect();
+    let broken = Err(JobPanicked {
+        job: 3,
+        message: "job 3 is broken".into(),
+    });
     assert_eq!(
         got,
         vec![
@@ -224,26 +231,33 @@ fn a_panicking_job_delivers_an_error_and_its_worker_carries_on() {
             (id(4), Ok(40)),
             (id(5), Ok(50)),
         ],
-        "the one worker ran 4 and 5 after 3 panicked with a &str, the others with a String"
+        "the one worker ran 4 and 5 after 3 panicked with a &str, and the error holds job 3"
     );
 }
 
 #[test]
 fn every_job_panicking_on_every_worker_still_delivers_each_and_finishes() {
-    let (pool, results) = PriorityPool::new(2, |n: usize| -> usize { panic!("{}", n) });
+    let (pool, results) = PriorityPool::new(2, |&n: &usize| -> usize { panic!("{}", n) });
     for n in 0..20 {
         pool.request(id(n), n, n);
     }
     pool.finish();
-    let mut got: Vec<(AssetId, Result<usize, JobPanicked>)> = results.iter().collect();
+    let mut got: Vec<(AssetId, Result<usize, JobPanicked<usize>>)> = results.iter().collect();
     got.sort_by_key(|(asset, _)| *asset);
-    let mut expected: Vec<(AssetId, Result<usize, JobPanicked>)> = (0..20)
-        .map(|n| (id(n), Err(JobPanicked(n.to_string()))))
+    let mut expected: Vec<(AssetId, Result<usize, JobPanicked<usize>>)> = (0..20)
+        .map(|n| {
+            let message = n.to_string();
+            (id(n), Err(JobPanicked { job: n, message }))
+        })
         .collect();
     expected.sort_by_key(|(asset, _)| *asset);
     assert_eq!(got, expected);
     assert_eq!(
-        JobPanicked("boom".into()).to_string(),
+        JobPanicked {
+            job: (),
+            message: "boom".into()
+        }
+        .to_string(),
         "the job panicked: boom"
     );
 }
@@ -260,9 +274,10 @@ fn the_thumbnail_pool_delivers_each_asset_by_id() {
         })
         .collect();
     let cache = ThumbCache::new(cache_dir.path().join("thumbs"));
-    let (pool, results) = PriorityPool::new(THUMB_WORKERS, move |(asset, edits)| {
-        cache.thumbnail(&asset, &edits)
-    });
+    let (pool, results) =
+        PriorityPool::new(THUMB_WORKERS, move |(asset, edits): &(Asset, EditParams)| {
+            cache.thumbnail(asset, edits)
+        });
     for (index, asset) in assets.iter().enumerate() {
         pool.request(asset.id(), index, (asset.clone(), EditParams::default()));
     }

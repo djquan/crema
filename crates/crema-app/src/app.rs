@@ -154,12 +154,6 @@ pub enum Message {
         id: AssetId,
         result: Result<ThumbImage, String>,
     },
-    /// A thumbnail job that panicked. The pool cannot say which generation asked for it, so
-    /// only a cell still waiting for its thumbnail takes the failure.
-    ThumbPanicked {
-        id: AssetId,
-        reason: String,
-    },
     Written(Written),
     Reread {
         generation: u64,
@@ -349,12 +343,6 @@ impl App {
                         Err(reason) => Thumb::Failed(reason),
                     };
                     self.thumbs.insert(id, thumb);
-                }
-                Vec::new()
-            }
-            Message::ThumbPanicked { id, reason } => {
-                if let Some(thumb @ Thumb::Pending) = self.thumbs.get_mut(&id) {
-                    *thumb = Thumb::Failed(reason);
                 }
                 Vec::new()
             }
