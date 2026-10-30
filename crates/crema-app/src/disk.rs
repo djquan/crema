@@ -170,18 +170,13 @@ pub fn reveal(paths: &[PathBuf]) -> Result<(), String> {
     }
 }
 
-/// The sidecar the asset reads, if it has one, then its files: everything that goes to the
-/// trash together, in the order it goes. A file not yet migrated from an older Crema reads
-/// its old `STEM.xmp`, which goes with it.
+/// The asset's sidecars, then its files: everything that goes to the trash together, in the
+/// order it goes. An old `STEM.xmp` from an earlier Crema is the asset's alone whenever it
+/// has one, and goes too, migrated or not, so a later file of that stem never reads it.
 pub fn trash_paths(asset: &Asset) -> Vec<PathBuf> {
-    let current = asset.sidecar_path();
-    let sidecar = if current.is_file() {
-        Some(current)
-    } else {
-        asset.old_sidecar_path().filter(|old| old.is_file())
-    };
-    sidecar
-        .into_iter()
+    std::iter::once(asset.sidecar_path())
+        .chain(asset.old_sidecar_path())
+        .filter(|sidecar| sidecar.is_file())
         .chain(asset.files().map(|f| f.path().to_path_buf()))
         .collect()
 }
@@ -296,8 +291,39 @@ mod tests {
         fs::write(&current, OLD_SIDECAR).unwrap();
         assert_eq!(
             trash_paths(&asset),
-            [current, file],
-            "once migrated, the old file is left alone"
+            [current, old, file],
+            "once migrated, the old file it was seeded from goes too"
+        );
+    }
+
+    /// A trashed JPEG's old `STEM.xmp` must not stay for a later RAW of the same stem to
+    /// read as its own: rating, keywords, and the JPEG's edits.
+    #[test]
+    fn a_later_raw_of_a_trashed_files_stem_starts_with_no_sidecar() {
+        let dir = TempDir::new("trash-orphan");
+        let jpeg = dir.path().join("A.JPG");
+        fs::copy(crate::testing::fixture("IMG_4002.JPG"), &jpeg).unwrap();
+        fs::write(dir.path().join("A.xmp"), OLD_SIDECAR).unwrap();
+        let asset = asset_at(&jpeg);
+        crema_io::xmp::write(
+            &asset,
+            &crema_io::xmp::SidecarChange {
+                rating: crema_core::Rating::new(2),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for path in trash_paths(&asset) {
+            fs::remove_file(path).unwrap();
+        }
+        let raw = dir.path().join("A.ORF");
+        fs::copy(crate::testing::fixture("P8050110.ORF"), &raw).unwrap();
+        let sidecar = crema_io::xmp::read(&asset_at(&raw)).unwrap();
+        assert_eq!(sidecar.rating, crema_core::Rating::UNRATED);
+        assert_eq!(
+            fs::read_dir(dir.path()).unwrap().count(),
+            1,
+            "only the new RAW is left"
         );
     }
 
