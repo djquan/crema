@@ -6,7 +6,8 @@ use crema_core::{
     HslBand, Levels, LinearImage, Module, Rotation, SplitToning, Tone, Vignette, WhiteBalance,
 };
 use crema_pipeline::{
-    Kernel, OutputSpec, Window, frame_size, render, render_linear, render_window, render16,
+    Kernel, OutputSpec, Window, auto_white_balance, frame_size, neutral_white_balance, render,
+    render_linear, render_window, render16,
 };
 
 fn on<T>(params: T) -> Module<T> {
@@ -1128,4 +1129,78 @@ fn a_window_reaching_past_the_frame_is_cut_to_it() {
         },
     );
     assert_eq!((out.width, out.height), (0, 5));
+}
+
+fn balanced(color: [f32; 3], wb: WhiteBalance) -> [f32; 3] {
+    one(
+        color,
+        &EditParams {
+            white_balance: on(wb),
+            ..EditParams::default()
+        },
+    )
+}
+
+fn spread(p: [f32; 3]) -> f32 {
+    let mean = (p[0] + p[1] + p[2]) / 3.0;
+    p.iter().map(|v| (v / mean - 1.0).abs()).fold(0.0, f32::max)
+}
+
+#[test]
+fn neutral_white_balance_turns_a_cast_grey() {
+    for color in [
+        [0.6, 0.45, 0.3],
+        [0.3, 0.4, 0.6],
+        [0.5, 0.42, 0.5],
+        [0.4, 0.5, 0.38],
+        [0.2, 0.2, 0.2],
+    ] {
+        let wb = neutral_white_balance(color);
+        assert!(
+            (2000.0..=25000.0).contains(&wb.temperature_k) && (-1.0..=1.0).contains(&wb.tint),
+            "{wb:?}"
+        );
+        let out = balanced(color, wb);
+        assert!(spread(out) < 0.01, "{color:?} -> {wb:?} -> {out:?}");
+    }
+    let warm = neutral_white_balance([0.6, 0.45, 0.3]);
+    assert!(
+        warm.temperature_k < 6500.0,
+        "a warm cast names a warm light: {warm:?}"
+    );
+    let cool = neutral_white_balance([0.3, 0.4, 0.6]);
+    assert!(
+        cool.temperature_k > 6500.0,
+        "a blue cast names a cool light: {cool:?}"
+    );
+    let magenta = neutral_white_balance([0.5, 0.42, 0.5]);
+    assert!(
+        magenta.tint < 0.0,
+        "a magenta cast corrects toward green: {magenta:?}"
+    );
+}
+
+#[test]
+fn neutral_white_balance_of_grey_is_the_default() {
+    let wb = neutral_white_balance([0.3, 0.3, 0.3]);
+    assert!(
+        (wb.temperature_k - 6500.0).abs() < 20.0 && wb.tint.abs() < 0.002,
+        "{wb:?}"
+    );
+    for bad in [[0.0, 0.5, 0.5], [f32::NAN, 0.1, 0.1], [-1.0, 1.0, 1.0]] {
+        assert_eq!(neutral_white_balance(bad), WhiteBalance::default());
+    }
+}
+
+#[test]
+fn auto_white_balance_greys_the_average_and_ignores_clipped_pixels() {
+    let mut pixels = vec![[0.5, 0.4, 0.25]; 90];
+    pixels.extend(vec![[4.0, 0.1, 0.1]; 10]);
+    let image = LinearImage::new(10, 10, pixels).unwrap();
+    let wb = auto_white_balance(&image);
+    assert!(spread(balanced([0.5, 0.4, 0.25], wb)) < 0.01, "{wb:?}");
+    assert_eq!(
+        auto_white_balance(&flat(4, 4, [0.0; 3])),
+        WhiteBalance::default()
+    );
 }

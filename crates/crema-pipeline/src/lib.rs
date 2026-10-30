@@ -1,5 +1,6 @@
 //! Pure image math: edits applied to scene-linear Rec.709, then encoded for display.
 
+mod balance;
 mod color;
 mod geometry;
 mod kernel;
@@ -14,6 +15,7 @@ use std::borrow::Cow;
 
 use crema_core::{EditParams, LinearImage};
 
+pub use balance::{auto_white_balance, neutral_white_balance};
 pub use geometry::orient;
 pub use kernel::Kernel;
 pub use output::{ClipMask, Histogram};
