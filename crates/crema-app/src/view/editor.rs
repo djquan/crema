@@ -14,6 +14,7 @@ use crate::canvas::{CurveEditor, HistogramChart, Stage};
 use crate::keymap::Action;
 use crate::panel::{AspectChoice, BAND_HUES, BANDS, Knob, Section};
 use crate::style;
+use crate::widget::release_after_keys;
 use crate::viewer::{
     Channel, Panel, Picker, Side, Source, Viewer, Zoom, ZoomTo, film_range, info_rows, shutter,
 };
@@ -538,6 +539,7 @@ fn knob_row<'a>(knob: Knob, value: f32, editable: bool) -> Element<'a, Message> 
     if editable {
         track = track.on_release(Message::SlideReleased);
     }
+    let track = release_after_keys(track, Message::SlideReleased);
     column![
         row![
             text(spec.label).size(11).width(Fill),

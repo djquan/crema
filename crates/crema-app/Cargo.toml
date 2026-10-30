@@ -10,7 +10,7 @@ crema-core.workspace = true
 crema-io.workspace = true
 crema-library.workspace = true
 crema-pipeline.workspace = true
-iced = { workspace = true, features = ["canvas", "image"] }
+iced = { workspace = true, features = ["advanced", "canvas", "image"] }
 image.workspace = true
 trash.workspace = true
 

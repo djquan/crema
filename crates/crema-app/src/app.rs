@@ -195,6 +195,8 @@ pub enum Message {
     ScrollTo(f32),
     WindowResized(Size),
     WindowFocused,
+    /// The window lost focus, so a drag in progress can no longer be finished in it.
+    WindowUnfocused,
     Sort(SortChoice),
     ToggleDirection,
     Filter(FilterItem),
@@ -278,7 +280,7 @@ pub enum Message {
     },
     /// The window's outer position, in logical pixels.
     WindowMoved(Point),
-    /// The window is about to close.
+    /// The window is about to close. A drag in progress is recorded and saved first.
     Closing,
 }
 
@@ -590,6 +592,7 @@ impl App {
                 effects
             }
             Message::WindowFocused => self.recheck(),
+            Message::WindowUnfocused => self.end_drag(),
             Message::Sort(SortChoice(key)) => {
                 self.config.last_query.sort = key;
                 self.query_changed()
@@ -691,17 +694,18 @@ impl App {
                 Vec::new()
             }
             Message::Closing => {
+                let mut effects = self.end_drag();
                 let placement = WindowPlacement {
                     width: self.window.width,
                     height: self.window.height,
                     x: self.position.map(|p| p.x),
                     y: self.position.map(|p| p.y),
                 };
-                if self.config.window == Some(placement) {
-                    return Vec::new();
+                if self.config.window != Some(placement) {
+                    self.config.window = Some(placement);
+                    effects.push(self.save());
                 }
-                self.config.window = Some(placement);
-                vec![self.save()]
+                effects
             }
             message @ (Message::ExportForm(_)
             | Message::Exported { .. }

@@ -140,3 +140,57 @@ fn a_slider_drag_and_a_curve_drag_each_show_as_the_drag_in_progress() {
     assert_eq!(h.viewer().drag(), None);
     assert_eq!(rgb_points(&h)[1], point(0.3, 0.9));
 }
+
+fn written_exposures(h: &Harness) -> Vec<f32> {
+    h.writes
+        .iter()
+        .filter_map(|e| match e {
+            Effect::Write { change, .. } => change.edits.as_ref(),
+            _ => None,
+        })
+        .map(|edits| edits.tone.params.exposure_ev)
+        .collect()
+}
+
+#[test]
+fn closing_the_window_mid_slide_records_and_saves_the_slide() {
+    let mut h = Harness::fixtures();
+    h.send(Message::CellOpened(h.id(JPEG)));
+    h.send(Message::Slide(Knob::Exposure, 1.0));
+    assert!(h.writes.is_empty());
+    h.send(Message::Closing);
+    assert_eq!(written_exposures(&h), [1.0]);
+    assert_eq!(h.meta(JPEG).edits.tone.params.exposure_ev, 1.0);
+    assert_eq!(h.viewer().drag(), None);
+    assert!(h.viewer().history().can_undo(), "the slide is an entry");
+}
+
+#[test]
+fn losing_window_focus_mid_slide_records_and_saves_the_slide() {
+    let mut h = Harness::fixtures();
+    h.send(Message::CellOpened(h.id(JPEG)));
+    h.send(Message::Slide(Knob::Exposure, 0.5));
+    h.send(Message::Slide(Knob::Exposure, 0.75));
+    h.send(Message::WindowUnfocused);
+    assert_eq!(written_exposures(&h), [0.75]);
+    assert_eq!(h.viewer().drag(), None);
+    h.send(Message::WindowUnfocused);
+    assert_eq!(written_exposures(&h), [0.75], "nothing more to record");
+}
+
+#[test]
+fn a_slide_released_at_once_is_one_entry_per_step() {
+    let mut h = Harness::fixtures();
+    h.send(Message::CellOpened(h.id(JPEG)));
+    for ev in [0.05, 0.1] {
+        h.send(Message::Slide(Knob::Exposure, ev));
+        h.send(Message::SlideReleased);
+    }
+    assert_eq!(written_exposures(&h), [0.05, 0.1]);
+    h.key("cmd+z");
+    assert_eq!(
+        h.viewer().history().current().tone.params.exposure_ev,
+        0.05,
+        "undo takes back one step, not every step"
+    );
+}

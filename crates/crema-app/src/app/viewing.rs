@@ -301,12 +301,18 @@ impl App {
 
     /// Leaves the viewer, recording a drag still in progress.
     pub(super) fn close_viewer(&mut self) -> Vec<Effect> {
-        let effects = match self.viewer().is_some_and(|v| v.drag().is_some()) {
-            true => self.release(),
-            false => Vec::new(),
-        };
+        let effects = self.end_drag();
         self.route = Route::Grid;
         effects
+    }
+
+    /// Records and saves a drag still in progress, as when nothing will release it.
+    pub(super) fn end_drag(&mut self) -> Vec<Effect> {
+        if self.viewer().is_some_and(|v| v.drag().is_some()) {
+            self.release()
+        } else {
+            Vec::new()
+        }
     }
 
     /// A full-quality render of what the viewer shows, if there is a viewer.

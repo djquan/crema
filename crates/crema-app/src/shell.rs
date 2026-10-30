@@ -163,10 +163,18 @@ impl Shell {
             }
             Event::CloseRequested(id) => {
                 for effect in self.app.update(Message::Closing) {
-                    if let (Effect::SaveConfig(config), Some(path)) = (effect, &self.config_file)
-                        && let Err(e) = config.save(path)
-                    {
-                        eprintln!("crema: {e}");
+                    match effect {
+                        Effect::SaveConfig(config) => {
+                            if let Some(path) = &self.config_file
+                                && let Err(e) = config.save(path)
+                            {
+                                eprintln!("crema: {e}");
+                            }
+                        }
+                        Effect::Write { .. } => {
+                            let _ = self.run(effect);
+                        }
+                        _ => {}
                     }
                 }
                 self.finish();
@@ -199,6 +207,9 @@ impl Shell {
                 Some(Event::App(Message::WindowResized(size)))
             }
             iced::Event::Window(window::Event::Focused) => Some(Event::App(Message::WindowFocused)),
+            iced::Event::Window(window::Event::Unfocused) => {
+                Some(Event::App(Message::WindowUnfocused))
+            }
             iced::Event::Window(window::Event::Rescaled(factor)) => {
                 Some(Event::App(Message::ScaleFactor(factor)))
             }

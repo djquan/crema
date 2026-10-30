@@ -17,6 +17,7 @@ mod style;
 mod testing;
 mod view;
 mod viewer;
+mod widget;
 mod writer;
 
 pub use script::{Script, parse as parse_script};
