@@ -10,6 +10,7 @@ name = "crema"
 path = "src/main.rs"
 
 [dependencies]
+crema-core.workspace = true
 crema-io.workspace = true
 crema-pipeline.workspace = true
 crema-library.workspace = true
