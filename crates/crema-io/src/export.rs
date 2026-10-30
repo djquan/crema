@@ -10,6 +10,8 @@ use image::{ExtendedColorType, ImageEncoder};
 
 use crema_core::{CameraInfo, CaptureTime, ExposureInfo, KeywordPath, Rating};
 use exif::{Context, Field, In, Rational, SRational, Tag, Value};
+use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::is_combining_mark;
 
 use crate::embedded::JPEG_XMP_SIGNATURE;
 use crate::icc::SRGB;
@@ -329,6 +331,24 @@ fn ascii(text: &str) -> Value {
     Value::Ascii(vec![text.as_bytes().to_vec()])
 }
 
+/// A text field whose EXIF type is ASCII, where readers take bytes past 127 as Latin-1 or
+/// worse. Accents are dropped and ©, ®, and compatibility forms such as ™ spelled out; text
+/// that is still not ASCII is left out, and the XMP packet carries it in full.
+fn ascii_field(tag: Tag, text: &str) -> Option<Field> {
+    let spelled: String = text
+        .chars()
+        .flat_map(|c| match c {
+            '©' => "(C)".chars().collect::<Vec<_>>(),
+            '®' => "(R)".chars().collect(),
+            c => std::iter::once(c)
+                .nfkd()
+                .filter(|c| !is_combining_mark(*c))
+                .collect(),
+        })
+        .collect();
+    spelled.is_ascii().then(|| field(tag, ascii(&spelled)))
+}
+
 fn short(value: u16) -> Value {
     Value::Short(vec![value])
 }
@@ -348,7 +368,7 @@ fn resolution_fields(dpi: Dpi) -> [Field; 3] {
 fn exif_fields(tags: &Tags, format: ExportFormat, width: u32, height: u32) -> Vec<Field> {
     let mut fields = Vec::new();
     if let Some(copyright) = tags.copyright {
-        fields.push(field(Tag::Copyright, ascii(copyright.as_str())));
+        fields.extend(ascii_field(Tag::Copyright, copyright.as_str()));
     }
     if let Some(metadata) = tags.kept {
         fields.extend(kept_fields(metadata));
@@ -384,10 +404,10 @@ fn kept_fields(metadata: &KeptMetadata) -> Vec<Field> {
         field(Tag::ColorSpace, short(1)),
     ];
     if let Some(camera) = &metadata.camera {
-        fields.push(field(Tag::Make, ascii(&camera.make)));
-        fields.push(field(Tag::Model, ascii(&camera.model)));
+        fields.extend(ascii_field(Tag::Make, &camera.make));
+        fields.extend(ascii_field(Tag::Model, &camera.model));
         if let Some(lens) = &camera.lens {
-            fields.push(field(Tag::LensModel, ascii(lens)));
+            fields.extend(ascii_field(Tag::LensModel, lens));
         }
     }
     if let Some(exposure) = &metadata.exposure {

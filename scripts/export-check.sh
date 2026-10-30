@@ -26,6 +26,7 @@ original=$(shasum -a 256 "$photos/DSC00294.ARW")
 
 fail() { echo "export-check: FAIL: $*" >&2; exit 1; }
 copyright="©2026-Crema-Check"
+exif_copyright="(C)2026-Crema-Check"
 
 CREMA_CONFIG_DIR="$work/config" CREMA_CACHE_DIR="$work/cache" CREMA_WINDOW=1280x860 \
     CREMA_SCREENSHOT="$shots/export-check.png" CREMA_SCRIPT="
@@ -94,7 +95,7 @@ framed() {
     local tags
     tags=$(exiftool -s3 -n -f -EXIF:XResolution -EXIF:YResolution -EXIF:ResolutionUnit \
         -EXIF:Copyright -XMP-dc:Rights -XMP-xmpRights:Marked -EXIF:Make "$app" | tr '\n' '|')
-    [ "$tags" = "$dpi|$dpi|2|$copyright|$copyright|True|-|" ] ||
+    [ "$tags" = "$dpi|$dpi|2|$exif_copyright|$copyright|True|-|" ] ||
         fail "the framed $ext reads $tags"
     # shellcheck disable=SC2086
     [ "$(exiftool -s3 -n $native "$app" | tr '\n' ' ')" = "$expected" ] ||
@@ -106,11 +107,11 @@ framed png 1600 2.5 '#336699' 150 1680 '-PixelsPerUnitX -PixelsPerUnitY -PixelUn
 framed tif 1200 10 '#ffffff' 240 1440 '-IFD0:XResolution -IFD0:ResolutionUnit' '240 2 '
 framed jpg 2048 0.5 '#000000' 72 2068 '-JFIF:XResolution -JFIF:YResolution -JFIF:ResolutionUnit' '72 72 1 '
 
-kept=$(exiftool -s3 -n -f -Make -Rating -Copyright -Rights -XResolution "$out/DSC00294-kept.jpg" |
+kept=$(exiftool -s3 -n -f -Make -Rating -EXIF:Copyright -Rights -XResolution "$out/DSC00294-kept.jpg" |
     tr '\n' '|')
 echo "export: kept with a copyright: $kept"
 case $kept in
-    [Ss][Oo][Nn][Yy]"|4|$copyright|$copyright|72|") ;;
+    [Ss][Oo][Nn][Yy]"|4|$exif_copyright|$copyright|72|") ;;
     *) fail "the kept export with a copyright reads $kept" ;;
 esac
 

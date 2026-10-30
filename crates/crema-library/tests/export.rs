@@ -213,7 +213,11 @@ fn a_batch_renders_each_item_with_its_edits_and_lists_failures() {
     assert_eq!(results[0].1, Ok(out.join("plain.png")));
     assert_eq!(results[1].1, Ok(out.join("bright.png")));
     let error = results[2].1.as_ref().unwrap_err();
-    assert!(error.contains("missing.jpg"), "{error}");
+    assert_eq!(
+        error.matches("missing.jpg").count(),
+        1,
+        "the path is named once: {error}"
+    );
     assert_eq!(
         results[3].1,
         Ok(out.join("plain-1.png")),
@@ -354,6 +358,6 @@ fn kept_metadata_border_resolution_and_copyright_reach_the_file() {
         .expect("exiftool must be installed for the interoperability tests");
     assert_eq!(
         String::from_utf8(tags.stdout).unwrap(),
-        "240\n240\n© Crema\n© Crema\n5\n"
+        "240\n240\n(C) Crema\n© Crema\n5\n"
     );
 }

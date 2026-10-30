@@ -213,7 +213,7 @@ fn render_writes_the_border_resolution_and_copyright_it_is_given() {
             .expect("exiftool must be installed for the interoperability tests");
         assert_eq!(
             String::from_utf8(exif.stdout).unwrap(),
-            "150\n© 2026 Dan Quan\n© 2026 Dan Quan\n-\n",
+            "150\n(C) 2026 Dan Quan\n© 2026 Dan Quan\n-\n",
             "{name}: the resolution and copyright, and no camera"
         );
     }

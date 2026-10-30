@@ -499,6 +499,55 @@ fn exiftool_validates_every_format_kept_or_stripped() {
     }
 }
 
+/// The bytes of an EXIF ASCII tag as written, and the XMP rights, read by exiftool.
+fn exif_bytes_and_rights(path: &std::path::Path, tag: &str) -> (Vec<u8>, String) {
+    let raw = std::process::Command::new("exiftool")
+        .args(["-b", &format!("-EXIF:{tag}")])
+        .arg(path)
+        .output()
+        .unwrap()
+        .stdout;
+    (raw, exiftool(path, &["XMP-dc:Rights"]).remove(0))
+}
+
+#[test]
+fn exif_ascii_tags_hold_only_ascii_and_xmp_keeps_the_text() {
+    let dir = TempDir::new("ascii");
+    let lens = KeptMetadata {
+        camera: Some(CameraInfo {
+            make: "Leica".into(),
+            model: "Q3 Ångström".into(),
+            lens: Some("Summilux 1:1.7/28 ASPH. 山".into()),
+        }),
+        ..kept()
+    };
+    for (text, exif) in [
+        ("© 2026 Dan Quan", &b"(C) 2026 Dan Quan"[..]),
+        ("Zoë Ångström ® ™", b"Zoe Angstrom (R) TM"),
+        ("© 2026 山田 太郎", b""),
+        ("plain", b"plain"),
+    ] {
+        let copyright = Copyright::new(text).unwrap();
+        for (format, ext) in formats() {
+            let path = dir.path().join(format!("c.{ext}"));
+            let tags = Tags {
+                copyright: Some(&copyright),
+                ..keeping(&lens)
+            };
+            std::fs::write(&path, encode(&gradient(), format, &tags).unwrap()).unwrap();
+            let (raw, rights) = exif_bytes_and_rights(&path, "Copyright");
+            assert_eq!(raw, exif, "{text} in {ext}");
+            assert_eq!(rights, text, "XMP keeps {text} in {ext}");
+            assert_eq!(
+                exif_bytes_and_rights(&path, "Model").0,
+                b"Q3 Angstrom",
+                "{ext}"
+            );
+            assert_eq!(exif_bytes_and_rights(&path, "LensModel").0, b"", "{ext}");
+        }
+    }
+}
+
 #[test]
 fn pixels_per_metre_round_to_the_nearest() {
     let ppm: Vec<u32> = Dpi::PRESETS.iter().map(|d| d.pixels_per_metre()).collect();
@@ -535,7 +584,7 @@ fn a_copyright_is_written_to_exif_and_xmp_whether_or_not_metadata_is_kept() {
                     ]
                 ),
                 [
-                    copyright.as_str(),
+                    "(C) 2026 Dan Quan & <Friends> \"Studio\"",
                     copyright.as_str(),
                     "True",
                     if kept.is_some() { "4" } else { "-" },
