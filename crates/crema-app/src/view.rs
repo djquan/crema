@@ -2,7 +2,7 @@ use crema_core::{Asset, AssetId, Direction, Flag};
 use iced::widget::text::Wrapping;
 use iced::widget::{
     Column, Row, Space, button, center, checkbox, column, container, image, mouse_area, opaque,
-    pick_list, row, scrollable, slider, stack, text, wordsinput, tooltip,
+    pick_list, row, scrollable, slider, stack, text, text_input, tooltip,
 };
 use iced::{Alignment, ContentFit, Element, Fill};
 
@@ -14,7 +14,7 @@ use crate::grid::{self, GAP, LABEL, Layout, PADDING};
 use crate::keymap::Action;
 use crate::style;
 use crate::viewer::Side;
-use crate::widget::watch_wordsfocus;
+use crate::widget::watch_text_focus;
 
 mod compare;
 mod editor;
@@ -45,7 +45,7 @@ impl App {
             (None, Some(Quit::Saving)) => stack![body, self.saving_card()].into(),
             (None, _) => body,
         };
-        watch_wordsfocus(page, Message::TextFocus).into()
+        watch_text_focus(page, Message::TextFocus).into()
     }
 
     fn sidebar(&self) -> Element<'_, Message> {
@@ -80,7 +80,7 @@ impl App {
                 .label("Show Subfolders")
                 .on_toggle(move |_| Message::ToggleSubfolders(index))
                 .size(12)
-                .wordssize(11);
+                .text_size(11);
             column![
                 row![entry, remove].align_y(Alignment::Center),
                 container(subfolders).padding([2, 28]),
@@ -88,7 +88,7 @@ impl App {
             .spacing(2)
             .into()
         });
-        let add = wordsinput("Add folder path", &self.folder_input)
+        let add = text_input("Add folder path", &self.folder_input)
             .on_input(Message::FolderInput)
             .on_submit(Message::AddFolder)
             .size(12)
@@ -186,7 +186,7 @@ impl App {
                     Some(SortChoice(query.sort)),
                     Message::Sort
                 )
-                .wordssize(12)
+                .text_size(12)
                 .padding([3, 8]),
                 tool(arrow, Message::ToggleDirection),
                 sizes,
@@ -218,9 +218,9 @@ impl App {
                 self.keyword_filter(),
                 pick_list(&FilterItem::ALL[..], current, Message::Filter)
                     .placeholder("Quick Filter")
-                    .wordssize(12)
+                    .text_size(12)
                     .padding([3, 8]),
-                wordsinput("File Name", &query.name_prefix)
+                text_input("File Name", &query.name_prefix)
                     .on_input(Message::Search)
                     .size(12)
                     .padding([4, 8])
