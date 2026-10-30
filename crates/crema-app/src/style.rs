@@ -20,6 +20,10 @@ pub const BADGE_TEXT: Color = color!(0x1c1c1c);
 pub const REJECT: Color = color!(0xd9534f);
 pub const PICK: Color = color!(0xe8a33d);
 pub const ACCENT: Color = color!(0x4c84d8);
+pub const PANEL: Color = color!(0x323234);
+pub const RED: Color = color!(0xe05050);
+pub const GREEN: Color = color!(0x50c060);
+pub const BLUE: Color = color!(0x5080f0);
 
 pub fn theme() -> Theme {
     Theme::custom(
@@ -176,5 +180,51 @@ pub fn search(theme: &Theme, status: text_input::Status) -> text_input::Style {
     };
     style.placeholder = MUTED;
     style.value = TEXT;
+    style
+}
+
+/// One of a set of mutually exclusive buttons: tabs, channels, presets.
+pub fn segment(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let background = match (selected, status) {
+            (true, _) => color!(0x5d5c61),
+            (false, button::Status::Hovered | button::Status::Pressed) => color!(0x45454a),
+            (false, _) => color!(0x3a3a3e),
+        };
+        button::Style {
+            background: Some(background.into()),
+            text_color: match status {
+                button::Status::Disabled => MUTED,
+                _ => TEXT,
+            },
+            border: Border {
+                radius: 4.0.into(),
+                ..Border::default()
+            },
+            ..button::Style::default()
+        }
+    }
+}
+
+/// A round color chip, ringed when on.
+pub fn swatch(fill: Color, on: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, _| button::Style {
+        background: Some(if on { fill } else { fill.scale_alpha(0.35) }.into()),
+        border: Border {
+            radius: 8.0.into(),
+            color: if on { Color::WHITE } else { Color::TRANSPARENT },
+            width: 1.5,
+        },
+        ..button::Style::default()
+    }
+}
+
+pub fn secondary_small(theme: &Theme, status: button::Status) -> button::Style {
+    let mut style = secondary(theme, status);
+    if status == button::Status::Disabled {
+        style.text_color = MUTED;
+        style.background = Some(color!(0x3a3a3e).into());
+    }
+    style.border.radius = 4.0.into();
     style
 }

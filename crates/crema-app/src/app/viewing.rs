@@ -1,0 +1,699 @@
+//! The viewer and editor half of `App::update`.
+
+use crema_core::{Asset, AssetId, CurvePoint, EditParams, Rotation};
+use crema_io::xmp::SidecarChange;
+use crema_pipeline::{OutputSpec, frame_size};
+
+use super::{App, Effect, FILM_H, Message, PANEL_W, RAIL_W, Route, STATUS_H, TOOLBAR_H, Thumb};
+use crate::panel::Section;
+use crate::viewer::{
+    Channel, Frame, Picker, Placement, Pointer, Quality, Side, Source, Viewer, WHEEL_STEP, ZoomTo,
+    pan, zoom_at, zoom_to,
+};
+
+/// How close, in curve units, a press must be to grab a point.
+const CURVE_GRAB: f32 = 0.04;
+/// Curve points keep at least this far apart on x, so the curve stays a function.
+const CURVE_GAP: f32 = 0.01;
+
+impl App {
+    pub(super) fn update_viewer(&mut self, message: Message) -> Vec<Effect> {
+        match message {
+            Message::ScaleFactor(factor) => {
+                self.scale_factor = factor.max(0.25);
+                self.rerender()
+            }
+            Message::KeyReleased(key) => {
+                if key == crate::keymap::KeySpec::Char('\\') {
+                    self.update_viewer(Message::Before(false))
+                } else {
+                    Vec::new()
+                }
+            }
+            Message::Previewed { session, preview } => {
+                if let Some(viewer) = self.session_mut(session)
+                    && viewer
+                        .frame
+                        .as_ref()
+                        .is_none_or(|f| f.placement == Placement::Fit && f.width < preview.width)
+                {
+                    viewer.frame = Some(stand_in(preview));
+                }
+                Vec::new()
+            }
+            Message::Decoded { session, result } => {
+                let Some(viewer) = self.session_mut(session) else {
+                    return Vec::new();
+                };
+                viewer.source = match result {
+                    Ok(pyramid) => Source::Ready(pyramid),
+                    Err(reason) => Source::Failed(reason),
+                };
+                self.render(Quality::Full)
+            }
+            Message::Info { session, result } => {
+                if let Some(viewer) = self.session_mut(session) {
+                    viewer.info = Some(result);
+                }
+                Vec::new()
+            }
+            Message::Rendered {
+                session,
+                generation,
+                result,
+            } => {
+                let Some(viewer) = self.session_mut(session) else {
+                    return Vec::new();
+                };
+                let (show, next) = viewer.renders.finished(generation);
+                match result {
+                    Ok(frame) if show => viewer.frame = Some(frame),
+                    Ok(_) => {}
+                    Err(reason) => self.notice = Some(reason),
+                }
+                next.map(|job| Effect::Render(Box::new(job)))
+                    .into_iter()
+                    .collect()
+            }
+            Message::Sampled {
+                session,
+                white_balance,
+            } => {
+                if self.session_mut(session).is_none() {
+                    return Vec::new();
+                }
+                self.change(|e| {
+                    e.white_balance.enabled = true;
+                    e.white_balance.params = white_balance;
+                })
+            }
+            Message::Slide(knob, value) => {
+                let Some(viewer) = self.editor() else {
+                    return Vec::new();
+                };
+                let mut edits = viewer.history.current().clone();
+                knob.set(&mut edits, value);
+                viewer.history.preview(edits);
+                viewer.dragging = true;
+                self.render(Quality::Draft)
+            }
+            Message::SlideReleased => self.release(),
+            Message::SetKnob(knob, value) => self.change(|e| knob.set(e, value)),
+            Message::Nudge(knob, direction) => self.change(|e| {
+                let step = knob.spec().step * f32::from(direction);
+                knob.set(e, knob.get(e) + step);
+            }),
+            Message::ToggleSection(section) => self.change(|e| {
+                let on = section.enabled(e);
+                section.set_enabled(e, !on);
+            }),
+            Message::ResetSection(section) => self.change(|e| section.reset(e)),
+            Message::ResetAll => self.change(|e| *e = EditParams::default()),
+            Message::Expand(section) => {
+                if let Some(viewer) = self.viewer_mut() {
+                    let open = &mut viewer.expanded[section.index()];
+                    *open = !*open;
+                }
+                Vec::new()
+            }
+            Message::Aspect(choice) => {
+                let Some(source) = self.viewer().and_then(|v| v.pyramid()).map(|p| {
+                    let full = p.full();
+                    (full.width, full.height)
+                }) else {
+                    return Vec::new();
+                };
+                self.change(|e| {
+                    let mut uncropped = e.clone();
+                    uncropped.geometry.enabled = true;
+                    uncropped.geometry.params.crop = None;
+                    let (w, h) = frame_size(source.0, source.1, &uncropped, OutputSpec::Full);
+                    choice.apply(&mut e.geometry.params, w, h);
+                    e.geometry.enabled = true;
+                })
+            }
+            Message::Rotate { clockwise } => self.change(|e| {
+                let order = [
+                    Rotation::Deg0,
+                    Rotation::Deg90,
+                    Rotation::Deg180,
+                    Rotation::Deg270,
+                ];
+                let at = order
+                    .iter()
+                    .position(|r| *r == e.geometry.params.rotation)
+                    .unwrap_or(0);
+                let next = if clockwise { at + 1 } else { at + 3 };
+                e.geometry.params.rotation = order[next % 4];
+                e.geometry.params.crop = None;
+                e.geometry.params.aspect = crema_core::Aspect::Free;
+                e.geometry.enabled = true;
+            }),
+            Message::AutoWhiteBalance => self.sample_white(None),
+            Message::Pick(picker) => {
+                if let Some(viewer) = self.editor() {
+                    viewer.picker = (viewer.picker != Some(picker)).then_some(picker);
+                }
+                Vec::new()
+            }
+            Message::HslBand(band) => {
+                if let Some(viewer) = self.viewer_mut() {
+                    viewer.hsl_band = band % 8;
+                }
+                Vec::new()
+            }
+            Message::CurveChannel(channel) => {
+                if let Some(viewer) = self.viewer_mut() {
+                    viewer.curve_channel = channel;
+                }
+                Vec::new()
+            }
+            Message::CurvePressed(at) => self.curve_press(at),
+            Message::CurveMoved(at) => self.curve_move(at),
+            Message::CurveReleased => {
+                let dragging = self.viewer_mut().and_then(|v| v.curve_point.take());
+                if dragging.is_some() {
+                    self.release()
+                } else {
+                    Vec::new()
+                }
+            }
+            Message::CurveRemove(at) => {
+                let Some(viewer) = self.viewer() else {
+                    return Vec::new();
+                };
+                let channel = viewer.curve_channel;
+                let curve = curve(viewer.history.current(), channel);
+                let Some(index) = nearest_point(curve, at) else {
+                    return Vec::new();
+                };
+                if index == 0 || index + 1 == curve.len() {
+                    return Vec::new();
+                }
+                self.change(|e| {
+                    curve_mut(e, channel).remove(index);
+                    e.curves.enabled = true;
+                })
+            }
+            Message::HistogramChannel(channel) => {
+                if let Some(viewer) = self.viewer_mut()
+                    && let Some(on) = viewer.histogram_channels.get_mut(channel)
+                {
+                    *on = !*on;
+                }
+                Vec::new()
+            }
+            Message::Panel(panel) => {
+                if let Some(viewer) = self.viewer_mut() {
+                    viewer.panel = panel;
+                }
+                Vec::new()
+            }
+            Message::ToggleClipping => {
+                if let Some(viewer) = self.viewer_mut() {
+                    viewer.clipping = !viewer.clipping;
+                }
+                self.render(Quality::Full)
+            }
+            Message::ToggleSide => {
+                let Some(viewer) = self.viewer() else {
+                    return Vec::new();
+                };
+                let id = viewer.asset;
+                let side = match viewer.side {
+                    Side::Raw => Side::Jpeg,
+                    Side::Jpeg => Side::Raw,
+                };
+                match self.library.asset(id) {
+                    Some(Asset::Pair { .. }) => self.open_side(id, side),
+                    _ => Vec::new(),
+                }
+            }
+            Message::Zoom(to) => self.zoom(to),
+            Message::Pointer(pointer) => self.pointer(pointer),
+            Message::Before(before) => {
+                let Some(viewer) = self.viewer_mut() else {
+                    return Vec::new();
+                };
+                if viewer.before == before {
+                    return Vec::new();
+                }
+                viewer.before = before;
+                self.render(Quality::Full)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The image area in physical pixels.
+    pub(crate) fn viewport(&self) -> (f32, f32) {
+        let (w, h) = self.viewport_logical();
+        (w * self.scale_factor, h * self.scale_factor)
+    }
+
+    pub(crate) fn viewport_logical(&self) -> (f32, f32) {
+        (
+            (self.main_width() - RAIL_W - PANEL_W).max(1.0),
+            (self.window.height - TOOLBAR_H - FILM_H - STATUS_H).max(1.0),
+        )
+    }
+
+    fn session_mut(&mut self, session: u64) -> Option<&mut Viewer> {
+        self.viewer_mut().filter(|v| v.session == session)
+    }
+
+    /// The viewer, when what it shows can be edited.
+    fn editor(&mut self) -> Option<&mut Viewer> {
+        self.viewer_mut().filter(|v| v.editable())
+    }
+
+    pub(super) fn open_viewer(&mut self, id: AssetId) -> Vec<Effect> {
+        self.open_side(id, Side::Raw)
+    }
+
+    fn open_side(&mut self, id: AssetId, side: Side) -> Vec<Effect> {
+        let mut effects = self.close_viewer();
+        let (Some(asset), Some(meta)) = (self.library.asset(id), self.library.meta(id)) else {
+            effects.extend(self.refresh_thumbs());
+            return effects;
+        };
+        let path = match (asset, side) {
+            (Asset::Pair { jpeg, .. }, Side::Jpeg) => jpeg.path().to_path_buf(),
+            _ => asset.primary().path().to_path_buf(),
+        };
+        self.next_session += 1;
+        let mut viewer = Viewer::new(id, self.next_session, side, meta.edits.clone());
+        if let Some(
+            Thumb::Ready(thumb)
+            | Thumb::Pending {
+                stale: Some(thumb), ..
+            },
+        ) = self.thumbs.get(&id)
+        {
+            viewer.frame = Some(stand_in(thumb.clone()));
+        }
+        effects.push(Effect::Open {
+            session: viewer.session,
+            path,
+        });
+        self.route = Route::Viewer(Box::new(viewer));
+        effects.extend(self.refresh_thumbs());
+        effects
+    }
+
+    /// Leaves the viewer, recording a drag still in progress.
+    pub(super) fn close_viewer(&mut self) -> Vec<Effect> {
+        let effects = match self.viewer().is_some_and(|v| v.dragging) {
+            true => self.release(),
+            false => Vec::new(),
+        };
+        self.route = Route::Grid;
+        effects
+    }
+
+    /// A full-quality render of what the viewer shows, if there is a viewer.
+    pub(super) fn rerender(&mut self) -> Vec<Effect> {
+        self.render(Quality::Full)
+    }
+
+    fn render(&mut self, quality: Quality) -> Vec<Effect> {
+        let viewport = self.viewport();
+        self.viewer_mut()
+            .and_then(|v| v.render(quality, viewport))
+            .map(|job| Effect::Render(Box::new(job)))
+            .into_iter()
+            .collect()
+    }
+
+    /// Applies `edit` to the viewer's edits as one history entry, then saves.
+    fn change(&mut self, edit: impl FnOnce(&mut EditParams)) -> Vec<Effect> {
+        let Some(viewer) = self.editor() else {
+            return Vec::new();
+        };
+        let mut edits = viewer.history.current().clone();
+        edit(&mut edits);
+        viewer.history.push(edits);
+        viewer.dragging = false;
+        self.edited()
+    }
+
+    /// The end of a slider or curve drag: one history entry for the whole drag.
+    fn release(&mut self) -> Vec<Effect> {
+        let Some(viewer) = self.viewer_mut() else {
+            return Vec::new();
+        };
+        viewer.history.commit();
+        viewer.dragging = false;
+        self.edited()
+    }
+
+    /// The viewer's recorded edits changed: render them at full quality and, if they
+    /// differ from the library's, save them and redo the thumbnail.
+    fn edited(&mut self) -> Vec<Effect> {
+        let mut effects = self.render(Quality::Full);
+        let Some(viewer) = self.viewer() else {
+            return effects;
+        };
+        let (id, edits) = (viewer.asset, viewer.history.current().clone());
+        effects.extend(self.save_edits(id, edits));
+        effects
+    }
+
+    /// Stores `edits` for `id`, queues the sidecar write, and asks for a new thumbnail.
+    fn save_edits(&mut self, id: AssetId, edits: EditParams) -> Vec<Effect> {
+        let Some(asset) = self.library.asset(id).cloned() else {
+            return Vec::new();
+        };
+        let Some(meta) = self.library.meta_mut(id) else {
+            return Vec::new();
+        };
+        if meta.edits == edits {
+            return Vec::new();
+        }
+        meta.edits = edits.clone();
+        let mut effects = vec![self.write(
+            id,
+            asset,
+            SidecarChange {
+                edits: Some(edits),
+                ..SidecarChange::default()
+            },
+        )];
+        effects.extend(self.forget_thumbs(&[id]));
+        effects
+    }
+
+    /// Edits another app wrote take over the viewer's, as a new history entry, unless the
+    /// user is in the middle of a drag.
+    pub(super) fn adopt_edits(&mut self, id: AssetId, edits: EditParams) -> Vec<Effect> {
+        let Some(viewer) = self.viewer_mut().filter(|v| v.asset == id && !v.dragging) else {
+            return Vec::new();
+        };
+        viewer.history.push(edits);
+        self.render(Quality::Full)
+    }
+
+    pub(super) fn undo(&mut self) -> Vec<Effect> {
+        let Some(viewer) = self.editor() else {
+            return Vec::new();
+        };
+        if !viewer.history.undo() {
+            return Vec::new();
+        }
+        viewer.dragging = false;
+        self.edited()
+    }
+
+    pub(super) fn redo(&mut self) -> Vec<Effect> {
+        match self.editor() {
+            Some(viewer) if viewer.history.can_redo() => {
+                viewer.history.redo();
+                self.edited()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The viewer's edits, or the focused asset's in the grid.
+    pub(super) fn copy_edits(&mut self) {
+        let edits = match self.viewer() {
+            Some(viewer) => Some(viewer.history.current().clone()),
+            None => self
+                .selection
+                .focus()
+                .and_then(|id| self.library.meta(id))
+                .map(|m| m.edits.clone()),
+        };
+        if edits.is_some() {
+            self.clipboard = edits;
+        }
+    }
+
+    /// Pastes onto every selected asset. Crop and rotation belong to each picture, so the
+    /// target keeps its own.
+    pub(super) fn paste_edits(&mut self) -> Vec<Effect> {
+        let Some(copied) = self.clipboard.clone() else {
+            return Vec::new();
+        };
+        let mut effects = Vec::new();
+        for id in self.selection.in_order(self.library.shown()) {
+            let Some(meta) = self.library.meta(id) else {
+                continue;
+            };
+            let edits = EditParams {
+                geometry: meta.edits.geometry.clone(),
+                ..copied.clone()
+            };
+            match self.editor().filter(|v| v.asset == id) {
+                Some(viewer) => {
+                    viewer.history.push(edits);
+                    viewer.dragging = false;
+                    effects.extend(self.edited());
+                }
+                None => effects.extend(self.save_edits(id, edits)),
+            }
+        }
+        effects
+    }
+
+    fn sample_white(&mut self, point: Option<[f32; 2]>) -> Vec<Effect> {
+        let Some(viewer) = self.editor() else {
+            return Vec::new();
+        };
+        let Some(source) = viewer.pyramid().cloned() else {
+            return Vec::new();
+        };
+        let current = viewer.history.current();
+        let edits = EditParams {
+            geometry: current.geometry.clone(),
+            ..EditParams::default()
+        };
+        vec![Effect::SampleWhite {
+            session: viewer.session,
+            source,
+            edits: Box::new(edits),
+            point,
+        }]
+    }
+
+    fn zoom(&mut self, to: ZoomTo) -> Vec<Effect> {
+        let viewport = self.viewport();
+        let Some(viewer) = self.viewer_mut() else {
+            return Vec::new();
+        };
+        let Some(full) = viewer.full() else {
+            return Vec::new();
+        };
+        let middle = (viewport.0 / 2.0, viewport.1 / 2.0);
+        viewer.zoom = match to {
+            ZoomTo::Fit => crate::viewer::Zoom::Fit,
+            ZoomTo::Scale(scale) => zoom_to(viewer.zoom, scale, full, viewport),
+            ZoomTo::In => zoom_at(viewer.zoom, WHEEL_STEP.powi(3), middle, full, viewport),
+            ZoomTo::Out => zoom_at(viewer.zoom, WHEEL_STEP.powi(-3), middle, full, viewport),
+        };
+        self.render(Quality::Full)
+    }
+
+    fn pointer(&mut self, pointer: Pointer) -> Vec<Effect> {
+        let k = self.scale_factor;
+        let viewport = self.viewport();
+        let Some(viewer) = self.viewer_mut() else {
+            return Vec::new();
+        };
+        match pointer {
+            Pointer::Pressed(x, y) => {
+                let at = (x * k, y * k);
+                let point = viewer.view(viewport).and_then(|v| v.point(at));
+                match (viewer.picker.take(), point) {
+                    (Some(Picker::WhiteBalance), Some(point)) => self.sample_white(Some(point)),
+                    (Some(Picker::HslBand), Some(point)) => {
+                        if let Some(band) = viewer.band_at(point, viewport) {
+                            viewer.hsl_band = band;
+                            viewer.expanded[Section::Hsl.index()] = true;
+                        }
+                        Vec::new()
+                    }
+                    (Some(picker), None) => {
+                        viewer.picker = Some(picker);
+                        Vec::new()
+                    }
+                    (None, _) => {
+                        viewer.panning = Some(at);
+                        Vec::new()
+                    }
+                }
+            }
+            Pointer::Moved(x, y) => {
+                let at = (x * k, y * k);
+                let (Some(last), Some(full)) = (viewer.panning, viewer.full()) else {
+                    return Vec::new();
+                };
+                viewer.panning = Some(at);
+                let zoom = pan(viewer.zoom, (at.0 - last.0, at.1 - last.1), full, viewport);
+                if zoom == viewer.zoom {
+                    return Vec::new();
+                }
+                viewer.zoom = zoom;
+                self.render(Quality::Draft)
+            }
+            Pointer::Released => {
+                if viewer.panning.take().is_some() {
+                    self.render(Quality::Full)
+                } else {
+                    Vec::new()
+                }
+            }
+            Pointer::Wheel(lines, x, y) => {
+                let Some(full) = viewer.full() else {
+                    return Vec::new();
+                };
+                let zoom = zoom_at(
+                    viewer.zoom,
+                    WHEEL_STEP.powf(lines),
+                    (x * k, y * k),
+                    full,
+                    viewport,
+                );
+                if zoom == viewer.zoom {
+                    return Vec::new();
+                }
+                viewer.zoom = zoom;
+                self.render(Quality::Full)
+            }
+        }
+    }
+
+    fn curve_press(&mut self, at: [f32; 2]) -> Vec<Effect> {
+        let Some(viewer) = self.editor() else {
+            return Vec::new();
+        };
+        let channel = viewer.curve_channel;
+        let mut edits = viewer.history.current().clone();
+        let points = curve_mut(&mut edits, channel);
+        let index = match nearest_point(points, at) {
+            Some(index) => index,
+            None => {
+                let index = points
+                    .iter()
+                    .position(|p| p.x > at[0])
+                    .unwrap_or(points.len());
+                points.insert(index, CurvePoint { x: at[0], y: at[1] });
+                index
+            }
+        };
+        place(points, index, at);
+        edits.curves.enabled = true;
+        viewer.history.preview(edits);
+        viewer.curve_point = Some(index);
+        viewer.dragging = true;
+        self.render(Quality::Draft)
+    }
+
+    fn curve_move(&mut self, at: [f32; 2]) -> Vec<Effect> {
+        let Some(viewer) = self.editor() else {
+            return Vec::new();
+        };
+        let Some(index) = viewer.curve_point else {
+            return Vec::new();
+        };
+        let channel = viewer.curve_channel;
+        let mut edits = viewer.history.current().clone();
+        place(curve_mut(&mut edits, channel), index, at);
+        viewer.history.preview(edits);
+        self.render(Quality::Draft)
+    }
+}
+
+/// A thumbnail or embedded preview standing in until the first render.
+fn stand_in(picture: super::ThumbImage) -> Frame {
+    Frame {
+        generation: 0,
+        image: picture.handle,
+        width: picture.width,
+        height: picture.height,
+        placement: Placement::Fit,
+        histogram: None,
+        clip: None,
+        quality: Quality::Draft,
+        elapsed: std::time::Duration::ZERO,
+    }
+}
+
+fn curve(edits: &EditParams, channel: Channel) -> &[CurvePoint] {
+    let c = &edits.curves.params;
+    match channel {
+        Channel::Rgb => &c.rgb.points,
+        Channel::Red => &c.red.points,
+        Channel::Green => &c.green.points,
+        Channel::Blue => &c.blue.points,
+    }
+}
+
+fn curve_mut(edits: &mut EditParams, channel: Channel) -> &mut Vec<CurvePoint> {
+    let c = &mut edits.curves.params;
+    match channel {
+        Channel::Rgb => &mut c.rgb.points,
+        Channel::Red => &mut c.red.points,
+        Channel::Green => &mut c.green.points,
+        Channel::Blue => &mut c.blue.points,
+    }
+}
+
+fn nearest_point(points: &[CurvePoint], at: [f32; 2]) -> Option<usize> {
+    points
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (i, (p.x - at[0]).hypot(p.y - at[1])))
+        .filter(|(_, d)| *d <= CURVE_GRAB)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(i, _)| i)
+}
+
+/// Moves point `index` to `at`, kept between its neighbors on x. The end points keep their
+/// x at 0 and 1.
+fn place(points: &mut [CurvePoint], index: usize, at: [f32; 2]) {
+    let last = points.len() - 1;
+    let x = if index == 0 {
+        0.0
+    } else if index == last {
+        1.0
+    } else {
+        at[0].clamp(
+            points[index - 1].x + CURVE_GAP,
+            points[index + 1].x - CURVE_GAP,
+        )
+    };
+    points[index] = CurvePoint {
+        x,
+        y: at[1].clamp(0.0, 1.0),
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn identity() -> Vec<CurvePoint> {
+        vec![CurvePoint { x: 0.0, y: 0.0 }, CurvePoint { x: 1.0, y: 1.0 }]
+    }
+
+    #[test]
+    fn points_stay_between_their_neighbors_and_ends_stay_at_the_edges() {
+        let mut points = identity();
+        points.insert(1, CurvePoint { x: 0.5, y: 0.5 });
+        place(&mut points, 1, [1.4, 0.8]);
+        assert_eq!(points[1], CurvePoint { x: 0.99, y: 0.8 });
+        place(&mut points, 0, [0.3, -1.0]);
+        assert_eq!(points[0], CurvePoint { x: 0.0, y: 0.0 });
+        place(&mut points, 2, [0.2, 0.9]);
+        assert_eq!(points[2], CurvePoint { x: 1.0, y: 0.9 });
+    }
+
+    #[test]
+    fn a_press_grabs_only_a_near_point() {
+        let points = identity();
+        assert_eq!(nearest_point(&points, [0.02, 0.01]), Some(0));
+        assert_eq!(nearest_point(&points, [0.5, 0.5]), None);
+        assert_eq!(nearest_point(&points, [0.99, 0.98]), Some(1));
+    }
+}

@@ -2,10 +2,12 @@
 //! its effects.
 
 mod app;
+mod canvas;
 mod disk;
 mod grid;
 mod keymap;
 mod library;
+mod panel;
 mod script;
 mod selection;
 mod shell;
@@ -13,6 +15,7 @@ mod style;
 #[cfg(test)]
 mod testing;
 mod view;
+mod viewer;
 mod writer;
 
 pub use script::{Script, parse as parse_script};

@@ -3,6 +3,7 @@
 
 use std::cell::Cell;
 use std::fs;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -34,7 +35,7 @@ pub struct Options {
 }
 
 pub(crate) struct ThumbJob {
-    pub generation: u64,
+    pub ticket: u64,
     pub asset: Asset,
     pub edits: EditParams,
 }
@@ -46,15 +47,11 @@ pub(crate) fn thumb_message(
     id: AssetId,
     outcome: Result<ThumbOutcome, JobPanicked<ThumbJob>>,
 ) -> Message {
-    let (generation, result) = match outcome {
+    let (ticket, result) = match outcome {
         Ok(outcome) => outcome,
-        Err(panicked) => (panicked.job.generation, Err(panicked.to_string())),
+        Err(panicked) => (panicked.job.ticket, Err(panicked.to_string())),
     };
-    Message::Thumb {
-        generation,
-        id,
-        result,
-    }
+    Message::Thumb { ticket, id, result }
 }
 
 pub struct Shell {
@@ -83,7 +80,7 @@ impl Shell {
         let (pool, results) =
             PriorityPool::new(THUMB_WORKERS, move |job: &ThumbJob| -> ThumbOutcome {
                 (
-                    job.generation,
+                    job.ticket,
                     disk::thumb_image(cache.thumbnail(&job.asset, &job.edits)),
                 )
             });
@@ -138,7 +135,10 @@ impl Shell {
             Event::App(message) => self.dispatch(message),
             Event::Opened(id, size) => {
                 self.window = Some(id);
-                self.dispatch(Message::WindowResized(size))
+                Task::batch([
+                    self.dispatch(Message::WindowResized(size)),
+                    window::scale_factor(id).map(|f| Event::App(Message::ScaleFactor(f))),
+                ])
             }
             Event::Frame(now) => self.tick(now),
             Event::Shot(path, shot) => background(move || Event::ShotSaved(save_png(&path, &shot))),
@@ -169,6 +169,9 @@ impl Shell {
                 KeySpec::from_iced(&key)
                     .map(|key| Event::App(Message::Key(key, Mods::from_iced(modifiers))))
             }
+            iced::Event::Keyboard(keyboard::Event::KeyReleased { key, .. }) => {
+                KeySpec::from_iced(&key).map(|key| Event::App(Message::KeyReleased(key)))
+            }
             iced::Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
                 Some(Event::App(Message::Modifiers(Mods::from_iced(modifiers))))
             }
@@ -179,6 +182,9 @@ impl Shell {
                 Some(Event::App(Message::WindowResized(size)))
             }
             iced::Event::Window(window::Event::Focused) => Some(Event::App(Message::WindowFocused)),
+            iced::Event::Window(window::Event::Rescaled(factor)) => {
+                Some(Event::App(Message::ScaleFactor(factor)))
+            }
             iced::Event::Window(window::Event::CloseRequested) => Some(Event::CloseRequested(id)),
             _ => None,
         });
@@ -211,18 +217,14 @@ impl Shell {
                 });
                 Task::run(rx, Event::App)
             }
-            Effect::Thumbs {
-                generation,
-                requests,
-                visible,
-            } => {
+            Effect::Thumbs { requests, visible } => {
                 self.pool.reprioritize(visible);
                 for request in requests {
                     self.pool.request(
                         request.id,
                         request.index,
                         ThumbJob {
-                            generation,
+                            ticket: request.ticket,
                             asset: request.asset,
                             edits: request.edits,
                         },
@@ -265,6 +267,46 @@ impl Shell {
                 None => Task::none(),
             },
             Effect::ScrollTo(y) => scroll_to(GRID, AbsoluteOffset { x: 0.0, y }),
+            Effect::Open { session, path } => {
+                let (tx, rx) = mpsc::unbounded();
+                let send = move |tx: &mpsc::UnboundedSender<Message>, message| {
+                    let _ = tx.unbounded_send(message);
+                };
+                let (preview_tx, preview_path) = (tx.clone(), path.clone());
+                thread::spawn(move || {
+                    if let Some(preview) = disk::preview(&preview_path) {
+                        send(&preview_tx, Message::Previewed { session, preview });
+                    }
+                    let result = disk::info(&preview_path);
+                    send(&preview_tx, Message::Info { session, result });
+                });
+                thread::spawn(move || {
+                    let result = disk::load(&path);
+                    send(&tx, Message::Decoded { session, result });
+                });
+                Task::run(rx, Event::App)
+            }
+            Effect::Render(job) => background(move || {
+                // A panic must still answer, or the viewer waits on this render forever.
+                let result = panic::catch_unwind(AssertUnwindSafe(|| job.run()))
+                    .map_err(|_| "the render crashed".to_string());
+                Event::App(Message::Rendered {
+                    session: job.session,
+                    generation: job.generation,
+                    result,
+                })
+            }),
+            Effect::SampleWhite {
+                session,
+                source,
+                edits,
+                point,
+            } => background(move || {
+                Event::App(Message::Sampled {
+                    session,
+                    white_balance: disk::sample_white(&source, &edits, point),
+                })
+            }),
         }
     }
 
@@ -291,6 +333,14 @@ impl Shell {
                 },
                 Op::Dump(path, text) => {
                     if let Err(e) = fs::write(&path, text) {
+                        eprintln!("crema: {}: {e}", path.display());
+                    }
+                }
+                Op::Image(path, width, height, rgba) => {
+                    let saved = image::RgbaImage::from_raw(width, height, rgba)
+                        .ok_or_else(|| "size does not match the pixels".to_string())
+                        .and_then(|image| image.save(&path).map_err(|e| e.to_string()));
+                    if let Err(e) = saved {
                         eprintln!("crema: {}: {e}", path.display());
                     }
                 }

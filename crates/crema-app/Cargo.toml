@@ -9,7 +9,8 @@ publish.workspace = true
 crema-core.workspace = true
 crema-io.workspace = true
 crema-library.workspace = true
-iced = { workspace = true, features = ["image"] }
+crema-pipeline.workspace = true
+iced = { workspace = true, features = ["canvas", "image"] }
 image.workspace = true
 trash.workspace = true
 

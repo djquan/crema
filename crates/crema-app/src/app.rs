@@ -2,26 +2,37 @@ use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::SystemTime;
 
+use crema_core::WhiteBalance;
 use crema_core::{
     Asset, AssetId, Direction, EditParams, Flag, Query, Rating, RatingFilter, SortKey,
 };
 use crema_io::xmp::SidecarChange;
 use crema_library::{Config, Root};
+use crema_pipeline::Pyramid;
 use iced::Size;
 use iced::widget::image::Handle;
 
 use crate::grid::{self, Layout};
 use crate::keymap::{self, Action, KeySpec, Mods, Scope, Step};
 use crate::library::{Arrival, Library};
+use crate::panel::{AspectChoice, Knob, Section};
 use crate::selection::Selection;
+use crate::viewer::{Channel, Frame, Info, Panel, Picker, Pointer, RenderJob, Viewer, ZoomTo};
 use crate::writer::Written;
+
+mod viewing;
 
 pub const SIDEBAR_W: f32 = 200.0;
 pub const TOOLBAR_H: f32 = 38.0;
 pub const FILTER_BAR_H: f32 = 32.0;
 pub const STATUS_H: f32 = 30.0;
+/// The viewer's left rail, right panel, and filmstrip.
+pub const RAIL_W: f32 = 44.0;
+pub const PANEL_W: f32 = 300.0;
+pub const FILM_H: f32 = 84.0;
 
 /// A decoded thumbnail, ready for the GPU.
 #[derive(Clone, Debug)]
@@ -33,16 +44,20 @@ pub struct ThumbImage {
 
 #[derive(Clone, Debug)]
 pub enum Thumb {
-    Pending,
+    /// Asked for with this ticket. A thumbnail being redone after an edit keeps showing
+    /// the old picture until the new one arrives.
+    Pending {
+        ticket: u64,
+        stale: Option<ThumbImage>,
+    },
     Ready(ThumbImage),
     /// Why there is no thumbnail, shown on hover.
     Failed(String),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Route {
     Grid,
-    Viewer(AssetId),
+    Viewer(Box<Viewer>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,8 +164,9 @@ pub enum Message {
     ScanFinished {
         generation: u64,
     },
+    /// A thumbnail for the request with this ticket.
     Thumb {
-        generation: u64,
+        ticket: u64,
         id: AssetId,
         result: Result<ThumbImage, String>,
     },
@@ -186,10 +202,69 @@ pub enum Message {
     AddFolder,
     ToggleSidebar,
     DismissNotice,
+    ScaleFactor(f32),
+    KeyReleased(KeySpec),
+    /// A filmstrip cell: open that asset in the viewer.
+    FilmPressed(AssetId),
+    Previewed {
+        session: u64,
+        preview: ThumbImage,
+    },
+    Decoded {
+        session: u64,
+        result: Result<Arc<Pyramid>, String>,
+    },
+    Info {
+        session: u64,
+        result: Result<Info, String>,
+    },
+    Rendered {
+        session: u64,
+        generation: u64,
+        result: Result<Frame, String>,
+    },
+    /// The White Balance an eyedropper click or Auto measured.
+    Sampled {
+        session: u64,
+        white_balance: WhiteBalance,
+    },
+    /// A slider moved; the edit shows but is not recorded until release.
+    Slide(Knob, f32),
+    SlideReleased,
+    /// Sets a value and records it, as a stepper or a script does.
+    SetKnob(Knob, f32),
+    /// A stepper: one step down (-1) or up (1).
+    Nudge(Knob, i8),
+    ToggleSection(Section),
+    ResetSection(Section),
+    ResetAll,
+    Expand(Section),
+    Aspect(AspectChoice),
+    Rotate {
+        clockwise: bool,
+    },
+    AutoWhiteBalance,
+    Pick(Picker),
+    HslBand(u8),
+    CurveChannel(Channel),
+    /// A press, move, or release on the curve, in curve coordinates (0 to 1, y up).
+    CurvePressed([f32; 2]),
+    CurveMoved([f32; 2]),
+    CurveReleased,
+    /// Removes the curve point nearest this position, if one is close.
+    CurveRemove([f32; 2]),
+    HistogramChannel(usize),
+    Panel(Panel),
+    ToggleClipping,
+    ToggleSide,
+    Zoom(ZoomTo),
+    Pointer(Pointer),
+    Before(bool),
 }
 
 #[derive(Clone, Debug)]
 pub struct ThumbRequest {
+    pub ticket: u64,
     pub id: AssetId,
     pub index: usize,
     pub asset: Asset,
@@ -213,7 +288,6 @@ pub enum Effect {
     /// Queue `requests` and order the queue by distance from `visible`, dropping waiting
     /// jobs further than one screen away.
     Thumbs {
-        generation: u64,
         requests: Vec<ThumbRequest>,
         visible: Range<usize>,
     },
@@ -231,6 +305,20 @@ pub enum Effect {
     Trash(Vec<(AssetId, Asset)>),
     SaveConfig(Config),
     ScrollTo(f32),
+    /// Decode a file for the viewer, showing its embedded preview and info meanwhile.
+    Open {
+        session: u64,
+        path: PathBuf,
+    },
+    Render(Box<RenderJob>),
+    /// Measure the White Balance that neutralizes `point` (a fraction of the frame) of the
+    /// image under `edits`' geometry, or the whole image's average when `None`.
+    SampleWhite {
+        session: u64,
+        source: Arc<Pyramid>,
+        edits: Box<EditParams>,
+        point: Option<[f32; 2]>,
+    },
 }
 
 pub struct App {
@@ -254,6 +342,11 @@ pub struct App {
     writes: HashMap<AssetId, u64>,
     next_seq: u64,
     pub(crate) notice: Option<String>,
+    next_ticket: u64,
+    next_session: u64,
+    /// Physical pixels per logical pixel.
+    pub(crate) scale_factor: f32,
+    pub(crate) clipboard: Option<EditParams>,
 }
 
 impl App {
@@ -301,6 +394,10 @@ impl App {
             writes: HashMap::new(),
             next_seq: 0,
             notice: None,
+            next_ticket: 0,
+            next_session: 0,
+            scale_factor: 1.0,
+            clipboard: None,
         };
         app.grid_size = app.grid_size_for(window);
         if let Some(index) = folder {
@@ -332,17 +429,14 @@ impl App {
                 }
                 Vec::new()
             }
-            Message::Thumb {
-                generation,
-                id,
-                result,
-            } => {
-                if generation == self.scan_generation && self.library.position(id).is_some() {
-                    let thumb = match result {
+            Message::Thumb { ticket, id, result } => {
+                if let Some(thumb) = self.thumbs.get_mut(&id)
+                    && matches!(thumb, Thumb::Pending { ticket: t, .. } if *t == ticket)
+                {
+                    *thumb = match result {
                         Ok(image) => Thumb::Ready(image),
                         Err(reason) => Thumb::Failed(reason),
                     };
-                    self.thumbs.insert(id, thumb);
                 }
                 Vec::new()
             }
@@ -368,6 +462,8 @@ impl App {
                     return Vec::new();
                 }
                 let mut changed = false;
+                let mut redo = Vec::new();
+                let mut effects = Vec::new();
                 for reread in rereads {
                     if self.writes.contains_key(&reread.id) {
                         continue;
@@ -375,13 +471,21 @@ impl App {
                     if let Some(meta) = self.library.meta_mut(reread.id) {
                         meta.rating = reread.rating;
                         meta.flag = reread.flag;
-                        meta.edits = reread.edits;
+                        if meta.edits != reread.edits {
+                            meta.edits = reread.edits.clone();
+                            redo.push(reread.id);
+                            effects.extend(self.adopt_edits(reread.id, reread.edits));
+                        }
                         changed = true;
                     }
                     self.library
                         .set_sidecar_mtime(reread.id, reread.sidecar_mtime);
                 }
-                if changed { self.requery() } else { Vec::new() }
+                effects.extend(self.forget_thumbs(&redo));
+                if changed {
+                    effects.extend(self.requery());
+                }
+                effects
             }
             Message::Trashed(results) => {
                 let mut gone = Vec::new();
@@ -420,10 +524,9 @@ impl App {
                 }
                 Vec::new()
             }
-            Message::CellOpened(id) => {
+            Message::CellOpened(id) | Message::FilmPressed(id) => {
                 self.selection.select_only(id);
-                self.route = Route::Viewer(id);
-                self.refresh_thumbs()
+                self.open_viewer(id)
             }
             Message::Scrolled { offset_y, viewport } => {
                 self.scroll_y = offset_y;
@@ -441,7 +544,9 @@ impl App {
             Message::WindowResized(size) => {
                 self.window = size;
                 self.grid_size = self.grid_size_for(size);
-                self.refresh_thumbs()
+                let mut effects = self.rerender();
+                effects.extend(self.refresh_thumbs());
+                effects
             }
             Message::WindowFocused => self.recheck(),
             Message::Sort(SortChoice(key)) => {
@@ -528,20 +633,37 @@ impl App {
             Message::ToggleSidebar => {
                 self.sidebar = !self.sidebar;
                 self.grid_size = self.grid_size_for(self.window);
-                self.refresh_thumbs()
+                let mut effects = self.rerender();
+                effects.extend(self.refresh_thumbs());
+                effects
             }
             Message::DismissNotice => {
                 self.notice = None;
                 Vec::new()
             }
+            message => self.update_viewer(message),
         }
     }
 
     pub fn scope(&self) -> Scope {
-        match (&self.dialog, self.route) {
+        match (&self.dialog, &self.route) {
             (Some(_), _) => Scope::Dialog,
             (None, Route::Grid) => Scope::Grid,
             (None, Route::Viewer(_)) => Scope::Viewer,
+        }
+    }
+
+    pub fn viewer(&self) -> Option<&Viewer> {
+        match &self.route {
+            Route::Viewer(viewer) => Some(viewer),
+            Route::Grid => None,
+        }
+    }
+
+    pub(crate) fn viewer_mut(&mut self) -> Option<&mut Viewer> {
+        match &mut self.route {
+            Route::Viewer(viewer) => Some(viewer),
+            Route::Grid => None,
         }
     }
 
@@ -561,7 +683,7 @@ impl App {
         &self.config
     }
 
-    /// Every shown asset whose thumbnail the grid is showing has arrived or failed.
+    /// Every shown asset whose thumbnail the grid or filmstrip shows has arrived or failed.
     pub fn visible_thumbs_settled(&self) -> bool {
         self.visible_range().all(|i| {
             let id = self.library.shown()[i];
@@ -607,16 +729,25 @@ impl App {
         )
     }
 
-    fn visible_range(&self) -> Range<usize> {
+    pub(crate) fn visible_range(&self) -> Range<usize> {
         let count = self.library.shown().len();
-        match self.route {
+        match &self.route {
             Route::Grid => {
                 let layout = self.layout();
                 let rows = layout.visible_rows(self.scroll_y, self.grid_size.height, count);
                 layout.indices(rows, count)
             }
-            Route::Viewer(id) => self.library.position(id).map_or(0..0, |i| i..i + 1),
+            Route::Viewer(viewer) => match self.library.position(viewer.asset) {
+                Some(focus) => crate::viewer::film_range(focus, count, self.main_width()),
+                None => 0..0,
+            },
         }
+    }
+
+    /// The width right of the sidebar.
+    pub(crate) fn main_width(&self) -> f32 {
+        let sidebar = if self.sidebar { SIDEBAR_W + 1.0 } else { 0.0 };
+        (self.window.width - sidebar).max(0.0)
     }
 
     fn save(&self) -> Effect {
@@ -635,17 +766,18 @@ impl App {
     }
 
     fn close_folder(&mut self) -> Vec<Effect> {
+        let mut effects = self.close_viewer();
         self.scan_generation += 1;
         self.scanning = false;
         self.scan_warnings = 0;
         self.library = Library::default();
         self.thumbs.clear();
         self.selection.clear();
-        self.route = Route::Grid;
         self.dialog = None;
         self.scroll_y = 0.0;
         self.requested_visible = None;
-        vec![Effect::CancelThumbs, Effect::ScrollTo(0.0)]
+        effects.extend([Effect::CancelThumbs, Effect::ScrollTo(0.0)]);
+        effects
     }
 
     fn query_changed(&mut self) -> Vec<Effect> {
@@ -666,22 +798,67 @@ impl App {
         let shown = self.library.shown();
         let fallback = old.and_then(|i| shown.get(i.min(shown.len().saturating_sub(1))).copied());
         self.selection.retain(shown, fallback);
-        if let Route::Viewer(id) = self.route
-            && self.library.position(id).is_none()
+        let mut effects = Vec::new();
+        if let Some(viewer) = self.viewer()
+            && self.library.position(viewer.asset).is_none()
         {
-            self.route = self.selection.focus().map_or(Route::Grid, Route::Viewer);
+            effects.extend(match self.selection.focus() {
+                Some(focus) => self.open_viewer(focus),
+                None => self.close_viewer(),
+            });
         }
         // Waiting jobs carry their old grid positions; ask again with the new ones.
-        self.thumbs
-            .retain(|_, thumb| !matches!(thumb, Thumb::Pending));
+        let stale = self.take_pending();
         self.requested_visible = None;
-        self.refresh_thumbs()
+        effects.extend(self.refresh_with(stale));
+        effects
     }
 
     /// Requests thumbnails for the visible cells and one screen around them, reorders the
     /// pool around the visible ones, and evicts decoded thumbnails more than three screens
     /// away so memory stays bounded on a large folder.
     fn refresh_thumbs(&mut self) -> Vec<Effect> {
+        self.refresh_with(HashMap::new())
+    }
+
+    /// Drops pending requests, keeping the pictures they were redoing.
+    fn take_pending(&mut self) -> HashMap<AssetId, ThumbImage> {
+        let mut stale = HashMap::new();
+        self.thumbs.retain(|&id, thumb| match thumb {
+            Thumb::Pending { stale: picture, .. } => {
+                if let Some(picture) = picture.take() {
+                    stale.insert(id, picture);
+                }
+                false
+            }
+            _ => true,
+        });
+        stale
+    }
+
+    /// Asks again for these assets' thumbnails, as after their edits change. The old
+    /// pictures stay on screen until the new ones arrive.
+    pub(crate) fn forget_thumbs(&mut self, ids: &[AssetId]) -> Vec<Effect> {
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let mut stale = HashMap::new();
+        for id in ids {
+            if let Some(
+                Thumb::Ready(picture)
+                | Thumb::Pending {
+                    stale: Some(picture),
+                    ..
+                },
+            ) = self.thumbs.remove(id)
+            {
+                stale.insert(*id, picture);
+            }
+        }
+        self.refresh_with(stale)
+    }
+
+    fn refresh_with(&mut self, mut stale: HashMap<AssetId, ThumbImage>) -> Vec<Effect> {
         let visible = self.visible_range();
         let count = self.library.shown().len();
         let margin = visible.len();
@@ -694,7 +871,7 @@ impl App {
             };
             match thumb {
                 Thumb::Ready(_) => keep.contains(&index),
-                Thumb::Pending => want.contains(&index),
+                Thumb::Pending { .. } => want.contains(&index),
                 Thumb::Failed(_) => true,
             }
         });
@@ -707,8 +884,17 @@ impl App {
             let (Some(asset), Some(meta)) = (library.asset(id), library.meta(id)) else {
                 continue;
             };
-            self.thumbs.insert(id, Thumb::Pending);
+            self.next_ticket += 1;
+            let ticket = self.next_ticket;
+            self.thumbs.insert(
+                id,
+                Thumb::Pending {
+                    ticket,
+                    stale: stale.remove(&id),
+                },
+            );
             requests.push(ThumbRequest {
+                ticket,
                 id,
                 index,
                 asset: asset.clone(),
@@ -719,11 +905,7 @@ impl App {
             return Vec::new();
         }
         self.requested_visible = Some(visible.clone());
-        vec![Effect::Thumbs {
-            generation: self.scan_generation,
-            requests,
-            visible,
-        }]
+        vec![Effect::Thumbs { requests, visible }]
     }
 
     fn recheck(&self) -> Vec<Effect> {
@@ -768,15 +950,12 @@ impl App {
                 Vec::new()
             }
             Action::Open => match self.selection.focus() {
-                Some(id) => {
-                    self.route = Route::Viewer(id);
-                    self.refresh_thumbs()
-                }
+                Some(id) => self.open_viewer(id),
                 None => Vec::new(),
             },
             Action::Close => {
-                self.route = Route::Grid;
-                let mut effects = self.reveal_focus();
+                let mut effects = self.close_viewer();
+                effects.extend(self.reveal_focus());
                 effects.extend(self.refresh_thumbs());
                 effects
             }
@@ -807,6 +986,23 @@ impl App {
             Action::Smaller => {
                 self.set_thumb_size(self.config.thumbnail_size.saturating_sub(grid::THUMB_STEP))
             }
+            Action::Undo => self.undo(),
+            Action::Redo => self.redo(),
+            Action::CopyEdits => {
+                self.copy_edits();
+                Vec::new()
+            }
+            Action::PasteEdits => self.paste_edits(),
+            Action::ShowOriginal => self.update_viewer(Message::Before(true)),
+            Action::Zoom(to) => self.update_viewer(Message::Zoom(to)),
+            Action::ToggleClipping => self.update_viewer(Message::ToggleClipping),
+            Action::ToggleInfo => {
+                let panel = match self.viewer().map(|v| v.panel) {
+                    Some(Panel::Info) => Panel::Edit,
+                    _ => Panel::Info,
+                };
+                self.update_viewer(Message::Panel(panel))
+            }
         }
     }
 
@@ -827,19 +1023,24 @@ impl App {
             if (meta.rating, meta.flag) == before {
                 continue;
             }
-            self.next_seq += 1;
-            self.writes.insert(id, self.next_seq);
-            effects.push(Effect::Write {
-                id,
-                asset,
-                change: Box::new(change.clone()),
-                seq: self.next_seq,
-            });
+            effects.push(self.write(id, asset, change.clone()));
         }
         if !effects.is_empty() {
             effects.extend(self.requery());
         }
         effects
+    }
+
+    /// A sidecar write, tracked until it lands so a reread cannot undo it.
+    fn write(&mut self, id: AssetId, asset: Asset, change: SidecarChange) -> Effect {
+        self.next_seq += 1;
+        self.writes.insert(id, self.next_seq);
+        Effect::Write {
+            id,
+            asset,
+            change: Box::new(change),
+            seq: self.next_seq,
+        }
     }
 
     fn step(&mut self, step: Step, extend: bool) -> Vec<Effect> {
@@ -874,10 +1075,11 @@ impl App {
         } else {
             self.selection.select_only(id);
         }
-        if let Route::Viewer(_) = self.route {
-            self.route = Route::Viewer(id);
+        let mut effects = Vec::new();
+        if self.viewer().is_some_and(|v| v.asset != id) {
+            effects.extend(self.open_viewer(id));
         }
-        let mut effects = self.reveal_focus();
+        effects.extend(self.reveal_focus());
         effects.extend(self.refresh_thumbs());
         effects
     }

@@ -14,6 +14,8 @@ use crate::grid::{self, GAP, LABEL, Layout, PADDING};
 use crate::keymap::Action;
 use crate::style;
 
+mod editor;
+
 /// The grid's scrollable, which `Effect::ScrollTo` moves.
 pub const GRID: &str = "grid";
 
@@ -22,9 +24,9 @@ const LABEL_CHAR_W: f32 = 6.3;
 
 impl App {
     pub fn view(&self) -> Element<'_, Message> {
-        let content = match self.route {
+        let content = match &self.route {
             Route::Grid => column![self.filter_bar(), self.grid()].into(),
-            Route::Viewer(id) => self.viewer(id),
+            Route::Viewer(viewer) => self.viewer_page(viewer),
         };
         let main = column![self.toolbar(), content, self.status_bar()].width(Fill);
         let body: Element<'_, Message> = if self.sidebar {
@@ -106,11 +108,11 @@ impl App {
             .and_then(|i| self.config.roots.get(i))
             .and_then(|root| root.path.file_name())
             .map(|name| name.to_string_lossy().into_owned());
-        match self.route {
+        match &self.route {
             Route::Grid => folder.unwrap_or_else(|| "Crema".into()),
-            Route::Viewer(id) => self
+            Route::Viewer(viewer) => self
                 .library
-                .asset(id)
+                .asset(viewer.asset)
                 .map(|a| a.primary().name().to_string_lossy().into_owned())
                 .unwrap_or_default(),
         }
@@ -118,7 +120,7 @@ impl App {
 
     fn toolbar(&self) -> Element<'_, Message> {
         let query = &self.config.last_query;
-        let back: Element<'_, Message> = match self.route {
+        let back: Element<'_, Message> = match &self.route {
             Route::Grid => Space::new().width(0).into(),
             Route::Viewer(_) => tool("‹ Grid", Message::Action(Action::Close)),
         };
@@ -261,7 +263,14 @@ impl App {
                 tooltip::Position::FollowCursor,
             )
             .into(),
-            Some(Thumb::Pending) | None => Space::new().into(),
+            Some(Thumb::Pending {
+                stale: Some(thumb), ..
+            }) => image(thumb.handle.clone())
+                .content_fit(ContentFit::Contain)
+                .width(Fill)
+                .height(Fill)
+                .into(),
+            Some(Thumb::Pending { .. }) | None => Space::new().into(),
         };
 
         let mut left: Vec<Element<'_, Message>> = Vec::new();
@@ -309,25 +318,6 @@ impl App {
         mouse_area(tile)
             .on_press(Message::CellPressed(id))
             .on_double_click(Message::CellOpened(id))
-            .into()
-    }
-
-    /// Milestone 6 replaces this with the real viewer; for now it shows the thumbnail large.
-    fn viewer(&self, id: AssetId) -> Element<'_, Message> {
-        let picture: Element<'_, Message> = match self.thumbs.get(&id) {
-            Some(Thumb::Ready(thumb)) => image(thumb.handle.clone())
-                .content_fit(ContentFit::Contain)
-                .width(Fill)
-                .height(Fill)
-                .into(),
-            Some(Thumb::Failed(reason)) => center(text(reason.clone()).color(style::MUTED)).into(),
-            _ => Space::new().into(),
-        };
-        container(picture)
-            .padding(16)
-            .width(Fill)
-            .height(Fill)
-            .style(style::fill(style::GRID_BG))
             .into()
     }
 

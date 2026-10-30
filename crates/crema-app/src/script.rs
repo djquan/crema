@@ -6,8 +6,10 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crate::app::{App, Message};
-use crate::keymap::{KeySpec, Mods};
+use crate::app::{App, Message, Thumb};
+use crate::keymap::{Action, KeySpec, Mods};
+use crate::panel::{Knob, Section};
+use crate::viewer::{Panel, Pointer, Quality, ZoomTo};
 
 /// How long a `wait-*` step may wait before the run fails.
 const TIMEOUT: Duration = Duration::from_secs(180);
@@ -28,10 +30,41 @@ pub enum Step {
     Shot(PathBuf),
     /// Writes `name rating flag` per shown asset.
     Dump(PathBuf),
+    /// Opens the focused asset in the viewer, or the shown asset at this index.
+    Open(Option<usize>),
+    /// Waits until the viewer shows its decoded image at full quality.
+    WaitRender,
+    /// Sets a slider and records it.
+    Edit(Knob, f32),
+    /// Drags a slider from one value to another over this many frames, one move a frame,
+    /// then releases it, waits for the full render, and logs render times and frame rate.
+    Drag {
+        knob: Knob,
+        from: f32,
+        to: f32,
+        frames: u32,
+    },
+    Toggle(Toggle),
+    Zoom(ZoomTo),
+    Expand(Section),
+    /// Scrolls the wheel this many lines over the middle of the image.
+    Wheel(f32),
+    /// Saves the focused asset's thumbnail as a PNG and logs its mean value.
+    Thumb(PathBuf),
 }
 
-/// `wait-scan wait-thumbs key:3 key:shift+Right scroll:2000 sweep:40 shot:/tmp/a.png`,
-/// separated by spaces, commas, or semicolons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Toggle {
+    Before,
+    Clipping,
+    Info,
+    Side,
+}
+
+/// `wait-scan wait-thumbs key:3 key:shift+Right scroll:2000 sweep:40 shot:/tmp/a.png
+/// open:0 wait-render edit:tone.exposure=1 drag:tone.exposure=0..2/90 toggle:before
+/// zoom:100 expand:hsl wheel:3 thumb:/tmp/t.png`, separated by spaces, commas, or
+/// semicolons.
 pub fn parse(text: &str) -> Result<Vec<Step>, String> {
     text.split([' ', ',', ';', '\n'])
         .filter(|word| !word.is_empty())
@@ -70,8 +103,51 @@ fn parse_step(word: &str) -> Result<Step, String> {
         "focus" => Step::Focus,
         "shot" if !arg.is_empty() => Step::Shot(arg.into()),
         "dump" if !arg.is_empty() => Step::Dump(arg.into()),
+        "thumb" if !arg.is_empty() => Step::Thumb(arg.into()),
+        "open" if arg.is_empty() => Step::Open(None),
+        "open" => Step::Open(Some(number(arg)? as usize)),
+        "wait-render" => Step::WaitRender,
+        "edit" => {
+            let (name, value) = arg
+                .split_once('=')
+                .ok_or_else(|| format!("{word}: expected KNOB=VALUE"))?;
+            Step::Edit(knob(word, name)?, number(value)?)
+        }
+        "drag" => {
+            let bad = || format!("{word}: expected KNOB=FROM..TO/FRAMES");
+            let (name, rest) = arg.split_once('=').ok_or_else(bad)?;
+            let (span, frames) = rest.split_once('/').ok_or_else(bad)?;
+            let (from, to) = span.split_once("..").ok_or_else(bad)?;
+            Step::Drag {
+                knob: knob(word, name)?,
+                from: number(from)?,
+                to: number(to)?,
+                frames: (number(frames)? as u32).max(1),
+            }
+        }
+        "toggle" => Step::Toggle(match arg {
+            "before" => Toggle::Before,
+            "clipping" => Toggle::Clipping,
+            "info" => Toggle::Info,
+            "side" => Toggle::Side,
+            _ => return Err(format!("{word}: toggle before, clipping, info, or side")),
+        }),
+        "zoom" => Step::Zoom(match arg {
+            "fit" => ZoomTo::Fit,
+            "in" => ZoomTo::In,
+            "out" => ZoomTo::Out,
+            percent => ZoomTo::Scale(number(percent)? / 100.0),
+        }),
+        "expand" => {
+            Step::Expand(Section::parse(arg).ok_or_else(|| format!("{word}: unknown section"))?)
+        }
+        "wheel" => Step::Wheel(number(arg)?),
         _ => return Err(format!("unknown step {word}")),
     })
+}
+
+fn knob(word: &str, name: &str) -> Result<Knob, String> {
+    Knob::parse(name).ok_or_else(|| format!("{word}: unknown slider {name}"))
 }
 
 /// What the shell does for the script on this frame.
@@ -80,6 +156,8 @@ pub enum Op {
     Dispatch(Message),
     Screenshot(PathBuf),
     Dump(PathBuf, String),
+    /// Save RGBA pixels as a PNG.
+    Image(PathBuf, u32, u32, Vec<u8>),
     Log(String),
     Fail(String),
     Exit,
@@ -92,6 +170,18 @@ pub struct Script {
     awaiting_shot: bool,
     done: bool,
     sweep: Option<SweepLog>,
+    drag: Option<DragLog>,
+}
+
+struct DragLog {
+    sent: u32,
+    started: Instant,
+    released: Option<Instant>,
+    /// The generation of the frame on screen when last looked at.
+    seen: u64,
+    /// Each new frame on screen: when it was seen, how long it took to render, and its
+    /// quality.
+    shown: Vec<(Instant, Duration, Quality)>,
 }
 
 struct SweepLog {
@@ -110,6 +200,7 @@ impl Script {
             awaiting_shot: false,
             done: false,
             sweep: None,
+            drag: None,
         }
     }
 
@@ -136,6 +227,7 @@ impl Script {
             Step::WaitScan => app.scan_done(),
             Step::WaitThumbs => app.scan_done() && app.visible_thumbs_settled(),
             Step::WaitWrites => app.writes_pending() == 0,
+            Step::WaitRender => app.viewer().is_some_and(|v| v.settled()),
             Step::Wait(duration) => waited >= *duration,
             _ => true,
         };
@@ -160,7 +252,46 @@ impl Script {
             }
             Step::Dump(path) => vec![Op::Dump(path, dump(app))],
             Step::Sweep(speed) => return self.sweep(app, now, view_time, speed),
-            Step::WaitScan | Step::WaitThumbs | Step::WaitWrites | Step::Wait(_) => Vec::new(),
+            Step::Open(None) => vec![Op::Dispatch(Message::Action(Action::Open))],
+            Step::Open(Some(index)) => match app.library.shown().get(index) {
+                Some(&id) => vec![Op::Dispatch(Message::CellOpened(id))],
+                None => vec![Op::Fail(format!("no asset at {index}"))],
+            },
+            Step::Edit(knob, value) => vec![Op::Dispatch(Message::SetKnob(knob, value))],
+            Step::Drag {
+                knob,
+                from,
+                to,
+                frames,
+            } => return self.drag(app, now, knob, from, to, frames),
+            Step::Toggle(toggle) => {
+                let message = match toggle {
+                    Toggle::Before => Message::Before(!app.viewer().is_some_and(|v| v.before)),
+                    Toggle::Clipping => Message::ToggleClipping,
+                    Toggle::Side => Message::ToggleSide,
+                    Toggle::Info => Message::Panel(match app.viewer().map(|v| v.panel) {
+                        Some(Panel::Info) => Panel::Edit,
+                        _ => Panel::Info,
+                    }),
+                };
+                vec![Op::Dispatch(message)]
+            }
+            Step::Zoom(to) => vec![Op::Dispatch(Message::Zoom(to))],
+            Step::Expand(section) => vec![Op::Dispatch(Message::Expand(section))],
+            Step::Wheel(lines) => {
+                let (w, h) = app.viewport_logical();
+                vec![Op::Dispatch(Message::Pointer(Pointer::Wheel(
+                    lines,
+                    w / 2.0,
+                    h / 2.0,
+                )))]
+            }
+            Step::Thumb(path) => thumb(app, path),
+            Step::WaitScan
+            | Step::WaitThumbs
+            | Step::WaitWrites
+            | Step::WaitRender
+            | Step::Wait(_) => Vec::new(),
         };
         self.advance();
         ops
@@ -194,6 +325,132 @@ impl Script {
         log.y = (log.y + speed).min(end);
         vec![Op::Dispatch(Message::ScrollTo(log.y))]
     }
+}
+
+impl Script {
+    fn drag(
+        &mut self,
+        app: &App,
+        now: Instant,
+        knob: Knob,
+        from: f32,
+        to: f32,
+        frames: u32,
+    ) -> Vec<Op> {
+        let Some(viewer) = app.viewer() else {
+            return vec![Op::Fail("drag: no viewer is open".into())];
+        };
+        let log = self.drag.get_or_insert(DragLog {
+            sent: 0,
+            started: now,
+            released: None,
+            seen: viewer.frame.as_ref().map_or(0, |f| f.generation),
+            shown: Vec::new(),
+        });
+        if let Some(frame) = &viewer.frame
+            && frame.generation != log.seen
+        {
+            log.seen = frame.generation;
+            log.shown.push((now, frame.elapsed, frame.quality));
+        }
+        if log.sent < frames {
+            log.sent += 1;
+            let t = log.sent as f32 / frames as f32;
+            return vec![Op::Dispatch(Message::Slide(knob, from + (to - from) * t))];
+        }
+        if log.released.is_none() {
+            log.released = Some(now);
+            return vec![Op::Dispatch(Message::SlideReleased)];
+        }
+        if !viewer.settled() {
+            return if now - log.started > TIMEOUT {
+                vec![Op::Fail("drag: the final render never arrived".into())]
+            } else {
+                Vec::new()
+            };
+        }
+        let report = drag_report(log, knob, frames);
+        self.drag = None;
+        self.advance();
+        vec![Op::Log(report)]
+    }
+}
+
+fn drag_report(log: &DragLog, knob: Knob, frames: u32) -> String {
+    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+    let released = log.released.unwrap_or(log.started);
+    let during: Vec<&(Instant, Duration, Quality)> = log
+        .shown
+        .iter()
+        .filter(|(at, ..)| *at <= released)
+        .collect();
+    let span = ms(released - log.started);
+    let fps = during.len() as f64 / (span / 1000.0).max(1e-9);
+    let mut renders: Vec<f64> = during
+        .iter()
+        .filter(|(.., q)| *q == Quality::Draft)
+        .map(|(_, d, _)| ms(*d))
+        .collect();
+    renders.sort_by(f64::total_cmp);
+    let at = |q: f64| {
+        renders
+            .get(((renders.len().max(1) - 1) as f64 * q).round() as usize)
+            .copied()
+            .unwrap_or(f64::NAN)
+    };
+    let mean = renders.iter().sum::<f64>() / renders.len().max(1) as f64;
+    let full = log
+        .shown
+        .iter()
+        .rev()
+        .find(|(.., q)| *q == Quality::Full)
+        .map_or(f64::NAN, |(_, d, _)| ms(*d));
+    let settle = log
+        .shown
+        .last()
+        .map_or(f64::NAN, |(at, ..)| ms(*at - released));
+    format!(
+        "drag {}: {frames} moves over {span:.0} ms, {} frames shown ({fps:.1} fps)\n  \
+         draft render ms: mean {mean:.1} p50 {:.1} p95 {:.1} max {:.1} ({} drafts)\n  \
+         full render on release: {full:.1} ms, on screen {settle:.0} ms after release",
+        knob.name(),
+        during.len(),
+        at(0.5),
+        at(0.95),
+        at(1.0),
+        renders.len(),
+    )
+}
+
+/// The focused asset's thumbnail as the grid shows it.
+fn thumb(app: &App, path: PathBuf) -> Vec<Op> {
+    let Some(id) = app.selection.focus() else {
+        return vec![Op::Fail("thumb: nothing is focused".into())];
+    };
+    let Some(Thumb::Ready(picture)) = app.thumbs.get(&id) else {
+        return vec![Op::Fail("thumb: the focused thumbnail is not ready".into())];
+    };
+    let iced::widget::image::Handle::Rgba {
+        width,
+        height,
+        pixels,
+        ..
+    } = &picture.handle
+    else {
+        return vec![Op::Fail("thumb: not an RGBA thumbnail".into())];
+    };
+    let mean = pixels
+        .chunks(4)
+        .map(|p| f64::from(p[0]) + f64::from(p[1]) + f64::from(p[2]))
+        .sum::<f64>()
+        / (pixels.len() / 4 * 3).max(1) as f64;
+    vec![
+        Op::Log(format!(
+            "thumb {}: {width}x{height}, mean {mean:.2}",
+            path.display()
+        )),
+        Op::Image(path, *width, *height, pixels.to_vec()),
+    ]
 }
 
 fn report(log: &SweepLog, count: usize, columns: usize) -> String {
@@ -281,6 +538,42 @@ mod tests {
     }
 
     #[test]
+    fn parses_viewer_steps() {
+        let steps = parse(
+            "open open:3 wait-render edit:tone.exposure=1.5 drag:wb.temperature=4000..8000/60 \
+             toggle:before toggle:clipping toggle:info toggle:side zoom:fit zoom:100 zoom:in \
+             expand:hsl wheel:-2 thumb:/tmp/t.png key:shift+cmd+z",
+        )
+        .unwrap();
+        assert_eq!(
+            steps,
+            [
+                Step::Open(None),
+                Step::Open(Some(3)),
+                Step::WaitRender,
+                Step::Edit(Knob::Exposure, 1.5),
+                Step::Drag {
+                    knob: Knob::Temperature,
+                    from: 4000.0,
+                    to: 8000.0,
+                    frames: 60
+                },
+                Step::Toggle(Toggle::Before),
+                Step::Toggle(Toggle::Clipping),
+                Step::Toggle(Toggle::Info),
+                Step::Toggle(Toggle::Side),
+                Step::Zoom(ZoomTo::Fit),
+                Step::Zoom(ZoomTo::Scale(1.0)),
+                Step::Zoom(ZoomTo::In),
+                Step::Expand(Section::Hsl),
+                Step::Wheel(-2.0),
+                Step::Thumb("/tmp/t.png".into()),
+                Step::Key(KeySpec::Char('z'), Mods::SHIFT_COMMAND),
+            ]
+        );
+    }
+
+    #[test]
     fn key_plus_and_minus_parse() {
         assert_eq!(
             parse("key:cmd+= key:cmd+-").unwrap(),
@@ -300,6 +593,12 @@ mod tests {
             "scroll:far",
             "shot:",
             "wait:soon",
+            "edit:tone.exposure",
+            "edit:tone.nope=1",
+            "drag:tone.exposure=0..1",
+            "toggle:sideways",
+            "zoom:lots",
+            "expand:nowhere",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }

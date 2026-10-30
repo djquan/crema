@@ -9,8 +9,8 @@ use iced::keyboard::key::Named;
 
 use super::*;
 use crate::disk;
-use crate::shell::{ThumbJob, thumb_message};
 use crate::keymap::{KeySpec, Mods};
+use crate::shell::{ThumbJob, thumb_message};
 use crate::testing::TempDir;
 use crate::writer::SidecarWriter;
 
@@ -27,6 +27,9 @@ struct Harness {
     trash: Vec<Vec<(AssetId, Asset)>>,
     saved: Vec<Config>,
     scrolls: Vec<f32>,
+    /// Decodes and renders wait here until a test runs them, so it can interleave them.
+    opens: Vec<(u64, PathBuf)>,
+    renders: Vec<RenderJob>,
 }
 
 impl Harness {
@@ -46,6 +49,8 @@ impl Harness {
             trash: Vec::new(),
             saved: Vec::new(),
             scrolls: Vec::new(),
+            opens: Vec::new(),
+            renders: Vec::new(),
         };
         harness.perform(effects);
         harness
@@ -57,11 +62,16 @@ impl Harness {
     }
 
     fn key(&mut self, key: &str) {
-        let (mods, key) = match key.split_once('+') {
-            Some(("shift", key)) => (Mods::SHIFT, key),
-            Some(("cmd", key)) => (Mods::COMMAND, key),
-            _ => (Mods::NONE, key),
-        };
+        let mut mods = Mods::NONE;
+        let mut parts: Vec<&str> = key.split('+').collect();
+        let key = parts.pop().expect("a key");
+        for part in parts {
+            match part {
+                "shift" => mods.shift = true,
+                "cmd" => mods.command = true,
+                other => panic!("unknown modifier {other}"),
+            }
+        }
         self.send(Message::Key(KeySpec::parse(key).expect("known key"), mods));
     }
 
@@ -103,8 +113,65 @@ impl Harness {
                 Effect::SaveConfig(config) => self.saved.push(config),
                 Effect::ScrollTo(y) => self.scrolls.push(y),
                 Effect::CancelThumbs => {}
+                Effect::Open { session, path } => self.opens.push((session, path)),
+                Effect::Render(job) => self.renders.push(*job),
+                Effect::SampleWhite {
+                    session,
+                    source,
+                    edits,
+                    point,
+                } => self.send(Message::Sampled {
+                    session,
+                    white_balance: disk::sample_white(&source, &edits, point),
+                }),
             }
         }
+    }
+
+    /// Decodes what the viewer opened, for real.
+    fn load(&mut self) {
+        for (session, path) in std::mem::take(&mut self.opens) {
+            self.send(Message::Info {
+                session,
+                result: disk::info(&path),
+            });
+            self.send(Message::Decoded {
+                session,
+                result: disk::load(&path),
+            });
+        }
+    }
+
+    /// Runs the oldest waiting render and reports it back.
+    fn render_one(&mut self) -> Option<u64> {
+        if self.renders.is_empty() {
+            return None;
+        }
+        let job = self.renders.remove(0);
+        let frame = job.run();
+        self.send(Message::Rendered {
+            session: job.session,
+            generation: job.generation,
+            result: Ok(frame),
+        });
+        Some(job.generation)
+    }
+
+    /// Runs renders until none are waiting; returns the generations run, in order.
+    fn render_all(&mut self) -> Vec<u64> {
+        std::iter::from_fn(|| self.render_one()).collect()
+    }
+
+    fn viewer(&self) -> &Viewer {
+        self.app.viewer().expect("the viewer is open")
+    }
+
+    /// Opens `name` in the viewer and lets it decode and render.
+    fn view(&mut self, name: &str) {
+        self.send(Message::CellOpened(self.id(name)));
+        self.load();
+        self.render_all();
+        assert!(self.viewer().settled(), "{name} is on screen");
     }
 
     /// Runs the queued sidecar writes through a real writer and reports them back.
@@ -160,12 +227,29 @@ impl Harness {
             .id()
     }
 
+    /// The asset the viewer shows, if it is open.
+    fn viewing(&self) -> Option<String> {
+        self.app.viewer().map(|v| name(&self.app, v.asset))
+    }
+
+    /// The ticket of the thumbnail request waiting for `id`.
+    fn ticket(&self, id: AssetId) -> u64 {
+        ticket(&self.app, id)
+    }
+
     fn meta(&self, name: &str) -> &AssetMeta {
         self.app.library.meta(self.id(name)).unwrap()
     }
 
     fn path(&self, name: &str) -> PathBuf {
         self.dir.path().join(name)
+    }
+}
+
+fn ticket(app: &App, id: AssetId) -> u64 {
+    match app.thumbs.get(&id) {
+        Some(Thumb::Pending { ticket, .. }) => *ticket,
+        other => panic!("no request waiting for {id:?}: {other:?}"),
     }
 }
 
@@ -545,17 +629,17 @@ fn shift_arrows_and_select_all_build_ranges() {
 fn enter_opens_the_viewer_and_arrows_walk_it() {
     let mut h = Harness::fixtures();
     h.key("Enter");
-    assert_eq!(h.app.route, Route::Grid, "nothing focused, nothing to open");
+    assert_eq!(h.viewing(), None, "nothing focused, nothing to open");
     h.click(2, Mods::NONE);
     h.key("Enter");
-    assert_eq!(h.app.route, Route::Viewer(h.id("IMG_4002.JPG")));
+    assert_eq!(h.viewing().as_deref(), Some("IMG_4002.JPG"));
     assert_eq!(h.app.scope(), Scope::Viewer);
     h.key("Right");
-    assert_eq!(h.app.route, Route::Viewer(h.id("IMG_4095.DNG")));
+    assert_eq!(h.viewing().as_deref(), Some("IMG_4095.DNG"));
     h.key("Down");
     assert_eq!(
-        h.app.route,
-        Route::Viewer(h.id("IMG_4095.DNG")),
+        h.viewing().as_deref(),
+        Some("IMG_4095.DNG"),
         "no rows in the viewer"
     );
     h.key("5");
@@ -565,15 +649,15 @@ fn enter_opens_the_viewer_and_arrows_walk_it() {
         "culling works in the viewer"
     );
     h.key("Escape");
-    assert_eq!(h.app.route, Route::Grid);
+    assert_eq!(h.viewing(), None);
     assert_eq!(h.focused().as_deref(), Some("IMG_4095.DNG"));
 
     h.send(Message::CellOpened(h.id("P8020007.ORF")));
-    assert_eq!(h.app.route, Route::Viewer(h.id("P8020007.ORF")));
+    assert_eq!(h.viewing().as_deref(), Some("P8020007.ORF"));
     let Some(Effect::Thumbs { visible, .. }) = h.thumbs.last() else {
-        panic!("the viewer asks for its thumbnail");
+        panic!("the viewer asks for the filmstrip's thumbnails");
     };
-    assert_eq!(*visible, 5..6);
+    assert_eq!(*visible, 0..7, "the filmstrip has room for all seven");
 }
 
 #[test]
@@ -684,51 +768,65 @@ fn a_reread_that_races_a_new_rating_keeps_the_rating() {
     );
 }
 
+fn picture(value: u8) -> ThumbImage {
+    ThumbImage {
+        handle: Handle::from_rgba(1, 1, vec![value, value, value, 255]),
+        width: 1,
+        height: 1,
+    }
+}
+
 #[test]
 fn stale_scan_batches_and_thumbnails_are_ignored() {
     let mut h = Harness::fixtures();
     let id = h.id("IMG_4002.JPG");
-    let current = h.app.scan_generation;
-    let image = ThumbImage {
-        handle: Handle::from_rgba(1, 1, vec![0, 0, 0, 255]),
-        width: 1,
-        height: 1,
-    };
+    let ticket = h.ticket(id);
     h.send(Message::Thumb {
-        generation: current - 1,
+        ticket: ticket - 1,
         id,
-        result: Ok(image.clone()),
+        result: Ok(picture(0)),
     });
     assert!(
-        !matches!(h.app.thumbs.get(&id), Some(Thumb::Ready(_))),
-        "old generation"
+        matches!(h.app.thumbs.get(&id), Some(Thumb::Pending { .. })),
+        "another request's ticket"
     );
 
     let stranger = group_into_assets([PathBuf::from("/elsewhere/X.jpg")])[0].id();
     h.send(Message::Thumb {
-        generation: current,
+        ticket,
         id: stranger,
-        result: Ok(image.clone()),
+        result: Ok(picture(0)),
     });
     assert!(!h.app.thumbs.contains_key(&stranger), "not in the library");
 
     h.send(Message::Thumb {
-        generation: current,
+        ticket,
         id,
-        result: Ok(image),
+        result: Ok(picture(0)),
     });
     assert!(matches!(h.app.thumbs.get(&id), Some(Thumb::Ready(_))));
-
     h.send(Message::Thumb {
-        generation: current,
-        id: h.id("IMG_3324.HEIC"),
+        ticket,
+        id,
+        result: Err("late".into()),
+    });
+    assert!(
+        matches!(h.app.thumbs.get(&id), Some(Thumb::Ready(_))),
+        "an answered request takes no second answer"
+    );
+
+    let heic = h.id("IMG_3324.HEIC");
+    h.send(Message::Thumb {
+        ticket: h.ticket(heic),
+        id: heic,
         result: Err("Heic thumbnails are not supported yet".into()),
     });
     assert!(matches!(
-        h.app.thumbs.get(&h.id("IMG_3324.HEIC")),
+        h.app.thumbs.get(&heic),
         Some(Thumb::Failed(reason)) if reason.contains("Heic")
     ));
 
+    let current = h.app.scan_generation;
     let warnings = h.app.scan_warnings;
     h.send(Message::Scanned {
         generation: current - 1,
@@ -743,12 +841,12 @@ fn a_panicked_thumbnail_job_fails_only_the_request_it_was() {
     let mut h = Harness::fixtures();
     let id = h.id("IMG_4002.JPG");
     let asset = h.app.library.asset(id).unwrap().clone();
-    let panicked = |generation| {
+    let panicked = |ticket| {
         thumb_message(
             id,
             Err(JobPanicked {
                 job: ThumbJob {
-                    generation,
+                    ticket,
                     asset: asset.clone(),
                     edits: EditParams::default(),
                 },
@@ -756,12 +854,13 @@ fn a_panicked_thumbnail_job_fails_only_the_request_it_was() {
             }),
         )
     };
-    h.send(panicked(h.app.scan_generation - 1));
+    let ticket = h.ticket(id);
+    h.send(panicked(ticket - 1));
     assert!(
-        matches!(h.app.thumbs.get(&id), Some(Thumb::Pending)),
-        "a job from the last folder does not touch this one"
+        matches!(h.app.thumbs.get(&id), Some(Thumb::Pending { .. })),
+        "an older request's panic does not touch this one"
     );
-    h.send(panicked(h.app.scan_generation));
+    h.send(panicked(ticket));
     assert!(
         matches!(h.app.thumbs.get(&id), Some(Thumb::Failed(r)) if r == "the job panicked: boom")
     );
@@ -917,16 +1016,11 @@ fn scrolling_asks_for_the_visible_rows_and_one_screen_around_them() {
 fn far_away_thumbnails_are_evicted() {
     let mut app = big_library(3456);
     let viewport = app.grid_size;
-    let generation = app.scan_generation;
     let first = app.library.shown()[0];
     app.update(Message::Thumb {
-        generation,
+        ticket: ticket(&app, first),
         id: first,
-        result: Ok(ThumbImage {
-            handle: Handle::from_rgba(1, 1, vec![0; 4]),
-            width: 1,
-            height: 1,
-        }),
+        result: Ok(picture(0)),
     });
     assert!(matches!(app.thumbs.get(&first), Some(Thumb::Ready(_))));
     let far = app.layout().row_top(400);
@@ -1049,4 +1143,571 @@ fn culling_changes_only_the_rating_and_crema_properties() {
     assert_eq!(pair.flag, Flag::Picked);
     let jpeg = xmp::parse(&fs::read_to_string(h.path("IMG_4002.xmp")).unwrap()).unwrap();
     assert_eq!(jpeg.flag, Flag::Rejected);
+}
+
+mod viewing {
+    use super::*;
+    use crate::panel::{AspectChoice, HslPart, Knob, Section};
+    use crate::viewer::{Placement, Pointer, Quality, Side, Source, Zoom, ZoomTo};
+    use crema_core::{CropRect, CurvePoint, WhiteBalance};
+
+    const JPEG: &str = "IMG_4002.JPG";
+
+    fn mean(frame: &Frame) -> f64 {
+        let Handle::Rgba { pixels, .. } = &frame.image else {
+            panic!("an RGBA frame");
+        };
+        pixels.iter().map(|&v| f64::from(v)).sum::<f64>() / pixels.len() as f64
+    }
+
+    fn on_screen(h: &Harness) -> &Frame {
+        h.viewer().frame.as_ref().expect("a frame on screen")
+    }
+
+    fn exposure(h: &Harness) -> f32 {
+        h.viewer().history.current().tone.params.exposure_ev
+    }
+
+    fn written_edits(h: &Harness) -> Vec<(String, EditParams)> {
+        h.writes
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Write { id, change, .. } => {
+                    change.edits.clone().map(|edits| (name(&h.app, *id), edits))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn opening_shows_the_thumbnail_at_once_then_the_decoded_render() {
+        let mut h = Harness::fixtures();
+        let id = h.id(JPEG);
+        h.send(Message::Thumb {
+            ticket: h.ticket(id),
+            id,
+            result: Ok(picture(9)),
+        });
+        h.send(Message::CellOpened(id));
+        let frame = on_screen(&h);
+        assert_eq!(frame.placement, Placement::Fit, "the thumbnail stands in");
+        assert_eq!((frame.generation, frame.width), (0, 1));
+        assert!(matches!(h.viewer().source, Source::Loading));
+        assert_eq!(h.opens.len(), 1);
+        assert_eq!(h.opens[0].1, h.path(JPEG));
+        assert!(h.renders.is_empty(), "nothing to render before the decode");
+
+        h.load();
+        assert!(matches!(h.viewer().source, Source::Ready(_)));
+        assert_eq!(h.renders.len(), 1);
+        assert_eq!(h.renders[0].quality, Quality::Full);
+        assert_eq!(
+            h.renders[0].edits,
+            EditParams::default(),
+            "the sidecar has no edits"
+        );
+        h.render_all();
+        let frame = on_screen(&h);
+        assert_eq!(frame.generation, 1);
+        assert_eq!(frame.quality, Quality::Full);
+        let (w, h_) = h.app.viewport();
+        assert!(
+            frame.width as f32 <= w && frame.height as f32 <= h_,
+            "fit: {}x{} inside {w}x{h_}",
+            frame.width,
+            frame.height
+        );
+        assert!(frame.width as f32 >= w - 1.0 || frame.height as f32 >= h_ - 1.0);
+        let histogram = frame.histogram.as_ref().unwrap();
+        assert_eq!(
+            histogram.channels[0].iter().sum::<u32>(),
+            frame.width * frame.height
+        );
+        assert!(h.viewer().settled());
+        let info = h.viewer().info.clone().unwrap().unwrap();
+        assert_eq!(info.exif.dimensions, Some((4032, 3024)));
+    }
+
+    #[test]
+    fn arrows_open_the_neighbor_and_drop_what_the_last_one_asked_for() {
+        let mut h = Harness::fixtures();
+        h.send(Message::CellOpened(h.id(JPEG)));
+        let first = h.viewer().session;
+        h.key("Right");
+        assert_eq!(h.viewing().as_deref(), Some("IMG_4095.DNG"));
+        assert_ne!(h.viewer().session, first);
+        let (old, path) = h.opens.remove(0);
+        assert_eq!(old, first);
+        h.send(Message::Decoded {
+            session: old,
+            result: disk::load(&path),
+        });
+        assert!(
+            matches!(h.viewer().source, Source::Loading),
+            "the JPEG's decode does not land on the DNG"
+        );
+        assert!(h.renders.is_empty());
+        h.key("Left");
+        assert_eq!(h.viewing().as_deref(), Some(JPEG));
+        h.key("Escape");
+        assert_eq!(h.viewing(), None);
+        assert_eq!(h.focused().as_deref(), Some(JPEG));
+    }
+
+    #[test]
+    fn a_slider_drag_renders_drafts_one_at_a_time_and_records_one_entry() {
+        let mut h = Harness::fixtures();
+        h.view(JPEG);
+        let before = mean(on_screen(&h));
+        for ev in [0.2, 0.4, 0.6, 0.8, 1.0] {
+            h.send(Message::Slide(Knob::Exposure, ev));
+        }
+        assert_eq!(h.renders.len(), 1, "one render in flight, the rest wait");
+        assert_eq!(h.renders[0].quality, Quality::Draft);
+        assert_eq!(h.renders[0].edits.tone.params.exposure_ev, 0.2);
+        assert!(h.writes.is_empty(), "nothing is saved mid-drag");
+        let ran = h.render_all();
+        assert_eq!(
+            ran.len(),
+            2,
+            "the queue kept only the newest of the waiting moves: {ran:?}"
+        );
+        assert_eq!(on_screen(&h).generation, *ran.last().unwrap());
+        assert_eq!(on_screen(&h).quality, Quality::Draft);
+
+        h.send(Message::SlideReleased);
+        assert_eq!(h.renders.len(), 1);
+        assert_eq!(h.renders[0].quality, Quality::Full);
+        assert_eq!(h.renders[0].edits.tone.params.exposure_ev, 1.0);
+        h.render_all();
+        assert!(h.viewer().settled());
+        assert!(
+            mean(on_screen(&h)) > before + 20.0,
+            "+1 EV is brighter: {before} -> {}",
+            mean(on_screen(&h))
+        );
+        assert_eq!(h.meta(JPEG).edits.tone.params.exposure_ev, 1.0);
+        assert!(h.meta(JPEG).edits.tone.enabled);
+        assert_eq!(written_edits(&h).len(), 1);
+
+        h.key("cmd+z");
+        assert_eq!(exposure(&h), 0.0, "one undo takes back the whole drag");
+        assert!(!h.viewer().history.can_undo());
+        assert_eq!(h.meta(JPEG).edits, EditParams::default());
+        h.key("shift+cmd+z");
+        assert_eq!(exposure(&h), 1.0, "redo");
+        assert_eq!(written_edits(&h).len(), 3, "undo and redo are saved too");
+    }
+
+    #[test]
+    fn a_stale_render_is_dropped() {
+        let mut h = Harness::fixtures();
+        h.view(JPEG);
+        h.send(Message::Slide(Knob::Exposure, 1.0));
+        let old = h.renders.remove(0);
+        h.send(Message::Slide(Knob::Exposure, 2.0));
+        assert!(h.renders.is_empty(), "the second waits behind the first");
+        let old_frame = old.run();
+        // The second finishes first: the slot is free once the first reports back.
+        h.send(Message::Rendered {
+            session: old.session,
+            generation: old.generation,
+            result: Ok(old_frame.clone()),
+        });
+        let newer = h.renders.remove(0);
+        assert_eq!(newer.generation, old.generation + 1);
+        h.send(Message::Rendered {
+            session: newer.session,
+            generation: newer.generation,
+            result: Ok(newer.run()),
+        });
+        assert_eq!(on_screen(&h).generation, newer.generation);
+        h.send(Message::Rendered {
+            session: old.session,
+            generation: old.generation,
+            result: Ok(old_frame),
+        });
+        assert_eq!(
+            on_screen(&h).generation,
+            newer.generation,
+            "an older generation never replaces a newer frame"
+        );
+    }
+
+    #[test]
+    fn holding_backslash_shows_the_original() {
+        let mut h = Harness::fixtures();
+        h.view(JPEG);
+        h.send(Message::SetKnob(Knob::Exposure, 2.0));
+        h.render_all();
+        let edited = mean(on_screen(&h));
+        h.key("\\");
+        assert!(h.viewer().before);
+        assert_eq!(h.renders[0].edits, EditParams::default());
+        h.render_all();
+        let original = mean(on_screen(&h));
+        assert!(original < edited - 20.0, "{original} vs {edited}");
+        h.send(Message::KeyReleased(KeySpec::Char('\\')));
+        assert!(!h.viewer().before);
+        assert_eq!(h.renders[0].edits.tone.params.exposure_ev, 2.0);
+        h.render_all();
+        assert!((mean(on_screen(&h)) - edited).abs() < 0.5);
+        assert_eq!(
+            h.meta(JPEG).edits.tone.params.exposure_ev,
+            2.0,
+            "looking at the original changes no edit"
+        );
+    }
+
+    #[test]
+    fn a_commit_saves_the_edits_and_redoes_the_thumbnail() {
+        let mut h = Harness::fixtures();
+        let id = h.id(JPEG);
+        h.send(Message::Thumb {
+            ticket: h.ticket(id),
+            id,
+            result: Ok(picture(1)),
+        });
+        h.view(JPEG);
+        let thumbs_before = h.thumbs.len();
+        h.send(Message::SetKnob(Knob::Exposure, 1.5));
+
+        let Some(Thumb::Pending { ticket, stale }) = h.app.thumbs.get(&id).cloned() else {
+            panic!("the edited thumbnail is asked for again");
+        };
+        assert!(
+            stale.is_some(),
+            "the old picture shows until the new one comes"
+        );
+        let Some(Effect::Thumbs { requests, .. }) = h.thumbs[thumbs_before..].last() else {
+            panic!("a thumbnail request");
+        };
+        let request = requests
+            .iter()
+            .find(|r| r.id == id)
+            .expect("for the edited asset");
+        assert_eq!(request.ticket, ticket);
+        assert_eq!(request.edits.tone.params.exposure_ev, 1.5);
+
+        h.send(Message::Thumb {
+            ticket: ticket - 1,
+            id,
+            result: Ok(picture(2)),
+        });
+        assert!(
+            matches!(h.app.thumbs.get(&id), Some(Thumb::Pending { .. })),
+            "a thumbnail of the old edits that finishes late is dropped"
+        );
+        h.send(Message::Thumb {
+            ticket,
+            id,
+            result: Ok(picture(3)),
+        });
+        assert!(matches!(h.app.thumbs.get(&id), Some(Thumb::Ready(_))));
+
+        h.flush_writes();
+        let asset = h.app.library.asset(id).unwrap().clone();
+        let saved = xmp::read(&asset).unwrap().edits.unwrap();
+        assert_eq!(saved.tone.params.exposure_ev, 1.5);
+        assert!(saved.tone.enabled);
+    }
+
+    #[test]
+    fn paste_applies_to_the_whole_selection_and_keeps_each_crop() {
+        let mut h = Harness::fixtures();
+        h.view(JPEG);
+        h.send(Message::SetKnob(Knob::Exposure, 0.7));
+        h.send(Message::SetKnob(Knob::Hsl(5, HslPart::Saturation), -0.4));
+        h.key("shift+cmd+c");
+        h.key("Escape");
+        let dng = h.id("IMG_4103.DNG");
+        let crop = Some(CropRect {
+            x: 0.1,
+            y: 0.1,
+            width: 0.5,
+            height: 0.5,
+        });
+        {
+            let meta = h.app.library.meta_mut(dng).unwrap();
+            meta.edits.geometry.enabled = true;
+            meta.edits.geometry.params.crop = crop;
+        }
+        h.writes.clear();
+        h.key("cmd+a");
+        h.key("shift+cmd+v");
+        let copied = h.meta(JPEG).edits.clone();
+        for name in FIXTURES {
+            let edits = &h.meta(name).edits;
+            assert_eq!(edits.tone, copied.tone, "{name}");
+            assert_eq!(edits.hsl, copied.hsl, "{name}");
+        }
+        assert_eq!(h.meta("IMG_4103.DNG").edits.geometry.params.crop, crop);
+        let written: Vec<String> = written_edits(&h).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(written.len(), 6, "all but the source changed: {written:?}");
+        assert!(!written.contains(&JPEG.to_string()));
+    }
+
+    #[test]
+    fn paste_in_the_viewer_is_one_undoable_entry() {
+        let mut h = Harness::fixtures();
+        h.view(JPEG);
+        h.send(Message::SetKnob(Knob::Contrast, 0.5));
+        h.key("shift+cmd+c");
+        h.key("Right");
+        h.load();
+        h.render_all();
+        h.key("shift+cmd+v");
+        assert_eq!(h.viewer().history.current().enhance.params.contrast, 0.5);
+        h.key("cmd+z");
+        assert_eq!(h.viewer().history.current(), &EditParams::default());
+        assert_eq!(h.meta("IMG_4095.DNG").edits, EditParams::default());
+    }
+
+    #[test]
+    fn sections_toggle_reset_and_reset_all() {
+        let mut h = Harness::fixtures();
+        h.view(JPEG);
+        h.send(Message::SetKnob(Knob::Exposure, 1.0));
+        h.send(Message::Nudge(Knob::Contrast, 1));
+        h.send(Message::Nudge(Knob::Contrast, 1));
+        assert!((h.viewer().history.current().enhance.params.contrast - 0.02).abs() < 1e-6);
+        h.send(Message::ToggleSection(Section::Tone));
+        assert!(!h.viewer().history.current().tone.enabled);
+        assert_eq!(
+            h.viewer().history.current().tone.params.exposure_ev,
+            1.0,
+            "unchecking keeps the values"
+        );
+        assert!(
+            !h.viewer().shown_edits().tone.enabled,
+            "the picture drops it"
+        );
+        h.send(Message::ResetSection(Section::Enhance));
+        assert_eq!(
+            h.viewer().history.current().enhance,
+            EditParams::default().enhance
+        );
+        h.send(Message::ResetAll);
+        assert_eq!(h.viewer().history.current(), &EditParams::default());
+        assert_eq!(h.meta(JPEG).edits, EditParams::default());
+        for _ in 0..5 {
+            h.key("cmd+z");
+        }
+        assert_eq!(h.viewer().history.current().tone.params.exposure_ev, 1.0);
+    }
+
+    #[test]
+    fn a_curve_drag_is_one_entry_and_a_right_click_removes_a_point() {
+        let mut h = Harness::fixtures();
+        h.view(JPEG);
+        h.send(Message::CurvePressed([0.5, 0.5]));
+        h.send(Message::CurveMoved([0.5, 0.6]));
+        h.send(Message::CurveMoved([0.45, 0.7]));
+        assert!(h.writes.is_empty());
+        h.send(Message::CurveReleased);
+        let points = h
+            .viewer()
+            .history
+            .current()
+            .curves
+            .params
+            .rgb
+            .points
+            .clone();
+        assert_eq!(points.len(), 3);
+        assert_eq!(points[1], CurvePoint { x: 0.45, y: 0.7 });
+        assert!(h.viewer().history.current().curves.enabled);
+        assert_eq!(written_edits(&h).len(), 1);
+        h.send(Message::CurvePressed([0.452, 0.69]));
+        h.send(Message::CurveMoved([0.3, 0.2]));
+        h.send(Message::CurveReleased);
+        assert_eq!(
+            h.viewer().history.current().curves.params.rgb.points.len(),
+            3,
+            "pressing near a point grabs it instead of adding one"
+        );
+        h.send(Message::CurveRemove([0.3, 0.2]));
+        assert_eq!(
+            h.viewer().history.current().curves.params.rgb.points.len(),
+            2
+        );
+        h.send(Message::CurveRemove([0.0, 0.0]));
+        assert_eq!(
+            h.viewer().history.current().curves.params.rgb.points.len(),
+            2,
+            "the end points stay"
+        );
+        h.key("cmd+z");
+        h.key("cmd+z");
+        assert_eq!(
+            h.viewer().history.current().curves.params.rgb.points[1].x,
+            0.45
+        );
+    }
+
+    #[test]
+    fn the_eyedropper_neutralizes_the_clicked_spot_and_auto_the_whole_picture() {
+        let mut h = Harness::fixtures();
+        h.view(JPEG);
+        h.send(Message::Pick(Picker::WhiteBalance));
+        assert_eq!(h.viewer().picker, Some(Picker::WhiteBalance));
+        let (w, hh) = h.app.viewport_logical();
+        h.send(Message::Pointer(Pointer::Pressed(w / 2.0, hh / 2.0)));
+        assert_eq!(h.viewer().picker, None, "one click per pick");
+        let wb = h.viewer().history.current().white_balance.clone();
+        assert!(wb.enabled);
+        assert_ne!(wb.params, WhiteBalance::default());
+        h.send(Message::SetKnob(Knob::Temperature, 3000.0));
+        h.send(Message::AutoWhiteBalance);
+        let auto = h.viewer().history.current().white_balance.params;
+        assert_ne!(auto.temperature_k, 3000.0);
+        assert_eq!(written_edits(&h).len(), 3);
+    }
+
+    #[test]
+    fn zooming_renders_only_the_window_on_screen_from_the_full_image() {
+        let mut h = Harness::fixtures();
+        h.view(JPEG);
+        h.send(Message::Zoom(ZoomTo::Scale(1.0)));
+        let job = h.renders.last().unwrap().clone();
+        assert_eq!(job.plan.level, 0);
+        let (w, hh) = h.app.viewport();
+        assert_eq!(
+            (job.plan.window.width, job.plan.window.height),
+            (w.floor() as u32, hh.floor() as u32)
+        );
+        h.render_all();
+        let start = job.plan.window;
+        h.send(Message::Pointer(Pointer::Pressed(100.0, 100.0)));
+        h.send(Message::Pointer(Pointer::Moved(60.0, 90.0)));
+        let moved = h.renders.last().unwrap().clone();
+        assert_eq!(moved.quality, Quality::Draft, "panning renders drafts");
+        h.send(Message::Pointer(Pointer::Released));
+        h.render_all();
+        let Placement::At { x, y, .. } = on_screen(&h).placement else {
+            panic!("a placed frame");
+        };
+        assert_eq!((x, y), (start.x + 40, start.y + 10));
+        h.send(Message::Zoom(ZoomTo::Fit));
+        assert_eq!(h.viewer().zoom, Zoom::Fit);
+        h.send(Message::Pointer(Pointer::Wheel(3.0, 10.0, 10.0)));
+        assert!(matches!(h.viewer().zoom, Zoom::Scale { .. }));
+    }
+
+    #[test]
+    fn clipping_overlay_and_the_info_panel_toggle() {
+        let mut h = Harness::fixtures();
+        h.view(JPEG);
+        assert!(on_screen(&h).clip.is_none());
+        h.key("j");
+        h.render_all();
+        assert!(on_screen(&h).clip.is_some());
+        h.key("i");
+        assert_eq!(h.viewer().panel, Panel::Info);
+        h.key("i");
+        assert_eq!(h.viewer().panel, Panel::Edit);
+    }
+
+    #[test]
+    fn a_pair_shows_its_jpeg_unedited_and_read_only() {
+        let mut h = Harness::fixtures();
+        h.send(Message::CellOpened(h.id("P8050110.ORF")));
+        assert_eq!(h.opens.last().unwrap().1, h.path("P8050110.ORF"));
+        h.send(Message::SetKnob(Knob::Exposure, 1.0));
+        h.send(Message::ToggleSide);
+        assert_eq!(h.viewer().side, Side::Jpeg);
+        assert_eq!(h.opens.last().unwrap().1, h.path("P8050110.JPG"));
+        assert_eq!(h.viewer().shown_edits(), EditParams::default());
+        h.send(Message::SetKnob(Knob::Exposure, 3.0));
+        h.send(Message::Slide(Knob::Exposure, 3.0));
+        assert_eq!(
+            h.meta("P8050110.ORF").edits.tone.params.exposure_ev,
+            1.0,
+            "the JPEG side edits nothing"
+        );
+        h.send(Message::ToggleSide);
+        assert_eq!(h.viewer().side, Side::Raw);
+        assert_eq!(h.viewer().history.current().tone.params.exposure_ev, 1.0);
+    }
+
+    #[test]
+    fn edits_another_app_wrote_reach_the_viewer_unless_mid_drag() {
+        let mut h = Harness::fixtures();
+        h.view(JPEG);
+        let asset = h.app.library.asset(h.id(JPEG)).unwrap().clone();
+        let mut theirs = EditParams::default();
+        theirs.vignette.enabled = true;
+        theirs.vignette.params.amount = -0.5;
+        xmp::write(
+            &asset,
+            &SidecarChange {
+                edits: Some(theirs.clone()),
+                ..SidecarChange::default()
+            },
+        )
+        .unwrap();
+        h.send(Message::Slide(Knob::Exposure, 0.5));
+        h.send(Message::WindowFocused);
+        assert_eq!(exposure(&h), 0.5, "a drag in progress is left alone");
+        assert_eq!(h.meta(JPEG).edits, theirs);
+        h.send(Message::SlideReleased);
+        h.flush_writes();
+
+        theirs.vignette.params.amount = -0.9;
+        xmp::write(
+            &asset,
+            &SidecarChange {
+                edits: Some(theirs.clone()),
+                ..SidecarChange::default()
+            },
+        )
+        .unwrap();
+        // The test writes twice within the file system's mtime resolution.
+        let later = SystemTime::now() + Duration::from_secs(5);
+        fs::File::options()
+            .write(true)
+            .open(asset.sidecar_path())
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        h.send(Message::WindowFocused);
+        assert_eq!(h.viewer().history.current(), &theirs);
+        assert!(matches!(
+            h.app.thumbs.get(&h.id(JPEG)),
+            Some(Thumb::Pending { .. })
+        ));
+        h.key("cmd+z");
+        assert_eq!(exposure(&h), 0.5, "their edit is one undoable entry");
+    }
+
+    #[test]
+    fn edits_aspect_and_rotation_shape_the_frame() {
+        let mut h = Harness::fixtures();
+        h.view(JPEG);
+        let full = h.viewer().full().unwrap();
+        h.send(Message::Aspect(AspectChoice::Ratio(1, 1)));
+        let square = h.viewer().full().unwrap();
+        assert_eq!(square.0, square.1, "{full:?} -> {square:?}");
+        h.send(Message::Rotate { clockwise: true });
+        let turned = h.viewer().full().unwrap();
+        assert_eq!(
+            turned,
+            (full.1, full.0),
+            "a turn drops the crop and swaps the sides"
+        );
+        h.send(Message::SetKnob(Knob::Straighten, 5.0));
+        let straight = h.viewer().full().unwrap();
+        assert!(straight.0 < turned.0 && straight.1 < turned.1);
+    }
+
+    #[test]
+    fn leaving_mid_drag_records_the_drag() {
+        let mut h = Harness::fixtures();
+        h.view(JPEG);
+        h.send(Message::Slide(Knob::Shadows, 0.3));
+        h.key("Escape");
+        assert_eq!(h.meta(JPEG).edits.tone.params.shadows, 0.3);
+        assert_eq!(written_edits(&h).len(), 1);
+    }
 }

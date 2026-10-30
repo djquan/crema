@@ -1,4 +1,6 @@
 use crema_core::Flag;
+
+use crate::viewer::ZoomTo;
 use iced::keyboard::key::Named;
 use iced::keyboard::{Key, Modifiers};
 
@@ -84,6 +86,10 @@ impl Mods {
         shift: false,
         command: true,
     };
+    pub const SHIFT_COMMAND: Mods = Mods {
+        shift: true,
+        command: true,
+    };
 
     pub fn from_iced(modifiers: Modifiers) -> Mods {
         Mods {
@@ -121,7 +127,7 @@ pub enum Step {
 }
 
 /// What a key or a button asks for. Rating, flag, and trash act on the whole selection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
     /// Stars, 0 to 5.
     Rate(u8),
@@ -138,6 +144,15 @@ pub enum Action {
     Cancel,
     Larger,
     Smaller,
+    Undo,
+    Redo,
+    CopyEdits,
+    PasteEdits,
+    /// Shows the unedited picture while the key is held.
+    ShowOriginal,
+    Zoom(ZoomTo),
+    ToggleClipping,
+    ToggleInfo,
 }
 
 pub struct Binding {
@@ -208,6 +223,18 @@ pub const KEYMAP: &[Binding] = {
         bind(ch('-'), M::COMMAND, Grid, Smaller),
         bind(named(Named::Enter), M::NONE, Dialog, Confirm),
         bind(named(Named::Escape), M::NONE, Dialog, Cancel),
+        bind(ch('z'), M::COMMAND, Viewer, Undo),
+        bind(ch('z'), M::SHIFT_COMMAND, Viewer, Redo),
+        bind(ch('c'), M::SHIFT_COMMAND, Browse, CopyEdits),
+        bind(ch('v'), M::SHIFT_COMMAND, Browse, PasteEdits),
+        bind(ch('\\'), M::NONE, Viewer, ShowOriginal),
+        bind(ch('0'), M::COMMAND, Viewer, Zoom(ZoomTo::Fit)),
+        bind(ch('1'), M::COMMAND, Viewer, Zoom(ZoomTo::Scale(1.0))),
+        bind(ch('2'), M::COMMAND, Viewer, Zoom(ZoomTo::Scale(2.0))),
+        bind(ch('='), M::COMMAND, Viewer, Zoom(ZoomTo::In)),
+        bind(ch('-'), M::COMMAND, Viewer, Zoom(ZoomTo::Out)),
+        bind(ch('j'), M::NONE, Viewer, ToggleClipping),
+        bind(ch('i'), M::NONE, Viewer, ToggleInfo),
     ]
 };
 

@@ -1,0 +1,1096 @@
+//! The one-up viewer's state and the geometry of putting a frame on screen.
+//!
+//! ```text
+//!   full     the edited image at full resolution (pyramid level 0 through the geometry)
+//!   frame    full scaled by `View::scale`, physical pixels; only `window` of it is drawn
+//!   viewport the canvas, physical pixels; `offset` centers a window smaller than it
+//!
+//!   frame (W x H)
+//!   +--------------------------------+
+//!   |        window                  |
+//!   |   +------------+               |
+//!   |   |  on screen |               |
+//!   |   +------------+               |
+//!   +--------------------------------+
+//! ```
+//!
+//! Renders run one at a time per viewer, newest generation wins: a request made while one
+//! is running waits in a one-entry queue, replacing any older waiting request, and a result
+//! older than the frame on screen is dropped.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use crema_core::{AssetId, EditParams, History, Orientation};
+use crema_io::ExifSummary;
+use crema_pipeline::{Histogram, OutputSpec, Pyramid, Window, frame_size, render_window};
+use iced::Rectangle;
+use iced::widget::image::Handle;
+
+use crate::panel::{Section, nearest_band};
+
+pub const MAX_SCALE: f32 = 8.0;
+/// How much one wheel line zooms.
+pub const WHEEL_STEP: f32 = 1.15;
+/// A draft render has this fraction of a full render's resolution on each axis.
+pub const DRAFT_DIVISOR: f32 = 2.0;
+/// A filmstrip cell's width including its gap, and the strip's side padding.
+pub const FILM_CELL: f32 = 92.0;
+pub const FILM_PAD: f32 = 8.0;
+
+/// The shown positions the filmstrip has room for in `width`, around `focus` and kept
+/// inside `0..count`.
+pub fn film_range(focus: usize, count: usize, width: f32) -> std::ops::Range<usize> {
+    let fits = (((width - 2.0 * FILM_PAD) / FILM_CELL).floor().max(1.0) as usize).min(count);
+    let start = focus.saturating_sub(fits / 2).min(count - fits);
+    start..start + fits
+}
+
+/// A fixed zoom, or a step in or out around the middle of the screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ZoomTo {
+    Fit,
+    Scale(f32),
+    In,
+    Out,
+}
+
+/// The mouse over the image, in logical pixels from the image area's top-left corner.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pointer {
+    Pressed(f32, f32),
+    /// Only sent while the button is down.
+    Moved(f32, f32),
+    Released,
+    /// Lines scrolled, positive away from the user (zoom in), and where.
+    Wheel(f32, f32, f32),
+}
+
+/// Which file of a RAW+JPEG pair is on screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Raw,
+    Jpeg,
+}
+
+#[derive(Clone, Debug)]
+pub enum Source {
+    Loading,
+    Ready(Arc<Pyramid>),
+    Failed(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Zoom {
+    Fit,
+    /// Physical pixels per full-resolution pixel, around a center given as a fraction of
+    /// the frame.
+    Scale {
+        scale: f32,
+        center: [f32; 2],
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Quality {
+    /// While a slider moves: a smaller pyramid level at a fraction of the resolution.
+    Draft,
+    Full,
+}
+
+/// Where a frame's pixels belong.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Placement {
+    /// A stand-in, the thumbnail or embedded preview, fitted to the viewport.
+    Fit,
+    /// `window` of a frame at `scale` frame pixels per full-resolution pixel.
+    At { scale: f32, x: u32, y: u32 },
+}
+
+/// A picture ready to draw.
+#[derive(Clone, Debug)]
+pub struct Frame {
+    pub generation: u64,
+    pub image: Handle,
+    pub width: u32,
+    pub height: u32,
+    pub placement: Placement,
+    pub histogram: Option<Box<Histogram>>,
+    /// Clipped highlights in red and crushed shadows in blue, transparent elsewhere.
+    pub clip: Option<Handle>,
+    pub quality: Quality,
+    /// How long the render took on its worker.
+    pub elapsed: Duration,
+}
+
+/// What the viewer shows of the frame at its current zoom.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct View {
+    pub scale: f32,
+    pub frame: (u32, u32),
+    pub window: Window,
+    /// Where the window's top-left corner sits in the viewport.
+    pub offset: (f32, f32),
+}
+
+/// The fit scale never enlarges past 1:1.
+pub fn fit_scale(full: (u32, u32), viewport: (f32, f32)) -> f32 {
+    if full.0 == 0 || full.1 == 0 {
+        return 1.0;
+    }
+    (viewport.0 / full.0 as f32)
+        .min(viewport.1 / full.1 as f32)
+        .min(1.0)
+}
+
+pub fn view(zoom: Zoom, full: (u32, u32), viewport: (f32, f32)) -> View {
+    let (scale, center) = match zoom {
+        Zoom::Fit => (fit_scale(full, viewport), [0.5, 0.5]),
+        Zoom::Scale { scale, center } => (scale, center),
+    };
+    let frame = (
+        ((full.0 as f32 * scale).round() as u32).max(1),
+        ((full.1 as f32 * scale).round() as u32).max(1),
+    );
+    let axis = |size: u32, port: f32, center: f32| {
+        let span = (port.floor().max(1.0) as u32).min(size);
+        let start = (center * size as f32 - span as f32 / 2.0).round();
+        let start = start.clamp(0.0, (size - span) as f32) as u32;
+        (start, span, (port - span as f32) / 2.0)
+    };
+    let (x, width, ox) = axis(frame.0, viewport.0, center[0]);
+    let (y, height, oy) = axis(frame.1, viewport.1, center[1]);
+    View {
+        scale,
+        frame,
+        window: Window {
+            x,
+            y,
+            width,
+            height,
+        },
+        offset: (ox, oy),
+    }
+}
+
+impl View {
+    /// The point under `cursor` (viewport pixels) as a fraction of the frame, if the
+    /// frame is there.
+    pub fn point(&self, cursor: (f32, f32)) -> Option<[f32; 2]> {
+        let x = (cursor.0 - self.offset.0 + self.window.x as f32) / self.frame.0 as f32;
+        let y = (cursor.1 - self.offset.1 + self.window.y as f32) / self.frame.1 as f32;
+        ((0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y)).then_some([x, y])
+    }
+
+    /// Where a frame with this placement and size lands in the viewport.
+    pub fn rect(&self, placement: Placement, size: (u32, u32), viewport: (f32, f32)) -> Rectangle {
+        match placement {
+            Placement::Fit => fit_rect(size, viewport),
+            Placement::At { scale, x, y } => {
+                let k = self.scale / scale;
+                Rectangle {
+                    x: x as f32 * k - self.window.x as f32 + self.offset.0,
+                    y: y as f32 * k - self.window.y as f32 + self.offset.1,
+                    width: size.0 as f32 * k,
+                    height: size.1 as f32 * k,
+                }
+            }
+        }
+    }
+}
+
+/// A stand-in picture scaled to fill the viewport one way and centered the other.
+pub fn fit_rect(size: (u32, u32), viewport: (f32, f32)) -> Rectangle {
+    let (w, h) = (size.0.max(1) as f32, size.1.max(1) as f32);
+    let k = (viewport.0 / w).min(viewport.1 / h);
+    let (dw, dh) = (w * k, h * k);
+    Rectangle {
+        x: (viewport.0 - dw) / 2.0,
+        y: (viewport.1 - dh) / 2.0,
+        width: dw,
+        height: dh,
+    }
+}
+
+/// `zoom` scaled by `factor`, keeping the point under `cursor` where it is. Zooming out
+/// past the fit scale snaps to fit.
+pub fn zoom_at(
+    zoom: Zoom,
+    factor: f32,
+    cursor: (f32, f32),
+    full: (u32, u32),
+    viewport: (f32, f32),
+) -> Zoom {
+    let before = view(zoom, full, viewport);
+    let fit = fit_scale(full, viewport);
+    let scale = (before.scale * factor).min(MAX_SCALE);
+    if scale <= fit * 1.0001 {
+        return Zoom::Fit;
+    }
+    let under = [
+        ((cursor.0 - before.offset.0 + before.window.x as f32) / before.frame.0 as f32)
+            .clamp(0.0, 1.0),
+        ((cursor.1 - before.offset.1 + before.window.y as f32) / before.frame.1 as f32)
+            .clamp(0.0, 1.0),
+    ];
+    scaled(scale, under, cursor, full, viewport)
+}
+
+/// A zoom at `scale` that puts the frame point `under` (a fraction) at `cursor`.
+fn scaled(
+    scale: f32,
+    under: [f32; 2],
+    cursor: (f32, f32),
+    full: (u32, u32),
+    viewport: (f32, f32),
+) -> Zoom {
+    let frame = (full.0 as f32 * scale, full.1 as f32 * scale);
+    let span = (frame.0.min(viewport.0), frame.1.min(viewport.1));
+    let offset = ((viewport.0 - span.0) / 2.0, (viewport.1 - span.1) / 2.0);
+    let center = [
+        (under[0] * frame.0 - (cursor.0 - offset.0) + span.0 / 2.0) / frame.0,
+        (under[1] * frame.1 - (cursor.1 - offset.1) + span.1 / 2.0) / frame.1,
+    ];
+    settle(Zoom::Scale { scale, center }, full, viewport)
+}
+
+/// A fixed zoom (100%, 200%) around the center of what is on screen now.
+pub fn zoom_to(zoom: Zoom, scale: f32, full: (u32, u32), viewport: (f32, f32)) -> Zoom {
+    let middle = (viewport.0 / 2.0, viewport.1 / 2.0);
+    let now = view(zoom, full, viewport);
+    let under = now.point(middle).unwrap_or([0.5, 0.5]);
+    scaled(scale.min(MAX_SCALE), under, middle, full, viewport)
+}
+
+/// Moves the image by `delta` viewport pixels, as dragging it does.
+pub fn pan(zoom: Zoom, delta: (f32, f32), full: (u32, u32), viewport: (f32, f32)) -> Zoom {
+    match zoom {
+        Zoom::Fit => Zoom::Fit,
+        Zoom::Scale { scale, center } => {
+            let frame = (full.0 as f32 * scale, full.1 as f32 * scale);
+            let center = [center[0] - delta.0 / frame.0, center[1] - delta.1 / frame.1];
+            settle(Zoom::Scale { scale, center }, full, viewport)
+        }
+    }
+}
+
+/// Stores the center the view actually shows, so panning past an edge does not build up
+/// distance that must be dragged back before the image moves.
+fn settle(zoom: Zoom, full: (u32, u32), viewport: (f32, f32)) -> Zoom {
+    match zoom {
+        Zoom::Fit => Zoom::Fit,
+        Zoom::Scale { scale, .. } => {
+            let v = view(zoom, full, viewport);
+            Zoom::Scale {
+                scale,
+                center: [
+                    (v.window.x as f32 + v.window.width as f32 / 2.0) / v.frame.0 as f32,
+                    (v.window.y as f32 + v.window.height as f32 / 2.0) / v.frame.1 as f32,
+                ],
+            }
+        }
+    }
+}
+
+/// What to render for a view.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Plan {
+    /// The pyramid level to render from.
+    pub level: usize,
+    pub frame: (u32, u32),
+    pub window: Window,
+    pub placement: Placement,
+}
+
+/// The smallest pyramid level that still covers the frame, and the frame and window at
+/// the quality asked for. `levels` are the pyramid's sizes, largest first.
+pub fn plan(levels: &[(u32, u32)], edits: &EditParams, view: &View, quality: Quality) -> Plan {
+    let (scale, frame, window) = match quality {
+        Quality::Full => (view.scale, view.frame, view.window),
+        Quality::Draft => {
+            let d = DRAFT_DIVISOR;
+            let frame = (
+                ((view.frame.0 as f32 / d).round() as u32).max(1),
+                ((view.frame.1 as f32 / d).round() as u32).max(1),
+            );
+            let x = ((view.window.x as f32 / d) as u32).min(frame.0 - 1);
+            let y = ((view.window.y as f32 / d) as u32).min(frame.1 - 1);
+            let window = Window {
+                x,
+                y,
+                width: ((view.window.width as f32 / d).ceil() as u32).clamp(1, frame.0 - x),
+                height: ((view.window.height as f32 / d).ceil() as u32).clamp(1, frame.1 - y),
+            };
+            (view.scale / d, frame, window)
+        }
+    };
+    let level = (0..levels.len())
+        .rev()
+        .find(|&i| {
+            let (w, h) = frame_size(levels[i].0, levels[i].1, edits, OutputSpec::Full);
+            w >= frame.0 && h >= frame.1
+        })
+        .unwrap_or(0);
+    Plan {
+        level,
+        frame,
+        window,
+        placement: Placement::At {
+            scale,
+            x: window.x,
+            y: window.y,
+        },
+    }
+}
+
+/// One render for a worker.
+#[derive(Clone, Debug)]
+pub struct RenderJob {
+    pub session: u64,
+    pub generation: u64,
+    pub source: Arc<Pyramid>,
+    pub edits: EditParams,
+    pub plan: Plan,
+    pub quality: Quality,
+    pub clipping: bool,
+}
+
+impl RenderJob {
+    /// Renders on the calling thread; the shell calls this on a worker.
+    pub fn run(&self) -> Frame {
+        let started = std::time::Instant::now();
+        let level = &self.source.levels()[self.plan.level.min(self.source.levels().len() - 1)];
+        let out = render_window(level, &self.edits, self.plan.frame, self.plan.window);
+        let clip = self.clipping.then(|| {
+            let mut overlay = vec![0u8; out.rgba8.len()];
+            for y in 0..out.height {
+                for x in 0..out.width {
+                    let i = ((y * out.width + x) * 4) as usize;
+                    let color = if out.clipped.is_clipped(x, y) {
+                        Some([255, 40, 40])
+                    } else if out.rgba8[i..i + 3] == [0, 0, 0] {
+                        Some([40, 110, 255])
+                    } else {
+                        None
+                    };
+                    if let Some([r, g, b]) = color {
+                        overlay[i..i + 4].copy_from_slice(&[r, g, b, 200]);
+                    }
+                }
+            }
+            Handle::from_rgba(out.width, out.height, overlay)
+        });
+        Frame {
+            generation: self.generation,
+            image: Handle::from_rgba(out.width, out.height, out.rgba8),
+            width: out.width,
+            height: out.height,
+            placement: self.plan.placement,
+            histogram: Some(Box::new(out.histogram)),
+            clip,
+            quality: self.quality,
+            elapsed: started.elapsed(),
+        }
+    }
+}
+
+/// The one-in-flight, newest-wins render slot.
+#[derive(Clone, Debug, Default)]
+pub struct Renders {
+    next: u64,
+    shown: u64,
+    in_flight: bool,
+    queued: Option<RenderJob>,
+}
+
+impl Renders {
+    /// Numbers `job` and returns it if nothing is running; otherwise it waits, replacing
+    /// whatever was waiting.
+    pub fn submit(&mut self, mut job: RenderJob) -> Option<RenderJob> {
+        self.next += 1;
+        job.generation = self.next;
+        if self.in_flight {
+            self.queued = Some(job);
+            None
+        } else {
+            self.in_flight = true;
+            Some(job)
+        }
+    }
+
+    /// A render came back. Says whether to show it (it is newer than the frame on
+    /// screen) and hands out the waiting job, if any.
+    pub fn finished(&mut self, generation: u64) -> (bool, Option<RenderJob>) {
+        self.in_flight = false;
+        let show = generation > self.shown;
+        if show {
+            self.shown = generation;
+        }
+        let next = self.queued.take();
+        self.in_flight = next.is_some();
+        (show, next)
+    }
+
+    /// Nothing is running or waiting.
+    pub fn idle(&self) -> bool {
+        !self.in_flight && self.queued.is_none()
+    }
+
+    pub fn latest(&self) -> u64 {
+        self.next
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Panel {
+    Edit,
+    Info,
+}
+
+/// Curves editor channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Channel {
+    Rgb,
+    Red,
+    Green,
+    Blue,
+}
+
+impl Channel {
+    pub const ALL: [Channel; 4] = [Channel::Rgb, Channel::Red, Channel::Green, Channel::Blue];
+}
+
+/// What the next click on the image does instead of panning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Picker {
+    WhiteBalance,
+    HslBand,
+}
+
+/// The file facts the info panel lists.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Info {
+    pub exif: ExifSummary,
+    pub file_size: Option<u64>,
+}
+
+pub struct Viewer {
+    pub asset: AssetId,
+    /// Unique per opening, so results for an asset left behind are dropped.
+    pub session: u64,
+    pub side: Side,
+    pub source: Source,
+    pub history: History,
+    pub frame: Option<Frame>,
+    pub zoom: Zoom,
+    pub before: bool,
+    pub clipping: bool,
+    pub panel: Panel,
+    pub expanded: [bool; 11],
+    pub hsl_band: u8,
+    pub curve_channel: Channel,
+    /// The curve point being dragged.
+    pub curve_point: Option<usize>,
+    pub histogram_channels: [bool; 3],
+    pub info: Option<Result<Info, String>>,
+    pub renders: Renders,
+    /// A slider or curve point is moving, so renders are drafts.
+    pub dragging: bool,
+    pub picker: Option<Picker>,
+    /// The last cursor position of a pan in progress.
+    pub panning: Option<(f32, f32)>,
+}
+
+impl Viewer {
+    pub fn new(asset: AssetId, session: u64, side: Side, edits: EditParams) -> Viewer {
+        let mut expanded = [false; 11];
+        expanded[Section::Tone.index()] = true;
+        Viewer {
+            asset,
+            session,
+            side,
+            source: Source::Loading,
+            history: History::new(edits),
+            frame: None,
+            zoom: Zoom::Fit,
+            before: false,
+            clipping: false,
+            panel: Panel::Edit,
+            expanded,
+            hsl_band: 0,
+            curve_channel: Channel::Rgb,
+            curve_point: None,
+            histogram_channels: [true; 3],
+            info: None,
+            renders: Renders::default(),
+            dragging: false,
+            picker: None,
+            panning: None,
+        }
+    }
+
+    /// The edits the picture shows: none for the before view or a pair's JPEG.
+    pub fn shown_edits(&self) -> EditParams {
+        if self.before || self.side == Side::Jpeg {
+            EditParams::default()
+        } else {
+            self.history.current().clone()
+        }
+    }
+
+    pub fn editable(&self) -> bool {
+        self.side == Side::Raw
+    }
+
+    pub fn pyramid(&self) -> Option<&Arc<Pyramid>> {
+        match &self.source {
+            Source::Ready(pyramid) => Some(pyramid),
+            _ => None,
+        }
+    }
+
+    /// The edited image's size at full resolution, once decoded.
+    pub fn full(&self) -> Option<(u32, u32)> {
+        let full = self.pyramid()?.full();
+        Some(frame_size(
+            full.width,
+            full.height,
+            &self.shown_edits(),
+            OutputSpec::Full,
+        ))
+    }
+
+    pub fn view(&self, viewport: (f32, f32)) -> Option<View> {
+        Some(view(self.zoom, self.full()?, viewport))
+    }
+
+    /// Asks for a render of what the viewer shows now. `None` when it waits behind one
+    /// in flight, or there is nothing decoded to render.
+    pub fn render(&mut self, quality: Quality, viewport: (f32, f32)) -> Option<RenderJob> {
+        let source = Arc::clone(self.pyramid()?);
+        let view = self.view(viewport)?;
+        let edits = self.shown_edits();
+        let levels: Vec<(u32, u32)> = source
+            .levels()
+            .iter()
+            .map(|l| (l.width, l.height))
+            .collect();
+        let job = RenderJob {
+            session: self.session,
+            generation: 0,
+            plan: plan(&levels, &edits, &view, quality),
+            source,
+            edits,
+            quality,
+            clipping: self.clipping,
+        };
+        self.renders.submit(job)
+    }
+
+    /// The decoded image is on screen at full quality and nothing more is coming.
+    pub fn settled(&self) -> bool {
+        matches!(self.source, Source::Failed(_))
+            || (self.renders.idle()
+                && self.frame.as_ref().is_some_and(|f| {
+                    f.generation == self.renders.latest() && f.quality == Quality::Full
+                }))
+    }
+
+    /// Where the presented frame lands in the viewport, physical pixels.
+    pub fn frame_rect(&self, viewport: (f32, f32)) -> Option<Rectangle> {
+        let frame = self.frame.as_ref()?;
+        let size = (frame.width, frame.height);
+        match frame.placement {
+            Placement::Fit => Some(fit_rect(size, viewport)),
+            placement => Some(self.view(viewport)?.rect(placement, size, viewport)),
+        }
+    }
+
+    /// The band whose hue the presented frame shows at `point`, a fraction of the frame.
+    pub fn band_at(&self, point: [f32; 2], viewport: (f32, f32)) -> Option<u8> {
+        let frame = self.frame.as_ref()?;
+        let view = self.view(viewport)?;
+        let Placement::At { scale, x, y } = frame.placement else {
+            return None;
+        };
+        let k = scale / view.scale;
+        let px = (point[0] * view.frame.0 as f32 * k) as i64 - i64::from(x);
+        let py = (point[1] * view.frame.1 as f32 * k) as i64 - i64::from(y);
+        let rgb = rgb_at(&frame.image, px, py)?;
+        hue(rgb).map(nearest_band)
+    }
+}
+
+/// The pixel of an RGBA handle at `(x, y)`.
+pub fn rgb_at(handle: &Handle, x: i64, y: i64) -> Option<[u8; 3]> {
+    let Handle::Rgba {
+        width,
+        height,
+        pixels,
+        ..
+    } = handle
+    else {
+        return None;
+    };
+    if x < 0 || y < 0 || x >= i64::from(*width) || y >= i64::from(*height) {
+        return None;
+    }
+    let i = ((y as usize) * (*width as usize) + x as usize) * 4;
+    Some([pixels[i], pixels[i + 1], pixels[i + 2]])
+}
+
+/// Hue in degrees, or `None` for a grey.
+fn hue([r, g, b]: [u8; 3]) -> Option<f32> {
+    let (r, g, b) = (f32::from(r), f32::from(g), f32::from(b));
+    let max = r.max(g).max(b);
+    let d = max - r.min(g).min(b);
+    if d < 4.0 {
+        return None;
+    }
+    let h = if max == r {
+        (g - b) / d
+    } else if max == g {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    Some((h * 60.0).rem_euclid(360.0))
+}
+
+/// The info panel's rows, in Nitro's order.
+pub fn info_rows(name: &str, info: &Info) -> Vec<(&'static str, String)> {
+    let exif = &info.exif;
+    let mut rows = vec![("File Name", name.to_string())];
+    if let Some(time) = exif.captured {
+        let (y, mo, d, h, mi, s) = time.civil();
+        rows.push((
+            "Captured",
+            format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}"),
+        ));
+    }
+    if let Some(camera) = &exif.camera {
+        let model = if camera.model.starts_with(&camera.make) {
+            camera.model.clone()
+        } else {
+            format!("{} {}", camera.make, camera.model)
+        };
+        rows.push(("Camera", model.trim().to_string()));
+        if let Some(lens) = &camera.lens {
+            rows.push(("Lens", lens.clone()));
+        }
+    }
+    if let Some(mm) = exif.exposure.as_ref().and_then(|e| e.focal_length_mm) {
+        rows.push(("Focal Length", format!("{mm:.0} mm")));
+    }
+    if let Some((w, h)) = exif.dimensions {
+        let (w, h) = match exif.orientation {
+            Orientation::Transpose
+            | Orientation::Rotate90
+            | Orientation::Transverse
+            | Orientation::Rotate270 => (h, w),
+            _ => (w, h),
+        };
+        rows.push(("Dimensions", format!("{w} × {h}")));
+        rows.push((
+            "Megapixels",
+            format!("{:.1} MP", f64::from(w) * f64::from(h) / 1e6),
+        ));
+    }
+    if let Some(bytes) = info.file_size {
+        rows.push(("File Size", file_size(bytes)));
+    }
+    if let Some(exposure) = &exif.exposure {
+        let parts: Vec<String> = [
+            exposure.exposure_time_s.map(shutter),
+            exposure.f_number.map(|f| format!("ƒ/{f:.1}")),
+            exposure.iso.map(|iso| format!("ISO {iso}")),
+            exposure.exposure_bias_ev.map(|ev| format!("{ev:+.1} ev")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if !parts.is_empty() {
+            rows.push(("Exposure", parts.join("  ")));
+        }
+    }
+    rows
+}
+
+/// `1/500 s`, `0.6 s`, `2 s`.
+pub fn shutter(seconds: f64) -> String {
+    if seconds <= 0.0 || !seconds.is_finite() {
+        return "?".into();
+    }
+    if seconds < 0.5 {
+        format!("1/{:.0} s", 1.0 / seconds)
+    } else if (seconds - seconds.round()).abs() < 0.05 {
+        format!("{:.0} s", seconds)
+    } else {
+        format!("{seconds:.1} s")
+    }
+}
+
+/// `61.0 MB`, decimal units as file managers show them.
+pub fn file_size(bytes: u64) -> String {
+    let b = bytes as f64;
+    if b >= 1e9 {
+        format!("{:.2} GB", b / 1e9)
+    } else if b >= 1e6 {
+        format!("{:.1} MB", b / 1e6)
+    } else if b >= 1e3 {
+        format!("{:.0} KB", b / 1e3)
+    } else {
+        format!("{bytes} bytes")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crema_core::{CameraInfo, CaptureTime, ExposureInfo, LinearImage};
+
+    const PORT: (f32, f32) = (1000.0, 800.0);
+    const FULL: (u32, u32) = (9504, 6336);
+
+    #[test]
+    fn the_filmstrip_centers_the_focus_and_stays_inside_the_list() {
+        let width = 2.0 * FILM_PAD + 9.5 * FILM_CELL;
+        assert_eq!(film_range(50, 100, width), 46..55);
+        assert_eq!(film_range(1, 100, width), 0..9);
+        assert_eq!(film_range(99, 100, width), 91..100);
+        assert_eq!(film_range(2, 4, width), 0..4);
+        assert_eq!(film_range(0, 1, 10.0), 0..1);
+    }
+
+    #[test]
+    fn fit_shows_the_whole_frame_centered_and_never_enlarges() {
+        let v = view(Zoom::Fit, FULL, PORT);
+        assert!((v.scale - 1000.0 / 9504.0).abs() < 1e-6);
+        assert_eq!(v.frame, (1000, 667));
+        assert_eq!(v.window, Window::whole(1000, 667));
+        assert_eq!(v.offset, (0.0, 66.5));
+        let small = view(Zoom::Fit, (400, 300), PORT);
+        assert_eq!(small.scale, 1.0);
+        assert_eq!(small.window, Window::whole(400, 300));
+        assert_eq!(small.offset, (300.0, 250.0));
+    }
+
+    #[test]
+    fn a_zoomed_view_shows_the_window_around_its_center_inside_the_frame() {
+        let v = view(
+            Zoom::Scale {
+                scale: 1.0,
+                center: [0.5, 0.5],
+            },
+            FULL,
+            PORT,
+        );
+        assert_eq!(v.frame, FULL);
+        assert_eq!(
+            v.window,
+            Window {
+                x: 4252,
+                y: 2768,
+                width: 1000,
+                height: 800
+            }
+        );
+        let corner = view(
+            Zoom::Scale {
+                scale: 1.0,
+                center: [-3.0, 9.0],
+            },
+            FULL,
+            PORT,
+        );
+        assert_eq!((corner.window.x, corner.window.y), (0, 6336 - 800));
+    }
+
+    #[test]
+    fn wheel_zoom_keeps_the_point_under_the_cursor() {
+        let cursor = (700.0, 200.0);
+        let mut zoom = Zoom::Fit;
+        for _ in 0..12 {
+            let before = view(zoom, FULL, PORT);
+            let under = before.point(cursor).unwrap();
+            zoom = zoom_at(zoom, WHEEL_STEP, cursor, FULL, PORT);
+            let v = view(zoom, FULL, PORT);
+            let now = v.point(cursor).unwrap();
+            // An axis the frame does not fill stays centered instead.
+            let port = [PORT.0, PORT.1];
+            for axis in 0..2 {
+                let size = [v.frame.0, v.frame.1][axis] as f32;
+                let was = [before.frame.0, before.frame.1][axis] as f32;
+                if size > port[axis] && was > port[axis] {
+                    assert!(
+                        (now[axis] - under[axis]).abs() < 1.5 / size,
+                        "{under:?} moved to {now:?} at scale {}",
+                        v.scale
+                    );
+                }
+            }
+        }
+        for _ in 0..40 {
+            zoom = zoom_at(zoom, 1.0 / WHEEL_STEP, cursor, FULL, PORT);
+        }
+        assert_eq!(zoom, Zoom::Fit, "zooming out far enough returns to fit");
+        let mut big = Zoom::Fit;
+        for _ in 0..80 {
+            big = zoom_at(big, WHEEL_STEP, cursor, FULL, PORT);
+        }
+        assert_eq!(view(big, FULL, PORT).scale, MAX_SCALE);
+    }
+
+    #[test]
+    fn zoom_to_keeps_the_middle_of_the_screen() {
+        let z = zoom_to(Zoom::Fit, 1.0, FULL, PORT);
+        let v = view(z, FULL, PORT);
+        assert_eq!(v.scale, 1.0);
+        let middle = v.point((500.0, 400.0)).unwrap();
+        assert!((middle[0] - 0.5).abs() < 1e-3 && (middle[1] - 0.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn panning_moves_the_window_and_stops_at_the_edges() {
+        let start = Zoom::Scale {
+            scale: 1.0,
+            center: [0.5, 0.5],
+        };
+        let moved = pan(start, (100.0, -50.0), FULL, PORT);
+        let (a, b) = (view(start, FULL, PORT), view(moved, FULL, PORT));
+        assert_eq!(b.window.x, a.window.x - 100);
+        assert_eq!(b.window.y, a.window.y + 50);
+        let far = pan(start, (1e6, 0.0), FULL, PORT);
+        assert_eq!(view(far, FULL, PORT).window.x, 0);
+        let back = pan(far, (-10.0, 0.0), FULL, PORT);
+        assert_eq!(
+            view(back, FULL, PORT).window.x,
+            10,
+            "no dead distance builds up past the edge"
+        );
+        assert_eq!(pan(Zoom::Fit, (5.0, 5.0), FULL, PORT), Zoom::Fit);
+    }
+
+    #[test]
+    fn frames_land_where_their_placement_says() {
+        let v = view(Zoom::Fit, FULL, PORT);
+        let full = v.rect(
+            Placement::At {
+                scale: v.scale,
+                x: 0,
+                y: 0,
+            },
+            v.frame,
+            PORT,
+        );
+        assert_eq!(
+            full,
+            Rectangle::new((0.0, 66.5).into(), (1000.0, 667.0).into())
+        );
+        let draft = v.rect(
+            Placement::At {
+                scale: v.scale / 2.0,
+                x: 0,
+                y: 0,
+            },
+            (500, 334),
+            PORT,
+        );
+        assert_eq!(
+            draft.width, 1000.0,
+            "a half-size draft is stretched to fill"
+        );
+        let preview = v.rect(Placement::Fit, (1616, 1080), PORT);
+        assert!((preview.width - 1000.0).abs() < 1e-3);
+        assert!((preview.y - (800.0 - 1080.0 * 1000.0 / 1616.0) / 2.0).abs() < 1e-3);
+        let zoomed = view(
+            Zoom::Scale {
+                scale: 1.0,
+                center: [0.5, 0.5],
+            },
+            FULL,
+            PORT,
+        );
+        let stale = zoomed.rect(
+            Placement::At {
+                scale: 1.0,
+                x: zoomed.window.x + 10,
+                y: zoomed.window.y,
+            },
+            (1000, 800),
+            PORT,
+        );
+        assert_eq!(
+            (stale.x, stale.y),
+            (10.0, 0.0),
+            "an older pan shows shifted"
+        );
+    }
+
+    fn levels() -> Vec<(u32, u32)> {
+        vec![(9504, 6336), (4752, 3168), (2376, 1584), (1188, 792)]
+    }
+
+    #[test]
+    fn plans_take_the_smallest_level_that_covers_the_frame() {
+        let edits = EditParams::default();
+        let fit = view(Zoom::Fit, FULL, (2200.0, 1500.0));
+        let full = plan(&levels(), &edits, &fit, Quality::Full);
+        assert_eq!(full.level, 2);
+        assert_eq!(full.frame, fit.frame);
+        assert_eq!(full.window, fit.window);
+        let draft = plan(&levels(), &edits, &fit, Quality::Draft);
+        assert_eq!(draft.level, 3);
+        assert_eq!(fit.frame, (2200, 1467));
+        assert_eq!(draft.frame, (1100, 734));
+        assert_eq!(draft.window, Window::whole(1100, 734));
+        assert_eq!(
+            draft.placement,
+            Placement::At {
+                scale: fit.scale / 2.0,
+                x: 0,
+                y: 0
+            }
+        );
+        let one = view(
+            Zoom::Scale {
+                scale: 1.0,
+                center: [0.5, 0.5],
+            },
+            FULL,
+            (2200.0, 1500.0),
+        );
+        assert_eq!(plan(&levels(), &edits, &one, Quality::Full).level, 0);
+        assert_eq!(plan(&levels(), &edits, &one, Quality::Draft).level, 1);
+    }
+
+    #[test]
+    fn a_crop_needs_a_bigger_level_for_the_same_frame() {
+        let mut edits = EditParams::default();
+        edits.geometry.enabled = true;
+        edits.geometry.params.crop = Some(crema_core::CropRect {
+            x: 0.25,
+            y: 0.25,
+            width: 0.5,
+            height: 0.5,
+        });
+        let full = frame_size(9504, 6336, &edits, OutputSpec::Full);
+        assert_eq!(full, (4752, 3168));
+        let v = view(Zoom::Fit, full, (2200.0, 1500.0));
+        assert_eq!(plan(&levels(), &edits, &v, Quality::Full).level, 1);
+    }
+
+    fn job() -> RenderJob {
+        RenderJob {
+            session: 1,
+            generation: 0,
+            source: Arc::new(Pyramid::build(
+                LinearImage::new(2, 2, vec![[0.5; 3]; 4]).unwrap(),
+            )),
+            edits: EditParams::default(),
+            plan: plan(
+                &[(2, 2)],
+                &EditParams::default(),
+                &view(Zoom::Fit, (2, 2), PORT),
+                Quality::Full,
+            ),
+            quality: Quality::Full,
+            clipping: false,
+        }
+    }
+
+    #[test]
+    fn one_render_runs_and_the_newest_request_waits() {
+        let mut r = Renders::default();
+        let first = r.submit(job()).expect("nothing running, so it starts");
+        assert_eq!(first.generation, 1);
+        assert!(r.submit(job()).is_none(), "2 waits");
+        assert!(r.submit(job()).is_none(), "3 replaces 2");
+        assert!(!r.idle());
+        let (show, next) = r.finished(1);
+        assert!(show);
+        assert_eq!(next.map(|j| j.generation), Some(3));
+        let (show, next) = r.finished(3);
+        assert!(show && next.is_none());
+        assert!(r.idle());
+        assert_eq!(r.latest(), 3);
+    }
+
+    #[test]
+    fn a_result_older_than_the_frame_on_screen_is_dropped() {
+        let mut r = Renders::default();
+        r.submit(job());
+        r.finished(1);
+        r.submit(job());
+        let (show, _) = r.finished(2);
+        assert!(show);
+        let (show, _) = r.finished(1);
+        assert!(!show, "generation 1 arriving after 2 is stale");
+    }
+
+    #[test]
+    fn info_lists_the_file_facts() {
+        let info = Info {
+            exif: ExifSummary {
+                camera: Some(CameraInfo {
+                    make: "SONY".into(),
+                    model: "ILCE-7RM5".into(),
+                    lens: Some("FE 24-70mm F2.8 GM II".into()),
+                }),
+                exposure: Some(ExposureInfo {
+                    exposure_time_s: Some(1.0 / 500.0),
+                    f_number: Some(8.0),
+                    iso: Some(100),
+                    exposure_bias_ev: Some(0.3),
+                    focal_length_mm: Some(35.0),
+                }),
+                captured: CaptureTime::from_civil(2025, 3, 30, 10, 34, 22),
+                dimensions: Some((9504, 6336)),
+                orientation: Orientation::Rotate90,
+            },
+            file_size: Some(63_959_040),
+        };
+        assert_eq!(
+            info_rows("DSC00294.ARW", &info),
+            vec![
+                ("File Name", "DSC00294.ARW".to_string()),
+                ("Captured", "2025-03-30 10:34:22".to_string()),
+                ("Camera", "SONY ILCE-7RM5".to_string()),
+                ("Lens", "FE 24-70mm F2.8 GM II".to_string()),
+                ("Focal Length", "35 mm".to_string()),
+                ("Dimensions", "6336 × 9504".to_string()),
+                ("Megapixels", "60.2 MP".to_string()),
+                ("File Size", "64.0 MB".to_string()),
+                ("Exposure", "1/500 s  ƒ/8.0  ISO 100  +0.3 ev".to_string()),
+            ]
+        );
+        let bare = Info {
+            exif: ExifSummary::default(),
+            file_size: None,
+        };
+        assert_eq!(
+            info_rows("x.jpg", &bare),
+            vec![("File Name", "x.jpg".into())]
+        );
+    }
+
+    #[test]
+    fn shutter_and_size_print_like_a_camera_and_a_file_manager() {
+        assert_eq!(shutter(1.0 / 4000.0), "1/4000 s");
+        assert_eq!(shutter(0.6), "0.6 s");
+        assert_eq!(shutter(2.0), "2 s");
+        assert_eq!(file_size(512), "512 bytes");
+        assert_eq!(file_size(2_558_225), "2.6 MB");
+    }
+
+    #[test]
+    fn hues_pick_bands_and_greys_pick_none() {
+        assert_eq!(hue([200, 20, 20]).map(nearest_band), Some(0));
+        assert_eq!(hue([20, 40, 220]).map(nearest_band), Some(5));
+        assert_eq!(hue([128, 128, 129]), None);
+        let handle = Handle::from_rgba(2, 1, vec![255, 0, 0, 255, 0, 255, 0, 255]);
+        assert_eq!(rgb_at(&handle, 1, 0), Some([0, 255, 0]));
+        assert_eq!(rgb_at(&handle, 2, 0), None);
+        assert_eq!(rgb_at(&handle, -1, 0), None);
+    }
+}
