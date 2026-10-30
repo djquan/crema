@@ -311,6 +311,29 @@ fn preview_from_head(path: &Path, len: u64) -> Option<Preview> {
     })
 }
 
+thread_local! {
+    static CONTAINING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Keeps panics that [`contain`] turns into errors off stderr, for a process to call at
+/// startup. A truncated ARW panics once per rayon task, thousands of lines per open, and the
+/// error already says what happened. rayon's threads run outside the `contain` that started
+/// them, so a panic there is known by rawler's source path. Every other panic prints as before.
+pub fn silence_contained_panics() {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let print = panic::take_hook();
+        panic::set_hook(Box::new(move |info| {
+            let from_rawler = info
+                .location()
+                .is_some_and(|at| at.file().contains("/rawler-"));
+            if !from_rawler && CONTAINING.get() == 0 {
+                print(info);
+            }
+        }));
+    });
+}
+
 /// Runs a decoder on `path`, turning a panic into `DecodeError::Panicked`. rawler indexes
 /// unchecked (a truncated ARW panics), and the `image` and `tiff` crates have panicked on
 /// malformed input before. rawler's `todo!` and `unimplemented!` paths mark files it does not
@@ -319,7 +342,10 @@ pub(crate) fn contain<T>(
     path: &Path,
     read: impl FnOnce() -> Result<T, DecodeError>,
 ) -> Result<T, DecodeError> {
-    panic::catch_unwind(AssertUnwindSafe(read)).unwrap_or_else(|payload| {
+    CONTAINING.set(CONTAINING.get() + 1);
+    let ran = panic::catch_unwind(AssertUnwindSafe(read));
+    CONTAINING.set(CONTAINING.get() - 1);
+    ran.unwrap_or_else(|payload| {
         let message = payload
             .downcast_ref::<&str>()
             .map(|s| (*s).to_string())
@@ -1624,14 +1650,34 @@ mod tests {
         let big = &tiff[..2] == b"MM";
         let u16_at = |t: &[u8], at: usize| {
             let b = [t[at], t[at + 1]];
-            if big { u16::from_be_bytes(b) } else { u16::from_le_bytes(b) }
+            if big {
+                u16::from_be_bytes(b)
+            } else {
+                u16::from_le_bytes(b)
+            }
         };
         let u32_at = |t: &[u8], at: usize| {
             let b = [t[at], t[at + 1], t[at + 2], t[at + 3]];
-            if big { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) }
+            if big {
+                u32::from_be_bytes(b)
+            } else {
+                u32::from_le_bytes(b)
+            }
         };
-        let bytes16 = |v: u16| if big { v.to_be_bytes() } else { v.to_le_bytes() };
-        let bytes32 = |v: u32| if big { v.to_be_bytes() } else { v.to_le_bytes() };
+        let bytes16 = |v: u16| {
+            if big {
+                v.to_be_bytes()
+            } else {
+                v.to_le_bytes()
+            }
+        };
+        let bytes32 = |v: u32| {
+            if big {
+                v.to_be_bytes()
+            } else {
+                v.to_le_bytes()
+            }
+        };
 
         let ifd0 = u32_at(&tiff, 4) as usize;
         let count = usize::from(u16_at(&tiff, ifd0));
@@ -1648,7 +1694,11 @@ mod tests {
         entry[8..12].copy_from_slice(&bytes32(value_at as u32));
         let place = entries.partition_point(|e| {
             let tag = [e[0], e[1]];
-            (if big { u16::from_be_bytes(tag) } else { u16::from_le_bytes(tag) }) < 0x8773
+            (if big {
+                u16::from_be_bytes(tag)
+            } else {
+                u16::from_le_bytes(tag)
+            }) < 0x8773
         });
         entries.insert(place, entry);
         tiff.extend(bytes16(count as u16 + 1));

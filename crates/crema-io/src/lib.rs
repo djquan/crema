@@ -12,6 +12,7 @@ pub mod xmp;
 
 pub use decode::{
     DecodeError, Decoded, Extent, Preview, Region, decode, decode_extent, embedded_preview,
+    silence_contained_panics,
 };
 pub use embedded::embedded_xmp;
 pub use exif::{ExifError, ExifSummary, ShotInfo, read_exif, read_shot_info};
