@@ -6,8 +6,14 @@ use std::sync::Arc;
 
 use crema_core::{BaseLook, Format, LinearImage, Orientation, Referred};
 use image::{DynamicImage, ImageReader, RgbImage};
+use rawler::RawImage;
 use rawler::decoders::{Decoder, RawDecodeParams, WellKnownIFD};
 use rawler::imgop::develop::{Intermediate, ProcessingStep, RawDevelop};
+use rawler::imgop::sensor::bayer::superpixel::Superpixel3Channel;
+use rawler::imgop::sensor::{Demosaic, SensorType};
+use rawler::imgop::{Point, Rect};
+use rawler::pixarray::PixF32;
+use rawler::rawimage::{RawImageData, RawPhotometricInterpretation};
 use rawler::rawsource::RawSource;
 use rawler::tags::DngTag;
 
@@ -55,26 +61,33 @@ pub struct Decoded {
 /// has its transfer curve inverted, and comes back display-referred. HEIC returns
 /// `DecodeError::Unsupported`.
 pub fn decode(path: &Path) -> Result<Decoded, DecodeError> {
+    decode_at_least(path, None)
+}
+
+/// `decode`, then box-downsampled by the smallest integer factor that brings the long edge to
+/// `max_edge` or below. A Bayer RAW whose half size still reaches `max_edge` is demosaiced at
+/// half size, each 2×2 block of the sensor becoming one pixel, rather than in full.
+pub fn decode_scaled(path: &Path, max_edge: u32) -> Result<Decoded, DecodeError> {
+    let max_edge = max_edge.max(1);
+    let mut decoded = decode_at_least(path, Some(max_edge))?;
+    let long_edge = decoded.image.width.max(decoded.image.height);
+    let factor = long_edge.div_ceil(max_edge);
+    if factor > 1 {
+        decoded.image = box_downsample(&decoded.image, factor);
+    }
+    Ok(decoded)
+}
+
+/// A RAW is developed at half size when that keeps its long edge at `min_edge` or more.
+fn decode_at_least(path: &Path, min_edge: Option<u32>) -> Result<Decoded, DecodeError> {
     match classify(path)? {
-        Format::Raw(_) => contain(path, || decode_raw(path)),
+        Format::Raw(_) => contain(path, || decode_raw(path, min_edge)),
         Format::Jpeg | Format::Png | Format::Tiff => contain(path, || decode_encoded(path)),
         format @ Format::Heic => Err(DecodeError::Unsupported {
             path: path.to_path_buf(),
             format,
         }),
     }
-}
-
-/// `decode`, then box-downsampled by the smallest integer factor that brings the long edge to
-/// `max_edge` or below. rawler has no reduced-size develop, so this costs a full decode.
-pub fn decode_scaled(path: &Path, max_edge: u32) -> Result<Decoded, DecodeError> {
-    let mut decoded = decode(path)?;
-    let long_edge = decoded.image.width.max(decoded.image.height);
-    let factor = long_edge.div_ceil(max_edge.max(1));
-    if factor > 1 {
-        decoded.image = box_downsample(&decoded.image, factor);
-    }
-    Ok(decoded)
 }
 
 /// The camera-made JPEG inside a RAW. It is stored as the sensor saw it, so it carries the
@@ -202,7 +215,7 @@ const LINEAR_DEVELOP: &[ProcessingStep] = &[
     ProcessingStep::CropDefault,
 ];
 
-fn decode_raw(path: &Path) -> Result<Decoded, DecodeError> {
+fn decode_raw(path: &Path, min_edge: Option<u32>) -> Result<Decoded, DecodeError> {
     let source = open_raw(path)?;
     let decoder = rawler::get_decoder(&source).map_err(|e| raw_error(path, e))?;
     let params = RawDecodeParams::default();
@@ -212,9 +225,12 @@ fn decode_raw(path: &Path) -> Result<Decoded, DecodeError> {
     let summary = exif::from_raw(decoder.as_ref(), &source, exif::Frame::of(&raw))
         .map_err(|e| raw_error(path, e))?;
 
-    let developed = RawDevelop::new_with(LINEAR_DEVELOP)
-        .develop_intermediate(&raw)
-        .map_err(|e| raw_error(path, e))?;
+    let half = min_edge.and_then(|edge| HalfSize::of(&raw, edge));
+    let developed = match half {
+        Some(half) => half.develop(raw),
+        None => RawDevelop::new_with(LINEAR_DEVELOP).develop_intermediate(&raw),
+    }
+    .map_err(|e| raw_error(path, e))?;
     let look = BaseLook::default().plus_exposure(baseline_exposure_ev(decoder.as_ref()));
     let image = match developed {
         Intermediate::ThreeColor(rgb) => {
@@ -229,13 +245,70 @@ fn decode_raw(path: &Path) -> Result<Decoded, DecodeError> {
     }
     .ok_or_else(|| DecodeError::NotRgb(path.to_path_buf()))?
     .with_referred(Referred::Scene(look));
+    let dimensions = match half {
+        Some(_) => summary.dimensions,
+        None => Some((image.width, image.height)),
+    };
     Ok(Decoded {
         exif: ExifSummary {
-            dimensions: Some((image.width, image.height)),
+            dimensions,
             ..summary
         },
         image,
     })
+}
+
+/// A Bayer RAW developed at half size: each 2×2 block of the default crop becomes one pixel
+/// (rawler's superpixel demosaic), and rawler's own white balance and camera matrix follow.
+/// `LINEAR_DEVELOP` minus its demosaic, on a quarter of the pixels.
+#[derive(Clone, Copy)]
+struct HalfSize {
+    crop: Rect,
+}
+
+impl HalfSize {
+    /// `None` when `raw` is not a plain Bayer mosaic, or when half its default crop falls short
+    /// of `min_edge` on the long side.
+    fn of(raw: &RawImage, min_edge: u32) -> Option<HalfSize> {
+        let RawPhotometricInterpretation::Cfa(config) = &raw.photometric else {
+            return None;
+        };
+        let bayer = config.cfa.is_rgb() && config.sensor == SensorType::Bayer;
+        if !bayer || raw.cpp != 1 || raw.fuji_rotation_width.is_some() {
+            return None;
+        }
+        let crop = raw
+            .crop_area
+            .or(raw.active_area)
+            .unwrap_or(Rect::new(Point::default(), raw.dim()));
+        let long_edge = crop.width().max(crop.height()) / 2;
+        (long_edge >= min_edge as usize).then_some(HalfSize { crop })
+    }
+
+    fn develop(self, mut raw: RawImage) -> rawler::Result<Intermediate> {
+        let RawPhotometricInterpretation::Cfa(config) = raw.photometric.clone() else {
+            unreachable!("HalfSize::of checked for a mosaic");
+        };
+        raw.apply_scaling()?;
+        let RawImageData::Float(mosaic) =
+            std::mem::replace(&mut raw.data, RawImageData::Float(Vec::new()))
+        else {
+            unreachable!("apply_scaling leaves a mosaic as floats");
+        };
+        let mosaic = PixF32::new_with(mosaic, raw.width, raw.height);
+        let rgb =
+            Superpixel3Channel::new().demosaic(&mosaic, &config.cfa, &config.colors, self.crop);
+        drop(mosaic);
+        raw.width = rgb.width;
+        raw.height = rgb.height;
+        raw.cpp = 3;
+        raw.photometric = RawPhotometricInterpretation::LinearRaw;
+        raw.active_area = None;
+        raw.crop_area = None;
+        raw.data = RawImageData::Float(rgb.data.into_flattened());
+        RawDevelop::new_with(&[ProcessingStep::WhiteBalance, ProcessingStep::Calibrate])
+            .develop_intermediate(&raw)
+    }
 }
 
 /// DNG's BaselineExposure: how far the file's own rendering raises exposure, added to the
@@ -452,6 +525,63 @@ mod tests {
             checked += 1;
         }
         println!("{checked} RAWs, {from_head} previews found in the first {HEAD} bytes");
+    }
+
+    const RAWS: [&str; 5] = [
+        "DSC00294.ARW",
+        "P8020007.ORF",
+        "P8050110.ORF",
+        "IMG_4095.DNG",
+        "IMG_4103.DNG",
+    ];
+
+    /// The mean absolute difference of `full` and `half`, relative to `full`'s mean, after
+    /// averaging the same blocks of the sensor: `2k`×`2k` of `full`, `k`×`k` of `half`.
+    fn block_difference(full: &LinearImage, half: &LinearImage) -> f32 {
+        let k = half.width.max(half.height).div_ceil(128);
+        let (full, half) = (box_downsample(full, 2 * k), box_downsample(half, k));
+        assert_eq!((full.width, full.height), (half.width, half.height));
+        let (mut diff, mut total) = (0.0, 0.0);
+        for (f, h) in full.pixels.iter().zip(&half.pixels) {
+            for c in 0..3 {
+                diff += (f[c] - h[c]).abs();
+                total += f[c];
+            }
+        }
+        diff / total
+    }
+
+    #[test]
+    fn a_half_size_develop_matches_the_full_develop_block_for_block() {
+        for name in RAWS {
+            let path = fixture(name);
+            let full = decode(&path).unwrap();
+            let half = decode_at_least(&path, Some(1024)).unwrap();
+            assert_eq!(
+                (half.image.width, half.image.height),
+                (full.image.width / 2, full.image.height / 2),
+                "{name}"
+            );
+            assert_eq!(half.image.referred, full.image.referred, "{name}");
+            assert_eq!(
+                half.exif, full.exif,
+                "{name}: the full size is still reported"
+            );
+            let difference = block_difference(&full.image, &half.image);
+            assert!(difference < 0.01, "{name}: {difference}");
+        }
+    }
+
+    #[test]
+    fn a_raw_whose_half_size_falls_short_is_developed_in_full() {
+        let path = fixture("IMG_4095.DNG");
+        let full = decode(&path).unwrap();
+        for edge in [2017, 10_000] {
+            let decoded = decode_at_least(&path, Some(edge)).unwrap();
+            assert_eq!(decoded.image.pixels, full.image.pixels, "{edge}");
+        }
+        let scaled = decode_scaled(&path, 2017).unwrap();
+        assert_eq!((scaled.image.width, scaled.image.height), (2016, 1512));
     }
 
     #[test]

@@ -14,7 +14,7 @@ use image::{DynamicImage, ImageReader, RgbImage};
 /// Long edge of the compared images. A camera preview is 1616 wide on a Sony; shrinking
 /// both sides to this keeps a cached develop at 2 MB.
 const EDGE: u32 = 512;
-const CACHE_MAGIC: &[u8] = b"crema-lookcheck-2\n";
+const CACHE_MAGIC: &[u8] = b"crema-lookcheck-3\n";
 
 /// The output transform to measure: the default base look, another look to try, or none,
 /// which shows a RAW as if it were display-referred.
