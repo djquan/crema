@@ -44,8 +44,6 @@ pub enum DecodeError {
         path: PathBuf,
         source: image::ImageError,
     },
-    #[error("{}: rawler developed an image with no RGB channels", .0.display())]
-    NotRgb(PathBuf),
     #[error("{}: the decoder crashed reading it: {message}", path.display())]
     Panicked { path: PathBuf, message: String },
     #[error("{}: {reason}", path.display())]
@@ -305,9 +303,9 @@ fn decode_raw(path: &Path, min_edge: Option<u32>) -> Result<Decoded, DecodeError
             dim_u32(gray.height),
             gray.into_inner().into_iter().map(|v| [v; 3]).collect(),
         ),
-        Intermediate::FourColor(_) => None,
+        Intermediate::FourColor(_) => unreachable!("Calibrate maps four colors to three"),
     }
-    .ok_or_else(|| DecodeError::NotRgb(path.to_path_buf()))?
+    .expect("rawler's develop holds width × height pixels")
     .with_referred(Referred::Scene(look));
     let dimensions = match half {
         Some(_) => summary.dimensions,
