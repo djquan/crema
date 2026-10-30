@@ -31,6 +31,7 @@ pub struct Module<T> {
 #[serde(default)]
 pub struct Geometry {
     pub rotation: Rotation,
+    /// Degrees clockwise, -45 to 45. The frame shrinks to keep corners filled.
     pub straighten_deg: f32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub crop: Option<CropRect>,
@@ -69,12 +70,14 @@ pub enum Aspect {
     },
 }
 
-/// A chromatic adaptation on top of the as-shot white balance. 6500 K with no tint is the
-/// working space's own white point, so the default changes nothing.
+/// A chromatic adaptation on top of the as-shot white balance. 6500 K with no tint is
+/// treated as the working space's own white point, so the default changes nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WhiteBalance {
+    /// The light the scene is taken to be lit by, 2000 K to 25000 K. Lower corrects bluer.
     pub temperature_k: f32,
+    /// -1 to 1. Positive corrects toward magenta, negative toward green.
     pub tint: f32,
 }
 
@@ -87,20 +90,26 @@ impl Default for WhiteBalance {
     }
 }
 
+/// Sliders are -1 to 1 (shown as -100 to 100) unless noted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Tone {
+    /// Stops, -5 to 5.
     pub exposure_ev: f32,
     pub highlights: f32,
     pub shadows: f32,
     pub midtones: f32,
+    /// 0 to 1. Rolls values up to two stops over white back into range.
     pub recovery: f32,
 }
 
+/// Sliders are -1 to 1 (shown as -100 to 100) unless noted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Enhance {
+    /// 0 to 1.
     pub deepen: f32,
+    /// 0 to 1.
     pub lighten: f32,
     pub contrast: f32,
     pub saturation: f32,
@@ -110,15 +119,19 @@ pub struct Enhance {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Detail {
+    /// -1 to 1. Negative softens local contrast.
     pub clarity: f32,
+    /// 0 to 1.
     pub sharpen: f32,
 }
 
+/// Points on the display-encoded 0 to 1 scale.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Levels {
     pub black: f32,
     pub white: f32,
+    /// 0.1 to 10. Above 1 brightens the midtones.
     pub gamma: f32,
 }
 
@@ -141,7 +154,7 @@ pub struct Curves {
     pub blue: Curve,
 }
 
-/// Control points for a monotone cubic, in 0..=1 on both axes.
+/// Control points for a monotone cubic, display-encoded 0 to 1 on both axes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Curve {
     pub points: Vec<CurvePoint>,
@@ -171,9 +184,13 @@ pub struct Hsl {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HslBand {
+    /// -1 to 1, a shift of up to 30 degrees.
     pub hue: f32,
+    /// -1 to 1. -1 removes the band's color.
     pub saturation: f32,
+    /// -1 to 1, up to one stop.
     pub luminance: f32,
+    /// 0.05 to 2. At 1 the band fades out exactly where its neighbors peak.
     pub range: f32,
 }
 
@@ -188,13 +205,15 @@ impl Default for HslBand {
     }
 }
 
-/// Per-hue weights for the grey mix, in the same band order as `Hsl`.
+/// Per-hue weights for the grey mix, in the same band order as `Hsl`. Each is -1 to 1, up
+/// to one stop darker or brighter for colors of that hue.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BlackWhite {
     pub mix: [f32; 8],
 }
 
+/// Hues in degrees, saturations 0 to 1.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SplitToning {
@@ -202,15 +221,20 @@ pub struct SplitToning {
     pub highlight_saturation: f32,
     pub shadow_hue: f32,
     pub shadow_saturation: f32,
+    /// -1 to 1. Positive gives more of the tonal range to the highlight tint.
     pub balance: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Vignette {
+    /// -1 to 1, up to two stops at the corners. Negative darkens.
     pub amount: f32,
+    /// 0 to 1, the distance from center as a fraction of the half-diagonal.
     pub midpoint: f32,
+    /// 0 to 1, from an ellipse matching the frame to a circle.
     pub roundness: f32,
+    /// 0 to 1, the width of the falloff.
     pub feather: f32,
 }
 
