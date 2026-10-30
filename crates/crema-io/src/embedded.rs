@@ -7,7 +7,7 @@ use crema_core::Format;
 use crate::decode::classify;
 use crate::xmp::XmpError;
 
-const JPEG_XMP_SIGNATURE: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
+pub(crate) const JPEG_XMP_SIGNATURE: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
 const TIFF_XMP_TAG: u16 = 700;
 
 /// The XMP packet a file carries inside itself: the APP1 segment of a JPEG, or TIFF tag 700
