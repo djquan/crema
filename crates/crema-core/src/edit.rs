@@ -1,22 +1,38 @@
 use serde::{Deserialize, Serialize};
 
 /// The whole non-destructive edit of one asset, one module per panel section. The default
-/// is the identity: every module disabled, every parameter neutral. Missing fields
-/// deserialize to their defaults, so documents written by older versions still load.
+/// is the identity: every module disabled, every parameter neutral. Modules equal to their
+/// default are not serialized, and missing fields deserialize to their defaults, so a stored
+/// edit holds only what changed and documents written by older versions still load.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EditParams {
+    #[serde(skip_serializing_if = "is_default")]
     pub geometry: Module<Geometry>,
+    #[serde(skip_serializing_if = "is_default")]
     pub white_balance: Module<WhiteBalance>,
+    #[serde(skip_serializing_if = "is_default")]
     pub tone: Module<Tone>,
+    #[serde(skip_serializing_if = "is_default")]
     pub enhance: Module<Enhance>,
+    #[serde(skip_serializing_if = "is_default")]
     pub detail: Module<Detail>,
+    #[serde(skip_serializing_if = "is_default")]
     pub levels: Module<Levels>,
+    #[serde(skip_serializing_if = "is_default")]
     pub curves: Module<Curves>,
+    #[serde(skip_serializing_if = "is_default")]
     pub hsl: Module<Hsl>,
+    #[serde(skip_serializing_if = "is_default")]
     pub black_white: Module<BlackWhite>,
+    #[serde(skip_serializing_if = "is_default")]
     pub split_toning: Module<SplitToning>,
+    #[serde(skip_serializing_if = "is_default")]
     pub vignette: Module<Vignette>,
+}
+
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
 }
 
 /// A panel section with its enable checkbox. Disabling keeps the parameters.
@@ -368,6 +384,55 @@ mod tests {
     fn edits_round_trip_through_toml() {
         let edits = edited();
         let text = toml::to_string(&edits).unwrap();
+        assert_eq!(toml::from_str::<EditParams>(&text).unwrap(), edits);
+    }
+
+    #[test]
+    fn default_edits_encode_to_nothing() {
+        assert_eq!(toml::to_string(&EditParams::default()).unwrap(), "");
+    }
+
+    #[test]
+    fn only_changed_modules_are_encoded() {
+        let mut edits = EditParams::default();
+        edits.tone.enabled = true;
+        edits.tone.params.exposure_ev = 1.0;
+        let text = toml::to_string(&edits).unwrap();
+        assert_eq!(
+            text,
+            "[tone]\nenabled = true\n\n[tone.params]\nexposure_ev = 1.0\nhighlights = 0.0\nshadows = 0.0\nmidtones = 0.0\nrecovery = 0.0\n"
+        );
+        assert_eq!(toml::from_str::<EditParams>(&text).unwrap(), edits);
+    }
+
+    #[test]
+    fn disabled_module_with_changed_params_is_kept() {
+        let mut edits = EditParams::default();
+        edits.vignette.params.amount = -0.3;
+        let text = toml::to_string(&edits).unwrap();
+        assert!(text.starts_with("[vignette]\nenabled = false\n"), "{text}");
+        assert!(!text.contains("[tone]"), "{text}");
+        assert_eq!(toml::from_str::<EditParams>(&text).unwrap(), edits);
+    }
+
+    #[test]
+    fn heavily_edited_round_trip_skips_untouched_modules() {
+        let edits = edited();
+        let text = toml::to_string(&edits).unwrap();
+        for untouched in ["[enhance]", "[detail]", "[levels]", "[split_toning]"] {
+            assert!(!text.contains(untouched), "{untouched} in {text}");
+        }
+        for touched in [
+            "[geometry]",
+            "[white_balance]",
+            "[tone]",
+            "[curves]",
+            "[hsl]",
+            "[black_white]",
+            "[vignette]",
+        ] {
+            assert!(text.contains(touched), "{touched} missing from {text}");
+        }
         assert_eq!(toml::from_str::<EditParams>(&text).unwrap(), edits);
     }
 

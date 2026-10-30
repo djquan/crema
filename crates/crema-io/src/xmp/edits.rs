@@ -35,6 +35,17 @@ mod tests {
     }
 
     #[test]
+    fn default_edits_encode_empty_and_one_change_stays_small() {
+        assert_eq!(encode_edits(&EditParams::default()).unwrap(), "");
+        let mut edits = EditParams::default();
+        edits.tone.enabled = true;
+        edits.tone.params.exposure_ev = 1.0;
+        let text = encode_edits(&edits).unwrap();
+        assert!(text.len() < 128, "{} bytes: {text}", text.len());
+        assert_eq!(decode_edits(&text).unwrap(), edits);
+    }
+
+    #[test]
     fn empty_text_is_default_edits() {
         assert_eq!(decode_edits("").unwrap(), EditParams::default());
     }
