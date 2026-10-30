@@ -9,11 +9,16 @@
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
+
+# An app nobody touches for about 25 s gets App Nap, which drops it to 60 fps and below.
+if command -v defaults >/dev/null; then
+    defaults write crema-app NSAppSleepDisabled -bool YES
+fi
 cargo build --quiet --release -p crema-app --manifest-path "$root/Cargo.toml"
 app="$root/target/release/crema-app"
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/crema-viewer-check.XXXXXX")
-trap 'rm -rf "$work"' EXIT
+trap 'rm -rf "$work"; defaults delete crema-app NSAppSleepDisabled 2>/dev/null || true' EXIT
 shots=${1:-$work}
 photos="$work/photos"
 mkdir -p "$photos" "$work/config" "$work/cache" "$shots"
@@ -78,7 +83,8 @@ grep -E '^crema: (crop-drag|pan) ' "$work/log2" | while read -r line; do
     case "$line" in
     *Turn*|*pan*)
         shown=$(echo "$line" | sed -E 's/.*while moving \(([0-9.]+) fps a side\).*/\1/')
-        awk -v f="$shown" 'BEGIN { exit !(f >= 60) }' || fail "under 60 renders a second: $line"
+        # 118 of the 120 moves can land: a 60 Hz display reads 59.0 here at its best.
+        awk -v f="$shown" 'BEGIN { exit !(f >= 59) }' || fail "under 59 renders a second: $line"
         ;;
     esac
 done
