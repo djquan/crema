@@ -44,11 +44,6 @@ impl Dirs {
 pub enum ConfigError {
     #[error("{}: {source}", path.display())]
     Io { path: PathBuf, source: io::Error },
-    #[error("{}: {source}", path.display())]
-    Parse {
-        path: PathBuf,
-        source: toml::de::Error,
-    },
     #[error("could not encode the config: {0}")]
     Encode(#[from] toml::ser::Error),
 }
@@ -203,41 +198,38 @@ pub enum ExportKind {
 }
 
 impl Config {
-    /// The config at `path`, or the default when the file does not exist. A file that does
-    /// not parse never stops a launch: it is moved aside as `config.toml.bad-<time>`, the
-    /// sections that do parse are kept, the rest take defaults, and the notice says so.
-    pub fn load(path: &Path) -> Result<Loaded, ConfigError> {
-        let text = match fs::read_to_string(path) {
-            Ok(text) => text,
+    /// The config at `path`, or the default when the file does not exist. A file that cannot
+    /// be read or does not parse never stops a launch: it is moved aside as
+    /// `config.toml.bad-<time>`, the sections that do parse are kept, the rest take defaults,
+    /// and the notice says so.
+    pub fn load(path: &Path) -> Loaded {
+        let (config, reset, why) = match fs::read_to_string(path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Ok(Loaded {
+                return Loaded {
                     config: Config::default(),
                     notice: None,
-                });
+                };
             }
-            Err(source) => {
-                return Err(ConfigError::Io {
-                    path: path.to_path_buf(),
-                    source,
-                });
-            }
+            Err(e) => (
+                Config::default(),
+                vec!["all settings".to_string()],
+                e.to_string(),
+            ),
+            Ok(text) => match toml::from_str(&text) {
+                Ok(config) => {
+                    return Loaded {
+                        config,
+                        notice: None,
+                    };
+                }
+                Err(e) => {
+                    let (config, reset) = Config::salvage(&text);
+                    (config, reset, e.message().to_string())
+                }
+            },
         };
-        let error = match toml::from_str(&text) {
-            Ok(config) => {
-                return Ok(Loaded {
-                    config,
-                    notice: None,
-                });
-            }
-            Err(e) => e,
-        };
-        let (config, reset) = Config::salvage(&text);
         let kept = Config::keep_aside(path);
-        let mut notice = format!(
-            "{} could not be read ({}); ",
-            path.display(),
-            error.message()
-        );
+        let mut notice = format!("{} could not be read ({why}); ", path.display());
         match &kept {
             Ok(aside) => notice.push_str(&format!("it was kept as {} and ", aside.display())),
             Err(e) => notice.push_str(&format!("it could not be moved aside ({e}) and ")),
@@ -247,10 +239,10 @@ impl Config {
         } else {
             format!("{} took defaults", reset.join(", "))
         });
-        Ok(Loaded {
+        Loaded {
             config,
             notice: Some(notice),
-        })
+        }
     }
 
     /// What loads of a file that does not parse whole: every top-level section that parses

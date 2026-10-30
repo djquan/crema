@@ -69,7 +69,7 @@ fn run() -> Result<(), String> {
         .config_file()
     });
     let Loaded { config, notice } = match &config_file {
-        Some(path) => Config::load(path).map_err(|e| e.to_string())?,
+        Some(path) => Config::load(path),
         None => Loaded {
             config: Config::default(),
             notice: None,

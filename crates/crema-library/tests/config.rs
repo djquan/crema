@@ -8,7 +8,7 @@ use common::TempDir;
 use crema_core::{Direction, Flag, KeywordPath, Query, Rating, RatingFilter, SortKey};
 use crema_io::{Copyright, Dpi, ExportFormat, JpegQuality};
 use crema_library::{
-    AfterExport, Border, BorderWidth, Config, ConfigError, Dirs, ExportDefaults, ExportKind,
+    AfterExport, Border, BorderWidth, Config, Dirs, ExportDefaults, ExportKind,
     MetadataPolicy, NamePattern, Root, Srgb8, UnknownSettings, WindowPlacement,
     default_export_folder,
 };
@@ -71,7 +71,7 @@ fn customized() -> Config {
 
 /// `Config::load` for a file that is expected to read whole.
 fn load(path: &Path) -> Config {
-    let loaded = Config::load(path).unwrap();
+    let loaded = Config::load(path);
     assert_eq!(loaded.notice, None, "{:?}", loaded.notice);
     loaded.config
 }
@@ -231,7 +231,7 @@ fn an_unreadable_file_is_kept_aside_and_the_rest_loads() {
     ] {
         let text = format!("{roots}{bad}");
         fs::write(dirs.config_file(), &text).unwrap();
-        let loaded = Config::load(&dirs.config_file()).unwrap();
+        let loaded = Config::load(&dirs.config_file());
         let notice = loaded
             .notice
             .clone()
@@ -292,7 +292,7 @@ fn an_unreadable_file_is_kept_aside_and_the_rest_loads() {
         "roots = [ { path = \"/tmp\"\n",
     ] {
         fs::write(dirs.config_file(), text).unwrap();
-        let loaded = Config::load(&dirs.config_file()).unwrap();
+        let loaded = Config::load(&dirs.config_file());
         assert_eq!(loaded.config, Config::default(), "{text:?}");
         let notice = loaded.notice.unwrap();
         assert!(
@@ -307,18 +307,45 @@ fn an_unreadable_file_is_kept_aside_and_the_rest_loads() {
 }
 
 #[test]
-fn a_file_that_cannot_be_read_at_all_is_an_io_error_naming_it() {
+fn a_file_that_cannot_be_read_is_kept_aside_and_defaults_load() {
     let base = TempDir::new("config-unreadable");
     let dirs = dirs(&base);
+    fs::create_dir_all(&dirs.config).unwrap();
+    let bytes = b"thumbnail_size = 300\n\xFF\xFE\x80 not text";
+    fs::write(dirs.config_file(), bytes).unwrap();
+    let loaded = Config::load(&dirs.config_file());
+    assert_eq!(loaded.config, Config::default());
+    let notice = loaded.notice.unwrap();
+    let kept = bad_files(&dirs.config);
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert!(
+        notice.contains(&format!(
+            "it was kept as {}",
+            dirs.config.join(&kept[0]).display()
+        )),
+        "{notice}"
+    );
+    assert!(notice.contains("all settings took defaults"), "{notice}");
+    assert_eq!(fs::read(dirs.config.join(&kept[0])).unwrap(), bytes);
+    assert!(!dirs.config_file().exists());
+    Config::default().save(&dirs.config_file()).unwrap();
+    assert_eq!(load(&dirs.config_file()), Config::default());
+    fs::remove_file(dirs.config.join(&kept[0])).unwrap();
+    fs::remove_file(dirs.config_file()).unwrap();
+
     fs::create_dir_all(dirs.config_file()).unwrap();
-    match Config::load(&dirs.config_file()) {
-        Err(e @ ConfigError::Io { .. }) => assert!(
-            e.to_string()
-                .starts_with(&dirs.config_file().display().to_string()),
-            "{e}"
-        ),
-        other => panic!("{other:?}"),
-    }
+    let loaded = Config::load(&dirs.config_file());
+    assert_eq!(loaded.config, Config::default());
+    let notice = loaded.notice.unwrap();
+    assert!(
+        notice.starts_with(&format!(
+            "{} could not be read (",
+            dirs.config_file().display()
+        )),
+        "{notice}"
+    );
+    assert!(!dirs.config_file().exists(), "a directory in the way moves too");
+    Config::default().save(&dirs.config_file()).unwrap();
 }
 
 /// Settings a newer Crema wrote are not this version's to drop: they load, survive a save,
