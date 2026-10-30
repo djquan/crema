@@ -10,7 +10,7 @@ use iced::keyboard::key::Named;
 use super::*;
 use crate::disk;
 use crate::keymap::{KeySpec, Mods};
-use crate::shell::{ThumbJob, thumb_message};
+use crate::shell::{ThumbJob, thumb_messages};
 use crate::testing::TempDir;
 use crate::writer::SidecarWriter;
 
@@ -1111,7 +1111,7 @@ fn a_panicked_thumbnail_job_fails_only_the_request_it_was() {
     let id = h.id("IMG_4002.JPG");
     let asset = h.app.library.asset(id).unwrap().clone();
     let panicked = |ticket| {
-        thumb_message(
+        let messages = thumb_messages(
             id,
             Err(JobPanicked {
                 job: ThumbJob {
@@ -1121,7 +1121,9 @@ fn a_panicked_thumbnail_job_fails_only_the_request_it_was() {
                 },
                 message: "boom".into(),
             }),
-        )
+        );
+        let [message] = <[Message; 1]>::try_from(messages).unwrap();
+        message
     };
     let ticket = h.ticket(id);
     h.send(panicked(ticket - 1));
@@ -1132,6 +1134,16 @@ fn a_panicked_thumbnail_job_fails_only_the_request_it_was() {
     h.send(panicked(ticket));
     assert!(
         matches!(h.app.thumbs.get(&id), Some(Thumb::Failed { reason, .. }) if reason == "the job panicked: boom")
+    );
+}
+
+#[test]
+fn a_thumbnail_cache_failure_shows_as_a_notice() {
+    let mut h = Harness::fixtures();
+    h.send(Message::NotCached("No space left on device".into()));
+    assert_eq!(
+        h.app.notice.as_deref(),
+        Some("Thumbnails are not being cached: No space left on device")
     );
 }
 

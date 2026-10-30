@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 
 use crema_core::{Asset, AssetId, EditParams};
 use crema_library::{
-    Config, JobPanicked, PriorityPool, ThumbCache, Work, export_batch, thumb_workers,
+    Config, JobPanicked, PriorityPool, ThumbCache, ThumbError, Thumbnail, Work, export_batch,
+    thumb_workers,
 };
 use iced::futures::channel::{mpsc, oneshot};
 use iced::widget::operation::{AbsoluteOffset, focus, scroll_to};
@@ -47,7 +48,22 @@ pub(crate) struct ThumbJob {
     pub edits: EditParams,
 }
 
-type ThumbOutcome = (u64, Result<ThumbImage, String>);
+pub(crate) struct ThumbOutcome {
+    ticket: u64,
+    result: Result<ThumbImage, String>,
+    /// Why the cache could not store the thumbnail, the first time since it last could.
+    not_cached: Option<String>,
+}
+
+impl ThumbOutcome {
+    fn of(job: &ThumbJob, made: Result<Thumbnail, ThumbError>) -> ThumbOutcome {
+        ThumbOutcome {
+            ticket: job.ticket,
+            not_cached: made.as_ref().ok().and_then(|t| t.not_cached.clone()),
+            result: disk::thumb_image(made),
+        }
+    }
+}
 
 /// The thumbnail cache's work, carrying each job's ticket through.
 struct Thumbs(ThumbCache);
@@ -58,25 +74,33 @@ impl Work<ThumbJob> for Thumbs {
 
     fn light(&self, job: &ThumbJob) -> Option<ThumbOutcome> {
         let made = self.0.without_develop(&job.asset, &job.edits).transpose()?;
-        Some((job.ticket, disk::thumb_image(made)))
+        Some(ThumbOutcome::of(job, made))
     }
 
     fn heavy(&self, job: &ThumbJob) -> ThumbOutcome {
-        let made = self.0.develop(&job.asset, &job.edits);
-        (job.ticket, disk::thumb_image(made))
+        ThumbOutcome::of(job, self.0.develop(&job.asset, &job.edits))
     }
 }
 
-/// A pool result as the message `App` takes. A job that panicked fails the request it was.
-pub(crate) fn thumb_message(
+/// A pool result as the messages `App` takes: the thumbnail, then any cache failure. A job
+/// that panicked fails the request it was.
+pub(crate) fn thumb_messages(
     id: AssetId,
     outcome: Result<ThumbOutcome, JobPanicked<ThumbJob>>,
-) -> Message {
-    let (ticket, result) = match outcome {
-        Ok(outcome) => outcome,
-        Err(panicked) => (panicked.job.ticket, Err(panicked.to_string())),
+) -> Vec<Message> {
+    let outcome = outcome.unwrap_or_else(|panicked| ThumbOutcome {
+        ticket: panicked.job.ticket,
+        result: Err(panicked.to_string()),
+        not_cached: None,
+    });
+    let thumb = Message::Thumb {
+        ticket: outcome.ticket,
+        id,
+        result: outcome.result,
     };
-    Message::Thumb { ticket, id, result }
+    std::iter::once(thumb)
+        .chain(outcome.not_cached.map(Message::NotCached))
+        .collect()
 }
 
 pub struct Shell {
@@ -110,8 +134,10 @@ impl Shell {
         let (thumb_tx, thumb_rx) = mpsc::unbounded();
         thread::spawn(move || {
             for (id, outcome) in results {
-                if thumb_tx.unbounded_send(thumb_message(id, outcome)).is_err() {
-                    break;
+                for message in thumb_messages(id, outcome) {
+                    if thumb_tx.unbounded_send(message).is_err() {
+                        return;
+                    }
                 }
             }
         });
@@ -531,6 +557,36 @@ mod tests {
 
     use super::*;
     use crate::testing::TempDir;
+
+    #[test]
+    fn a_thumbnail_the_cache_cannot_store_arrives_with_one_notice() {
+        let dir = TempDir::new("shell-not-cached");
+        let blocked = dir.path().join("thumbs");
+        fs::write(&blocked, b"a file where the cache folder goes").unwrap();
+        let thumbs = Thumbs(ThumbCache::new(blocked));
+        let jpeg = dir.path().join("a.jpg");
+        fs::copy(crate::testing::fixture("IMG_4002.JPG"), &jpeg).unwrap();
+        let job = |ticket| ThumbJob {
+            ticket,
+            asset: crate::testing::asset_at(&jpeg),
+            edits: EditParams::default(),
+        };
+        let id = job(0).asset.id();
+        let first = thumb_messages(id, Ok(thumbs.light(&job(1)).unwrap()));
+        let [
+            Message::Thumb { result: Ok(_), .. },
+            Message::NotCached(reason),
+        ] = first.as_slice()
+        else {
+            panic!("{first:?}");
+        };
+        assert!(!reason.is_empty());
+        let second = thumb_messages(id, Ok(thumbs.light(&job(2)).unwrap()));
+        assert!(
+            matches!(second.as_slice(), [Message::Thumb { result: Ok(_), .. }]),
+            "said once: {second:?}"
+        );
+    }
 
     #[test]
     fn a_finished_export_batch_lets_go_of_its_cancel_flag() {

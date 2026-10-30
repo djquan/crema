@@ -234,6 +234,9 @@ pub enum Message {
         result: Result<ThumbImage, String>,
     },
     Written(Written),
+    /// The thumbnail cache could not store a thumbnail, for this reason. Sent once until
+    /// it stores one again.
+    NotCached(String),
     /// The retry timer for failed writes of this round went off.
     RetryWrites(u32),
     /// Retry from the Unsaved dialog.
@@ -638,6 +641,10 @@ impl App {
                 Vec::new()
             }
             Message::Written(written) => self.written(written),
+            Message::NotCached(reason) => {
+                self.notice = Some(format!("Thumbnails are not being cached: {reason}"));
+                Vec::new()
+            }
             Message::RetryWrites(round) => self.retry_writes(round),
             Message::Retry => {
                 if self.dialog == Some(Dialog::Unsaved) {
