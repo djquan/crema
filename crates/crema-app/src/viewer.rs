@@ -318,15 +318,23 @@ pub fn plan(levels: &[(u32, u32)], edits: &EditParams, view: &View, quality: Qua
                 ((view.frame.0 as f32 / d).round() as u32).max(1),
                 ((view.frame.1 as f32 / d).round() as u32).max(1),
             );
-            let x = ((view.window.x as f32 / d) as u32).min(frame.0 - 1);
-            let y = ((view.window.y as f32 / d) as u32).min(frame.1 - 1);
-            let window = Window {
-                x,
-                y,
-                width: ((view.window.width as f32 / d).ceil() as u32).clamp(1, frame.0 - x),
-                height: ((view.window.height as f32 / d).ceil() as u32).clamp(1, frame.1 - y),
+            // Start rounded down and end rounded up, so the draft covers the whole window.
+            let span = |start: u32, len: u32, size: u32| {
+                let from = ((start as f32 / d) as u32).min(size - 1);
+                let to = (((start + len) as f32 / d).ceil() as u32).clamp(from + 1, size);
+                (from, to - from)
             };
-            (frame, window)
+            let (x, width) = span(view.window.x, view.window.width, frame.0);
+            let (y, height) = span(view.window.y, view.window.height, frame.1);
+            (
+                frame,
+                Window {
+                    x,
+                    y,
+                    width,
+                    height,
+                },
+            )
         }
     };
     let level = (0..levels.len())
@@ -1011,6 +1019,34 @@ mod tests {
                         "{zoom:?} {quality:?}: {got:?} should be {want:?}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_draft_covers_every_viewport_pixel_the_full_window_shows() {
+        let edits = EditParams::default();
+        for port in [PORT, (999.0, 801.0)] {
+            for i in 0..60 {
+                let center = [0.5 + i as f32 * 1e-4, 0.5 + i as f32 * 7e-5];
+                let v = view(Zoom::Scale { scale: 1.0, center }, FULL, port);
+                let p = plan(&levels(), &edits, &v, Quality::Draft);
+                let rect = v.rect(p.placement, (p.window.width, p.window.height), port);
+                let shown = (
+                    v.offset.0,
+                    v.offset.1,
+                    v.offset.0 + v.window.width as f32,
+                    v.offset.1 + v.window.height as f32,
+                );
+                assert!(
+                    rect.x <= shown.0 + 1e-3
+                        && rect.y <= shown.1 + 1e-3
+                        && rect.x + rect.width >= shown.2 - 1e-3
+                        && rect.y + rect.height >= shown.3 - 1e-3,
+                    "{:?} drafted as {:?} lands at {rect:?}, short of {shown:?}",
+                    v.window,
+                    p.window
+                );
             }
         }
     }
