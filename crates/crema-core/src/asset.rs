@@ -232,6 +232,17 @@ impl Asset {
         }
     }
 
+    /// Where Camera Raw keeps this asset's own settings and enhanced data, `STEM.acr`. A file
+    /// that shares its stem with another asset has no claim on it.
+    pub fn camera_raw_path(&self) -> Option<PathBuf> {
+        match self.sidecar_name() {
+            SidecarName::Stem | SidecarName::FileNameAfterStem => {
+                Some(self.primary().path().with_extension("acr"))
+            }
+            SidecarName::FileName => None,
+        }
+    }
+
     fn stem_sidecar(&self) -> PathBuf {
         self.primary().path().with_extension("xmp")
     }
@@ -693,6 +704,32 @@ mod tests {
                 },
                 by_name("/p/X.tif"),
             ]
+        );
+    }
+
+    #[test]
+    fn an_acr_file_belongs_to_the_asset_alone_under_its_stem() {
+        let acr = |names: &[&str]| -> Vec<Option<PathBuf>> {
+            group_into_assets(paths(names))
+                .iter()
+                .map(Asset::camera_raw_path)
+                .collect()
+        };
+        assert_eq!(
+            acr(&["/p/P1.ORF", "/p/P1.JPG"]),
+            [Some(PathBuf::from("/p/P1.acr"))]
+        );
+        assert_eq!(acr(&["/p/P1.ORF"]), [Some(PathBuf::from("/p/P1.acr"))]);
+        assert_eq!(acr(&["/p/P1.JPG"]), [Some(PathBuf::from("/p/P1.acr"))]);
+        assert_eq!(
+            acr(&["/p/P1.ARW", "/p/P1.HEIC"]),
+            [Some(PathBuf::from("/p/P1.acr")), None],
+            "the RAW keeps STEM.acr; the HEIC beside it does not"
+        );
+        assert_eq!(
+            acr(&["/p/P1.ARW", "/p/P1.ORF"]),
+            [None, None],
+            "two RAWs could each have made it"
         );
     }
 

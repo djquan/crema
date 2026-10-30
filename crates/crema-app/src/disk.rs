@@ -223,10 +223,12 @@ pub fn reveal(paths: &[PathBuf]) -> Result<(), String> {
 
 /// The asset's sidecars, then its files: everything that goes to the trash together, in the
 /// order it goes. An old `STEM.xmp` from an earlier Crema is the asset's alone whenever it
-/// has one, and goes too, migrated or not, so a later file of that stem never reads it.
+/// has one, and goes too, migrated or not, so a later file of that stem never reads it. So
+/// does Camera Raw's `STEM.acr`.
 pub fn trash_paths(asset: &Asset) -> Vec<PathBuf> {
     std::iter::once(asset.sidecar_path())
         .chain(asset.old_sidecar_path())
+        .chain(asset.camera_raw_path())
         .filter(|sidecar| sidecar.is_file())
         .chain(asset.files().map(|f| f.path().to_path_buf()))
         .collect()
@@ -320,6 +322,21 @@ mod tests {
         let mut expected = vec![jpeg, raw];
         expected.sort();
         assert_eq!(files, expected);
+    }
+
+    #[test]
+    fn an_acr_file_goes_with_its_asset() {
+        let dir = TempDir::new("trash-acr");
+        let raw = dir.copy("P8050110.ORF");
+        let jpeg = dir.copy("P8050110.JPG");
+        let sidecar = dir.copy("P8050110.xmp");
+        let acr = dir.path().join("P8050110.acr");
+        fs::write(&acr, b"camera raw").unwrap();
+        let mut paths = trash_paths(&asset_at(&raw));
+        paths.sort();
+        let mut expected = vec![raw, jpeg, sidecar, acr];
+        expected.sort();
+        assert_eq!(paths, expected);
     }
 
     const OLD_SIDECAR: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="4"/></rdf:RDF></x:xmpmeta>"#;
