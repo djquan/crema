@@ -112,7 +112,6 @@ fn problem_label(problem: &Problem) -> &'static str {
     match problem {
         Problem::Unlistable(_) => "unlistable dir",
         Problem::Unstattable(_) => "vanished file",
-        Problem::SidecarCollision(_) => "shared sidecar",
         Problem::Sidecar(_) => "bad sidecar",
         Problem::Edits(_) => "bad edits",
         Problem::Exif(_) => "bad exif",

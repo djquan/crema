@@ -149,11 +149,28 @@ impl File {
     }
 }
 
+/// How a sidecar is named beside its asset's files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SidecarName {
+    /// `STEM.xmp`, the name Lightroom reads.
+    Stem,
+    /// `NAME.EXT.xmp`, darktable's convention. Given to a file whose stem it shares with
+    /// another asset in its directory, so the two never write the same sidecar.
+    FileName,
+}
+
 /// One grid cell.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Asset {
-    Single(File),
-    Pair { raw: File, jpeg: File },
+    Single {
+        file: File,
+        sidecar: SidecarName,
+    },
+    /// Always `SidecarName::Stem`, which is also where Lightroom keeps the RAW's rating.
+    Pair {
+        raw: File,
+        jpeg: File,
+    },
 }
 
 impl Asset {
@@ -164,28 +181,47 @@ impl Asset {
     /// The file that names the asset and that edits develop: the RAW of a pair.
     pub fn primary(&self) -> &File {
         match self {
-            Asset::Single(file) => file,
+            Asset::Single { file, .. } => file,
             Asset::Pair { raw, .. } => raw,
         }
     }
 
     pub fn files(&self) -> impl Iterator<Item = &File> {
         let (first, second) = match self {
-            Asset::Single(file) => (file, None),
+            Asset::Single { file, .. } => (file, None),
             Asset::Pair { raw, jpeg } => (raw, Some(jpeg)),
         };
         std::iter::once(first).chain(second)
     }
 
-    /// `STEM.xmp` beside the files. Both files of a pair share the stem, so they share it.
+    pub fn sidecar_name(&self) -> SidecarName {
+        match self {
+            Asset::Single { sidecar, .. } => *sidecar,
+            Asset::Pair { .. } => SidecarName::Stem,
+        }
+    }
+
+    /// The asset's one sidecar, beside its primary file.
     pub fn sidecar_path(&self) -> PathBuf {
-        self.primary().path().with_extension("xmp")
+        let path = self.primary().path();
+        match self.sidecar_name() {
+            SidecarName::Stem => path.with_extension("xmp"),
+            SidecarName::FileName => {
+                let mut name = path.as_os_str().to_os_string();
+                name.push(".xmp");
+                PathBuf::from(name)
+            }
+        }
     }
 }
 
 /// Classifies `paths` and groups them by `(dir, stem)`. A group with exactly one RAW and
 /// exactly one JPEG becomes a pair; every other file stands alone. Unclassified paths are
 /// dropped. The result is ordered by directory, then stem, then path.
+///
+/// When a group holds several assets, the one containing the group's only RAW keeps
+/// `STEM.xmp` and the rest are named `NAME.EXT.xmp`. With no RAW, or several, every asset in
+/// the group is named `NAME.EXT.xmp`. No two assets ever share a sidecar.
 pub fn group_into_assets(paths: impl IntoIterator<Item = PathBuf>) -> Vec<Asset> {
     let mut groups: BTreeMap<(PathBuf, OsString), Vec<File>> = BTreeMap::new();
     for file in paths.into_iter().filter_map(File::new) {
@@ -199,17 +235,25 @@ pub fn group_into_assets(paths: impl IntoIterator<Item = PathBuf>) -> Vec<Asset>
         files.sort_by(|a, b| a.path.cmp(&b.path));
         let raws = files.iter().filter(|f| f.format.is_raw()).count();
         let jpegs = files.iter().filter(|f| f.format == Format::Jpeg).count();
-        if raws == 1 && jpegs == 1 {
-            let (paired, rest): (Vec<File>, Vec<File>) = files
+        let paired = raws == 1 && jpegs == 1;
+        if paired {
+            let (two, rest): (Vec<File>, Vec<File>) = files
                 .into_iter()
                 .partition(|f| f.format.is_raw() || f.format == Format::Jpeg);
-            let [a, b]: [File; 2] = paired.try_into().expect("one RAW and one JPEG");
+            let [a, b]: [File; 2] = two.try_into().expect("one RAW and one JPEG");
             let (raw, jpeg) = if a.format.is_raw() { (a, b) } else { (b, a) };
             assets.push(Asset::Pair { raw, jpeg });
-            assets.extend(rest.into_iter().map(Asset::Single));
-        } else {
-            assets.extend(files.into_iter().map(Asset::Single));
+            files = rest;
         }
+        let alone = !paired && files.len() == 1;
+        assets.extend(files.into_iter().map(|file| {
+            let sidecar = if alone || (raws == 1 && file.format.is_raw()) {
+                SidecarName::Stem
+            } else {
+                SidecarName::FileName
+            };
+            Asset::Single { file, sidecar }
+        }));
     }
     assets
 }
@@ -224,6 +268,24 @@ mod tests {
 
     fn file(path: &str) -> File {
         File::new(PathBuf::from(path)).expect("classified")
+    }
+
+    fn single(path: &str) -> Asset {
+        Asset::Single {
+            file: file(path),
+            sidecar: SidecarName::Stem,
+        }
+    }
+
+    fn by_name(path: &str) -> Asset {
+        Asset::Single {
+            file: file(path),
+            sidecar: SidecarName::FileName,
+        }
+    }
+
+    fn sidecars(assets: &[Asset]) -> Vec<PathBuf> {
+        assets.iter().map(Asset::sidecar_path).collect()
     }
 
     #[test]
@@ -296,32 +358,20 @@ mod tests {
     #[test]
     fn does_not_pair_different_stems() {
         let assets = group_into_assets(paths(&["/p/X.ORF", "/p/Y.jpg"]));
-        assert_eq!(
-            assets,
-            vec![
-                Asset::Single(file("/p/X.ORF")),
-                Asset::Single(file("/p/Y.jpg"))
-            ]
-        );
+        assert_eq!(assets, vec![single("/p/X.ORF"), single("/p/Y.jpg")]);
     }
 
     #[test]
     fn does_not_pair_across_directories() {
         let assets = group_into_assets(paths(&["/a/X.ORF", "/b/X.jpg"]));
-        assert_eq!(
-            assets,
-            vec![
-                Asset::Single(file("/a/X.ORF")),
-                Asset::Single(file("/b/X.jpg"))
-            ]
-        );
+        assert_eq!(assets, vec![single("/a/X.ORF"), single("/b/X.jpg")]);
     }
 
     #[test]
     fn stems_are_case_sensitive() {
         let assets = group_into_assets(paths(&["/p/X.ORF", "/p/x.jpg"]));
         assert_eq!(assets.len(), 2);
-        assert!(assets.iter().all(|a| matches!(a, Asset::Single(_))));
+        assert!(assets.iter().all(|a| matches!(a, Asset::Single { .. })));
     }
 
     #[test]
@@ -330,7 +380,7 @@ mod tests {
             let assets = group_into_assets(paths(&["/p/X.ORF", other]));
             assert_eq!(assets.len(), 2, "{other}");
             assert!(
-                assets.iter().all(|a| matches!(a, Asset::Single(_))),
+                assets.iter().all(|a| matches!(a, Asset::Single { .. })),
                 "{other}"
             );
         }
@@ -342,14 +392,14 @@ mod tests {
         assert_eq!(
             two_raws,
             vec![
-                Asset::Single(file("/p/X.DNG")),
-                Asset::Single(file("/p/X.ORF")),
-                Asset::Single(file("/p/X.jpg")),
+                by_name("/p/X.DNG"),
+                by_name("/p/X.ORF"),
+                by_name("/p/X.jpg"),
             ]
         );
         let two_jpegs = group_into_assets(paths(&["/p/X.ORF", "/p/X.jpg", "/p/X.jpeg"]));
         assert_eq!(two_jpegs.len(), 3);
-        assert!(two_jpegs.iter().all(|a| matches!(a, Asset::Single(_))));
+        assert!(two_jpegs.iter().all(|a| matches!(a, Asset::Single { .. })));
     }
 
     #[test]
@@ -362,7 +412,7 @@ mod tests {
                     raw: file("/p/X.ORF"),
                     jpeg: file("/p/X.jpg")
                 },
-                Asset::Single(file("/p/X.tif")),
+                by_name("/p/X.tif"),
             ]
         );
     }
@@ -398,11 +448,11 @@ mod tests {
     #[test]
     fn sidecar_of_a_single_is_stem_xmp_beside_it() {
         assert_eq!(
-            Asset::Single(file("/p/P9021283.jpg")).sidecar_path(),
+            single("/p/P9021283.jpg").sidecar_path(),
             PathBuf::from("/p/P9021283.xmp")
         );
         assert_eq!(
-            Asset::Single(file("/p/DO01000190.DNG")).sidecar_path(),
+            single("/p/DO01000190.DNG").sidecar_path(),
             PathBuf::from("/p/DO01000190.xmp")
         );
     }
@@ -419,8 +469,107 @@ mod tests {
     #[test]
     fn sidecar_keeps_dots_inside_the_stem() {
         assert_eq!(
-            Asset::Single(file("/p/trip.day1.ARW")).sidecar_path(),
+            single("/p/trip.day1.ARW").sidecar_path(),
             PathBuf::from("/p/trip.day1.xmp")
+        );
+    }
+
+    #[test]
+    fn heic_and_jpeg_with_one_stem_get_full_name_sidecars() {
+        let assets = group_into_assets(paths(&["/p/IMG_2725.jpg", "/p/IMG_2725.HEIC"]));
+        assert_eq!(
+            assets,
+            vec![by_name("/p/IMG_2725.HEIC"), by_name("/p/IMG_2725.jpg")]
+        );
+        assert_eq!(
+            sidecars(&assets),
+            paths(&["/p/IMG_2725.HEIC.xmp", "/p/IMG_2725.jpg.xmp"])
+        );
+        let edited =
+            group_into_assets(paths(&["/p/FullSizeRender.heic", "/p/FullSizeRender.jpeg"]));
+        assert_eq!(
+            sidecars(&edited),
+            paths(&["/p/FullSizeRender.heic.xmp", "/p/FullSizeRender.jpeg.xmp"])
+        );
+    }
+
+    #[test]
+    fn a_pair_keeps_stem_xmp_beside_a_heic_of_the_same_stem() {
+        let assets = group_into_assets(paths(&["/p/X.HEIC", "/p/X.jpg", "/p/X.ARW"]));
+        assert_eq!(
+            assets,
+            vec![
+                Asset::Pair {
+                    raw: file("/p/X.ARW"),
+                    jpeg: file("/p/X.jpg")
+                },
+                by_name("/p/X.HEIC"),
+            ]
+        );
+        assert_eq!(sidecars(&assets), paths(&["/p/X.xmp", "/p/X.HEIC.xmp"]));
+    }
+
+    #[test]
+    fn a_lone_raw_keeps_stem_xmp_beside_a_non_jpeg() {
+        let assets = group_into_assets(paths(&["/p/X.ORF", "/p/X.tif"]));
+        assert_eq!(assets, vec![single("/p/X.ORF"), by_name("/p/X.tif")]);
+        assert_eq!(sidecars(&assets), paths(&["/p/X.xmp", "/p/X.tif.xmp"]));
+        let two_jpegs = group_into_assets(paths(&["/p/X.ORF", "/p/X.jpg", "/p/X.jpeg"]));
+        assert_eq!(
+            sidecars(&two_jpegs),
+            paths(&["/p/X.xmp", "/p/X.jpeg.xmp", "/p/X.jpg.xmp"])
+        );
+    }
+
+    #[test]
+    fn only_files_sharing_a_stem_change_their_sidecar_name() {
+        let assets = group_into_assets(paths(&["/p/A.HEIC", "/p/A.jpg", "/p/B.HEIC", "/q/A.jpg"]));
+        assert_eq!(
+            sidecars(&assets),
+            paths(&["/p/A.HEIC.xmp", "/p/A.jpg.xmp", "/p/B.xmp", "/q/A.xmp"])
+        );
+    }
+
+    /// Every combination of formats under one stem: sidecars stay distinct, a lone file and
+    /// a pair always use `STEM.xmp`, and so does a group's only RAW.
+    #[test]
+    fn no_two_assets_ever_share_a_sidecar() {
+        let exts = ["ORF", "DNG", "jpg", "JPEG", "HEIC", "tif", "png"];
+        for mask in 1u32..(1 << exts.len()) {
+            let names: Vec<String> = exts
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| mask & (1 << i) != 0)
+                .map(|(_, ext)| format!("/p/X.{ext}"))
+                .collect();
+            let assets = group_into_assets(names.iter().map(PathBuf::from));
+            let mut unique = sidecars(&assets);
+            unique.sort();
+            unique.dedup();
+            assert_eq!(unique.len(), assets.len(), "{names:?}");
+
+            let raws = names
+                .iter()
+                .filter(|n| n.ends_with("ORF") || n.ends_with("DNG"));
+            for asset in &assets {
+                let expected = if assets.len() == 1
+                    || matches!(asset, Asset::Pair { .. })
+                    || (raws.clone().count() == 1 && asset.primary().format().is_raw())
+                {
+                    SidecarName::Stem
+                } else {
+                    SidecarName::FileName
+                };
+                assert_eq!(asset.sidecar_name(), expected, "{names:?} {asset:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn full_name_sidecar_keeps_extension_case_and_inner_dots() {
+        assert_eq!(
+            by_name("/p/trip.day1.HEIC").sidecar_path(),
+            PathBuf::from("/p/trip.day1.HEIC.xmp")
         );
     }
 
@@ -437,10 +586,10 @@ mod tests {
 
     #[test]
     fn ids_are_stable_and_distinct() {
-        let raw = Asset::Single(file("/p/X.ORF"));
-        assert_eq!(raw.id(), Asset::Single(file("/p/X.ORF")).id());
+        let raw = single("/p/X.ORF");
+        assert_eq!(raw.id(), single("/p/X.ORF").id());
 
-        let same_stem = Asset::Single(file("/p/X.DNG"));
+        let same_stem = single("/p/X.DNG");
         assert_ne!(raw.id(), same_stem.id());
 
         let pair = Asset::Pair {
@@ -452,9 +601,6 @@ mod tests {
 
     #[test]
     fn id_is_pinned() {
-        assert_eq!(
-            Asset::Single(file("/p/X.ORF")).id(),
-            AssetId(7_562_253_046_189_392_342)
-        );
+        assert_eq!(single("/p/X.ORF").id(), AssetId(7_562_253_046_189_392_342));
     }
 }

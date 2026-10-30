@@ -10,6 +10,6 @@ pub use config::{Config, ConfigError, Dirs, ExportDefaults, ExportKind};
 pub use pool::{PriorityPool, THUMB_WORKERS, ThumbPool, ThumbResult, thumb_pool};
 pub use scan::{
     BATCH_ASSETS, DirBatch, Listing, Problem, Root, ScanWarning, Scanned, Walk, asset_of, scan,
-    sidecar_collisions, walk,
+    walk,
 };
 pub use thumbs::{THUMB_EDGE, ThumbCache, ThumbError, ThumbSource, Thumbnail};

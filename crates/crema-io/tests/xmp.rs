@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use common::{TempDir, raw_fixture, xmp_fixture};
-use crema_core::{Asset, EditParams, File, Flag, Rating};
+use crema_core::{Asset, EditParams, File, Flag, Rating, SidecarName};
 use crema_io::embedded_xmp;
 use crema_io::xmp::{self, EditsError, SidecarChange};
 
@@ -80,18 +80,28 @@ fn inserted_text<'a>(original: &str, patched: &'a str) -> &'a str {
 
 /// The differing middle of two strings: (old run, new run).
 fn changed_run<'a>(old: &'a str, new: &'a str) -> (&'a str, &'a str) {
-    let prefix = old.bytes().zip(new.bytes()).take_while(|(a, b)| a == b).count();
+    let prefix = old
+        .bytes()
+        .zip(new.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
     let suffix = old[prefix..]
         .bytes()
         .rev()
         .zip(new[prefix..].bytes().rev())
         .take_while(|(a, b)| a == b)
         .count();
-    (&old[prefix..old.len() - suffix], &new[prefix..new.len() - suffix])
+    (
+        &old[prefix..old.len() - suffix],
+        &new[prefix..new.len() - suffix],
+    )
 }
 
 fn single(path: PathBuf) -> Asset {
-    Asset::Single(File::new(path).expect("classified"))
+    Asset::Single {
+        file: File::new(path).expect("classified"),
+        sidecar: SidecarName::Stem,
+    }
 }
 
 #[test]
@@ -134,9 +144,15 @@ fn prefixes_bound_to_other_namespaces_are_not_crema() {
 
     let patched = xmp::patch(doc, &full_change()).unwrap();
     let inserted = inserted_text(doc, &patched);
-    assert!(inserted.contains(r#"xmlns:crema2="https://crema.photo/ns/1.0/""#), "{inserted}");
+    assert!(
+        inserted.contains(r#"xmlns:crema2="https://crema.photo/ns/1.0/""#),
+        "{inserted}"
+    );
     assert!(inserted.contains(r#"crema2:Flag="picked""#), "{inserted}");
-    assert!(inserted.contains(r#"xmlns:xmp2="http://ns.adobe.com/xap/1.0/""#), "{inserted}");
+    assert!(
+        inserted.contains(r#"xmlns:xmp2="http://ns.adobe.com/xap/1.0/""#),
+        "{inserted}"
+    );
     assert!(inserted.contains(r#"xmp2:Rating="4""#), "{inserted}");
     let reparsed = xmp::parse(&patched).unwrap();
     assert_eq!((reparsed.rating, reparsed.flag), (rating(4), Flag::Picked));
@@ -158,7 +174,10 @@ fn properties_inside_nested_descriptions_are_ignored() {
         },
     )
     .unwrap();
-    assert!(patched.contains(r#"crema:Flag="picked"/></crs:Look>"#), "nested value untouched");
+    assert!(
+        patched.contains(r#"crema:Flag="picked"/></crs:Look>"#),
+        "nested value untouched"
+    );
     assert_eq!(xmp::parse(&patched).unwrap().flag, Flag::Rejected);
 }
 
@@ -291,10 +310,17 @@ fn element_form_values_are_replaced_in_place() {
     .unwrap();
     assert_eq!(changed_run(ELEMENT_FORM, &patched), ("2", "5"));
     assert!(patched.contains("<xap:Rating>5</xap:Rating>"));
-    assert!(!patched.contains("Rating=\""), "no attribute added beside the element");
+    assert!(
+        !patched.contains("Rating=\""),
+        "no attribute added beside the element"
+    );
 
     let edited = xmp::patch(ELEMENT_FORM, &full_change()).unwrap();
-    assert_eq!(edited.matches("Rating").count(), 2, "one element, open and close");
+    assert_eq!(
+        edited.matches("Rating").count(),
+        2,
+        "one element, open and close"
+    );
     assert_eq!(edited.matches(":Flag").count(), 2);
     assert_eq!(edited.matches(":Edits").count(), 2);
     assert!(!edited.contains("xmlns:crema="), "reuses the c: prefix");
@@ -366,9 +392,18 @@ fn write_patches_an_existing_sidecar_and_leaves_the_pair_untouched() {
 
     let after = fs::read_to_string(&sidecar).unwrap();
     inserted_text(&before, &after);
-    assert_eq!(fs::read(&raw).unwrap(), fs::read(raw_fixture("P8050110.ORF")).unwrap());
-    assert_eq!(fs::read(&jpeg).unwrap(), fs::read(raw_fixture("P8050110.JPG")).unwrap());
-    assert_eq!(dir.entries(), ["P8050110.JPG", "P8050110.ORF", "P8050110.xmp"]);
+    assert_eq!(
+        fs::read(&raw).unwrap(),
+        fs::read(raw_fixture("P8050110.ORF")).unwrap()
+    );
+    assert_eq!(
+        fs::read(&jpeg).unwrap(),
+        fs::read(raw_fixture("P8050110.JPG")).unwrap()
+    );
+    assert_eq!(
+        dir.entries(),
+        ["P8050110.JPG", "P8050110.ORF", "P8050110.xmp"]
+    );
     let read = xmp::read(&asset).unwrap();
     assert_eq!((read.rating, read.flag), (rating(4), Flag::Picked));
 }
@@ -403,7 +438,10 @@ fn write_seeds_a_new_sidecar_from_the_jpeg_packet() {
 
     let sidecar = fs::read_to_string(dir.path().join("IMG_4002.xmp")).unwrap();
     assert_eq!(inserted_text(&packet, &sidecar), " xmp:Rating=\"3\"");
-    assert_eq!(fs::read(&jpeg).unwrap(), fs::read(raw_fixture("IMG_4002.JPG")).unwrap());
+    assert_eq!(
+        fs::read(&jpeg).unwrap(),
+        fs::read(raw_fixture("IMG_4002.JPG")).unwrap()
+    );
     assert_eq!(xmp::read(&asset).unwrap().rating, rating(3));
 }
 
@@ -430,7 +468,11 @@ fn read_prefers_the_sidecar_over_the_embedded_packet() {
     let embedded_rated = embedded.replace("<xmp:Rating>0<", "<xmp:Rating>5<");
     assert_ne!(embedded, embedded_rated);
 
-    assert_eq!(xmp::read(&asset).unwrap().rating, Rating::UNRATED, "embedded packet");
+    assert_eq!(
+        xmp::read(&asset).unwrap().rating,
+        Rating::UNRATED,
+        "embedded packet"
+    );
     fs::write(asset.sidecar_path(), &embedded_rated).unwrap();
     assert_eq!(xmp::read(&asset).unwrap().rating, rating(5), "sidecar wins");
 }
@@ -440,7 +482,10 @@ fn read_without_sidecar_or_packet_is_empty() {
     let dir = TempDir::new("empty");
     let asset = single(dir.path().join("nothing.png"));
     let sidecar = xmp::read(&asset).unwrap();
-    assert_eq!((sidecar.rating, sidecar.flag), (Rating::UNRATED, Flag::None));
+    assert_eq!(
+        (sidecar.rating, sidecar.flag),
+        (Rating::UNRATED, Flag::None)
+    );
     assert_eq!(sidecar.edits.unwrap(), EditParams::default());
 }
 
@@ -481,7 +526,10 @@ fn crema_properties_survive_an_exiftool_rewrite() {
     exiftool(&["-overwrite_original", "-XMP-xmp:Rating=3"], &sidecar);
 
     let rewritten = fs::read_to_string(&sidecar).unwrap();
-    assert_ne!(rewritten, crema_written, "exiftool re-serialized the document");
+    assert_ne!(
+        rewritten, crema_written,
+        "exiftool re-serialized the document"
+    );
     let read = xmp::read(&asset).unwrap();
     assert_eq!(read.rating, rating(3));
     assert_eq!(read.flag, Flag::Picked);

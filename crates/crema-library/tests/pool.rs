@@ -7,11 +7,15 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use common::TempDir;
-use crema_core::{Asset, AssetId, EditParams, File};
+use crema_core::{Asset, AssetId, EditParams, File, SidecarName};
 use crema_library::{PriorityPool, ThumbCache, ThumbError, ThumbSource, thumb_pool};
 
 fn id(n: usize) -> AssetId {
-    Asset::Single(File::new(PathBuf::from(format!("/p/{n}.jpg"))).unwrap()).id()
+    Asset::Single {
+        file: File::new(PathBuf::from(format!("/p/{n}.jpg"))).unwrap(),
+        sidecar: SidecarName::Stem,
+    }
+    .id()
 }
 
 /// Holds every job until opened, and reports each job as it starts.
@@ -203,7 +207,10 @@ fn the_thumbnail_pool_delivers_each_asset_by_id() {
     let cache_dir = TempDir::new("pool-cache");
     let assets: Vec<Asset> = ["IMG_4002.JPG", "IMG_3324.HEIC", "P8050110.ORF"]
         .iter()
-        .map(|name| Asset::Single(File::new(files.copy_fixture(name, name)).unwrap()))
+        .map(|name| Asset::Single {
+            file: File::new(files.copy_fixture(name, name)).unwrap(),
+            sidecar: SidecarName::Stem,
+        })
         .collect();
     let (pool, results) = thumb_pool(ThumbCache::new(cache_dir.path().join("thumbs")));
     for (index, asset) in assets.iter().enumerate() {

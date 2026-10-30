@@ -159,7 +159,7 @@ fn make(asset: &Asset, edits: &EditParams) -> Result<Thumbnail, ThumbError> {
                 image: encoded(jpeg.path())?,
                 source: ThumbSource::PairedJpeg,
             }),
-            Asset::Single(_) => develop(primary, edits),
+            Asset::Single { .. } => develop(primary, edits),
         };
     }
     Ok(Thumbnail {

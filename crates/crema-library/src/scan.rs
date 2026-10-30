@@ -1,9 +1,9 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crema_core::{Asset, AssetId, AssetMeta, EditParams, group_into_assets};
+use crema_core::{Asset, AssetMeta, EditParams, group_into_assets};
 use crema_io::xmp::{self, EditsError, XmpError};
 use crema_io::{ExifError, read_exif};
 use rayon::prelude::*;
@@ -36,8 +36,6 @@ pub enum Problem {
     Unlistable(io::Error),
     #[error("cannot stat: {0}")]
     Unstattable(io::Error),
-    #[error("{} assets share this sidecar", .0.len())]
-    SidecarCollision(Vec<AssetId>),
     #[error(transparent)]
     Sidecar(XmpError),
     #[error(transparent)]
@@ -180,14 +178,13 @@ pub fn scan(roots: &[Root], mut on_batch: impl FnMut(DirBatch)) {
 pub const BATCH_ASSETS: usize = 256;
 
 fn scan_dir(listing: Listing, on_batch: &mut impl FnMut(DirBatch)) {
-    let assets = group_into_assets(listing.files);
-    let mut warnings = sidecar_collisions(&assets);
-    let mut assets = assets.into_iter().peekable();
-    while assets.peek().is_some() || !warnings.is_empty() {
+    let mut assets = group_into_assets(listing.files).into_iter().peekable();
+    while assets.peek().is_some() {
         let chunk: Vec<Asset> = assets.by_ref().take(BATCH_ASSETS).collect();
         let read: Vec<(Option<Scanned>, Vec<ScanWarning>)> =
             chunk.into_par_iter().map(read_asset).collect();
         let mut scanned = Vec::with_capacity(read.len());
+        let mut warnings = Vec::new();
         for (asset, asset_warnings) in read {
             scanned.extend(asset);
             warnings.extend(asset_warnings);
@@ -195,29 +192,9 @@ fn scan_dir(listing: Listing, on_batch: &mut impl FnMut(DirBatch)) {
         on_batch(DirBatch {
             dir: listing.dir.clone(),
             assets: scanned,
-            warnings: std::mem::take(&mut warnings),
+            warnings,
         });
     }
-}
-
-/// Assets whose files share a stem without forming a pair (`X.ORF`, `X.DNG`, and `X.jpg`, or
-/// `X.HEIC` and `X.jpg`) all map to one `X.xmp`. Each such sidecar is reported once.
-pub fn sidecar_collisions(assets: &[Asset]) -> Vec<ScanWarning> {
-    let mut by_sidecar: BTreeMap<PathBuf, Vec<AssetId>> = BTreeMap::new();
-    for asset in assets {
-        by_sidecar
-            .entry(asset.sidecar_path())
-            .or_default()
-            .push(asset.id());
-    }
-    by_sidecar
-        .into_iter()
-        .filter(|(_, ids)| ids.len() > 1)
-        .map(|(path, ids)| ScanWarning {
-            path,
-            problem: Problem::SidecarCollision(ids),
-        })
-        .collect()
 }
 
 /// Rating, flag, and edits from the sidecar (or the embedded packet), capture date and camera

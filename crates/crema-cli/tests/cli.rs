@@ -4,7 +4,7 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crema_core::{Asset, EditParams, File, Flag, Rating};
+use crema_core::{Asset, EditParams, File, Flag, Rating, SidecarName};
 use crema_io::xmp::{self, SidecarChange};
 
 /// A fresh directory under the system temp dir, removed on drop. Never inside the library.
@@ -32,6 +32,10 @@ impl TempDir {
 
     /// Copies a `fixtures/raw/` file in, keeping its name.
     fn copy(&self, name: &str) -> PathBuf {
+        self.copy_as(name, name)
+    }
+
+    fn copy_as(&self, name: &str, dest: &str) -> PathBuf {
         let source = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures/raw")
             .join(name);
@@ -40,7 +44,7 @@ impl TempDir {
             "missing fixture {}: run scripts/fetch-fixtures.sh",
             source.display()
         );
-        let dest = self.0.join(name);
+        let dest = self.0.join(dest);
         fs::copy(source, &dest).unwrap();
         dest
     }
@@ -92,7 +96,10 @@ fn mean_luma(path: &Path) -> f64 {
 }
 
 fn single(path: &Path) -> Asset {
-    Asset::Single(File::new(path.to_path_buf()).unwrap())
+    Asset::Single {
+        file: File::new(path.to_path_buf()).unwrap(),
+        sidecar: SidecarName::Stem,
+    }
 }
 
 #[test]
@@ -269,6 +276,79 @@ fn rate_creates_a_sidecar_for_a_single_and_writing_twice_is_stable() {
         Rating::MAX
     );
     assert_eq!(dir.entries(), vec!["IMG_4002.JPG", "IMG_4002.xmp"]);
+}
+
+#[test]
+fn heic_and_jpeg_with_one_stem_are_rated_through_their_own_sidecars() {
+    let dir = TempDir::new("rate-heic-jpeg");
+    let heic = dir.copy_as("IMG_3324.HEIC", "IMG_2725.HEIC");
+    let jpeg = dir.copy_as("IMG_4002.JPG", "IMG_2725.jpg");
+    let heic_sidecar = dir.path().join("IMG_2725.HEIC.xmp");
+    let jpeg_sidecar = dir.path().join("IMG_2725.jpg.xmp");
+
+    assert_eq!(ok(&["rate", s(&jpeg), "4"]).trim(), s(&jpeg_sidecar));
+    assert_eq!(
+        dir.entries(),
+        vec!["IMG_2725.HEIC", "IMG_2725.jpg", "IMG_2725.jpg.xmp"]
+    );
+    let jpeg_written = fs::read(&jpeg_sidecar).unwrap();
+
+    assert_eq!(ok(&["rate", s(&heic), "2"]).trim(), s(&heic_sidecar));
+    assert_eq!(
+        fs::read(&jpeg_sidecar).unwrap(),
+        jpeg_written,
+        "rating the HEIC leaves the JPEG's sidecar alone"
+    );
+    let rating = |path: &Path| {
+        xmp::parse(&fs::read_to_string(path).unwrap())
+            .unwrap()
+            .rating
+    };
+    assert_eq!(rating(&heic_sidecar), Rating::new(2).unwrap());
+    assert_eq!(rating(&jpeg_sidecar), Rating::new(4).unwrap());
+    assert_eq!(
+        dir.entries(),
+        vec![
+            "IMG_2725.HEIC",
+            "IMG_2725.HEIC.xmp",
+            "IMG_2725.jpg",
+            "IMG_2725.jpg.xmp"
+        ]
+    );
+}
+
+#[test]
+fn a_heic_beside_a_raw_jpeg_pair_never_touches_the_pairs_sidecar() {
+    let dir = TempDir::new("rate-pair-heic");
+    let orf = dir.copy("P8050110.ORF");
+    dir.copy("P8050110.JPG");
+    let pair_sidecar = dir.copy("P8050110.xmp");
+    let heic = dir.copy_as("IMG_3324.HEIC", "P8050110.HEIC");
+    let lightroom = fs::read(&pair_sidecar).unwrap();
+
+    let heic_sidecar = dir.path().join("P8050110.HEIC.xmp");
+    assert_eq!(ok(&["rate", s(&heic), "1"]).trim(), s(&heic_sidecar));
+    assert_eq!(
+        fs::read(&pair_sidecar).unwrap(),
+        lightroom,
+        "the pair's Lightroom sidecar is untouched"
+    );
+    let heic_written = fs::read(&heic_sidecar).unwrap();
+
+    assert_eq!(ok(&["rate", s(&orf), "5"]).trim(), s(&pair_sidecar));
+    assert_eq!(fs::read(&heic_sidecar).unwrap(), heic_written);
+    let parsed = xmp::parse(&fs::read_to_string(&pair_sidecar).unwrap()).unwrap();
+    assert_eq!(parsed.rating, Rating::MAX);
+    assert_eq!(
+        dir.entries(),
+        vec![
+            "P8050110.HEIC",
+            "P8050110.HEIC.xmp",
+            "P8050110.JPG",
+            "P8050110.ORF",
+            "P8050110.xmp"
+        ]
+    );
 }
 
 #[test]

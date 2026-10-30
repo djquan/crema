@@ -135,7 +135,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::{AssetMeta, EditParams, File};
+    use crate::{AssetMeta, EditParams, File, SidecarName};
 
     struct Library {
         assets: Vec<Asset>,
@@ -169,7 +169,10 @@ mod tests {
     }
 
     fn single(name: &str) -> Asset {
-        Asset::Single(File::new(PathBuf::from("/p").join(name)).unwrap())
+        Asset::Single {
+            file: File::new(PathBuf::from("/p").join(name)).unwrap(),
+            sidecar: SidecarName::Stem,
+        }
     }
 
     fn meta(stars: u8, flag: Flag) -> AssetMeta {
@@ -441,11 +444,17 @@ mod tests {
     fn same_name_in_two_folders_orders_by_path() {
         let mut library = Library::new();
         library.add(
-            Asset::Single(File::new(PathBuf::from("/b/X.jpg")).unwrap()),
+            Asset::Single {
+                file: File::new(PathBuf::from("/b/X.jpg")).unwrap(),
+                sidecar: SidecarName::Stem,
+            },
             None,
         );
         library.add(
-            Asset::Single(File::new(PathBuf::from("/a/X.jpg")).unwrap()),
+            Asset::Single {
+                file: File::new(PathBuf::from("/a/X.jpg")).unwrap(),
+                sidecar: SidecarName::Stem,
+            },
             None,
         );
         let ids = select(&library.assets, &library.metadata, &Query::default());

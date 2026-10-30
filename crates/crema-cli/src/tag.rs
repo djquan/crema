@@ -11,7 +11,7 @@ pub fn asset(file: &Path) -> Result<Asset, String> {
         .ok_or_else(|| format!("{}: not an image Crema reads", file.display()))
 }
 
-/// Writes a rating or flag to the asset's one `STEM.xmp` sidecar.
+/// Writes a rating or flag to the asset's sidecar.
 pub fn run(file: &Path, change: SidecarChange) -> Result<(), String> {
     let asset = asset(file)?;
     xmp::write(&asset, &change).map_err(|e| e.to_string())?;

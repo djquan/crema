@@ -4,8 +4,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crema_core::{Asset, File, Format, group_into_assets};
-use crema_library::{Root, sidecar_collisions, walk};
+use crema_core::{Asset, File, Format, SidecarName, group_into_assets};
+use crema_library::{Root, walk};
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct FormatRow {
@@ -25,7 +25,7 @@ pub struct Report {
     pairs: usize,
     assets_with_sidecar: usize,
     orphan_sidecars: usize,
-    shared_sidecars: usize,
+    full_name_sidecars: usize,
     unreadable: Vec<String>,
 }
 
@@ -39,7 +39,7 @@ pub fn scan(root: &Path) -> io::Result<Report> {
         pairs: 0,
         assets_with_sidecar: 0,
         orphan_sidecars: 0,
-        shared_sidecars: 0,
+        full_name_sidecars: 0,
         unreadable: Vec::new(),
     };
     let roots = [Root {
@@ -64,7 +64,10 @@ impl Report {
             .iter()
             .filter(|a| matches!(a, Asset::Pair { .. }))
             .count();
-        self.shared_sidecars += sidecar_collisions(&assets).len();
+        self.full_name_sidecars += assets
+            .iter()
+            .filter(|a| a.sidecar_name() == SidecarName::FileName)
+            .count();
 
         for asset in &assets {
             let has_sidecar = asset.sidecar_path().is_file();
@@ -136,14 +139,14 @@ impl fmt::Display for Report {
         writeln!(f)?;
         writeln!(
             f,
-            "assets {} ({} RAW+JPEG pairs), {} with a STEM.xmp sidecar",
+            "assets {} ({} RAW+JPEG pairs), {} with a sidecar",
             self.assets, self.pairs, self.assets_with_sidecar
         )?;
         writeln!(f, "sidecars with no asset: {}", self.orphan_sidecars)?;
         writeln!(
             f,
-            "sidecars shared by several assets: {}",
-            self.shared_sidecars
+            "assets sharing a stem, so named NAME.EXT.xmp: {}",
+            self.full_name_sidecars
         )?;
         if !self.unreadable.is_empty() {
             writeln!(f, "unreadable: {}", self.unreadable.len())?;
@@ -206,6 +209,7 @@ mod tests {
             ("._P1.ORF", b"resource fork"),
             ("Q.HEIC", b"heic"),
             ("Q.JPG", &[0xFF, 0xD8, 0xFF, 0xDA]),
+            ("Q.JPG.xmp", b"<x:xmpmeta/>"),
             ("sub/D.DNG", b"II*\0\x08\0\0\0\0\0\0\0\0\0"),
             ("sub/D.xmp", b"<x:xmpmeta/>"),
         ];
@@ -220,31 +224,31 @@ mod tests {
             with_embedded_xmp,
         };
         assert_eq!(report.formats["ORF"], row(2, 1, 0));
-        assert_eq!(report.formats["JPEG"], row(3, 1, 1));
+        assert_eq!(report.formats["JPEG"], row(3, 2, 1));
         assert_eq!(report.formats["HEIC"], row(2, 0, 0));
         assert_eq!(report.formats["DNG"], row(1, 1, 0));
         assert_eq!(report.formats.len(), 4);
         assert_eq!(
             report.others,
-            BTreeMap::from([("acr".into(), 1), ("mp4".into(), 1), ("xmp".into(), 3)])
+            BTreeMap::from([("acr".into(), 1), ("mp4".into(), 1), ("xmp".into(), 4)])
         );
         assert_eq!((report.assets, report.pairs), (7, 1));
         assert_eq!(
-            report.shared_sidecars, 1,
-            "Q.HEIC and Q.JPG both map to Q.xmp"
+            report.full_name_sidecars, 2,
+            "Q.HEIC and Q.JPG get Q.HEIC.xmp and Q.JPG.xmp"
         );
-        assert_eq!(report.assets_with_sidecar, 2);
+        assert_eq!(report.assets_with_sidecar, 3);
         assert_eq!(report.orphan_sidecars, 1);
         assert!(report.unreadable.is_empty(), "{:?}", report.unreadable);
 
         let text = report.to_string();
         assert!(
-            text.contains("assets 7 (1 RAW+JPEG pairs), 2 with a STEM.xmp sidecar"),
+            text.contains("assets 7 (1 RAW+JPEG pairs), 3 with a sidecar"),
             "{text}"
         );
         assert!(text.contains("sidecars with no asset: 1"), "{text}");
         assert!(
-            text.contains("sidecars shared by several assets: 1"),
+            text.contains("assets sharing a stem, so named NAME.EXT.xmp: 2"),
             "{text}"
         );
     }

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use common::TempDir;
 use crema_core::{Asset, AssetId, CaptureTime, EditParams, Flag, Rating};
 use crema_io::xmp::{self, SidecarChange};
-use crema_library::{DirBatch, Problem, Root, Scanned, scan, sidecar_collisions, walk};
+use crema_library::{DirBatch, Problem, Root, Scanned, scan, walk};
 
 fn root(path: &Path, subfolders: bool) -> Root {
     Root {
@@ -347,52 +347,42 @@ fn malformed_sidecar_and_exif_are_warnings_not_failures() {
 }
 
 #[test]
-fn assets_sharing_a_sidecar_are_reported_once_and_both_listed() {
-    let dir = TempDir::new("collision");
+fn assets_sharing_a_stem_each_read_their_own_sidecar() {
+    let dir = TempDir::new("shared-stem");
     dir.copy_fixture("IMG_3324.HEIC", "X.HEIC");
     dir.copy_fixture("IMG_4002.JPG", "X.JPG");
     dir.copy_fixture("IMG_4002.JPG", "Y.JPG");
-    let batches = scan_all(&[root(dir.path(), false)]);
-    let batch = &batches[0];
-    assert_eq!(batch.assets.len(), 3);
-    assert_eq!(batch.warnings.len(), 1, "{:?}", batch.warnings);
-    let warning = &batch.warnings[0];
-    assert_eq!(warning.path, dir.path().join("X.xmp"));
-    let Problem::SidecarCollision(ids) = &warning.problem else {
-        panic!("{warning:?}");
+    let stars = |n| SidecarChange {
+        rating: Rating::new(n),
+        ..SidecarChange::default()
     };
-    let mut expected: Vec<AssetId> = batch
-        .assets
-        .iter()
-        .filter(|s| s.asset.primary().path().file_stem().unwrap() == "X")
-        .map(|s| s.asset.id())
-        .collect();
-    let mut ids = ids.clone();
-    ids.sort();
-    expected.sort();
-    assert_eq!(ids, expected);
-    assert_eq!(
-        warning.to_string(),
-        format!("{}: 2 assets share this sidecar", warning.path.display())
-    );
-}
-
-#[test]
-fn collision_detection_ignores_pairs_and_distinct_stems() {
     let assets = crema_core::group_into_assets(
-        [
-            "/p/A.ORF", "/p/A.jpg", "/p/B.jpg", "/p/C.ORF", "/p/C.DNG", "/p/C.jpg", "/q/B.jpg",
-        ]
-        .map(PathBuf::from),
+        ["X.HEIC", "X.JPG", "Y.JPG"].map(|name| dir.path().join(name)),
     );
-    let warnings = sidecar_collisions(&assets);
-    assert_eq!(warnings.len(), 1, "{warnings:?}");
-    assert_eq!(warnings[0].path, PathBuf::from("/p/C.xmp"));
-    let Problem::SidecarCollision(ids) = &warnings[0].problem else {
-        panic!();
-    };
-    assert_eq!(ids.len(), 3);
-    assert!(matches!(assets[0], Asset::Pair { .. }));
+    for (asset, n) in assets.iter().zip([2, 4, 5]) {
+        xmp::write(asset, &stars(n)).unwrap();
+    }
+    dir.write(
+        "X.xmp",
+        fs::read(dir.path().join("Y.xmp")).unwrap().as_slice(),
+    );
+
+    let batches = scan_all(&[root(dir.path(), false)]);
+    assert_eq!(batches.len(), 1);
+    assert!(batches[0].warnings.is_empty(), "{:?}", batches[0].warnings);
+    let scanned = by_name(&batches);
+    let sidecar = |name: &str| scanned[name].asset.sidecar_path();
+    assert_eq!(sidecar("X.HEIC"), dir.path().join("X.HEIC.xmp"));
+    assert_eq!(sidecar("X.JPG"), dir.path().join("X.JPG.xmp"));
+    assert_eq!(sidecar("Y.JPG"), dir.path().join("Y.xmp"));
+    let rating = |name: &str| scanned[name].meta.rating;
+    assert_eq!(rating("X.HEIC"), Rating::new(2).unwrap());
+    assert_eq!(rating("X.JPG"), Rating::new(4).unwrap());
+    assert_eq!(
+        rating("Y.JPG"),
+        Rating::new(5).unwrap(),
+        "X.xmp is no one's"
+    );
 }
 
 #[test]
@@ -418,7 +408,7 @@ fn asset_of_finds_the_whole_pair_from_either_file() {
     let single = crema_library::asset_of(&dir.path().join("sub/P2.jpg"))
         .unwrap()
         .unwrap();
-    assert!(matches!(single, Asset::Single(_)));
+    assert!(matches!(single, Asset::Single { .. }));
     assert_eq!(
         crema_library::asset_of(&dir.path().join("sub/clip.MP4")).unwrap(),
         None
@@ -444,20 +434,7 @@ fn a_large_directory_arrives_in_bounded_batches_in_name_order() {
     let sizes: Vec<usize> = batches.iter().map(|b| b.assets.len()).collect();
     assert_eq!(sizes, vec![256, 256, 89]);
     assert!(batches.iter().all(|b| b.dir == dir.path()));
-    let warned: Vec<usize> = batches
-        .iter()
-        .map(|b| {
-            b.warnings
-                .iter()
-                .filter(|w| matches!(w.problem, Problem::SidecarCollision(_)))
-                .count()
-        })
-        .collect();
-    assert_eq!(
-        warned,
-        vec![1, 0, 0],
-        "0000.jpg and 0000.png share 0000.xmp"
-    );
+    assert!(batches.iter().all(|b| b.warnings.is_empty()));
     let names: Vec<PathBuf> = batches
         .iter()
         .flat_map(|b| &b.assets)
