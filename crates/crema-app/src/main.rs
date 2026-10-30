@@ -29,7 +29,10 @@ environment:
                      crop:free|original|W:H|swap|guides=none|thirds|grid|angle=DEG
                      crop-drag:tl|t|tr|r|br|b|bl|l|move=DX:DY/FRAMES
                      crop-drag:rotate=DEGREES/FRAMES pan:left|right=DX:DY/FRAMES
-                     quit unsaved";
+                     quit unsaved scan-warnings curve-channel:rgb|red|green|blue
+                     curve:X:Y=X:Y curve-remove:X:Y wb-auto pick:wb|hsl click-image:X:Y
+                     type-search:TEXT type-folder:PATH add-folder
+                     export:keep|stop-and-quit";
 
 fn main() -> ExitCode {
     crema_io::silence_contained_panics();
