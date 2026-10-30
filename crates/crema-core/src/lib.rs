@@ -3,6 +3,7 @@ mod edit;
 mod history;
 mod image;
 mod meta;
+mod orientation;
 mod query;
 mod rating;
 
@@ -14,5 +15,6 @@ pub use edit::{
 pub use history::History;
 pub use image::LinearImage;
 pub use meta::{AssetMeta, CameraInfo, CaptureTime, ExposureInfo, Metadata};
+pub use orientation::Orientation;
 pub use query::{Direction, Query, RatingFilter, SortKey, select};
 pub use rating::{Flag, Rating};

@@ -3,8 +3,8 @@ mod common;
 use std::path::Path;
 
 use common::raw_fixture;
-use crema_core::{CameraInfo, CaptureTime, Format, LinearImage};
-use crema_io::{DecodeError, Orientation, decode, decode_scaled, embedded_preview, embedded_xmp, read_exif, xmp};
+use crema_core::{CameraInfo, CaptureTime, Format, LinearImage, Orientation};
+use crema_io::{DecodeError, decode, decode_scaled, embedded_preview, embedded_xmp, read_exif, xmp};
 
 fn mean(image: &LinearImage) -> [f64; 3] {
     let n = image.pixels.len() as f64;

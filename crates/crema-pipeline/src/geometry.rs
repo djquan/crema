@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use crema_core::{CropRect, Geometry, LinearImage, Rotation};
+use crema_core::{CropRect, Geometry, LinearImage, Orientation, Rotation};
 use rayon::prelude::*;
 
 use crate::param;
@@ -34,20 +34,44 @@ fn image(width: usize, height: usize, pixels: Vec<[f32; 3]>) -> LinearImage {
 
 /// Exact clockwise quarter turns.
 pub fn rotate_quarter(src: &LinearImage, rotation: Rotation) -> LinearImage {
+    orient(
+        src,
+        match rotation {
+            Rotation::Deg0 => Orientation::Normal,
+            Rotation::Deg90 => Orientation::Rotate90,
+            Rotation::Deg180 => Orientation::Rotate180,
+            Rotation::Deg270 => Orientation::Rotate270,
+        },
+    )
+}
+
+/// Turns stored pixels upright as their EXIF orientation says. Exact: pixels are moved,
+/// never resampled.
+pub fn orient(src: &LinearImage, orientation: Orientation) -> LinearImage {
     let (w, h) = (src.width as usize, src.height as usize);
-    let (dw, dh) = match rotation {
-        Rotation::Deg0 | Rotation::Deg180 => (w, h),
-        Rotation::Deg90 | Rotation::Deg270 => (h, w),
+    let (dw, dh) = match orientation {
+        Orientation::Normal
+        | Orientation::FlipHorizontal
+        | Orientation::Rotate180
+        | Orientation::FlipVertical => (w, h),
+        Orientation::Transpose
+        | Orientation::Rotate90
+        | Orientation::Transverse
+        | Orientation::Rotate270 => (h, w),
     };
     let mut pixels = vec![[0.0; 3]; dw * dh];
     if dw > 0 {
         pixels.par_chunks_mut(dw).enumerate().for_each(|(dy, row)| {
             for (dx, p) in row.iter_mut().enumerate() {
-                let (sx, sy) = match rotation {
-                    Rotation::Deg0 => (dx, dy),
-                    Rotation::Deg90 => (dy, h - 1 - dx),
-                    Rotation::Deg180 => (w - 1 - dx, h - 1 - dy),
-                    Rotation::Deg270 => (w - 1 - dy, dx),
+                let (sx, sy) = match orientation {
+                    Orientation::Normal => (dx, dy),
+                    Orientation::FlipHorizontal => (w - 1 - dx, dy),
+                    Orientation::Rotate180 => (w - 1 - dx, h - 1 - dy),
+                    Orientation::FlipVertical => (dx, h - 1 - dy),
+                    Orientation::Transpose => (dy, dx),
+                    Orientation::Rotate90 => (dy, h - 1 - dx),
+                    Orientation::Transverse => (w - 1 - dy, h - 1 - dx),
+                    Orientation::Rotate270 => (w - 1 - dy, dx),
                 };
                 *p = src.pixels[sy * w + sx];
             }
@@ -172,6 +196,83 @@ mod tests {
         assert_eq!(twice, rotate_quarter(&src, Rotation::Deg180));
         let thrice = rotate_quarter(&twice, Rotation::Deg90);
         assert_eq!(thrice, rotate_quarter(&src, Rotation::Deg270));
+    }
+
+    fn values(img: &LinearImage) -> Vec<f32> {
+        img.pixels.iter().map(|p| p[0]).collect()
+    }
+
+    // 0 1 2
+    // 3 4 5
+    #[test]
+    fn orient_matches_each_exif_definition() {
+        let src = numbered(3, 2);
+        for (orientation, size, expected) in [
+            (
+                Orientation::Normal,
+                (3, 2),
+                vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0],
+            ),
+            (
+                Orientation::FlipHorizontal,
+                (3, 2),
+                vec![2.0, 1.0, 0.0, 5.0, 4.0, 3.0],
+            ),
+            (
+                Orientation::Rotate180,
+                (3, 2),
+                vec![5.0, 4.0, 3.0, 2.0, 1.0, 0.0],
+            ),
+            (
+                Orientation::FlipVertical,
+                (3, 2),
+                vec![3.0, 4.0, 5.0, 0.0, 1.0, 2.0],
+            ),
+            (
+                Orientation::Transpose,
+                (2, 3),
+                vec![0.0, 3.0, 1.0, 4.0, 2.0, 5.0],
+            ),
+            (
+                Orientation::Rotate90,
+                (2, 3),
+                vec![3.0, 0.0, 4.0, 1.0, 5.0, 2.0],
+            ),
+            (
+                Orientation::Transverse,
+                (2, 3),
+                vec![5.0, 2.0, 4.0, 1.0, 3.0, 0.0],
+            ),
+            (
+                Orientation::Rotate270,
+                (2, 3),
+                vec![2.0, 5.0, 1.0, 4.0, 0.0, 3.0],
+            ),
+        ] {
+            let out = orient(&src, orientation);
+            assert_eq!((out.width, out.height), size, "{orientation:?}");
+            assert_eq!(values(&out), expected, "{orientation:?}");
+        }
+    }
+
+    #[test]
+    fn mirrored_orientations_undo_themselves() {
+        let src = numbered(5, 3);
+        for orientation in [
+            Orientation::FlipHorizontal,
+            Orientation::Rotate180,
+            Orientation::FlipVertical,
+            Orientation::Transpose,
+            Orientation::Transverse,
+        ] {
+            assert_eq!(
+                orient(&orient(&src, orientation), orientation),
+                src,
+                "{orientation:?}"
+            );
+        }
+        let there = orient(&src, Orientation::Rotate90);
+        assert_eq!(orient(&there, Orientation::Rotate270), src);
     }
 
     #[test]

@@ -14,6 +14,7 @@ use std::borrow::Cow;
 
 use crema_core::{EditParams, LinearImage};
 
+pub use geometry::orient;
 pub use kernel::Kernel;
 pub use output::{ClipMask, Histogram};
 pub use pyramid::Pyramid;

@@ -9,6 +9,6 @@ pub mod xmp;
 
 pub use decode::{DecodeError, Decoded, decode, decode_scaled, embedded_preview};
 pub use embedded::embedded_xmp;
-pub use exif::{ExifError, ExifSummary, Orientation, read_exif};
+pub use exif::{ExifError, ExifSummary, read_exif};
 pub use export::{ExportError, ExportFormat, JpegQuality, Rgb16Image, export};
 pub use image::RgbImage;
