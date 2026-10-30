@@ -122,12 +122,14 @@ impl Mods {
     }
 }
 
-/// Where a binding applies. `Browse` covers both the grid and the viewer.
+/// Where a binding applies. `Browse` covers both the grid and the viewer. `Crop` is the
+/// viewer with the crop tool open, which takes the keyboard to itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
     Grid,
     Viewer,
     Browse,
+    Crop,
     Dialog,
 }
 
@@ -176,6 +178,18 @@ pub enum Action {
     Zoom(ZoomTo),
     ToggleClipping,
     ToggleInfo,
+    /// Opens the crop tool.
+    OpenCrop,
+    /// Closes the crop tool, keeping what it shows as one edit.
+    FinishCrop,
+    /// Closes the crop tool, dropping what it did.
+    CancelCrop,
+    /// A quarter turn of the picture.
+    Rotate {
+        clockwise: bool,
+    },
+    /// Turns the crop between landscape and portrait.
+    SwapAspect,
     /// Opens the export sheet over the selection.
     Export,
     /// Shows or hides the keyboard help.
@@ -212,6 +226,12 @@ impl Action {
             Action::Zoom(ZoomTo::Scale(scale)) => format!("Zoom to {:.0}%", scale * 100.0),
             Action::ToggleClipping => "Clipping warning".into(),
             Action::ToggleInfo => "Info or Edit panel".into(),
+            Action::OpenCrop => "Crop and straighten".into(),
+            Action::FinishCrop => "Finish crop".into(),
+            Action::CancelCrop => "Cancel crop".into(),
+            Action::Rotate { clockwise: false } => "Rotate left".into(),
+            Action::Rotate { clockwise: true } => "Rotate right".into(),
+            Action::SwapAspect => "Swap crop orientation".into(),
             Action::Export => "Export selection".into(),
             Action::Help => "Keyboard help".into(),
         }
@@ -313,6 +333,15 @@ pub const KEYMAP: &[Binding] = {
         bind(ch('-'), M::COMMAND, Viewer, Zoom(ZoomTo::Out)),
         bind(ch('j'), M::NONE, Viewer, ToggleClipping),
         bind(ch('i'), M::NONE, Viewer, ToggleInfo),
+        bind(ch('c'), M::NONE, Viewer, OpenCrop),
+        bind(ch('['), M::NONE, Viewer, Rotate { clockwise: false }),
+        bind(ch(']'), M::NONE, Viewer, Rotate { clockwise: true }),
+        bind(named(Named::Enter), M::NONE, Crop, FinishCrop),
+        bind(ch('c'), M::NONE, Crop, FinishCrop),
+        bind(named(Named::Escape), M::NONE, Crop, CancelCrop),
+        bind(ch('['), M::NONE, Crop, Rotate { clockwise: false }),
+        bind(ch(']'), M::NONE, Crop, Rotate { clockwise: true }),
+        bind(ch('x'), M::NONE, Crop, SwapAspect),
         bind(ch('e'), M::COMMAND, Browse, Export),
         bind(ch('?'), M::SHIFT, Browse, Help),
         bind(ch('/'), M::COMMAND, Browse, Help),
@@ -335,13 +364,20 @@ pub struct HelpSection {
 }
 
 impl Scope {
-    pub const ALL: [Scope; 4] = [Scope::Browse, Scope::Grid, Scope::Viewer, Scope::Dialog];
+    pub const ALL: [Scope; 5] = [
+        Scope::Browse,
+        Scope::Grid,
+        Scope::Viewer,
+        Scope::Crop,
+        Scope::Dialog,
+    ];
 
     pub fn title(self) -> &'static str {
         match self {
             Scope::Browse => "Grid and Viewer",
             Scope::Grid => "Grid",
             Scope::Viewer => "Viewer",
+            Scope::Crop => "Crop",
             Scope::Dialog => "Sheets and Dialogs",
         }
     }
@@ -553,7 +589,13 @@ mod tests {
         let titles: Vec<&str> = sections.iter().map(|s| s.scope.title()).collect();
         assert_eq!(
             titles,
-            ["Grid and Viewer", "Grid", "Viewer", "Sheets and Dialogs"]
+            [
+                "Grid and Viewer",
+                "Grid",
+                "Viewer",
+                "Crop",
+                "Sheets and Dialogs"
+            ]
         );
         let browse = &sections[0];
         assert_eq!(browse.rows[0].action, Rate(0));
@@ -590,6 +632,36 @@ mod tests {
         }
         assert_eq!(lookup(ch('?'), M::SHIFT, Dialog), Some(Help));
         assert_eq!(lookup(ch('e'), M::COMMAND, Dialog), None);
+    }
+
+    #[test]
+    fn the_crop_tool_keeps_the_keyboard_to_itself() {
+        assert_eq!(lookup(ch('c'), M::NONE, Viewer), Some(OpenCrop));
+        assert_eq!(lookup(ch('c'), M::NONE, Crop), Some(FinishCrop));
+        assert_eq!(lookup(named(Named::Enter), M::NONE, Crop), Some(FinishCrop));
+        assert_eq!(
+            lookup(named(Named::Escape), M::NONE, Crop),
+            Some(CancelCrop)
+        );
+        for scope in [Viewer, Crop] {
+            assert_eq!(
+                lookup(ch(']'), M::NONE, scope),
+                Some(Rotate { clockwise: true })
+            );
+            assert_eq!(
+                lookup(ch('['), M::NONE, scope),
+                Some(Rotate { clockwise: false })
+            );
+        }
+        assert_eq!(lookup(ch('x'), M::NONE, Crop), Some(SwapAspect));
+        for (key, mods) in [
+            (ch('3'), M::NONE),
+            (ch('z'), M::COMMAND),
+            (named(Named::ArrowRight), M::NONE),
+            (named(Named::Backspace), M::NONE),
+        ] {
+            assert_eq!(lookup(key, mods, Crop), None, "{key:?} waits for Done");
+        }
     }
 
     #[test]

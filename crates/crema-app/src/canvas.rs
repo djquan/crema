@@ -3,11 +3,15 @@
 
 use crema_core::CurvePoint;
 use crema_pipeline::Histogram;
-use iced::mouse::{self, Button, Cursor, ScrollDelta};
-use iced::widget::canvas::{Action, Cache, Event, Frame, Geometry, Image, Path, Program, Stroke};
+use crema_pipeline::crop::Handle;
+use iced::mouse::{self, Button, Cursor, Interaction, ScrollDelta};
+use iced::widget::canvas::{
+    Action, Cache, Event, Fill, Frame, Geometry, Image, Path, Program, Stroke, fill,
+};
 use iced::{Color, Point, Rectangle, Renderer, Size, Theme};
 
 use crate::app::Message;
+use crate::crop::{Grip, Guides, grip_at, handle_point};
 use crate::viewer::{Channel, Pointer};
 
 /// The picture.
@@ -15,6 +19,101 @@ pub struct Stage<'a> {
     pub image: Option<(&'a iced::widget::image::Handle, Rectangle)>,
     pub picking: bool,
     pub zoomed: bool,
+}
+
+/// The crop tool's rectangle over the picture, in logical pixels from the stage's corner.
+/// A canvas of its own stacked over the stage: iced draws a frame's images above its
+/// shapes, so drawn into the stage's frame it would sit under the picture. It takes no
+/// input; presses fall through to the stage.
+pub struct CropOverlay {
+    pub rect: Rectangle,
+    pub guides: Guides,
+    pub pressed: bool,
+}
+
+impl CropOverlay {
+    /// Shades what the crop leaves out, then draws its guides, border, and handles.
+    fn paint(&self, frame: &mut Frame, size: Size) {
+        let r = self.rect;
+        let shade = Path::new(|p| {
+            p.rectangle(Point::ORIGIN, size);
+            p.rectangle(r.position(), r.size());
+        });
+        let alpha = if self.pressed { 0.45 } else { 0.62 };
+        frame.fill(
+            &shade,
+            Fill {
+                style: fill::Style::Solid(Color::from_rgba(0.06, 0.06, 0.07, alpha)),
+                rule: fill::Rule::EvenOdd,
+            },
+        );
+        let guide = Stroke::default()
+            .with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.45))
+            .with_width(1.0);
+        for t in self.guides.lines() {
+            let x = r.x + r.width * t;
+            let y = r.y + r.height * t;
+            frame.stroke(
+                &Path::line(Point::new(x, r.y), Point::new(x, r.y + r.height)),
+                guide,
+            );
+            frame.stroke(
+                &Path::line(Point::new(r.x, y), Point::new(r.x + r.width, y)),
+                guide,
+            );
+        }
+        frame.stroke(
+            &Path::rectangle(r.position(), r.size()),
+            Stroke::default().with_color(Color::WHITE).with_width(1.0),
+        );
+        for handle in Handle::ALL {
+            let (x, y) = handle_point(r, handle);
+            let dot = Path::circle(Point::new(x, y), 4.5);
+            frame.fill(&dot, Color::WHITE);
+            frame.stroke(
+                &dot,
+                Stroke::default()
+                    .with_color(Color::from_rgba(0.0, 0.0, 0.0, 0.6))
+                    .with_width(1.0),
+            );
+        }
+    }
+}
+
+impl Program<Message> for CropOverlay {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &(),
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        self.paint(&mut frame, bounds.size());
+        vec![frame.into_geometry()]
+    }
+
+    fn mouse_interaction(&self, _state: &(), bounds: Rectangle, cursor: Cursor) -> Interaction {
+        let Some(at) = cursor.position_in(bounds) else {
+            return Interaction::default();
+        };
+        match grip_at(self.rect, (at.x, at.y)) {
+            Grip::Handle(Handle::TopLeft | Handle::BottomRight) => {
+                Interaction::ResizingDiagonallyDown
+            }
+            Grip::Handle(Handle::TopRight | Handle::BottomLeft) => {
+                Interaction::ResizingDiagonallyUp
+            }
+            Grip::Handle(Handle::Left | Handle::Right) => Interaction::ResizingHorizontally,
+            Grip::Handle(Handle::Top | Handle::Bottom) => Interaction::ResizingVertically,
+            Grip::Move if self.pressed => Interaction::Grabbing,
+            Grip::Move => Interaction::Grab,
+            Grip::Rotate => Interaction::Crosshair,
+        }
+    }
 }
 
 impl Program<Message> for Stage<'_> {
@@ -73,22 +172,17 @@ impl Program<Message> for Stage<'_> {
         vec![frame.into_geometry()]
     }
 
-    fn mouse_interaction(
-        &self,
-        pressed: &bool,
-        bounds: Rectangle,
-        cursor: Cursor,
-    ) -> mouse::Interaction {
+    fn mouse_interaction(&self, pressed: &bool, bounds: Rectangle, cursor: Cursor) -> Interaction {
         if !cursor.is_over(bounds) {
-            mouse::Interaction::default()
+            Interaction::default()
         } else if self.picking {
-            mouse::Interaction::Crosshair
+            Interaction::Crosshair
         } else if self.zoomed && *pressed {
-            mouse::Interaction::Grabbing
+            Interaction::Grabbing
         } else if self.zoomed {
-            mouse::Interaction::Grab
+            Interaction::Grab
         } else {
-            mouse::Interaction::default()
+            Interaction::default()
         }
     }
 }

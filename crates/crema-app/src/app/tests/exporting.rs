@@ -390,7 +390,7 @@ fn an_export_through_the_app_matches_the_cli_render_of_the_same_sidecar() {
     h.view("IMG_4002.JPG");
     h.send(Message::SetKnob(Knob::Exposure, 0.8));
     h.send(Message::SetKnob(Knob::Contrast, 0.3));
-    h.send(Message::Rotate { clockwise: true });
+    h.key("]");
     h.flush_writes();
     open_over(&mut h, &[2], &out);
     edit(&mut h, FormEdit::Metadata(MetadataPolicy::Strip));

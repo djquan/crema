@@ -8,7 +8,10 @@ use std::time::{Duration, Instant};
 
 use crema_library::{AfterExport, ExportKind, MetadataPolicy};
 
-use crate::app::{App, Message, Thumb};
+use crema_pipeline::crop::Handle;
+
+use crate::app::{App, CropEdit, Message, Thumb};
+use crate::crop::{Grip, Guides, Mapping, Preset};
 use crate::export::{FormEdit, Phase};
 use crate::keymap::{self, Action, KeySpec, Mods};
 use crate::panel::{Knob, Section};
@@ -57,6 +60,22 @@ pub enum Step {
     Export(ExportStep),
     /// Waits until the export batch finishes, then logs each file written or failed.
     WaitExport,
+    Crop(CropEdit),
+    /// Drags a crop grip over this many frames, one move a frame, then lets go, waits for
+    /// the full render, and logs the frame rate.
+    CropDrag {
+        grip: CropGrip,
+        frames: u32,
+    },
+}
+
+/// What a scripted crop drag holds and how far it goes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CropGrip {
+    /// A handle or the crop itself, moved by this many canvas pixels.
+    Pull(Grip, f64, f64),
+    /// The picture outside the crop, turned by this many degrees.
+    Turn(f64),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -148,6 +167,24 @@ fn parse_step(word: &str) -> Result<Step, String> {
         }
         "wheel" => Step::Wheel(number(arg)?),
         "wait-export" => Step::WaitExport,
+        "crop" => Step::Crop(crop_edit(word, arg)?),
+        "crop-drag" => {
+            let bad = || format!("{word}: expected GRIP=DX:DY/FRAMES or rotate=DEGREES/FRAMES");
+            let (name, rest) = arg.split_once('=').ok_or_else(bad)?;
+            let (amount, frames) = rest.split_once('/').ok_or_else(bad)?;
+            let frames = (number(frames)? as u32).max(1);
+            let grip = if name == "rotate" {
+                CropGrip::Turn(f64::from(number(amount)?))
+            } else {
+                let grip = match name {
+                    "move" => Grip::Move,
+                    handle => Grip::Handle(handle_named(handle).ok_or_else(bad)?),
+                };
+                let (dx, dy) = amount.split_once(':').ok_or_else(bad)?;
+                CropGrip::Pull(grip, f64::from(number(dx)?), f64::from(number(dy)?))
+            };
+            Step::CropDrag { grip, frames }
+        }
         "export" => Step::Export(export_step(word, arg)?),
         _ => return Err(format!("unknown step {word}")),
     })
@@ -192,6 +229,38 @@ fn export_step(word: &str, arg: &str) -> Result<ExportStep, String> {
     }
 }
 
+/// `3:2`, `free`, `original`, `swap`, `guides=none|thirds|grid`, `angle=DEGREES`.
+fn crop_edit(word: &str, arg: &str) -> Result<CropEdit, String> {
+    let bad = || format!("{word}: unknown crop step");
+    if arg == "swap" {
+        return Ok(CropEdit::Swap);
+    }
+    if let Some(preset) = Preset::parse(arg) {
+        return Ok(CropEdit::Preset(preset));
+    }
+    match arg.split_once('=').ok_or_else(bad)? {
+        ("guides", name) => Guides::ALL
+            .into_iter()
+            .find(|g| g.label().eq_ignore_ascii_case(name))
+            .map(CropEdit::Guides)
+            .ok_or_else(bad),
+        ("angle", value) => value
+            .parse()
+            .map(CropEdit::Angle)
+            .map_err(|_| format!("{word}: {value} is not a number")),
+        _ => Err(bad()),
+    }
+}
+
+/// `tl`, `t`, `tr`, `r`, `br`, `b`, `bl`, `l`.
+fn handle_named(name: &str) -> Option<Handle> {
+    let names = ["tl", "t", "tr", "r", "br", "b", "bl", "l"];
+    names
+        .iter()
+        .position(|n| *n == name)
+        .map(|i| Handle::ALL[i])
+}
+
 fn knob(word: &str, name: &str) -> Result<Knob, String> {
     Knob::parse(name).ok_or_else(|| format!("{word}: unknown slider {name}"))
 }
@@ -217,6 +286,21 @@ pub struct Script {
     done: bool,
     sweep: Option<SweepLog>,
     drag: Option<DragLog>,
+    stage_drag: Option<StageDragLog>,
+}
+
+/// A drag on the stage in progress, and what the screen showed meanwhile.
+struct StageDragLog {
+    /// Where the pointer is on each move, in logical pixels; the first is the press.
+    path: Vec<(f32, f32)>,
+    sent: usize,
+    released: Option<Instant>,
+    /// When each frame was drawn while the pointer moved.
+    ticks: Vec<Instant>,
+    /// The generation of the frame on screen when last looked at, and each new one's
+    /// arrival.
+    seen: u64,
+    shown: Vec<Instant>,
 }
 
 struct DragLog {
@@ -247,6 +331,7 @@ impl Script {
             done: false,
             sweep: None,
             drag: None,
+            stage_drag: None,
         }
     }
 
@@ -338,6 +423,8 @@ impl Script {
             Step::Thumb(path) => thumb(app, path),
             Step::Export(step) => export(app, step),
             Step::WaitExport => exported(app),
+            Step::Crop(edit) => vec![Op::Dispatch(Message::Crop(edit))],
+            Step::CropDrag { grip, frames } => return self.crop_drag(app, now, grip, frames),
             Step::WaitScan
             | Step::WaitThumbs
             | Step::WaitWrites
@@ -425,6 +512,130 @@ impl Script {
         self.advance();
         vec![Op::Log(report)]
     }
+}
+
+impl Script {
+    fn crop_drag(&mut self, app: &App, now: Instant, grip: CropGrip, frames: u32) -> Vec<Op> {
+        let Some(viewer) = app.viewer() else {
+            return vec![Op::Fail("crop-drag: no viewer is open".into())];
+        };
+        let (Some(session), Some(mapping)) = (
+            viewer.crop.as_ref(),
+            viewer.crop_mapping(app.viewport(), app.scale_factor),
+        ) else {
+            return vec![Op::Fail("crop-drag: the crop tool is not open".into())];
+        };
+        let generation = viewer.frame.as_ref().map_or(0, |f| f.generation);
+        let log = self.stage_drag.get_or_insert_with(|| StageDragLog {
+            path: crop_path(&mapping, session.rect(), grip, frames),
+            sent: 0,
+            released: None,
+            ticks: Vec::new(),
+            seen: generation,
+            shown: Vec::new(),
+        });
+        if generation != log.seen {
+            log.seen = generation;
+            log.shown.push(now);
+        }
+        let (ops, done) = stage_drag(log, now, viewer.settled(), &format!("crop-drag {grip:?}"));
+        if done {
+            self.stage_drag = None;
+            self.advance();
+        }
+        ops
+    }
+}
+
+/// The pointer's path for a crop drag: the press, then one point a frame.
+fn crop_path(
+    mapping: &Mapping,
+    rect: crema_pipeline::crop::Rect,
+    grip: CropGrip,
+    frames: u32,
+) -> Vec<(f32, f32)> {
+    let steps = (0..=frames).map(|i| f64::from(i) / f64::from(frames));
+    match grip {
+        CropGrip::Pull(grip, dx, dy) => {
+            let from = match grip {
+                Grip::Handle(handle) => handle.point(rect),
+                _ => rect.center(),
+            };
+            steps
+                .map(|t| mapping.on_screen((from.0 + dx * t, from.1 + dy * t)))
+                .collect()
+        }
+        CropGrip::Turn(degrees) => {
+            let c = rect.center();
+            let radius = rect.width.max(rect.height) * 0.75;
+            steps
+                .map(|t| {
+                    let a = (degrees * t).to_radians();
+                    mapping.on_screen((c.0 + radius * a.cos(), c.1 + radius * a.sin()))
+                })
+                .collect()
+        }
+    }
+}
+
+/// One frame of a drag on the stage: the press, a move, the release, or, once the last
+/// render is on screen, the report. Returns the ops and whether the drag is over.
+fn stage_drag(log: &mut StageDragLog, now: Instant, settled: bool, name: &str) -> (Vec<Op>, bool) {
+    let pointer = |p: (f32, f32), first: bool| {
+        Op::Dispatch(Message::Pointer(if first {
+            Pointer::Pressed(p.0, p.1)
+        } else {
+            Pointer::Moved(p.0, p.1)
+        }))
+    };
+    if log.sent < log.path.len() {
+        if log.sent > 0 {
+            log.ticks.push(now);
+        }
+        let op = pointer(log.path[log.sent], log.sent == 0);
+        log.sent += 1;
+        return (vec![op], false);
+    }
+    let Some(released) = log.released else {
+        log.ticks.push(now);
+        log.released = Some(now);
+        return (
+            vec![Op::Dispatch(Message::Pointer(Pointer::Released))],
+            false,
+        );
+    };
+    if !settled {
+        return (Vec::new(), false);
+    }
+    (vec![Op::Log(stage_report(log, released, name))], true)
+}
+
+fn stage_report(log: &StageDragLog, released: Instant, name: &str) -> String {
+    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+    let mut intervals: Vec<f64> = log.ticks.windows(2).map(|w| ms(w[1] - w[0])).collect();
+    let span = log
+        .ticks
+        .first()
+        .zip(log.ticks.last())
+        .map_or(0.0, |(a, b)| ms(*b - *a));
+    let fps = intervals.len() as f64 / (span / 1000.0).max(1e-9);
+    intervals.sort_by(f64::total_cmp);
+    let at = |q: f64| {
+        intervals
+            .get(((intervals.len().max(1) - 1) as f64 * q).round() as usize)
+            .copied()
+            .unwrap_or(f64::NAN)
+    };
+    let renders = log.shown.iter().filter(|at| **at <= released).count();
+    format!(
+        "{name}: {} moves over {span:.0} ms ({fps:.1} fps), frame interval ms p50 {:.1} \
+         p95 {:.1} max {:.1}; {renders} renders shown while moving ({:.1} fps)",
+        log.path.len() - 1,
+        at(0.5),
+        at(0.95),
+        at(1.0),
+        renders as f64 / (span / 1000.0).max(1e-9),
+    )
 }
 
 fn drag_report(log: &DragLog, knob: Knob, frames: u32) -> String {
@@ -711,6 +922,47 @@ mod tests {
                 Step::WaitExport,
             ]
         );
+    }
+
+    #[test]
+    fn parses_crop_steps() {
+        let steps = parse(
+            "crop:3:2 crop:free crop:swap crop:guides=grid crop:angle=-2.5 \
+             crop-drag:br=-800:-600/90 crop-drag:move=10:0/2 crop-drag:rotate=8/60",
+        )
+        .unwrap();
+        assert_eq!(
+            steps,
+            [
+                Step::Crop(CropEdit::Preset(Preset::Ratio(3, 2))),
+                Step::Crop(CropEdit::Preset(Preset::Free)),
+                Step::Crop(CropEdit::Swap),
+                Step::Crop(CropEdit::Guides(Guides::Grid)),
+                Step::Crop(CropEdit::Angle(-2.5)),
+                Step::CropDrag {
+                    grip: CropGrip::Pull(Grip::Handle(Handle::BottomRight), -800.0, -600.0),
+                    frames: 90
+                },
+                Step::CropDrag {
+                    grip: CropGrip::Pull(Grip::Move, 10.0, 0.0),
+                    frames: 2
+                },
+                Step::CropDrag {
+                    grip: CropGrip::Turn(8.0),
+                    frames: 60
+                },
+            ]
+        );
+        for bad in [
+            "crop:2:1",
+            "crop:guides=dense",
+            "crop:angle=steep",
+            "crop-drag:corner=1:1/3",
+            "crop-drag:br=1/3",
+            "crop-drag:rotate=8",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

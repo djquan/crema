@@ -12,18 +12,21 @@ use crema_core::{
 use crema_io::xmp::SidecarChange;
 use crema_library::{Config, ExportItem, ExportSettings, Root, WindowPlacement};
 use crema_pipeline::Pyramid;
+use crema_pipeline::crop::Field;
 use iced::widget::image::Handle;
 use iced::{Point, Size};
 
+use crate::crop::{Guides, Preset};
 use crate::export::{ExportSheet, FormEdit};
 use crate::grid::{self, Layout};
 use crate::keymap::{self, Action, KeySpec, Mods, Scope, Step};
 use crate::library::{Arrival, Library};
-use crate::panel::{AspectChoice, Knob, Section};
+use crate::panel::{Knob, Section};
 use crate::selection::Selection;
 use crate::viewer::{Channel, Frame, Info, Panel, Picker, Pointer, RenderJob, Viewer, ZoomTo};
 use crate::writer::Written;
 
+mod cropping;
 mod exporting;
 mod viewing;
 
@@ -260,10 +263,7 @@ pub enum Message {
     ResetSection(Section),
     ResetAll,
     Expand(Section),
-    Aspect(AspectChoice),
-    Rotate {
-        clockwise: bool,
-    },
+    Crop(CropEdit),
     AutoWhiteBalance,
     Pick(Picker),
     HslBand(u8),
@@ -296,6 +296,20 @@ pub enum Message {
     WindowMoved(Point),
     /// The window is about to close. A drag in progress is recorded and saved first.
     Closing,
+}
+
+/// A control of the crop tool's panel.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CropEdit {
+    Preset(Preset),
+    Swap,
+    Guides(Guides),
+    /// The angle slider moved; the picture shows it as a draft until `AngleReleased`.
+    Angle(f32),
+    AngleReleased,
+    /// A field's text changed; it applies on `Submit`.
+    Type(Field, String),
+    Submit(Field),
 }
 
 #[derive(Clone, Debug)]
@@ -727,6 +741,7 @@ impl App {
             }
             Message::Closing => {
                 let mut effects = self.end_drag();
+                effects.extend(self.finish_crop());
                 let placement = WindowPlacement {
                     width: self.window.width,
                     height: self.window.height,
@@ -757,8 +772,7 @@ impl App {
             | Message::ResetSection(_)
             | Message::ResetAll
             | Message::Expand(_)
-            | Message::Aspect(_)
-            | Message::Rotate { .. }
+            | Message::Crop(_)
             | Message::AutoWhiteBalance
             | Message::Pick(_)
             | Message::HslBand(_)
@@ -781,6 +795,7 @@ impl App {
         match (&self.dialog, &self.route) {
             (Some(_), _) => Scope::Dialog,
             (None, Route::Grid) => Scope::Grid,
+            (None, Route::Viewer(viewer)) if viewer.crop.is_some() => Scope::Crop,
             (None, Route::Viewer(_)) => Scope::Viewer,
         }
     }
@@ -1151,6 +1166,11 @@ impl App {
             Action::ShowOriginal => self.update_viewer(Message::Before(true)),
             Action::Zoom(to) => self.update_viewer(Message::Zoom(to)),
             Action::ToggleClipping => self.update_viewer(Message::ToggleClipping),
+            Action::OpenCrop => self.start_crop(),
+            Action::FinishCrop => self.finish_crop(),
+            Action::CancelCrop => self.cancel_crop(),
+            Action::Rotate { clockwise } => self.rotate(clockwise),
+            Action::SwapAspect => self.update_viewer(Message::Crop(CropEdit::Swap)),
             Action::ToggleInfo => {
                 let panel = match self.viewer().map(|v| v.panel) {
                     Some(Panel::Info) => Panel::Edit,

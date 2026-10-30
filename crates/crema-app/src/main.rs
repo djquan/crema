@@ -23,7 +23,10 @@ environment:
                      expand:SECTION wheel:LINES thumb:PATH wait-export
                      export:open|start export:format=jpeg|png|tiff export:quality=N
                      export:size=none|PX export:metadata=keep|strip export:folder=PATH
-                     export:name=PATTERN export:after=none|reveal";
+                     export:name=PATTERN export:after=none|reveal
+                     crop:free|original|W:H|swap|guides=none|thirds|grid|angle=DEG
+                     crop-drag:tl|t|tr|r|br|b|bl|l|move=DX:DY/FRAMES
+                     crop-drag:rotate=DEGREES/FRAMES";
 
 fn main() -> ExitCode {
     match run() {

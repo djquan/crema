@@ -1,7 +1,7 @@
 //! The edit panel as data: its sections in order, and every slider as a `Knob` that knows
 //! its range, its step, how it reads and writes `EditParams`, and how it prints.
 
-use crema_core::{Aspect, CropRect, EditParams, Geometry};
+use crema_core::EditParams;
 use crema_pipeline::BAND_CENTERS;
 
 /// The module `$section` edits, borrowed as `$borrow` and bound to `$m` for `$body`.
@@ -501,86 +501,6 @@ impl Knob {
     }
 }
 
-/// Crop presets. `Free` takes the crop off; the others crop to the largest centered
-/// rectangle of that shape.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AspectChoice {
-    Free,
-    Original,
-    Ratio(u16, u16),
-}
-
-impl AspectChoice {
-    pub const ALL: [AspectChoice; 7] = [
-        AspectChoice::Free,
-        AspectChoice::Original,
-        AspectChoice::Ratio(1, 1),
-        AspectChoice::Ratio(4, 3),
-        AspectChoice::Ratio(3, 2),
-        AspectChoice::Ratio(16, 9),
-        AspectChoice::Ratio(5, 4),
-    ];
-
-    pub fn label(self) -> String {
-        match self {
-            AspectChoice::Free => "Free".into(),
-            AspectChoice::Original => "Original".into(),
-            AspectChoice::Ratio(w, h) => format!("{w}:{h}"),
-        }
-    }
-
-    pub fn of(geometry: &Geometry) -> AspectChoice {
-        match geometry.aspect {
-            Aspect::Free => AspectChoice::Free,
-            Aspect::Original => AspectChoice::Original,
-            Aspect::Fixed { width, height } => AspectChoice::Ratio(width, height),
-        }
-    }
-
-    /// Sets the aspect and its centered crop on a frame of `width` by `height`, the size
-    /// after rotation and straightening. A ratio follows the frame's orientation, so 3:2
-    /// on a portrait frame crops to 2:3.
-    pub fn apply(self, geometry: &mut Geometry, width: u32, height: u32) {
-        let (aspect, ratio) = match self {
-            AspectChoice::Free => (Aspect::Free, None),
-            AspectChoice::Original => (Aspect::Original, None),
-            AspectChoice::Ratio(w, h) => {
-                let (w, h) = (f32::from(w), f32::from(h));
-                let r = if (width >= height) == (w >= h) {
-                    w / h
-                } else {
-                    h / w
-                };
-                (
-                    Aspect::Fixed {
-                        width: w as u16,
-                        height: h as u16,
-                    },
-                    Some(r),
-                )
-            }
-        };
-        geometry.aspect = aspect;
-        geometry.crop = ratio.and_then(|r| {
-            if width == 0 || height == 0 {
-                return None;
-            }
-            let frame = width as f32 / height as f32;
-            let (cw, ch) = if r < frame {
-                (r / frame, 1.0)
-            } else {
-                (1.0, frame / r)
-            };
-            Some(CropRect {
-                x: (1.0 - cw) / 2.0,
-                y: (1.0 - ch) / 2.0,
-                width: cw,
-                height: ch,
-            })
-        });
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -702,29 +622,5 @@ mod tests {
         assert_eq!(nearest_band(35.0), 1);
         assert_eq!(nearest_band(230.0), 5);
         assert_eq!(nearest_band(290.0), 7);
-    }
-
-    #[test]
-    fn aspect_presets_crop_the_largest_centered_rectangle() {
-        let mut g = Geometry::default();
-        AspectChoice::Ratio(1, 1).apply(&mut g, 300, 200);
-        let crop = g.crop.unwrap();
-        assert!((crop.width * 300.0 - 200.0).abs() < 1e-3 && crop.height == 1.0);
-        assert!((crop.x - (1.0 - crop.width) / 2.0).abs() < 1e-6 && crop.y == 0.0);
-        assert_eq!(AspectChoice::of(&g), AspectChoice::Ratio(1, 1));
-
-        AspectChoice::Ratio(16, 9).apply(&mut g, 300, 200);
-        let crop = g.crop.unwrap();
-        assert!((crop.width * 300.0 / (crop.height * 200.0) - 16.0 / 9.0).abs() < 1e-3);
-        assert_eq!(crop.width, 1.0);
-
-        AspectChoice::Ratio(3, 2).apply(&mut g, 200, 300);
-        let crop = g.crop.unwrap();
-        assert!(
-            (crop.width * 200.0 / (crop.height * 300.0) - 2.0 / 3.0).abs() < 1e-3,
-            "a portrait frame takes 2:3"
-        );
-        AspectChoice::Free.apply(&mut g, 200, 300);
-        assert_eq!((g.crop, g.aspect), (None, Aspect::Free));
     }
 }

@@ -1328,7 +1328,8 @@ fn culling_changes_only_the_rating_and_crema_properties() {
 
 mod viewing {
     use super::*;
-    use crate::panel::{AspectChoice, HslPart, Knob, Section};
+    use crate::crop::Preset;
+    use crate::panel::{HslPart, Knob, Section};
     use crate::viewer::{Placement, Pointer, Quality, Side, Source, Zoom, ZoomTo};
     use crema_core::{CropRect, CurvePoint, WhiteBalance};
 
@@ -1911,19 +1912,30 @@ mod viewing {
         let mut h = Harness::fixtures();
         h.view(JPEG);
         let full = h.viewer().full().unwrap();
-        h.send(Message::Aspect(AspectChoice::Ratio(1, 1)));
-        let square = h.viewer().full().unwrap();
-        assert_eq!(square.0, square.1, "{full:?} -> {square:?}");
-        h.send(Message::Rotate { clockwise: true });
+        h.key("c");
+        h.send(Message::Crop(CropEdit::Preset(Preset::Ratio(3, 2))));
+        h.key("Enter");
+        let cropped = h.viewer().full().unwrap();
+        assert_eq!(
+            cropped,
+            (full.1 * 2 / 3, full.1),
+            "3:2 on a portrait picture is 2:3: {full:?} -> {cropped:?}"
+        );
+        h.key("]");
         let turned = h.viewer().full().unwrap();
         assert_eq!(
             turned,
-            (full.1, full.0),
-            "a turn drops the crop and swaps the sides"
+            (cropped.1, cropped.0),
+            "a turn keeps the crop and swaps its sides"
         );
         h.send(Message::SetKnob(Knob::Straighten, 5.0));
         let straight = h.viewer().full().unwrap();
         assert!(straight.0 < turned.0 && straight.1 < turned.1);
+        let ratio = |s: (u32, u32)| f64::from(s.0) / f64::from(s.1);
+        assert!(
+            (ratio(straight) - ratio(turned)).abs() < 1e-2,
+            "the crop shrinks about its center, keeping its shape"
+        );
     }
 
     #[test]
@@ -1937,6 +1949,7 @@ mod viewing {
     }
 }
 
+mod cropping;
 mod editing;
 mod exporting;
 mod settings;

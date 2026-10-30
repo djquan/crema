@@ -5,19 +5,21 @@ use crema_pipeline::{BAND_CENTERS, curve_values};
 use iced::widget::text::Wrapping;
 use iced::widget::{
     Column, Row, Space, button, canvas, center, checkbox, column, container, image, mouse_area,
-    row, scrollable, slider, stack, text,
+    row, scrollable, slider, stack, text, text_input,
 };
 use iced::{Alignment, Color, ContentFit, Element, Fill, Rectangle};
 
-use crate::app::{App, FILM_H, Message, PANEL_W, RAIL_W, Thumb};
-use crate::canvas::{CurveEditor, HistogramChart, Stage};
+use crate::app::{App, CropEdit, FILM_H, Message, PANEL_W, RAIL_W, Thumb};
+use crate::canvas::{CropOverlay, CurveEditor, HistogramChart, Stage};
+use crate::crop::{CropSession, Guides, MAX_ANGLE, Preset};
 use crate::keymap::Action;
-use crate::panel::{AspectChoice, BANDS, Knob, Section};
+use crate::panel::{BANDS, Knob, Section};
 use crate::style;
 use crate::viewer::{
     Channel, Panel, Picker, Side, Source, Viewer, Zoom, ZoomTo, film_range, info_rows, shutter,
 };
 use crate::widget::release_after_keys;
+use crema_pipeline::crop::Field;
 
 impl App {
     pub(super) fn viewer_page<'a>(&'a self, viewer: &'a Viewer) -> Element<'a, Message> {
@@ -113,6 +115,23 @@ impl App {
         })
         .width(Fill)
         .height(Fill);
+        let overlay: Element<'_, Message> = viewer
+            .crop
+            .as_ref()
+            .and_then(|session| {
+                let mapping = viewer.crop_mapping(self.viewport(), k)?;
+                Some(
+                    canvas(CropOverlay {
+                        rect: mapping.rect(session.rect()),
+                        guides: session.guides,
+                        pressed: session.grabbed().is_some(),
+                    })
+                    .width(Fill)
+                    .height(Fill)
+                    .into(),
+                )
+            })
+            .unwrap_or_else(|| Space::new().into());
         let note = match (&viewer.source, viewer.before, viewer.picker) {
             (Source::Failed(reason), _, _) => Some(reason.clone()),
             (Source::Loading, _, _) => Some("Decoding…".to_string()),
@@ -131,7 +150,7 @@ impl App {
             .into(),
             None => Space::new().into(),
         };
-        container(stack![stage, label])
+        container(stack![stage, overlay, label])
             .width(Fill)
             .height(Fill)
             .clip(true)
@@ -148,9 +167,10 @@ impl App {
                 .style(style::segment(viewer.panel == panel))
         };
         let tabs = row![tab("Edit", Panel::Edit), tab("Info", Panel::Info)].spacing(2);
-        let body = match viewer.panel {
-            Panel::Edit => self.edit_panel(viewer),
-            Panel::Info => self.info_panel(viewer),
+        let body = match (&viewer.crop, viewer.panel) {
+            (Some(session), _) => crop_panel(session),
+            (None, Panel::Edit) => self.edit_panel(viewer),
+            (None, Panel::Info) => self.info_panel(viewer),
         };
         container(column![tabs, body].spacing(8))
             .width(PANEL_W)
@@ -350,31 +370,16 @@ impl App {
         let mut parts: Vec<Element<'_, Message>> = Vec::new();
         match section {
             Section::Crop => {
+                let ready = editable && viewer.source_size().is_some();
                 parts.push(
                     row![
-                        small_button(
-                            "⟲ Left",
-                            editable.then_some(Message::Rotate { clockwise: false })
-                        ),
-                        small_button(
-                            "⟳ Right",
-                            editable.then_some(Message::Rotate { clockwise: true })
-                        ),
+                        small_button("Crop…", ready.then_some(Message::Action(Action::OpenCrop))),
+                        Space::new().width(Fill),
+                        small_button("⟲", editable.then_some(rotate(false))),
+                        small_button("⟳", editable.then_some(rotate(true))),
                     ]
                     .spacing(4)
-                    .into(),
-                );
-                let current = AspectChoice::of(&edits.geometry.params);
-                parts.push(
-                    Row::with_children(AspectChoice::ALL.iter().map(|&choice| {
-                        button(text(choice.label()).size(10))
-                            .on_press_maybe(editable.then_some(Message::Aspect(choice)))
-                            .padding([2, 4])
-                            .style(style::segment(choice == current))
-                            .into()
-                    }))
-                    .spacing(2)
-                    .wrap()
+                    .align_y(Alignment::Center)
                     .into(),
                 );
             }
@@ -520,6 +525,110 @@ impl App {
         .style(style::fill(style::FILTER_BAR))
         .into()
     }
+}
+
+fn rotate(clockwise: bool) -> Message {
+    Message::Action(Action::Rotate { clockwise })
+}
+
+/// The crop tool's controls, in place of the edit panel while it is open.
+fn crop_panel(session: &CropSession) -> Element<'_, Message> {
+    let heading = |label: &'static str| text(label).size(11).color(style::MUTED);
+    let current = Preset::of(session.geometry.aspect);
+    let presets = Row::with_children(Preset::ALL.iter().map(|&preset| {
+        button(text(preset.label()).size(11))
+            .on_press(Message::Crop(CropEdit::Preset(preset)))
+            .padding([2, 6])
+            .style(style::segment(preset == current))
+            .into()
+    }))
+    .spacing(3)
+    .wrap();
+    let guides = Row::with_children(Guides::ALL.iter().map(|&guides| {
+        button(text(guides.label()).size(11).center())
+            .on_press(Message::Crop(CropEdit::Guides(guides)))
+            .width(Fill)
+            .padding([2, 0])
+            .style(style::segment(session.guides == guides))
+            .into()
+    }))
+    .spacing(2);
+    let angle = session.geometry.straighten_deg;
+    let step = |label: &'static str, by: f32| {
+        button(text(label).size(11).color(style::MUTED))
+            .on_press(Message::Crop(CropEdit::Angle(angle + by)))
+            .padding([0, 4])
+            .style(style::flat)
+    };
+    let slider = release_after_keys(
+        slider(-MAX_ANGLE..=MAX_ANGLE, angle, |v| {
+            Message::Crop(CropEdit::Angle(v))
+        })
+        .step(0.1_f32)
+        .on_release(Message::Crop(CropEdit::AngleReleased))
+        .height(14),
+        Message::Crop(CropEdit::AngleReleased),
+    );
+    let field = |field: Field, label: &'static str| {
+        let index = Field::ALL.iter().position(|f| *f == field).unwrap_or(0);
+        row![
+            text(label).size(11).width(14),
+            text_input("", &session.fields[index])
+                .on_input(move |t| Message::Crop(CropEdit::Type(field, t)))
+                .on_submit(Message::Crop(CropEdit::Submit(field)))
+                .size(11)
+                .padding([2, 6])
+                .style(style::search),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center)
+    };
+    let body = column![
+        text("Crop & Rotate").size(13),
+        heading("Aspect Ratio"),
+        presets,
+        row![
+            small_button("⇄ Swap", Some(Message::Action(Action::SwapAspect))),
+            Space::new().width(Fill),
+            small_button("⟲", Some(rotate(false))),
+            small_button("⟳", Some(rotate(true))),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center),
+        heading("Guides"),
+        guides,
+        column![
+            row![
+                text("Angle").size(11).width(Fill),
+                step("◂", -0.1),
+                text(format!("{angle:.1}°")).size(11).width(64).center(),
+                step("▸", 0.1),
+            ]
+            .align_y(Alignment::Center),
+            slider,
+        ]
+        .spacing(1),
+        heading("Origin and Size"),
+        row![field(Field::X, "X"), field(Field::Y, "Y")].spacing(8),
+        row![field(Field::Width, "W"), field(Field::Height, "H")].spacing(8),
+        text("Drag the dots to resize, inside to move, outside to straighten.")
+            .size(11)
+            .color(style::MUTED),
+        Space::new().height(Fill),
+        row![
+            Space::new().width(Fill),
+            small_button("Cancel", Some(Message::Action(Action::CancelCrop))),
+            button(text("Done").size(11))
+                .on_press(Message::Action(Action::FinishCrop))
+                .padding([2, 12])
+                .style(style::segment(true)),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(8)
+    .padding([4, 6]);
+    container(body).height(Fill).into()
 }
 
 /// Label, stepper, value, then the slider.

@@ -1,9 +1,9 @@
 //! The viewer and editor half of `App::update`.
 
-use crema_core::{Asset, AssetId, CurvePoint, EditParams, Rotation};
+use crema_core::{Asset, AssetId, CurvePoint, EditParams};
 use crema_io::xmp::SidecarChange;
-use crema_pipeline::{OutputSpec, frame_size};
 
+use super::cropping::{set_knob, shown_geometry};
 use super::{App, Effect, FILM_H, Message, PANEL_W, RAIL_W, Route, STATUS_H, TOOLBAR_H, Thumb};
 use crate::panel::Section;
 use crate::viewer::{
@@ -90,17 +90,24 @@ impl App {
                 let Some(viewer) = self.editor() else {
                     return Vec::new();
                 };
+                let base = shown_geometry(viewer.history().recorded());
                 let mut edits = viewer.history().current().clone();
-                knob.set(&mut edits, value);
+                set_knob(&mut edits, knob, value, &base, viewer.source_size());
                 viewer.preview(Drag::Slider, edits);
                 self.render(Quality::Draft)
             }
             Message::SlideReleased => self.release(),
-            Message::SetKnob(knob, value) => self.change(|e| knob.set(e, value)),
-            Message::Nudge(knob, direction) => self.change(|e| {
-                let step = knob.spec().step * f32::from(direction);
-                knob.set(e, knob.get(e) + step);
-            }),
+            Message::SetKnob(knob, value) => {
+                let source = self.viewer().and_then(Viewer::source_size);
+                self.change(|e| set_knob(e, knob, value, &shown_geometry(e), source))
+            }
+            Message::Nudge(knob, direction) => {
+                let source = self.viewer().and_then(Viewer::source_size);
+                self.change(|e| {
+                    let value = knob.get(e) + knob.spec().step * f32::from(direction);
+                    set_knob(e, knob, value, &shown_geometry(e), source);
+                })
+            }
             Message::ToggleSection(section) => self.change(|e| {
                 let on = section.enabled(e);
                 section.set_enabled(e, !on);
@@ -114,39 +121,7 @@ impl App {
                 }
                 Vec::new()
             }
-            Message::Aspect(choice) => {
-                let Some(source) = self.viewer().and_then(|v| v.pyramid()).map(|p| {
-                    let full = p.full();
-                    (full.width, full.height)
-                }) else {
-                    return Vec::new();
-                };
-                self.change(|e| {
-                    let mut uncropped = e.clone();
-                    uncropped.geometry.enabled = true;
-                    uncropped.geometry.params.crop = None;
-                    let (w, h) = frame_size(source.0, source.1, &uncropped, OutputSpec::Full);
-                    choice.apply(&mut e.geometry.params, w, h);
-                    e.geometry.enabled = true;
-                })
-            }
-            Message::Rotate { clockwise } => self.change(|e| {
-                let order = [
-                    Rotation::Deg0,
-                    Rotation::Deg90,
-                    Rotation::Deg180,
-                    Rotation::Deg270,
-                ];
-                let at = order
-                    .iter()
-                    .position(|r| *r == e.geometry.params.rotation)
-                    .unwrap_or(0);
-                let next = if clockwise { at + 1 } else { at + 3 };
-                e.geometry.params.rotation = order[next % 4];
-                e.geometry.params.crop = None;
-                e.geometry.params.aspect = crema_core::Aspect::Free;
-                e.geometry.enabled = true;
-            }),
+            Message::Crop(edit) => self.update_crop(edit),
             Message::AutoWhiteBalance => self.sample_white(None),
             Message::Pick(picker) => {
                 if let Some(viewer) = self.editor() {
@@ -264,7 +239,7 @@ impl App {
     }
 
     /// The viewer, when what it shows can be edited.
-    fn editor(&mut self) -> Option<&mut Viewer> {
+    pub(super) fn editor(&mut self) -> Option<&mut Viewer> {
         self.viewer_mut().filter(|v| v.editable())
     }
 
@@ -302,19 +277,22 @@ impl App {
         effects
     }
 
-    /// Leaves the viewer, recording a drag still in progress.
+    /// Leaves the viewer, recording a drag still in progress and what the crop tool
+    /// shows.
     pub(super) fn close_viewer(&mut self) -> Vec<Effect> {
-        let effects = self.end_drag();
+        let mut effects = self.end_drag();
+        effects.extend(self.finish_crop());
         self.route = Route::Grid;
         effects
     }
 
-    /// Records and saves a drag still in progress, as when nothing will release it.
+    /// Records and saves a drag still in progress, as when nothing will release it. A
+    /// crop press lets go; the crop tool stays open.
     pub(super) fn end_drag(&mut self) -> Vec<Effect> {
         if self.viewer().is_some_and(|v| v.drag().is_some()) {
             self.release()
         } else {
-            Vec::new()
+            self.release_crop_press()
         }
     }
 
@@ -323,7 +301,7 @@ impl App {
         self.render(Quality::Full)
     }
 
-    fn render(&mut self, quality: Quality) -> Vec<Effect> {
+    pub(super) fn render(&mut self, quality: Quality) -> Vec<Effect> {
         let viewport = self.viewport();
         self.viewer_mut()
             .and_then(|v| v.render(quality, viewport))
@@ -333,7 +311,7 @@ impl App {
     }
 
     /// Applies `edit` to the viewer's edits as one history entry, then saves.
-    fn change(&mut self, edit: impl FnOnce(&mut EditParams)) -> Vec<Effect> {
+    pub(super) fn change(&mut self, edit: impl FnOnce(&mut EditParams)) -> Vec<Effect> {
         let Some(viewer) = self.editor() else {
             return Vec::new();
         };
@@ -354,7 +332,7 @@ impl App {
 
     /// The viewer's recorded edits changed: render them at full quality and, if they
     /// differ from the library's, save them and redo the thumbnail.
-    fn edited(&mut self) -> Vec<Effect> {
+    pub(super) fn edited(&mut self) -> Vec<Effect> {
         let mut effects = self.render(Quality::Full);
         let Some(viewer) = self.viewer() else {
             return effects;
@@ -500,6 +478,10 @@ impl App {
     }
 
     fn pointer(&mut self, pointer: Pointer) -> Vec<Effect> {
+        if self.viewer().is_some_and(|v| v.crop.is_some()) && !matches!(pointer, Pointer::Wheel(..))
+        {
+            return self.crop_pointer(pointer);
+        }
         let k = self.scale_factor;
         let viewport = self.viewport();
         let Some(viewer) = self.viewer_mut() else {

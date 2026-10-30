@@ -3,6 +3,7 @@
 use crema_core::CurvePoint;
 
 use super::*;
+use crate::crop::Preset;
 use crate::panel::Knob;
 use crate::viewer::Drag;
 
@@ -225,7 +226,9 @@ fn cursor_at(h: &Harness, at: [f32; 2]) -> (f32, f32) {
 fn the_eyedropper_samples_the_spot_clicked_while_the_original_shows() {
     let mut h = Harness::fixtures();
     h.view(JPEG);
-    h.send(Message::Aspect(AspectChoice::Ratio(1, 1)));
+    h.key("c");
+    h.send(Message::Crop(CropEdit::Preset(Preset::Ratio(1, 1))));
+    h.key("Enter");
     assert!(
         h.viewer()
             .history()

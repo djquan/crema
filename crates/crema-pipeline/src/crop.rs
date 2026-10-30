@@ -313,7 +313,9 @@ pub fn lock(aspect: Aspect, canvas: &Canvas, like: Rect) -> Option<f64> {
         Aspect::Fixed { .. } => return None,
     };
     let long = ratio.max(1.0 / ratio);
-    Some(if like.width >= like.height {
+    // A square crop counts as landscape, even one a stored fraction's rounding left a
+    // hair taller than wide.
+    Some(if like.width >= like.height * (1.0 - 1e-4) {
         long
     } else {
         1.0 / long
@@ -1030,6 +1032,12 @@ mod tests {
                 wide
             ),
             None
+        );
+        let square = Rect::around((0.0, 0.0), 299.99998, 300.0);
+        assert_eq!(
+            lock(three_two, &c, square),
+            Some(1.5),
+            "a square is landscape"
         );
     }
 

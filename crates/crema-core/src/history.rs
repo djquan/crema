@@ -28,6 +28,11 @@ impl History {
         self.pending.as_ref().unwrap_or(&self.states[self.cursor])
     }
 
+    /// The entry under the cursor, without any pending preview: where a drag started.
+    pub fn recorded(&self) -> &EditParams {
+        &self.states[self.cursor]
+    }
+
     /// Shows `edits` without recording an entry. Replaces any earlier preview.
     pub fn preview(&mut self, edits: EditParams) {
         self.pending = Some(edits);
@@ -114,6 +119,16 @@ mod tests {
         assert!(!history.undo());
         assert!(!history.redo());
         assert_eq!(history.current(), &exposure(0.5));
+    }
+
+    #[test]
+    fn recorded_is_the_entry_under_a_pending_preview() {
+        let mut history = History::new(exposure(0.5));
+        history.preview(exposure(1.5));
+        assert_eq!(ev(&history), 1.5);
+        assert_eq!(history.recorded(), &exposure(0.5));
+        history.commit();
+        assert_eq!(history.recorded(), &exposure(1.5));
     }
 
     #[test]

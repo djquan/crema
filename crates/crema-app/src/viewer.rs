@@ -31,6 +31,7 @@ use iced::Rectangle;
 use iced::widget::canvas;
 use iced::widget::image::Handle;
 
+use crate::crop::{CropSession, Mapping};
 use crate::panel::{Section, nearest_band};
 
 pub const MAX_SCALE: f32 = 8.0;
@@ -484,6 +485,12 @@ pub struct Viewer {
     pub picker: Option<Picker>,
     /// The last cursor position of a pan in progress.
     pub panning: Option<(f32, f32)>,
+    /// The crop tool, while it is open.
+    pub crop: Option<CropSession>,
+    /// The screen mapping a crop press measures with until it lets go. A turn rescales
+    /// the picture under a still pointer; measuring with the mapping of the press keeps
+    /// the turn from chasing its own rescaling.
+    pub crop_press: Option<Mapping>,
 }
 
 impl Viewer {
@@ -511,6 +518,8 @@ impl Viewer {
             renders: Renders::default(),
             picker: None,
             panning: None,
+            crop: None,
+            crop_press: None,
         }
     }
 
@@ -558,9 +567,15 @@ impl Viewer {
         self.history.redo()
     }
 
-    /// The edits the picture shows: none for the before view or a pair's JPEG.
+    /// The edits the picture shows: none for the before view or a pair's JPEG, and the
+    /// whole straightened image while the crop tool is open.
     pub fn shown_edits(&self) -> EditParams {
-        if self.before || self.side == Side::Jpeg {
+        if let Some(session) = &self.crop {
+            let mut edits = self.history().current().clone();
+            edits.geometry.enabled = true;
+            edits.geometry.params = session.view_geometry();
+            edits
+        } else if self.before || self.side == Side::Jpeg {
             EditParams::default()
         } else {
             self.history().current().clone()
@@ -569,6 +584,22 @@ impl Viewer {
 
     pub fn editable(&self) -> bool {
         self.side == Side::Raw
+    }
+
+    /// The decoded source's size, upright.
+    pub fn source_size(&self) -> Option<(u32, u32)> {
+        let full = self.pyramid()?.full();
+        Some((full.width, full.height))
+    }
+
+    /// Between the crop tool's canvas and the stage, while the tool is open.
+    pub fn crop_mapping(&self, viewport: (f32, f32), scale_factor: f32) -> Option<Mapping> {
+        let session = self.crop.as_ref()?;
+        Some(Mapping::new(
+            &session.canvas(),
+            self.view(viewport)?,
+            scale_factor,
+        ))
     }
 
     pub fn pyramid(&self) -> Option<&Arc<Pyramid>> {
