@@ -204,6 +204,7 @@ fn exif_blob(metadata: &KeptMetadata, width: u32, height: u32) -> Result<Vec<u8>
         ))])
     };
     let mut fields = vec![
+        field(Tag::ExifVersion, Value::Undefined(b"0230".to_vec(), 0)),
         field(Tag::Orientation, Value::Short(vec![1])),
         field(Tag::Software, ascii("Crema")),
         field(Tag::ColorSpace, Value::Short(vec![1])),
@@ -230,8 +231,21 @@ fn exif_blob(metadata: &KeptMetadata, width: u32, height: u32) -> Result<Vec<u8>
             fields.push(field(Tag::FNumber, rational(f64::from(f), 10)));
         }
         if let Some(iso) = exposure.iso {
-            let iso = u16::try_from(iso).unwrap_or(u16::MAX);
-            fields.push(field(Tag::PhotographicSensitivity, Value::Short(vec![iso])));
+            match u16::try_from(iso) {
+                Ok(short) => {
+                    fields.push(field(
+                        Tag::PhotographicSensitivity,
+                        Value::Short(vec![short]),
+                    ));
+                }
+                // EXIF 2.3: the SHORT tag holds 65535 and ISOSpeed, which SensitivityType 3
+                // names, holds the real value.
+                Err(_) => fields.extend([
+                    field(Tag::PhotographicSensitivity, Value::Short(vec![u16::MAX])),
+                    field(Tag::SensitivityType, Value::Short(vec![3])),
+                    field(Tag::ISOSpeed, Value::Long(vec![iso])),
+                ]),
+            }
         }
         if let Some(ev) = exposure.exposure_bias_ev {
             let bias = SRational::from(((f64::from(ev) * 100.0).round() as i32, 100));

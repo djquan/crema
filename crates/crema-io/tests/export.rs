@@ -234,3 +234,50 @@ fn an_unrated_export_keeps_rating_zero_and_partial_exif() {
     let packet = embedded_xmp(&path).unwrap().unwrap();
     assert_eq!(xmp::parse(&packet).unwrap().rating, Rating::UNRATED);
 }
+
+/// EXIF's ISO tag is a SHORT, so above 65535 it holds 65535 and the real value goes to
+/// ISOSpeed (a LONG) with SensitivityType 3, as EXIF 2.3 specifies. exiftool and Crema both
+/// read the real value back.
+#[test]
+fn an_iso_above_65535_survives_export() {
+    let dir = TempDir::new("high-iso");
+    for iso in [400u32, 65_535, 65_536, 102_400, 4_000_000] {
+        let mut metadata = kept();
+        metadata.exposure.as_mut().unwrap().iso = Some(iso);
+        for (format, name) in [(jpeg90(), "out.jpg"), (ExportFormat::Png, "out.png")] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, encode(&gradient(), format, Some(&metadata)).unwrap()).unwrap();
+            assert_eq!(
+                read_exif(&path).unwrap().exposure.unwrap().iso,
+                Some(iso),
+                "{name} at ISO {iso}"
+            );
+            let out = std::process::Command::new("exiftool")
+                .args([
+                    "-s3",
+                    "-n",
+                    "-f",
+                    "-EXIF:ISO",
+                    "-EXIF:SensitivityType",
+                    "-EXIF:ISOSpeed",
+                ])
+                .arg(&path)
+                .output()
+                .expect("exiftool must be installed for the interoperability test");
+            let fields: Vec<String> = String::from_utf8(out.stdout)
+                .unwrap()
+                .lines()
+                .map(str::to_string)
+                .collect();
+            let expected = if iso > 65_535 {
+                vec!["65535".to_string(), "3".to_string(), iso.to_string()]
+            } else {
+                vec![iso.to_string(), "-".to_string(), "-".to_string()]
+            };
+            assert_eq!(
+                fields, expected,
+                "{name} at ISO {iso}: ISO, SensitivityType, ISOSpeed"
+            );
+        }
+    }
+}

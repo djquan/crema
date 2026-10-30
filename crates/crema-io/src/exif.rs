@@ -264,11 +264,11 @@ fn shot(metadata: &RawMetadata, orientation: Orientation) -> ShotInfo {
         exposure: exposure(ExposureInfo {
             exposure_time_s: exif.exposure_time.and_then(ratio),
             f_number: exif.fnumber.and_then(ratio).map(|v| v as f32),
-            iso: exif
-                .iso_speed_ratings
-                .map(u32::from)
-                .or(exif.iso_speed)
-                .or(exif.recommended_exposure_index),
+            iso: iso(
+                exif.iso_speed_ratings.map(u32::from),
+                exif.iso_speed,
+                exif.recommended_exposure_index,
+            ),
             exposure_bias_ev: exif.exposure_bias.and_then(signed_ratio).map(|v| v as f32),
             focal_length_mm: exif.focal_length.and_then(ratio).map(|v| v as f32),
         }),
@@ -278,6 +278,15 @@ fn shot(metadata: &RawMetadata, orientation: Orientation) -> ShotInfo {
             .or(exif.create_date.as_deref())
             .and_then(parse_exif_datetime),
         orientation,
+    }
+}
+
+/// EXIF's ISO tag is a SHORT that holds 65535 for every higher sensitivity, which EXIF 2.3
+/// records in ISOSpeed or RecommendedExposureIndex instead.
+fn iso(short: Option<u32>, iso_speed: Option<u32>, exposure_index: Option<u32>) -> Option<u32> {
+    match short {
+        Some(iso) if iso < u32::from(u16::MAX) => Some(iso),
+        short => iso_speed.or(exposure_index).or(short),
     }
 }
 
@@ -301,7 +310,11 @@ fn from_kamadak(exif: &exif::Exif) -> ExifSummary {
     let exposure = exposure(ExposureInfo {
         exposure_time_s: rational(Tag::ExposureTime),
         f_number: rational(Tag::FNumber).map(|v| v as f32),
-        iso: uint(Tag::PhotographicSensitivity),
+        iso: iso(
+            uint(Tag::PhotographicSensitivity),
+            uint(Tag::ISOSpeed),
+            uint(Tag::RecommendedExposureIndex),
+        ),
         exposure_bias_ev: srational(Tag::ExposureBiasValue).map(|v| v as f32),
         focal_length_mm: rational(Tag::FocalLength).map(|v| v as f32),
     });
@@ -383,6 +396,21 @@ pub(crate) fn parse_exif_datetime(text: &str) -> Option<CaptureTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn iso_reads_the_long_tags_only_when_the_short_one_is_saturated() {
+        assert_eq!(iso(Some(400), Some(102_400), None), Some(400));
+        assert_eq!(iso(Some(65_534), None, None), Some(65_534));
+        assert_eq!(
+            iso(Some(65_535), Some(102_400), Some(80_000)),
+            Some(102_400)
+        );
+        assert_eq!(iso(Some(65_535), None, Some(80_000)), Some(80_000));
+        assert_eq!(iso(Some(65_535), None, None), Some(65_535));
+        assert_eq!(iso(None, Some(102_400), Some(80_000)), Some(102_400));
+        assert_eq!(iso(None, None, Some(80_000)), Some(80_000));
+        assert_eq!(iso(None, None, None), None);
+    }
 
     fn fixture(name: &str) -> PathBuf {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
