@@ -1,0 +1,372 @@
+//! Compare through `update`: entering and leaving, swap, the pinned side, synchronized
+//! pan, ratings on the focused side, and renders kept apart per side, against real decodes.
+
+use std::sync::Weak;
+
+use super::*;
+use crate::compare::{Back, Compare, Pane};
+use crate::keymap::Scope;
+use crate::viewer::{Pointer, Quality, Zoom};
+
+const JPEG: &str = "IMG_4002.JPG";
+const DNG: &str = "IMG_4095.DNG";
+const OTHER: &str = "IMG_4103.DNG";
+
+/// The fixtures with `JPEG` focused and `DNG` selected too, in the grid.
+fn two_selected() -> Harness {
+    let mut h = Harness::fixtures();
+    let (a, b) = (h.position(DNG), h.position(JPEG));
+    h.click(a, Mods::NONE);
+    h.click(b, Mods::COMMAND);
+    assert_eq!(h.focused().as_deref(), Some(JPEG));
+    h
+}
+
+impl Harness {
+    fn position(&self, name: &str) -> usize {
+        self.app.library.position(self.id(name)).unwrap()
+    }
+
+    fn compare(&self) -> &Compare {
+        self.app.compare().expect("compare is open")
+    }
+
+    /// The names on the left and right.
+    fn sides(&self) -> (String, String) {
+        let c = self.compare();
+        (
+            name(&self.app, c.left.asset),
+            name(&self.app, c.right.asset),
+        )
+    }
+
+    /// Opens compare on the selection and lets both sides decode and render.
+    fn compare_loaded(&mut self) {
+        self.key("k");
+        self.load();
+        self.render_all();
+        assert!(self.app.settled(), "both sides are on screen");
+    }
+}
+
+#[test]
+fn compare_needs_two_selected() {
+    let mut h = Harness::fixtures();
+    h.click(h.position(JPEG), Mods::NONE);
+    h.key("k");
+    assert!(h.app.compare().is_none());
+    assert!(h.app.notice.as_deref().is_some_and(|n| n.contains("two")));
+    assert!(h.opens.is_empty());
+}
+
+#[test]
+fn compare_pins_the_focus_left_and_shows_the_other_right() {
+    let mut h = two_selected();
+    h.compare_loaded();
+    assert_eq!(h.app.scope(), Scope::Compare);
+    assert_eq!(h.sides(), (JPEG.to_string(), DNG.to_string()));
+    assert_eq!(
+        h.focused().as_deref(),
+        Some(DNG),
+        "the right side is the selection"
+    );
+    assert_eq!(h.selected().len(), 2, "and the selection is kept");
+    assert_eq!(
+        h.app.pinned(),
+        Some(h.id(JPEG)),
+        "the grid marks the pinned picture"
+    );
+    let c = h.compare();
+    assert_eq!(
+        h.app.live_sessions(),
+        [c.left.session, c.right.session],
+        "both sides' work is wanted"
+    );
+    let (vw, vh) = h.app.pane_viewport();
+    for side in [&c.left, &c.right] {
+        let frame = side.frame.as_ref().unwrap();
+        assert!(
+            frame.width as f32 <= vw + 1.0 && frame.height as f32 <= vh + 1.0,
+            "each side renders for its own half: {}x{} in {vw}x{vh}",
+            frame.width,
+            frame.height
+        );
+    }
+    let left_frame = c.left.frame.as_ref().unwrap().width;
+    let right_frame = c.right.frame.as_ref().unwrap().width;
+    assert_ne!(left_frame, 0);
+    assert_ne!(right_frame, 0);
+}
+
+#[test]
+fn entering_from_the_viewer_keeps_its_session_on_the_left() {
+    let mut h = two_selected();
+    h.send(Message::Action(Action::Open));
+    h.load();
+    h.render_all();
+    let session = h.viewer().session;
+    h.key("k");
+    assert_eq!(
+        h.compare().left.session,
+        session,
+        "no second decode of the left"
+    );
+    assert_eq!(h.opens.len(), 1, "only the right side opens");
+    assert_eq!(h.compare().back, Back::Viewer);
+    h.load();
+    h.render_all();
+    h.key("Escape");
+    assert_eq!(
+        h.viewing().as_deref(),
+        Some(DNG),
+        "back to the viewer on the selection"
+    );
+    assert_eq!(h.app.scope(), Scope::Viewer);
+}
+
+#[test]
+fn escape_from_compare_entered_in_the_grid_goes_back_to_the_grid() {
+    let mut h = two_selected();
+    h.compare_loaded();
+    h.key("Escape");
+    assert!(h.app.compare().is_none() && h.app.viewer().is_none());
+    assert_eq!(h.app.scope(), Scope::Grid);
+    assert!(
+        h.app.live_sessions().is_empty(),
+        "the workers let both sides go"
+    );
+    assert_eq!(h.app.pinned(), None);
+    h.compare_loaded();
+    h.key("k");
+    assert_eq!(h.app.scope(), Scope::Grid, "K leaves too");
+}
+
+#[test]
+fn swap_exchanges_the_sides_and_the_right_stays_the_selection() {
+    let mut h = two_selected();
+    h.compare_loaded();
+    let (left, right) = (h.compare().left.session, h.compare().right.session);
+    h.send(Message::Action(Action::SwapCompare));
+    assert_eq!(h.sides(), (DNG.to_string(), JPEG.to_string()));
+    assert_eq!(
+        (h.compare().left.session, h.compare().right.session),
+        (right, left),
+        "the same sessions, exchanged"
+    );
+    assert_eq!(h.focused().as_deref(), Some(JPEG));
+    assert!(h.opens.is_empty(), "nothing decodes again");
+}
+
+#[test]
+fn select_left_item_leaves_for_the_viewer_on_the_pinned_picture() {
+    let mut h = two_selected();
+    h.compare_loaded();
+    let left = h.compare().left.session;
+    h.send(Message::Action(Action::SelectLeft));
+    assert_eq!(h.viewing().as_deref(), Some(JPEG));
+    assert_eq!(h.viewer().session, left);
+    assert!(h.opens.is_empty(), "its picture is already decoded");
+    assert!(
+        h.viewer().frame.is_some(),
+        "and on screen until the one-up render lands"
+    );
+    assert_eq!(h.selected(), [JPEG]);
+}
+
+#[test]
+fn ratings_and_flags_go_to_the_focused_side() {
+    let mut h = two_selected();
+    h.compare_loaded();
+    assert_eq!(h.compare().focus, Pane::Right);
+    h.key("3");
+    assert_eq!(h.meta(DNG).rating.stars(), 3);
+    assert_eq!(h.meta(JPEG).rating.stars(), 0, "not the whole selection");
+    h.send(Message::PanePointer(
+        Pane::Left,
+        Pointer::Pressed(10.0, 10.0),
+    ));
+    h.send(Message::PanePointer(Pane::Left, Pointer::Released));
+    assert_eq!(h.compare().focus, Pane::Left, "a click focuses a side");
+    h.key("5");
+    h.key("p");
+    assert_eq!(h.meta(JPEG).rating.stars(), 5);
+    assert_eq!(h.meta(JPEG).flag, Flag::Picked);
+    assert_eq!(h.meta(DNG).rating.stars(), 3);
+    h.key("Tab");
+    assert_eq!(h.compare().focus, Pane::Right);
+    h.key("x");
+    assert_eq!(h.meta(DNG).flag, Flag::Rejected);
+    assert_eq!(h.meta(JPEG).flag, Flag::Picked);
+    assert_eq!(h.writes.len(), 4, "one write per change");
+}
+
+#[test]
+fn synchronized_pan_mirrors_zoom_and_pan_and_renders_both_sides() {
+    let mut h = two_selected();
+    h.compare_loaded();
+    h.key("cmd+1");
+    assert_ne!(h.compare().right.zoom, Zoom::Fit);
+    assert_eq!(
+        h.compare().left.zoom,
+        Zoom::Fit,
+        "unsynchronized, one side zooms"
+    );
+    h.render_all();
+    h.key("s");
+    assert!(h.compare().sync);
+    assert_eq!(
+        h.compare().left.zoom,
+        h.compare().right.zoom,
+        "turning it on matches the sides"
+    );
+    h.render_all();
+
+    h.renders.clear();
+    h.send(Message::PanePointer(
+        Pane::Left,
+        Pointer::Pressed(300.0, 300.0),
+    ));
+    h.send(Message::PanePointer(
+        Pane::Left,
+        Pointer::Moved(250.0, 280.0),
+    ));
+    let sessions: Vec<u64> = h.renders.iter().map(|j| j.session).collect();
+    let c = h.compare();
+    assert_eq!(
+        sessions,
+        [c.left.session, c.right.session],
+        "both sides draft"
+    );
+    assert!(h.renders.iter().all(|j| j.quality == Quality::Draft));
+    assert_eq!(c.left.zoom, c.right.zoom);
+    h.send(Message::PanePointer(Pane::Left, Pointer::Released));
+    assert!(
+        h.renders
+            .iter()
+            .rev()
+            .take(2)
+            .all(|j| j.quality == Quality::Full)
+    );
+    h.render_all();
+    assert!(h.app.settled());
+
+    h.key("s");
+    h.renders.clear();
+    let right = h.compare().right.zoom;
+    h.send(Message::PanePointer(
+        Pane::Left,
+        Pointer::Pressed(300.0, 300.0),
+    ));
+    h.send(Message::PanePointer(
+        Pane::Left,
+        Pointer::Moved(200.0, 300.0),
+    ));
+    assert_eq!(
+        h.renders.len(),
+        1,
+        "unsynchronized, only the dragged side renders"
+    );
+    assert_eq!(h.compare().right.zoom, right);
+}
+
+#[test]
+fn a_stale_render_for_one_side_is_dropped_without_touching_the_other() {
+    let mut h = two_selected();
+    h.compare_loaded();
+    h.renders.clear();
+    h.key("cmd+=");
+    h.key("cmd+=");
+    let (right, left) = (h.compare().right.session, h.compare().left.session);
+    let jobs: Vec<RenderJob> = std::mem::take(&mut h.renders);
+    assert_eq!(jobs.len(), 2);
+    assert!(jobs.iter().all(|j| j.session == right));
+    let newer = jobs[1].run();
+    let older = jobs[0].run();
+    h.send(Message::Rendered {
+        session: right,
+        generation: jobs[1].generation,
+        result: Ok(newer),
+    });
+    h.send(Message::Rendered {
+        session: right,
+        generation: jobs[0].generation,
+        result: Ok(older),
+    });
+    let shown = h.compare().right.frame.as_ref().unwrap().generation;
+    assert_eq!(
+        shown, jobs[1].generation,
+        "the older render arriving late is dropped"
+    );
+    let left_frame = h.compare().left.frame.as_ref().unwrap().generation;
+    assert!(
+        left_frame > 0 && h.compare().left.settled(),
+        "the left side is untouched"
+    );
+    assert_ne!(left, right);
+}
+
+#[test]
+fn the_right_side_follows_navigation_and_only_two_pyramids_stay() {
+    let mut h = two_selected();
+    h.compare_loaded();
+    let left = h.compare().left.session;
+    let pyramid = |v: &Viewer| Arc::downgrade(v.pyramid().unwrap());
+    let old_right: Weak<Pyramid> = pyramid(&h.compare().right);
+    let old_session = h.compare().right.session;
+    let viewport = h.app.pane_viewport();
+    let stale = h
+        .compare_mut()
+        .right
+        .render(Quality::Full, viewport)
+        .unwrap();
+
+    h.key("Right");
+    assert_eq!(h.sides(), (JPEG.to_string(), OTHER.to_string()));
+    assert_eq!(h.compare().left.session, left, "the pinned side stays");
+    assert!(!h.app.live_sessions().contains(&old_session));
+    let frame = stale.run();
+    drop(stale);
+    h.send(Message::Rendered {
+        session: old_session,
+        generation: 99,
+        result: Ok(frame),
+    });
+    assert_ne!(
+        h.compare().right.frame.as_ref().map(|f| f.generation),
+        Some(99),
+        "a render for the side's old picture is dropped"
+    );
+    h.renders.clear();
+    assert!(
+        old_right.upgrade().is_none(),
+        "the old right pyramid is gone"
+    );
+    h.load();
+    h.render_all();
+    assert_eq!(h.sides().1, OTHER);
+    assert!(h.app.settled());
+    assert!(h.compare().left.pyramid().is_some());
+
+    h.send(Message::FilmPressed(h.id(JPEG)));
+    assert_eq!(
+        h.sides(),
+        (JPEG.to_string(), JPEG.to_string()),
+        "the filmstrip moves the right"
+    );
+}
+
+#[test]
+fn compare_closes_when_the_pinned_picture_is_trashed() {
+    let mut h = two_selected();
+    h.compare_loaded();
+    let jpeg = h.id(JPEG);
+    h.send(Message::Trashed(vec![(jpeg, Ok(()))]));
+    assert!(h.app.compare().is_none());
+    assert_eq!(h.app.pinned(), None);
+}
+
+impl Harness {
+    fn compare_mut(&mut self) -> &mut Compare {
+        self.app.compare_mut().expect("compare is open")
+    }
+}

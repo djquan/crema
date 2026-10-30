@@ -19,14 +19,14 @@ environment:
   CREMA_SCRIPT       steps: wait-scan wait-thumbs wait-writes wait:MS key:[shift+|cmd+]KEY
                      click:N scroll:Y sweep:PX focus shot:PATH dump:PATH open[:N]
                      wait-render edit:SECTION.SLIDER=V drag:SECTION.SLIDER=A..B/FRAMES
-                     toggle:before|clipping|info|side zoom:fit|in|out|PERCENT
+                     toggle:before|clipping|info|side|sync zoom:fit|in|out|PERCENT
                      expand:SECTION wheel:LINES thumb:PATH wait-export
                      export:open|start export:format=jpeg|png|tiff export:quality=N
                      export:size=none|PX export:metadata=keep|strip export:folder=PATH
                      export:name=PATTERN export:after=none|reveal
                      crop:free|original|W:H|swap|guides=none|thirds|grid|angle=DEG
                      crop-drag:tl|t|tr|r|br|b|bl|l|move=DX:DY/FRAMES
-                     crop-drag:rotate=DEGREES/FRAMES";
+                     crop-drag:rotate=DEGREES/FRAMES pan:left|right=DX:DY/FRAMES";
 
 fn main() -> ExitCode {
     match run() {

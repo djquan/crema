@@ -41,6 +41,14 @@ impl Selection {
         self.anchor = Some(id);
     }
 
+    /// Moves the focus to `id`, which must be selected, keeping the selection.
+    pub fn refocus(&mut self, id: AssetId) {
+        if self.set.contains(&id) {
+            self.focus = Some(id);
+            self.anchor = Some(id);
+        }
+    }
+
     /// A Cmd or Ctrl click: flips `id` in or out without touching the rest.
     pub fn toggle(&mut self, id: AssetId) {
         self.anchor = Some(id);
@@ -122,6 +130,29 @@ mod tests {
         s.select_only(order[3]);
         assert_eq!(s.in_order(&order), [order[3]]);
         assert_eq!(s.focus(), Some(order[3]));
+    }
+
+    #[test]
+    fn refocus_moves_the_focus_within_the_selection_only() {
+        let order = ids(5);
+        let mut s = Selection::default();
+        s.select_only(order[0]);
+        s.toggle(order[2]);
+        s.refocus(order[0]);
+        assert_eq!(s.focus(), Some(order[0]));
+        assert_eq!(
+            s.in_order(&order),
+            [order[0], order[2]],
+            "the selection stays"
+        );
+        s.refocus(order[4]);
+        assert_eq!(s.focus(), Some(order[0]), "not onto an unselected item");
+        s.extend_to(order[3], &order);
+        assert_eq!(
+            s.in_order(&order),
+            [order[0], order[1], order[2], order[3]],
+            "it anchors"
+        );
     }
 
     #[test]

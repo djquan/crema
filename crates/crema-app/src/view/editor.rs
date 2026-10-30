@@ -112,6 +112,7 @@ impl App {
             image: image.map(|(f, rect)| (&f.image, rect)),
             picking: viewer.picker.is_some(),
             zoomed: viewer.zoom != Zoom::Fit,
+            pane: None,
         })
         .width(Fill)
         .height(Fill);
@@ -475,7 +476,7 @@ impl App {
             .into()
     }
 
-    fn filmstrip<'a>(&'a self, viewer: &'a Viewer) -> Element<'a, Message> {
+    pub(super) fn filmstrip<'a>(&'a self, viewer: &'a Viewer) -> Element<'a, Message> {
         let shown = self.library.shown();
         let range = self.library.position(viewer.asset).map_or(0..0, |focus| {
             film_range(focus, shown.len(), self.main_width())
@@ -502,15 +503,17 @@ impl App {
                 )
                 .into(),
             };
-            mouse_area(
-                container(picture)
-                    .padding(3)
-                    .width(84)
-                    .height(64)
-                    .style(style::tile(id == viewer.asset)),
-            )
-            .on_press(Message::FilmPressed(id))
-            .into()
+            let tile = container(picture)
+                .padding(3)
+                .width(84)
+                .height(64)
+                .style(style::tile(id == viewer.asset));
+            let tile: Element<'_, Message> = if self.pinned() == Some(id) {
+                stack![tile, container(super::pin_badge()).padding(4)].into()
+            } else {
+                tile.into()
+            };
+            mouse_area(tile).on_press(Message::FilmPressed(id)).into()
         });
         container(
             center(
@@ -663,7 +666,11 @@ fn knob_row<'a>(knob: Knob, value: f32, editable: bool) -> Element<'a, Message> 
     .into()
 }
 
-fn rail_button<'a>(label: &str, message: Message, lit: Option<Color>) -> Element<'a, Message> {
+pub(super) fn rail_button<'a>(
+    label: &str,
+    message: Message,
+    lit: Option<Color>,
+) -> Element<'a, Message> {
     button(
         text(label.to_owned())
             .size(13)

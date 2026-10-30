@@ -64,6 +64,7 @@ const NAMED: &[(&str, Named)] = &[
     ("Backspace", Named::Backspace),
     ("Delete", Named::Delete),
     ("Space", Named::Space),
+    ("Tab", Named::Tab),
 ];
 
 /// A key with its modifiers as scripts and tests write it: `3`, `shift+Right`, `cmd+=`,
@@ -122,12 +123,13 @@ impl Mods {
     }
 }
 
-/// Where a binding applies. `Browse` covers both the grid and the viewer. `Crop` is the
-/// viewer with the crop tool open, which takes the keyboard to itself.
+/// Where a binding applies. `Browse` covers the grid, the viewer, and compare. `Crop` is
+/// the viewer with the crop tool open, which takes the keyboard to itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
     Grid,
     Viewer,
+    Compare,
     Browse,
     Crop,
     Dialog,
@@ -135,7 +137,9 @@ pub enum Scope {
 
 impl Scope {
     fn covers(self, active: Scope) -> bool {
-        self == active || (self == Scope::Browse && matches!(active, Scope::Grid | Scope::Viewer))
+        self == active
+            || (self == Scope::Browse
+                && matches!(active, Scope::Grid | Scope::Viewer | Scope::Compare))
     }
 }
 
@@ -190,6 +194,16 @@ pub enum Action {
     },
     /// Turns the crop between landscape and portrait.
     SwapAspect,
+    /// Shows two selected pictures side by side, or goes back.
+    ToggleCompare,
+    /// Exchanges compare's sides.
+    SwapCompare,
+    /// Leaves compare for the viewer on the pinned left picture.
+    SelectLeft,
+    /// Turns compare's synchronized zoom and pan on or off.
+    SyncPan,
+    /// Moves compare's focus, which ratings and zoom act on, to the other side.
+    SwitchPane,
     /// Opens the export sheet over the selection.
     Export,
     /// Shows or hides the keyboard help.
@@ -232,6 +246,11 @@ impl Action {
             Action::Rotate { clockwise: false } => "Rotate left".into(),
             Action::Rotate { clockwise: true } => "Rotate right".into(),
             Action::SwapAspect => "Swap crop orientation".into(),
+            Action::ToggleCompare => "Compare two pictures".into(),
+            Action::SwapCompare => "Swap left and right".into(),
+            Action::SelectLeft => "Select left item".into(),
+            Action::SyncPan => "Synchronize pan".into(),
+            Action::SwitchPane => "Focus the other side".into(),
             Action::Export => "Export selection".into(),
             Action::Help => "Keyboard help".into(),
         }
@@ -342,6 +361,15 @@ pub const KEYMAP: &[Binding] = {
         bind(ch('['), M::NONE, Crop, Rotate { clockwise: false }),
         bind(ch(']'), M::NONE, Crop, Rotate { clockwise: true }),
         bind(ch('x'), M::NONE, Crop, SwapAspect),
+        bind(ch('k'), M::NONE, Browse, ToggleCompare),
+        bind(named(Named::Escape), M::NONE, Compare, ToggleCompare),
+        bind(named(Named::Tab), M::NONE, Compare, SwitchPane),
+        bind(ch('s'), M::NONE, Compare, SyncPan),
+        bind(ch('0'), M::COMMAND, Compare, Zoom(ZoomTo::Fit)),
+        bind(ch('1'), M::COMMAND, Compare, Zoom(ZoomTo::Scale(1.0))),
+        bind(ch('2'), M::COMMAND, Compare, Zoom(ZoomTo::Scale(2.0))),
+        bind(ch('='), M::COMMAND, Compare, Zoom(ZoomTo::In)),
+        bind(ch('-'), M::COMMAND, Compare, Zoom(ZoomTo::Out)),
         bind(ch('e'), M::COMMAND, Browse, Export),
         bind(ch('?'), M::SHIFT, Browse, Help),
         bind(ch('/'), M::COMMAND, Browse, Help),
@@ -364,20 +392,22 @@ pub struct HelpSection {
 }
 
 impl Scope {
-    pub const ALL: [Scope; 5] = [
+    pub const ALL: [Scope; 6] = [
         Scope::Browse,
         Scope::Grid,
         Scope::Viewer,
         Scope::Crop,
+        Scope::Compare,
         Scope::Dialog,
     ];
 
     pub fn title(self) -> &'static str {
         match self {
-            Scope::Browse => "Grid and Viewer",
+            Scope::Browse => "Grid, Viewer, and Compare",
             Scope::Grid => "Grid",
             Scope::Viewer => "Viewer",
             Scope::Crop => "Crop",
+            Scope::Compare => "Compare",
             Scope::Dialog => "Sheets and Dialogs",
         }
     }
@@ -590,10 +620,11 @@ mod tests {
         assert_eq!(
             titles,
             [
-                "Grid and Viewer",
+                "Grid, Viewer, and Compare",
                 "Grid",
                 "Viewer",
                 "Crop",
+                "Compare",
                 "Sheets and Dialogs"
             ]
         );
@@ -662,6 +693,32 @@ mod tests {
         ] {
             assert_eq!(lookup(key, mods, Crop), None, "{key:?} waits for Done");
         }
+    }
+
+    #[test]
+    fn compare_takes_the_culling_keys_and_its_own() {
+        assert_eq!(lookup(ch('k'), M::NONE, Grid), Some(ToggleCompare));
+        assert_eq!(lookup(ch('k'), M::NONE, Viewer), Some(ToggleCompare));
+        assert_eq!(lookup(ch('k'), M::NONE, Compare), Some(ToggleCompare));
+        assert_eq!(
+            lookup(named(Named::Escape), M::NONE, Compare),
+            Some(ToggleCompare)
+        );
+        assert_eq!(lookup(ch('3'), M::NONE, Compare), Some(Rate(3)));
+        assert_eq!(
+            lookup(named(Named::ArrowRight), M::NONE, Compare),
+            Some(Move(Step::Right))
+        );
+        assert_eq!(
+            lookup(named(Named::Tab), M::NONE, Compare),
+            Some(SwitchPane)
+        );
+        assert_eq!(lookup(ch('k'), M::NONE, Crop), None);
+        assert_eq!(
+            lookup(ch('z'), M::COMMAND, Compare),
+            None,
+            "no edits in compare"
+        );
     }
 
     #[test]

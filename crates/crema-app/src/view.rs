@@ -16,6 +16,7 @@ use crate::style;
 use crate::viewer::Side;
 use crate::widget::watch_text_focus;
 
+mod compare;
 mod editor;
 mod sheet;
 
@@ -30,6 +31,7 @@ impl App {
         let content = match &self.route {
             Route::Grid => column![self.filter_bar(), self.grid()].into(),
             Route::Viewer(viewer) => self.viewer_page(viewer),
+            Route::Compare(compare) => self.compare_page(compare),
         };
         let main = column![self.toolbar(), content, self.status_bar()].width(Fill);
         let body: Element<'_, Message> = if self.sidebar {
@@ -121,14 +123,32 @@ impl App {
                 (Some(asset), _) => asset.primary().name().to_string_lossy().into_owned(),
                 (None, _) => String::new(),
             },
+            Route::Compare(compare) => {
+                let name = |id| {
+                    self.library
+                        .asset(id)
+                        .map(|a| a.primary().name().to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                };
+                format!(
+                    "{}  |  {}",
+                    name(compare.left.asset),
+                    name(compare.right.asset)
+                )
+            }
         }
+    }
+
+    /// The asset pinned on compare's left side.
+    pub(crate) fn pinned(&self) -> Option<AssetId> {
+        self.compare().map(|c| c.left.asset)
     }
 
     fn toolbar(&self) -> Element<'_, Message> {
         let query = &self.config.last_query;
         let back: Element<'_, Message> = match &self.route {
             Route::Grid => Space::new().width(0).into(),
-            Route::Viewer(_) => tool("‹ Grid", Message::Action(Action::Close)),
+            Route::Viewer(_) | Route::Compare(_) => tool("‹ Grid", Message::Action(Action::Close)),
         };
         let arrow = match query.dir {
             Direction::Ascending => "↑",
@@ -150,7 +170,7 @@ impl App {
             .spacing(8)
             .align_y(Alignment::Center)
             .into(),
-            Route::Viewer(_) => Space::new().width(0).into(),
+            Route::Viewer(_) | Route::Compare(_) => Space::new().width(0).into(),
         };
         container(
             row![
@@ -293,6 +313,9 @@ impl App {
             Asset::Pair { .. } => left.push(badge("R+J", style::BADGE_TEXT)),
             _ if asset.primary().format().is_raw() => left.push(badge("R", style::BADGE_TEXT)),
             _ => {}
+        }
+        if self.pinned() == Some(id) {
+            left.push(pin_badge());
         }
         match meta.map(|m| m.flag) {
             Some(Flag::Picked) => left.push(badge("⚑", style::PICK)),
@@ -440,6 +463,14 @@ fn tool<'a>(label: &str, message: Message) -> Element<'a, Message> {
         .on_press(message)
         .padding([3, 8])
         .style(style::flat)
+        .into()
+}
+
+/// The mark of compare's pinned picture.
+fn pin_badge<'a>() -> Element<'a, Message> {
+    container(text("✓ Compare").size(10).color(style::BADGE_TEXT))
+        .padding([1, 4])
+        .style(style::badge(style::COMPARE))
         .into()
 }
 

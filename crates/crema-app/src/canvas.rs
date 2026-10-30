@@ -11,6 +11,7 @@ use iced::widget::canvas::{
 use iced::{Color, Point, Rectangle, Renderer, Size, Theme};
 
 use crate::app::Message;
+use crate::compare::Pane;
 use crate::crop::{Grip, Guides, grip_at, handle_point};
 use crate::viewer::{Channel, Pointer};
 
@@ -19,6 +20,8 @@ pub struct Stage<'a> {
     pub image: Option<(&'a iced::widget::image::Handle, Rectangle)>,
     pub picking: bool,
     pub zoomed: bool,
+    /// Which side of compare this stage is, if it is one.
+    pub pane: Option<Pane>,
 }
 
 /// The crop tool's rectangle over the picture, in logical pixels from the stage's corner.
@@ -154,7 +157,11 @@ impl Program<Message> for Stage<'_> {
             }
             _ => return None,
         };
-        Some(Action::publish(Message::Pointer(pointer)).and_capture())
+        let message = match self.pane {
+            Some(pane) => Message::PanePointer(pane, pointer),
+            None => Message::Pointer(pointer),
+        };
+        Some(Action::publish(message).and_capture())
     }
 
     fn draw(

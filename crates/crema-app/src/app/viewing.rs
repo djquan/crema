@@ -3,8 +3,10 @@
 use crema_core::{Asset, AssetId, CurvePoint, EditParams};
 use crema_io::xmp::SidecarChange;
 
+use super::comparing::pane_of;
 use super::cropping::{set_knob, shown_geometry};
 use super::{App, Effect, FILM_H, Message, PANEL_W, RAIL_W, Route, STATUS_H, TOOLBAR_H, Thumb};
+use crate::compare::Pane;
 use crate::panel::Section;
 use crate::viewer::{
     Channel, Drag, Frame, Picker, Placement, Pointer, Quality, Side, Source, Viewer, WHEEL_STEP,
@@ -205,6 +207,7 @@ impl App {
                     _ => Vec::new(),
                 }
             }
+            Message::Zoom(to) if self.compare().is_some() => self.compare_zoom(to),
             Message::Zoom(to) => self.zoom(to),
             Message::Pointer(pointer) => self.pointer(pointer),
             Message::Before(before) => {
@@ -234,8 +237,13 @@ impl App {
         )
     }
 
+    /// The viewer or compare side showing `session`.
     fn session_mut(&mut self, session: u64) -> Option<&mut Viewer> {
-        self.viewer_mut().filter(|v| v.session == session)
+        match &mut self.route {
+            Route::Viewer(viewer) => Some(viewer.as_mut()).filter(|v| v.session == session),
+            Route::Compare(compare) => pane_of(compare, session),
+            Route::Grid => None,
+        }
     }
 
     /// The viewer, when what it shows can be edited.
@@ -249,10 +257,17 @@ impl App {
 
     fn open_side(&mut self, id: AssetId, side: Side) -> Vec<Effect> {
         let mut effects = self.close_viewer();
-        let (Some(asset), Some(meta)) = (self.library.asset(id), self.library.meta(id)) else {
-            effects.extend(self.refresh_thumbs());
-            return effects;
-        };
+        if let Some((viewer, open)) = self.new_viewer(id, side) {
+            effects.push(open);
+            self.route = Route::Viewer(Box::new(viewer));
+        }
+        effects.extend(self.refresh_thumbs());
+        effects
+    }
+
+    /// A viewer session for `id`, showing its thumbnail until the decode it asks for lands.
+    pub(super) fn new_viewer(&mut self, id: AssetId, side: Side) -> Option<(Viewer, Effect)> {
+        let (asset, meta) = (self.library.asset(id)?, self.library.meta(id)?);
         let path = match (asset, side) {
             (Asset::Pair { jpeg, .. }, Side::Jpeg) => jpeg.path().to_path_buf(),
             _ => asset.primary().path().to_path_buf(),
@@ -268,13 +283,11 @@ impl App {
         {
             viewer.frame = Some(stand_in(thumb.clone()));
         }
-        effects.push(Effect::Open {
+        let open = Effect::Open {
             session: viewer.session,
             path,
-        });
-        self.route = Route::Viewer(Box::new(viewer));
-        effects.extend(self.refresh_thumbs());
-        effects
+        };
+        Some((viewer, open))
     }
 
     /// Leaves the viewer, recording a drag still in progress and what the crop tool
@@ -301,7 +314,13 @@ impl App {
         self.render(Quality::Full)
     }
 
+    /// Renders what is on screen: the viewer, or both sides of compare.
     pub(super) fn render(&mut self, quality: Quality) -> Vec<Effect> {
+        if self.compare().is_some() {
+            let mut effects = self.render_pane(Pane::Left, quality);
+            effects.extend(self.render_pane(Pane::Right, quality));
+            return effects;
+        }
         let viewport = self.viewport();
         self.viewer_mut()
             .and_then(|v| v.render(quality, viewport))

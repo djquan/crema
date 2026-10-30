@@ -168,10 +168,10 @@ impl Harness {
     }
 
     /// Runs the newest waiting render, as the worker's mailbox would, dropping the older
-    /// ones, and reports it back.
+    /// ones of its session, and reports it back.
     fn render_one(&mut self) -> Option<u64> {
         let job = self.renders.pop()?;
-        self.renders.clear();
+        self.renders.retain(|j| j.session != job.session);
         let frame = job.run();
         self.send(Message::Rendered {
             session: job.session,
@@ -1949,6 +1949,7 @@ mod viewing {
     }
 }
 
+mod comparing;
 mod cropping;
 mod editing;
 mod exporting;

@@ -16,6 +16,7 @@ use crema_pipeline::crop::Field;
 use iced::widget::image::Handle;
 use iced::{Point, Size};
 
+use crate::compare::{Compare, Pane};
 use crate::crop::{Guides, Preset};
 use crate::export::{ExportSheet, FormEdit};
 use crate::grid::{self, Layout};
@@ -26,6 +27,9 @@ use crate::selection::Selection;
 use crate::viewer::{Channel, Frame, Info, Panel, Picker, Pointer, RenderJob, Viewer, ZoomTo};
 use crate::writer::Written;
 
+mod comparing;
+
+pub use comparing::{CAPTION_H, COMPARE_BAR_H, PANE_GAP};
 mod cropping;
 mod exporting;
 mod viewing;
@@ -74,6 +78,7 @@ pub struct ThumbSource {
 pub enum Route {
     Grid,
     Viewer(Box<Viewer>),
+    Compare(Box<Compare>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -280,6 +285,8 @@ pub enum Message {
     ToggleSide,
     Zoom(ZoomTo),
     Pointer(Pointer),
+    /// The mouse over one side of compare.
+    PanePointer(Pane, Pointer),
     Before(bool),
     ExportForm(FormEdit),
     /// One file of an export batch finished.
@@ -613,10 +620,17 @@ impl App {
                 }
                 Vec::new()
             }
+            Message::FilmPressed(id) if self.compare().is_some() => {
+                self.selection.select_only(id);
+                let mut effects = self.follow(id);
+                effects.extend(self.refresh_thumbs());
+                effects
+            }
             Message::CellOpened(id) | Message::FilmPressed(id) => {
                 self.selection.select_only(id);
                 self.open_viewer(id)
             }
+            Message::PanePointer(pane, pointer) => self.pane_pointer(pane, pointer),
             Message::Scrolled { offset_y, viewport } => {
                 self.scroll_y = offset_y;
                 self.grid_size = viewport;
@@ -797,26 +811,40 @@ impl App {
             (None, Route::Grid) => Scope::Grid,
             (None, Route::Viewer(viewer)) if viewer.crop.is_some() => Scope::Crop,
             (None, Route::Viewer(_)) => Scope::Viewer,
+            (None, Route::Compare(_)) => Scope::Compare,
         }
     }
 
     pub fn viewer(&self) -> Option<&Viewer> {
         match &self.route {
             Route::Viewer(viewer) => Some(viewer),
-            Route::Grid => None,
+            Route::Grid | Route::Compare(_) => None,
         }
     }
 
     pub(crate) fn viewer_mut(&mut self) -> Option<&mut Viewer> {
         match &mut self.route {
             Route::Viewer(viewer) => Some(viewer),
-            Route::Grid => None,
+            Route::Grid | Route::Compare(_) => None,
         }
     }
 
     /// The viewer sessions on screen, whose decodes and renders are still wanted.
     pub fn live_sessions(&self) -> Vec<u64> {
-        self.viewer().map(|v| v.session).into_iter().collect()
+        match &self.route {
+            Route::Grid => Vec::new(),
+            Route::Viewer(viewer) => vec![viewer.session],
+            Route::Compare(compare) => vec![compare.left.session, compare.right.session],
+        }
+    }
+
+    /// Whatever the viewer or compare shows is decoded and on screen at full quality.
+    pub fn settled(&self) -> bool {
+        match &self.route {
+            Route::Grid => false,
+            Route::Viewer(viewer) => viewer.settled(),
+            Route::Compare(compare) => compare.settled(),
+        }
     }
 
     pub fn layout(&self) -> Layout {
@@ -893,6 +921,10 @@ impl App {
                 Some(focus) => crate::viewer::film_range(focus, count, self.main_width()),
                 None => 0..0,
             },
+            Route::Compare(compare) => match self.library.position(compare.right.asset) {
+                Some(focus) => crate::viewer::film_range(focus, count, self.main_width()),
+                None => 0..0,
+            },
         }
     }
 
@@ -952,7 +984,7 @@ impl App {
         let shown = self.library.shown();
         let fallback = old.and_then(|i| shown.get(i.min(shown.len().saturating_sub(1))).copied());
         self.selection.retain(shown, fallback);
-        let mut effects = Vec::new();
+        let mut effects = self.recheck_compare();
         if let Some(viewer) = self.viewer()
             && self.library.position(viewer.asset).is_none()
         {
@@ -1164,7 +1196,13 @@ impl App {
             }
             Action::PasteEdits => self.paste_edits(),
             Action::ShowOriginal => self.update_viewer(Message::Before(true)),
+            Action::Zoom(to) if self.compare().is_some() => self.compare_zoom(to),
             Action::Zoom(to) => self.update_viewer(Message::Zoom(to)),
+            Action::ToggleCompare => self.toggle_compare(),
+            Action::SwapCompare => self.swap_compare(),
+            Action::SelectLeft => self.select_left(),
+            Action::SyncPan => self.toggle_sync(),
+            Action::SwitchPane => self.switch_pane(),
             Action::ToggleClipping => self.update_viewer(Message::ToggleClipping),
             Action::OpenCrop => self.start_crop(),
             Action::FinishCrop => self.finish_crop(),
@@ -1181,11 +1219,15 @@ impl App {
         }
     }
 
-    /// Applies a rating or flag to every selected asset, in memory at once and to its
-    /// sidecar through the writer.
+    /// Applies a rating or flag to every selected asset, or in compare to the focused
+    /// side, in memory at once and to its sidecar through the writer.
     fn tag(&mut self, change: SidecarChange) -> Vec<Effect> {
         let mut effects = Vec::new();
-        for id in self.selection.in_order(self.library.shown()) {
+        let ids = match self.focused_asset() {
+            Some(id) => vec![id],
+            None => self.selection.in_order(self.library.shown()),
+        };
+        for id in ids {
             let Some(asset) = self.library.asset(id).cloned() else {
                 continue;
             };
@@ -1250,7 +1292,7 @@ impl App {
         } else {
             self.selection.select_only(id);
         }
-        let mut effects = Vec::new();
+        let mut effects = self.follow(id);
         if self.viewer().is_some_and(|v| v.asset != id) {
             effects.extend(self.open_viewer(id));
         }

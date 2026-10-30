@@ -11,6 +11,7 @@ use crema_library::{AfterExport, ExportKind, MetadataPolicy};
 use crema_pipeline::crop::Handle;
 
 use crate::app::{App, CropEdit, Message, Thumb};
+use crate::compare::Pane;
 use crate::crop::{Grip, Guides, Mapping, Preset};
 use crate::export::{FormEdit, Phase};
 use crate::keymap::{self, Action, KeySpec, Mods};
@@ -67,6 +68,13 @@ pub enum Step {
         grip: CropGrip,
         frames: u32,
     },
+    /// Drags one side of compare by this many logical pixels over this many frames, then
+    /// lets go, waits for the full renders, and logs the frame rate.
+    Pan {
+        pane: Pane,
+        by: (f32, f32),
+        frames: u32,
+    },
 }
 
 /// What a scripted crop drag holds and how far it goes.
@@ -93,6 +101,7 @@ pub enum Toggle {
     Clipping,
     Info,
     Side,
+    Sync,
 }
 
 /// `wait-scan wait-thumbs key:3 key:shift+Right scroll:2000 sweep:40 shot:/tmp/a.png
@@ -154,7 +163,12 @@ fn parse_step(word: &str) -> Result<Step, String> {
             "clipping" => Toggle::Clipping,
             "info" => Toggle::Info,
             "side" => Toggle::Side,
-            _ => return Err(format!("{word}: toggle before, clipping, info, or side")),
+            "sync" => Toggle::Sync,
+            _ => {
+                return Err(format!(
+                    "{word}: toggle before, clipping, info, side, or sync"
+                ));
+            }
         }),
         "zoom" => Step::Zoom(match arg {
             "fit" => ZoomTo::Fit,
@@ -168,6 +182,22 @@ fn parse_step(word: &str) -> Result<Step, String> {
         "wheel" => Step::Wheel(number(arg)?),
         "wait-export" => Step::WaitExport,
         "crop" => Step::Crop(crop_edit(word, arg)?),
+        "pan" => {
+            let bad = || format!("{word}: expected left|right=DX:DY/FRAMES");
+            let (side, rest) = arg.split_once('=').ok_or_else(bad)?;
+            let pane = match side {
+                "left" => Pane::Left,
+                "right" => Pane::Right,
+                _ => return Err(bad()),
+            };
+            let (by, frames) = rest.split_once('/').ok_or_else(bad)?;
+            let (dx, dy) = by.split_once(':').ok_or_else(bad)?;
+            Step::Pan {
+                pane,
+                by: (number(dx)?, number(dy)?),
+                frames: (number(frames)? as u32).max(1),
+            }
+        }
         "crop-drag" => {
             let bad = || format!("{word}: expected GRIP=DX:DY/FRAMES or rotate=DEGREES/FRAMES");
             let (name, rest) = arg.split_once('=').ok_or_else(bad)?;
@@ -297,9 +327,9 @@ struct StageDragLog {
     released: Option<Instant>,
     /// When each frame was drawn while the pointer moved.
     ticks: Vec<Instant>,
-    /// The generation of the frame on screen when last looked at, and each new one's
+    /// The generations of the frames on screen when last looked at, and each new frame's
     /// arrival.
-    seen: u64,
+    seen: Vec<u64>,
     shown: Vec<Instant>,
 }
 
@@ -358,7 +388,7 @@ impl Script {
             Step::WaitScan => app.scan_done(),
             Step::WaitThumbs => app.scan_done() && app.visible_thumbs_settled(),
             Step::WaitWrites => app.writes_pending() == 0,
-            Step::WaitRender => app.viewer().is_some_and(|v| v.settled()),
+            Step::WaitRender => app.settled(),
             Step::WaitExport => app
                 .export_sheet()
                 .is_some_and(|s| matches!(s.phase, Phase::Finished { .. })),
@@ -403,6 +433,7 @@ impl Script {
                     Toggle::Before => Message::Before(!app.viewer().is_some_and(|v| v.before)),
                     Toggle::Clipping => Message::ToggleClipping,
                     Toggle::Side => Message::ToggleSide,
+                    Toggle::Sync => Message::Action(Action::SyncPan),
                     Toggle::Info => Message::Panel(match app.viewer().map(|v| v.panel) {
                         Some(Panel::Info) => Panel::Edit,
                         _ => Panel::Info,
@@ -425,6 +456,7 @@ impl Script {
             Step::WaitExport => exported(app),
             Step::Crop(edit) => vec![Op::Dispatch(Message::Crop(edit))],
             Step::CropDrag { grip, frames } => return self.crop_drag(app, now, grip, frames),
+            Step::Pan { pane, by, frames } => return self.pan(app, now, pane, by, frames),
             Step::WaitScan
             | Step::WaitThumbs
             | Step::WaitWrites
@@ -525,25 +557,65 @@ impl Script {
         ) else {
             return vec![Op::Fail("crop-drag: the crop tool is not open".into())];
         };
-        let generation = viewer.frame.as_ref().map_or(0, |f| f.generation);
         let log = self.stage_drag.get_or_insert_with(|| StageDragLog {
             path: crop_path(&mapping, session.rect(), grip, frames),
             sent: 0,
             released: None,
             ticks: Vec::new(),
-            seen: generation,
+            seen: on_screen(app),
             shown: Vec::new(),
         });
-        if generation != log.seen {
-            log.seen = generation;
-            log.shown.push(now);
-        }
-        let (ops, done) = stage_drag(log, now, viewer.settled(), &format!("crop-drag {grip:?}"));
+        let (ops, done) = stage_drag(
+            log,
+            app,
+            now,
+            Message::Pointer,
+            &format!("crop-drag {grip:?}"),
+        );
         if done {
             self.stage_drag = None;
             self.advance();
         }
         ops
+    }
+}
+
+impl Script {
+    fn pan(&mut self, app: &App, now: Instant, pane: Pane, by: (f32, f32), frames: u32) -> Vec<Op> {
+        if app.compare().is_none() {
+            return vec![Op::Fail("pan: compare is not open".into())];
+        }
+        let (w, h) = app.pane_viewport_logical();
+        let log = self.stage_drag.get_or_insert_with(|| StageDragLog {
+            path: (0..=frames)
+                .map(|i| {
+                    let t = i as f32 / frames as f32;
+                    (w / 2.0 + by.0 * t, h / 2.0 + by.1 * t)
+                })
+                .collect(),
+            sent: 0,
+            released: None,
+            ticks: Vec::new(),
+            seen: on_screen(app),
+            shown: Vec::new(),
+        });
+        let message = move |pointer| Message::PanePointer(pane, pointer);
+        let (ops, done) = stage_drag(log, app, now, message, &format!("pan {pane:?}"));
+        if done {
+            self.stage_drag = None;
+            self.advance();
+        }
+        ops
+    }
+}
+
+/// The generations of the frames on screen: the viewer's, or each side's in compare.
+fn on_screen(app: &App) -> Vec<u64> {
+    let generation = |v: &crate::viewer::Viewer| v.frame.as_ref().map_or(0, |f| f.generation);
+    match (app.viewer(), app.compare()) {
+        (Some(viewer), _) => vec![generation(viewer)],
+        (None, Some(compare)) => vec![generation(&compare.left), generation(&compare.right)],
+        (None, None) => Vec::new(),
     }
 }
 
@@ -580,9 +652,19 @@ fn crop_path(
 
 /// One frame of a drag on the stage: the press, a move, the release, or, once the last
 /// render is on screen, the report. Returns the ops and whether the drag is over.
-fn stage_drag(log: &mut StageDragLog, now: Instant, settled: bool, name: &str) -> (Vec<Op>, bool) {
+fn stage_drag(
+    log: &mut StageDragLog,
+    app: &App,
+    now: Instant,
+    message: impl Fn(Pointer) -> Message,
+    name: &str,
+) -> (Vec<Op>, bool) {
+    let frames = on_screen(app);
+    let new = frames.iter().zip(&log.seen).filter(|(a, b)| a != b).count();
+    log.shown.extend(std::iter::repeat_n(now, new));
+    log.seen = frames;
     let pointer = |p: (f32, f32), first: bool| {
-        Op::Dispatch(Message::Pointer(if first {
+        Op::Dispatch(message(if first {
             Pointer::Pressed(p.0, p.1)
         } else {
             Pointer::Moved(p.0, p.1)
@@ -599,12 +681,9 @@ fn stage_drag(log: &mut StageDragLog, now: Instant, settled: bool, name: &str) -
     let Some(released) = log.released else {
         log.ticks.push(now);
         log.released = Some(now);
-        return (
-            vec![Op::Dispatch(Message::Pointer(Pointer::Released))],
-            false,
-        );
+        return (vec![Op::Dispatch(message(Pointer::Released))], false);
     };
-    if !settled {
+    if !app.settled() {
         return (Vec::new(), false);
     }
     (vec![Op::Log(stage_report(log, released, name))], true)
@@ -629,12 +708,12 @@ fn stage_report(log: &StageDragLog, released: Instant, name: &str) -> String {
     let renders = log.shown.iter().filter(|at| **at <= released).count();
     format!(
         "{name}: {} moves over {span:.0} ms ({fps:.1} fps), frame interval ms p50 {:.1} \
-         p95 {:.1} max {:.1}; {renders} renders shown while moving ({:.1} fps)",
+         p95 {:.1} max {:.1}; {renders} renders shown while moving ({:.1} fps a side)",
         log.path.len() - 1,
         at(0.5),
         at(0.95),
         at(1.0),
-        renders as f64 / (span / 1000.0).max(1e-9),
+        renders as f64 / log.seen.len().max(1) as f64 / (span / 1000.0).max(1e-9),
     )
 }
 
@@ -928,7 +1007,8 @@ mod tests {
     fn parses_crop_steps() {
         let steps = parse(
             "crop:3:2 crop:free crop:swap crop:guides=grid crop:angle=-2.5 \
-             crop-drag:br=-800:-600/90 crop-drag:move=10:0/2 crop-drag:rotate=8/60",
+             crop-drag:br=-800:-600/90 crop-drag:move=10:0/2 crop-drag:rotate=8/60 \
+             pan:left=-300:40/90 toggle:sync",
         )
         .unwrap();
         assert_eq!(
@@ -951,6 +1031,12 @@ mod tests {
                     grip: CropGrip::Turn(8.0),
                     frames: 60
                 },
+                Step::Pan {
+                    pane: Pane::Left,
+                    by: (-300.0, 40.0),
+                    frames: 90
+                },
+                Step::Toggle(Toggle::Sync),
             ]
         );
         for bad in [
@@ -960,6 +1046,8 @@ mod tests {
             "crop-drag:corner=1:1/3",
             "crop-drag:br=1/3",
             "crop-drag:rotate=8",
+            "pan:middle=1:1/3",
+            "pan:left=1/3",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }

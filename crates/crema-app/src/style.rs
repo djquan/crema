@@ -20,6 +20,10 @@ pub const BADGE_TEXT: Color = color!(0x1c1c1c);
 pub const REJECT: Color = color!(0xd9534f);
 pub const PICK: Color = color!(0xe8a33d);
 pub const ACCENT: Color = color!(0x4c84d8);
+/// Compare's pinned picture.
+pub const COMPARE: Color = color!(0x5cc8a8);
+/// The caption of compare's focused side.
+pub const FOCUSED: Color = color!(0x2f4f7f);
 pub const PANEL: Color = color!(0x323234);
 pub const RED: Color = color!(0xe05050);
 pub const GREEN: Color = color!(0x50c060);
