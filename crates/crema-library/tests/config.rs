@@ -7,7 +7,10 @@ use std::path::PathBuf;
 use common::TempDir;
 use crema_core::{Direction, Flag, Query, Rating, RatingFilter, SortKey};
 use crema_io::{ExportFormat, JpegQuality};
-use crema_library::{Config, ConfigError, Dirs, ExportDefaults, ExportKind, Root};
+use crema_library::{
+    AfterExport, Config, ConfigError, Dirs, ExportDefaults, ExportKind, MetadataPolicy,
+    NamePattern, Root, WindowPlacement, default_export_folder,
+};
 
 fn dirs(base: &TempDir) -> Dirs {
     Dirs {
@@ -28,6 +31,7 @@ fn customized() -> Config {
                 subfolders: false,
             },
         ],
+        last_folder: Some(PathBuf::from("/photos/scans")),
         last_query: Query {
             rating: RatingFilter::AtLeast(Rating::new(2).unwrap()),
             flag: Some(Flag::Rejected),
@@ -36,10 +40,20 @@ fn customized() -> Config {
             dir: Direction::Descending,
         },
         thumbnail_size: 256,
+        window: Some(WindowPlacement {
+            width: 1440.0,
+            height: 900.0,
+            x: Some(120.0),
+            y: Some(-40.0),
+        }),
         export: ExportDefaults {
             format: ExportKind::Tiff16,
             jpeg_quality: JpegQuality::new(77).unwrap(),
             long_edge: NonZeroU32::new(2048),
+            metadata: MetadataPolicy::Strip,
+            folder: Some(PathBuf::from("/exports/web")),
+            name_pattern: NamePattern::parse("{date}-{name}").unwrap(),
+            after: AfterExport::Reveal,
         },
     }
 }
@@ -66,6 +80,18 @@ fn defaults_are_what_the_app_starts_with() {
         ExportFormat::Jpeg(JpegQuality::new(90).unwrap())
     );
     assert_eq!(config.export.long_edge, None);
+    assert_eq!(config.export.metadata, MetadataPolicy::Keep);
+    assert_eq!(config.export.folder, None);
+    assert_eq!(config.export.name_pattern.to_string(), "{name}");
+    assert_eq!(config.export.after, AfterExport::Nothing);
+    assert_eq!(config.last_folder, None);
+    assert_eq!(config.window, None);
+    let folder = default_export_folder().expect("a home directory");
+    assert!(
+        folder.ends_with("Pictures/Crema Exports"),
+        "{}",
+        folder.display()
+    );
 }
 
 #[test]
@@ -101,6 +127,14 @@ fn the_file_is_plain_toml_a_person_can_edit() {
         "format = \"tiff16\"",
         "jpeg_quality = 77",
         "long_edge = 2048",
+        "last_folder = \"/photos/scans\"",
+        "[window]",
+        "width = 1440.0",
+        "y = -40.0",
+        "metadata = \"strip\"",
+        "folder = \"/exports/web\"",
+        "name_pattern = \"{date}-{name}\"",
+        "after = \"reveal\"",
     ] {
         assert!(text.contains(expected), "{expected:?} missing from\n{text}");
     }
@@ -139,6 +173,9 @@ fn invalid_values_are_parse_errors_naming_the_file() {
     for text in [
         "[export]\njpeg_quality = 0\n",
         "[export]\nlong_edge = 0\n",
+        "[export]\nname_pattern = \"{size}\"\n",
+        "[export]\nmetadata = \"some\"\n",
+        "[window]\nwidth = 800.0\n",
         "[last_query]\nrating = { at_least = 9 }\n",
         "thumbnail_size = \"big\"\n",
         "[[roots]\n",

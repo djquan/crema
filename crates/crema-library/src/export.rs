@@ -1,0 +1,348 @@
+//! Exporting: the full-size render the CLI and the app share, output file names, and the
+//! batch that writes them.
+
+use std::fmt;
+use std::fs;
+use std::io;
+use std::num::NonZeroU32;
+use std::panic::{self, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use crema_core::{CaptureTime, EditParams, Rating};
+use crema_io::{DecodeError, ExportFormat, KeptMetadata, Rgb16Image, decode, encode};
+use crema_pipeline::{OutputSpec, orient, render16};
+
+/// Decodes `file`, turns it upright, and renders it with `edits` at full size or shrunk to
+/// `long_edge`.
+pub fn develop(
+    file: &Path,
+    edits: &EditParams,
+    long_edge: Option<NonZeroU32>,
+) -> Result<Rgb16Image, DecodeError> {
+    let decoded = decode(file)?;
+    let upright = orient(&decoded.image, decoded.exif.orientation);
+    let spec = long_edge.map_or(OutputSpec::Full, |edge| OutputSpec::LongEdge(edge.get()));
+    let rendered = render16(&upright, edits, spec);
+    Ok(
+        Rgb16Image::new(rendered.width, rendered.height, rendered.rgb16)
+            .expect("render16 returns three samples per pixel"),
+    )
+}
+
+/// The extension an export in `format` gets.
+pub fn extension(format: ExportFormat) -> &'static str {
+    match format {
+        ExportFormat::Jpeg(_) => "jpg",
+        ExportFormat::Png => "png",
+        ExportFormat::Tiff16 => "tif",
+    }
+}
+
+/// An output file name without its extension, with tokens: `{name}` the source's file stem,
+/// `{n}` the position in the batch, `{date}` the capture date, `{rating}` the stars.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct NamePattern {
+    text: String,
+    pieces: Vec<Piece>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Piece {
+    Text(String),
+    Name,
+    Index,
+    Date,
+    Rating,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum PatternError {
+    #[error("the file name is empty")]
+    Empty,
+    #[error("unknown token {{{0}}}; use {{name}}, {{n}}, {{date}}, or {{rating}}")]
+    UnknownToken(String),
+    #[error("a {{ is not closed")]
+    Unclosed,
+    #[error("a file name cannot contain {0:?}")]
+    Forbidden(char),
+}
+
+/// What a name pattern fills its tokens from.
+#[derive(Clone, Copy, Debug)]
+pub struct NameFields<'a> {
+    pub stem: &'a str,
+    /// One-based.
+    pub index: usize,
+    /// How many files the batch writes; `{n}` is padded to its width.
+    pub count: usize,
+    pub captured: Option<CaptureTime>,
+    pub rating: Rating,
+}
+
+impl NamePattern {
+    pub fn parse(text: &str) -> Result<NamePattern, PatternError> {
+        if text.trim().is_empty() {
+            return Err(PatternError::Empty);
+        }
+        if let Some(c) = text.chars().find(|c| matches!(c, '/' | '\\' | '\0' | ':')) {
+            return Err(PatternError::Forbidden(c));
+        }
+        let mut pieces = Vec::new();
+        let mut rest = text;
+        while let Some(open) = rest.find('{') {
+            if open > 0 {
+                pieces.push(Piece::Text(rest[..open].to_owned()));
+            }
+            let close = rest[open..].find('}').ok_or(PatternError::Unclosed)? + open;
+            pieces.push(match &rest[open + 1..close] {
+                "name" => Piece::Name,
+                "n" => Piece::Index,
+                "date" => Piece::Date,
+                "rating" => Piece::Rating,
+                other => return Err(PatternError::UnknownToken(other.to_owned())),
+            });
+            rest = &rest[close + 1..];
+        }
+        if !rest.is_empty() {
+            pieces.push(Piece::Text(rest.to_owned()));
+        }
+        Ok(NamePattern {
+            text: text.to_owned(),
+            pieces,
+        })
+    }
+
+    pub fn expand(&self, fields: &NameFields<'_>) -> String {
+        let width = fields.count.max(1).to_string().len();
+        let mut out = String::new();
+        for piece in &self.pieces {
+            match piece {
+                Piece::Text(text) => out.push_str(text),
+                Piece::Name => out.push_str(fields.stem),
+                Piece::Index => out.push_str(&format!("{:0width$}", fields.index)),
+                Piece::Date => out.push_str(&match fields.captured {
+                    Some(time) => {
+                        let (y, m, d, ..) = time.civil();
+                        format!("{y:04}-{m:02}-{d:02}")
+                    }
+                    None => "undated".to_owned(),
+                }),
+                Piece::Rating => out.push_str(&fields.rating.stars().to_string()),
+            }
+        }
+        out
+    }
+}
+
+impl Default for NamePattern {
+    fn default() -> NamePattern {
+        NamePattern::parse("{name}").expect("a valid pattern")
+    }
+}
+
+impl fmt::Display for NamePattern {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl TryFrom<String> for NamePattern {
+    type Error = PatternError;
+
+    fn try_from(text: String) -> Result<NamePattern, PatternError> {
+        NamePattern::parse(&text)
+    }
+}
+
+impl From<NamePattern> for String {
+    fn from(pattern: NamePattern) -> String {
+        pattern.text
+    }
+}
+
+/// Writes `bytes` to `dir/stem.ext`, or to `stem-1.ext`, `stem-2.ext`, and so on when that
+/// name is taken. Never replaces a file, even one that appears while this runs: the bytes go
+/// to a temporary file that is then hard-linked to a name only if the name is free.
+pub fn write_new(dir: &Path, stem: &str, ext: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let tmp = dir.join(format!(
+        ".crema-export.{}.{}.tmp",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| {
+        let mut file = fs::File::create(&tmp)?;
+        io::Write::write_all(&mut file, bytes)?;
+        file.sync_all()?;
+        for n in 0u32.. {
+            let name = match n {
+                0 => format!("{stem}.{ext}"),
+                n => format!("{stem}-{n}.{ext}"),
+            };
+            let dest = dir.join(name);
+            match fs::hard_link(&tmp, &dest) {
+                Ok(()) => return Ok(dest),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!("u32 names run out only after four billion collisions")
+    })();
+    let _ = fs::remove_file(&tmp);
+    result
+}
+
+/// One file of a batch: the source to render, its edits, the output name without extension,
+/// and the metadata to keep, if any.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExportItem {
+    pub source: PathBuf,
+    pub edits: EditParams,
+    pub stem: String,
+    pub metadata: Option<KeptMetadata>,
+}
+
+/// How every file of a batch is written.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExportSettings {
+    pub format: ExportFormat,
+    pub long_edge: Option<NonZeroU32>,
+    pub folder: PathBuf,
+}
+
+/// Renders, encodes, and writes one item, returning the path written.
+pub fn export_item(item: &ExportItem, settings: &ExportSettings) -> Result<PathBuf, String> {
+    let label = |e: &dyn fmt::Display| format!("{}: {e}", item.source.display());
+    let image = develop(&item.source, &item.edits, settings.long_edge).map_err(|e| label(&e))?;
+    let bytes = encode(&image, settings.format, item.metadata.as_ref()).map_err(|e| label(&e))?;
+    fs::create_dir_all(&settings.folder).map_err(|e| label(&e))?;
+    write_new(
+        &settings.folder,
+        &item.stem,
+        extension(settings.format),
+        &bytes,
+    )
+    .map_err(|e| format!("{}: {e}", settings.folder.display()))
+}
+
+/// Exports `items` in order, calling `done` with each one's index and outcome. Stops before
+/// the next item once `cancel` is set; returns whether it was. A panic fails only the item
+/// it happened in.
+pub fn export_batch(
+    items: &[ExportItem],
+    settings: &ExportSettings,
+    cancel: &AtomicBool,
+    mut done: impl FnMut(usize, Result<PathBuf, String>),
+) -> bool {
+    for (index, item) in items.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return true;
+        }
+        let outcome = panic::catch_unwind(AssertUnwindSafe(|| export_item(item, settings)))
+            .unwrap_or_else(|_| Err(format!("{}: the export crashed", item.source.display())));
+        done(index, outcome);
+    }
+    cancel.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fields(stem: &str, index: usize, count: usize) -> NameFields<'_> {
+        NameFields {
+            stem,
+            index,
+            count,
+            captured: CaptureTime::from_civil(2026, 9, 2, 10, 15, 30),
+            rating: Rating::new(3).unwrap(),
+        }
+    }
+
+    #[test]
+    fn every_token_expands() {
+        let pattern = NamePattern::parse("{date}_{name}-{n} ({rating}★)").unwrap();
+        assert_eq!(
+            pattern.expand(&fields("DSC00294", 7, 120)),
+            "2026-09-02_DSC00294-007 (3★)"
+        );
+        assert_eq!(pattern.to_string(), "{date}_{name}-{n} ({rating}★)");
+    }
+
+    #[test]
+    fn the_index_pads_to_the_batch_width() {
+        let pattern = NamePattern::parse("{n}").unwrap();
+        assert_eq!(pattern.expand(&fields("a", 1, 1)), "1");
+        assert_eq!(pattern.expand(&fields("a", 3, 9)), "3");
+        assert_eq!(pattern.expand(&fields("a", 3, 10)), "03");
+        assert_eq!(pattern.expand(&fields("a", 1000, 1000)), "1000");
+    }
+
+    #[test]
+    fn an_undated_asset_says_so() {
+        let pattern = NamePattern::parse("{date}").unwrap();
+        let undated = NameFields {
+            captured: None,
+            ..fields("a", 1, 1)
+        };
+        assert_eq!(pattern.expand(&undated), "undated");
+    }
+
+    #[test]
+    fn plain_text_and_the_default_pattern() {
+        assert_eq!(
+            NamePattern::parse("holiday")
+                .unwrap()
+                .expand(&fields("x", 1, 2)),
+            "holiday"
+        );
+        assert_eq!(
+            NamePattern::default().expand(&fields("IMG_4002", 1, 1)),
+            "IMG_4002"
+        );
+    }
+
+    #[test]
+    fn bad_patterns_are_rejected_with_a_reason() {
+        assert_eq!(NamePattern::parse(""), Err(PatternError::Empty));
+        assert_eq!(NamePattern::parse("  "), Err(PatternError::Empty));
+        assert_eq!(
+            NamePattern::parse("{size}"),
+            Err(PatternError::UnknownToken("size".into()))
+        );
+        assert_eq!(NamePattern::parse("{name"), Err(PatternError::Unclosed));
+        assert_eq!(
+            NamePattern::parse("a/{name}"),
+            Err(PatternError::Forbidden('/'))
+        );
+        assert_eq!(NamePattern::parse("a:b"), Err(PatternError::Forbidden(':')));
+        assert!(
+            PatternError::UnknownToken("x".into())
+                .to_string()
+                .contains("{name}")
+        );
+    }
+
+    #[test]
+    fn patterns_round_trip_through_toml_and_reject_bad_text() {
+        #[derive(Debug, serde::Deserialize, serde::Serialize)]
+        struct Doc {
+            pattern: NamePattern,
+        }
+        let doc: Doc = toml::from_str("pattern = \"{name}-{n}\"").unwrap();
+        assert_eq!(doc.pattern, NamePattern::parse("{name}-{n}").unwrap());
+        assert_eq!(toml::to_string(&doc).unwrap(), "pattern = \"{name}-{n}\"\n");
+        let err = toml::from_str::<Doc>("pattern = \"{nope}\"").unwrap_err();
+        assert!(err.to_string().contains("unknown token"), "{err}");
+    }
+
+    #[test]
+    fn extensions_follow_the_format() {
+        let jpeg = ExportFormat::Jpeg(crema_io::JpegQuality::new(80).unwrap());
+        assert_eq!(extension(jpeg), "jpg");
+        assert_eq!(extension(ExportFormat::Png), "png");
+        assert_eq!(extension(ExportFormat::Tiff16), "tif");
+    }
+}
