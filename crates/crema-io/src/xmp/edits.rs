@@ -1,7 +1,8 @@
 use crema_core::EditParams;
 
-/// Why a `crema:Edits` value could not be read. Callers treat any of these as default edits;
-/// the stored value is left in the sidecar untouched until Crema writes new edits.
+/// Why a `crema:Edits` value could not be read. Callers show default edits then, and a
+/// write of edits is refused so the stored value is never replaced by what this version
+/// could not read.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum EditsError {
     #[error("crema:Edits holds markup, not text")]
@@ -10,14 +11,39 @@ pub enum EditsError {
     Malformed(#[from] toml::de::Error),
 }
 
-/// The text stored in `crema:Edits`. TOML today; this and `decode_edits` are the only two
-/// places that know it.
+/// The text stored in `crema:Edits`. TOML today; this, `decode_edits`, and `merge_edits`
+/// are the only places that know it.
 pub fn encode_edits(edits: &EditParams) -> Result<String, toml::ser::Error> {
     toml::to_string(edits)
 }
 
 pub fn decode_edits(text: &str) -> Result<EditParams, EditsError> {
     Ok(toml::from_str(text)?)
+}
+
+/// The text that stores `ours` in place of `stored`. Each of Crema's modules is replaced
+/// whole; anything else in `stored`, a module a newer Crema added, is kept as it is. A
+/// `stored` this version cannot read is an error, since replacing it would lose the edit it
+/// holds.
+pub fn merge_edits(stored: &str, ours: &EditParams) -> Result<String, MergeError> {
+    decode_edits(stored)?;
+    let mut table: toml::Table = toml::from_str(stored).map_err(EditsError::Malformed)?;
+    for key in EditParams::MODULE_KEYS {
+        table.remove(key);
+    }
+    if table.is_empty() {
+        return Ok(encode_edits(ours)?);
+    }
+    table.extend(toml::Table::try_from(ours)?);
+    Ok(toml::to_string(&table)?)
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum MergeError {
+    #[error(transparent)]
+    Unreadable(#[from] EditsError),
+    #[error(transparent)]
+    Encode(#[from] toml::ser::Error),
 }
 
 #[cfg(test)]
@@ -64,5 +90,52 @@ mod tests {
     fn unknown_fields_are_ignored_for_forward_compatibility() {
         let edits = decode_edits("future_module = 1\n[tone]\nenabled = true\n").unwrap();
         assert!(edits.tone.enabled);
+    }
+
+    #[test]
+    fn merging_replaces_our_modules_and_keeps_the_rest() {
+        let stored = "[film_grain]\nenabled = true\n\n[film_grain.params]\namount = 0.3\n\n[tone]\nenabled = true\n\n[tone.params]\nexposure_ev = 1.0\n";
+        let mut ours = decode_edits(stored).unwrap();
+        assert_eq!(ours.tone.params.exposure_ev, 1.0);
+        ours.white_balance.enabled = true;
+        ours.white_balance.params.temperature_k = 6200.0;
+        ours.tone.params.exposure_ev = 0.5;
+        let merged = merge_edits(stored, &ours).unwrap();
+        assert!(merged.contains("[film_grain.params]\namount = 0.3"), "{merged}");
+        assert!(merged.contains("exposure_ev = 0.5"), "{merged}");
+        assert!(merged.contains("temperature_k = 6200.0"), "{merged}");
+        assert!(!merged.contains("exposure_ev = 1.0"), "{merged}");
+        assert_eq!(decode_edits(&merged).unwrap(), ours);
+
+        let cleared = merge_edits(stored, &EditParams::default()).unwrap();
+        assert!(cleared.contains("[film_grain]"), "{cleared}");
+        assert!(!cleared.contains("[tone]"), "{cleared}");
+        assert_eq!(decode_edits(&cleared).unwrap(), EditParams::default());
+    }
+
+    #[test]
+    fn merging_into_a_document_with_only_our_modules_encodes_as_before() {
+        let mut ours = EditParams::default();
+        ours.tone.enabled = true;
+        ours.tone.params.exposure_ev = 1.0;
+        let stored = "[vignette]\nenabled = true\n";
+        assert_eq!(merge_edits(stored, &ours).unwrap(), encode_edits(&ours).unwrap());
+        assert_eq!(merge_edits("", &ours).unwrap(), encode_edits(&ours).unwrap());
+    }
+
+    #[test]
+    fn merging_refuses_what_it_cannot_read() {
+        let mut ours = EditParams::default();
+        ours.tone.enabled = true;
+        for stored in [
+            "[tone\n",
+            "[geometry]\nenabled = true\n[geometry.params]\nrotation = \"deg45\"\n",
+            "tone = 3\n",
+        ] {
+            assert!(
+                matches!(merge_edits(stored, &ours), Err(MergeError::Unreadable(_))),
+                "{stored:?}"
+            );
+        }
     }
 }

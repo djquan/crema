@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use crema_core::{Asset, EditParams, Flag, Keyword, KeywordPath, Rating};
 
 pub use edits::{EditsError, decode_edits, encode_edits};
+use edits::{MergeError, merge_edits};
 pub use scan::CREMA_NS;
 use scan::{Children, InsertionPoint, Item, Prop, RDF_NS, Site, Value, indent_at};
 
@@ -37,6 +38,12 @@ pub enum XmpError {
     NoDescription,
     #[error("could not encode edits: {0}")]
     EncodeEdits(#[from] toml::ser::Error),
+    /// Writing edits over a `crema:Edits` this version cannot read would lose the edit it
+    /// holds, so the sidecar's edits can only be read.
+    #[error("its edits cannot be changed by this version of Crema: {0}")]
+    UnreadableEdits(EditsError),
+    #[error("its edits were written by a newer Crema (version {0}) and can only be read")]
+    NewerEdits(String),
 }
 
 /// What Crema reads from a sidecar. A missing property reads as its default.
@@ -128,7 +135,9 @@ impl KeywordChange {
     }
 }
 
-const CREMA_VERSION: &str = "1";
+/// The format version this build writes into `crema:Version`. A sidecar carrying a higher
+/// one was written by a newer Crema whose edits this build may read but must not rewrite.
+const CREMA_VERSION: u32 = 1;
 
 pub(crate) const MINIMAL_DOCUMENT: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="Crema">
  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
@@ -268,8 +277,40 @@ enum NewValue {
 pub fn patch(doc: &str, change: &SidecarChange) -> Result<String, XmpError> {
     let scan = scan::scan(doc)?;
     let layout = Layout::of(doc);
-    let edits = change.edits.as_ref().map(encode_edits).transpose()?;
+    let value = |prop: Prop| scan.found.iter().find(|f| f.prop == prop).map(|f| &f.value);
+    let stored_version = match value(Prop::Version) {
+        Some(Value::Text(text)) => Some(text.trim().to_string()),
+        _ => None,
+    };
+    let version = stored_version
+        .as_deref()
+        .map(|text| text.parse::<u32>().map_err(|_| text.to_string()));
+    let edits = change
+        .edits
+        .as_ref()
+        .map(|ours| match &version {
+            Some(Ok(n)) if *n > CREMA_VERSION => Err(XmpError::NewerEdits(n.to_string())),
+            Some(Err(text)) => Err(XmpError::NewerEdits(text.clone())),
+            _ => match value(Prop::Edits) {
+                None => Ok(encode_edits(ours)?),
+                Some(Value::Text(stored)) => merge_edits(stored, ours).map_err(|e| match e {
+                    MergeError::Unreadable(e) => XmpError::UnreadableEdits(e),
+                    MergeError::Encode(e) => XmpError::EncodeEdits(e),
+                }),
+                Some(Value::Markup | Value::Items(_)) => {
+                    Err(XmpError::UnreadableEdits(EditsError::NotText))
+                }
+            },
+        })
+        .transpose()?;
     let touches_crema = change.flag.is_some() || edits.is_some();
+    // Never below what is stored: a flag written by this build must not make a newer
+    // Crema's sidecar look like this build's.
+    let new_version = match &version {
+        Some(Ok(n)) => n.max(&CREMA_VERSION).to_string(),
+        Some(Err(text)) => text.clone(),
+        None => CREMA_VERSION.to_string(),
+    };
     let has_hierarchical = scan
         .found
         .iter()
@@ -290,7 +331,7 @@ pub fn patch(doc: &str, change: &SidecarChange) -> Result<String, XmpError> {
         };
         match prop {
             Prop::Rating => change.rating.map(|r| NewValue::Text(r.stars().to_string())),
-            Prop::Version => touches_crema.then(|| NewValue::Text(CREMA_VERSION.to_string())),
+            Prop::Version => touches_crema.then(|| NewValue::Text(new_version.clone())),
             Prop::Flag => change
                 .flag
                 .map(|f| NewValue::Text(flag_value(f).to_string())),

@@ -32,6 +32,23 @@ pub struct EditParams {
 }
 
 impl EditParams {
+    /// The stored name of each module, in panel order. A stored edit holds one table per
+    /// module under these keys; anything else in it belongs to a newer Crema and is kept as
+    /// it is when a module is rewritten.
+    pub const MODULE_KEYS: [&str; 11] = [
+        "geometry",
+        "white_balance",
+        "tone",
+        "enhance",
+        "detail",
+        "levels",
+        "curves",
+        "hsl",
+        "black_white",
+        "split_toning",
+        "vignette",
+    ];
+
     /// Each module's enable checkbox, in panel order.
     pub fn enabled(&self) -> [bool; 11] {
         [
@@ -433,6 +450,29 @@ mod tests {
                 .all(|b| b.hue == 0.0 && b.saturation == 0.0 && b.luminance == 0.0)
         );
         assert_eq!(edits.vignette.params.amount, 0.0);
+    }
+
+    #[test]
+    fn module_keys_are_the_stored_table_names_in_panel_order() {
+        let mut every_module = EditParams::default();
+        every_module.geometry.enabled = true;
+        every_module.white_balance.enabled = true;
+        every_module.tone.enabled = true;
+        every_module.enhance.enabled = true;
+        every_module.detail.enabled = true;
+        every_module.levels.enabled = true;
+        every_module.curves.enabled = true;
+        every_module.hsl.enabled = true;
+        every_module.black_white.enabled = true;
+        every_module.split_toning.enabled = true;
+        every_module.vignette.enabled = true;
+        assert_eq!(every_module.enabled(), [true; 11]);
+        let table = toml::Table::try_from(&every_module).unwrap();
+        let mut keys: Vec<&str> = table.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        let mut expected = EditParams::MODULE_KEYS.to_vec();
+        expected.sort_unstable();
+        assert_eq!(keys, expected);
     }
 
     #[test]

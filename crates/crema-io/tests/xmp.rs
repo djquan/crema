@@ -1066,6 +1066,130 @@ fn a_jpeg_sharing_its_stem_does_not_read_stem_xmp() {
     }
 }
 
+/// A sidecar from a newer Crema whose edits this build cannot read loads as unedited, but
+/// a write of edits must not replace what it holds: it is refused, while rating, flag, and
+/// keyword writes still land and leave the edits and the version as they were.
+#[test]
+fn edits_this_version_cannot_read_are_never_overwritten() {
+    let dir = TempDir::new("newer-edits");
+    let asset = single(dir.copy_raw_fixture("IMG_4002.JPG"));
+    let future = "[tone]\nenabled = true\n\n[tone.params]\nexposure_ev = 1.0\n\n[geometry]\nenabled = true\n\n[geometry.params]\nrotation = \"deg45\"\n";
+    let doc = format!(
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:crema="https://crema.photo/ns/1.0/" xmp:Rating="4" crema:Version="2" crema:Edits="{}"/></rdf:RDF></x:xmpmeta>"#,
+        future.replace('"', "&quot;").replace('\n', "&#xA;")
+    );
+    fs::write(asset.sidecar_path(), &doc).unwrap();
+    let read = xmp::read(&asset).unwrap();
+    assert!(matches!(read.edits, Err(EditsError::Malformed(_))), "{:?}", read.edits);
+
+    let mut wb = EditParams::default();
+    wb.white_balance.enabled = true;
+    wb.white_balance.params.temperature_k = 6200.0;
+    let refused = xmp::write(
+        &asset,
+        &SidecarChange {
+            edits: Some(wb.clone()),
+            ..SidecarChange::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(refused, XmpError::NewerEdits(ref v) if v == "2"), "{refused}");
+    assert_eq!(fs::read_to_string(asset.sidecar_path()).unwrap(), doc, "untouched");
+
+    xmp::write(
+        &asset,
+        &SidecarChange {
+            rating: Some(rating(1)),
+            flag: Some(Flag::Picked),
+            keywords: exactly(&["Sunset"]),
+            ..SidecarChange::default()
+        },
+    )
+    .unwrap();
+    let after = fs::read_to_string(asset.sidecar_path()).unwrap();
+    assert!(after.contains("crema:Version=\"2\""), "the version is never lowered: {after}");
+    assert!(after.contains(&format!("crema:Edits=\"{}\"", future.replace('"', "&quot;").replace('\n', "&#xA;"))), "{after}");
+    let read = xmp::read(&asset).unwrap();
+    assert_eq!((read.rating, read.flag), (rating(1), Flag::Picked));
+    assert_eq!(shown(&read), ["Sunset"]);
+
+    // The same edits at this build's version: unreadable, so still refused, but by what
+    // they hold rather than by the version.
+    fs::write(asset.sidecar_path(), doc.replace("crema:Version=\"2\"", "crema:Version=\"1\"")).unwrap();
+    let refused = xmp::write(
+        &asset,
+        &SidecarChange {
+            edits: Some(wb),
+            ..SidecarChange::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(refused, XmpError::UnreadableEdits(EditsError::Malformed(_))), "{refused}");
+    assert!(refused.to_string().contains("cannot be changed by this version"), "{refused}");
+}
+
+/// A module this version does not know, in a sidecar it can otherwise read, survives every
+/// edit this version writes.
+#[test]
+fn modules_from_a_newer_version_survive_an_edit() {
+    let dir = TempDir::new("future-module");
+    let asset = single(dir.copy_raw_fixture("IMG_4002.JPG"));
+    let future = "[film_grain]\nenabled = true\n\n[film_grain.params]\namount = 0.3\n\n[tone]\nenabled = true\n\n[tone.params]\nexposure_ev = 1.0\n";
+    let doc = format!(
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:crema="https://crema.photo/ns/1.0/" crema:Version="1" crema:Edits="{}"/></rdf:RDF></x:xmpmeta>"#,
+        future.replace('"', "&quot;").replace('\n', "&#xA;")
+    );
+    fs::write(asset.sidecar_path(), &doc).unwrap();
+    let mut edits = xmp::read(&asset).unwrap().edits.unwrap();
+    assert_eq!(edits.tone.params.exposure_ev, 1.0);
+    edits.white_balance.enabled = true;
+    edits.white_balance.params.temperature_k = 6200.0;
+    xmp::write(
+        &asset,
+        &SidecarChange {
+            edits: Some(edits.clone()),
+            ..SidecarChange::default()
+        },
+    )
+    .unwrap();
+    let read = xmp::read(&asset).unwrap();
+    assert_eq!(read.edits.unwrap(), edits);
+    let after = fs::read_to_string(asset.sidecar_path()).unwrap();
+    assert!(after.contains("[film_grain.params]&#xA;amount = 0.3"), "{after}");
+    assert!(after.contains("temperature_k = 6200.0"), "{after}");
+    assert!(after.contains("exposure_ev = 1.0"), "{after}");
+
+    xmp::write(
+        &asset,
+        &SidecarChange {
+            edits: Some(EditParams::default()),
+            ..SidecarChange::default()
+        },
+    )
+    .unwrap();
+    let after = fs::read_to_string(asset.sidecar_path()).unwrap();
+    assert!(after.contains("[film_grain.params]&#xA;amount = 0.3"), "{after}");
+    assert!(!after.contains("[tone]"), "{after}");
+    assert_eq!(xmp::read(&asset).unwrap().edits.unwrap(), EditParams::default());
+}
+
+#[test]
+fn a_version_this_build_cannot_parse_is_kept_and_locks_edits() {
+    let doc = ELEMENT_FORM.replace("<c:Version>1</c:Version>", "<c:Version>2.1-beta</c:Version>");
+    let patched = xmp::patch(
+        &doc,
+        &SidecarChange {
+            flag: Some(Flag::Picked),
+            ..SidecarChange::default()
+        },
+    )
+    .unwrap();
+    assert!(patched.contains("<c:Version>2.1-beta</c:Version>"), "{patched}");
+    assert!(patched.contains("<c:Flag>picked</c:Flag>"), "{patched}");
+    let refused = xmp::patch(&doc, &full_change()).unwrap_err();
+    assert!(matches!(refused, XmpError::NewerEdits(ref v) if v == "2.1-beta"), "{refused}");
+}
+
 #[test]
 fn a_change_that_leaves_the_document_as_it_is_writes_nothing() {
     let dir = TempDir::new("noop");
