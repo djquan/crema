@@ -382,6 +382,70 @@ fn the_scan_read_agrees_with_the_full_read_on_every_fixture() {
     assert_eq!(images, 8, "ARW, two DNGs, two ORFs, two JPEGs, HEIC");
 }
 
+/// A truncated ARW makes rawler panic mid-decode. Every entry point turns that into an error.
+#[test]
+fn a_raw_that_crashes_rawler_is_an_error_not_a_panic() {
+    let dir = common::TempDir::new("truncated");
+    let whole = std::fs::read(raw_fixture("DSC00294.ARW")).unwrap();
+    let half = dir.path().join("half.ARW");
+    std::fs::write(&half, &whole[..whole.len() / 2]).unwrap();
+    match decode(&half) {
+        Err(DecodeError::Panicked { path, message }) => {
+            assert_eq!(path, half);
+            assert!(!message.is_empty());
+        }
+        other => panic!("expected a contained panic, got {other:?}"),
+    }
+    assert!(matches!(
+        decode_scaled(&half, 256),
+        Err(DecodeError::Panicked { .. })
+    ));
+    let full = ShotInfo::from(read_exif(&half).unwrap());
+    assert_eq!(
+        read_shot_info(&half).unwrap(),
+        full,
+        "metadata sits before the cut"
+    );
+}
+
+#[test]
+fn truncated_and_garbage_raws_never_panic() {
+    let dir = common::TempDir::new("damaged");
+    for name in ["DSC00294.ARW", "IMG_4095.DNG", "P8050110.ORF"] {
+        let whole = std::fs::read(raw_fixture(name)).unwrap();
+        for percent in [1, 10, 50, 90] {
+            let path = dir.path().join(format!("{percent}-{name}"));
+            std::fs::write(&path, &whole[..whole.len() * percent / 100]).unwrap();
+            assert!(decode(&path).is_err(), "{}", path.display());
+            let _ = read_exif(&path);
+            let _ = read_shot_info(&path);
+            let _ = embedded_preview(&path);
+        }
+    }
+    let noise: Vec<u8> = (0u32..300_000)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+        .collect();
+    for name in [
+        "noise.ARW",
+        "noise.DNG",
+        "noise.ORF",
+        "noise.CR3",
+        "empty.NEF",
+    ] {
+        let path = dir.path().join(name);
+        let bytes = if name.starts_with("empty") {
+            &[][..]
+        } else {
+            &noise
+        };
+        std::fs::write(&path, bytes).unwrap();
+        assert!(decode(&path).is_err(), "{name}");
+        assert!(read_exif(&path).is_err(), "{name}");
+        assert!(read_shot_info(&path).is_err(), "{name}");
+        assert!(embedded_preview(&path).is_err(), "{name}");
+    }
+}
+
 #[test]
 fn embedded_previews() {
     let arw = embedded_preview(&raw_fixture("DSC00294.ARW"))

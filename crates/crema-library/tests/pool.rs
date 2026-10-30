@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use common::TempDir;
 use crema_core::{Asset, AssetId, EditParams, File, SidecarName};
-use crema_library::{PriorityPool, ThumbCache, ThumbError, ThumbSource, thumb_pool};
+use crema_library::{
+    JobPanicked, PoolResults, PriorityPool, ThumbCache, ThumbError, ThumbSource, thumb_pool,
+};
 
 fn id(n: usize) -> AssetId {
     Asset::Single {
@@ -53,7 +55,7 @@ impl Gate {
 
 /// A pool whose `workers` threads are each parked inside a blocker job, so everything
 /// requested afterwards waits in the queue until the gate opens.
-fn parked(workers: usize) -> (PriorityPool<usize>, Receiver<(AssetId, usize)>, Arc<Gate>) {
+fn parked(workers: usize) -> (PriorityPool<usize>, PoolResults<usize>, Arc<Gate>) {
     let (gate, started) = Gate::new();
     let worker_gate = Arc::clone(&gate);
     let (pool, results) = PriorityPool::new(workers, move |n| worker_gate.pass(n));
@@ -69,16 +71,13 @@ fn parked(workers: usize) -> (PriorityPool<usize>, Receiver<(AssetId, usize)>, A
     (pool, results, gate)
 }
 
-fn drain(
-    pool: PriorityPool<usize>,
-    results: Receiver<(AssetId, usize)>,
-    gate: &Gate,
-) -> Vec<usize> {
+fn drain(pool: PriorityPool<usize>, results: PoolResults<usize>, gate: &Gate) -> Vec<usize> {
     gate.open();
     pool.finish();
     results
         .iter()
         .map(|(asset, n)| {
+            let n = n.expect("no job panics");
             assert_eq!(asset, id(n), "result carries its asset's id");
             n
         })
@@ -155,7 +154,7 @@ fn a_repeated_request_replaces_the_waiting_one() {
     assert_eq!(pool.pending(), 2);
     gate.open();
     pool.finish();
-    let got: Vec<(usize, &str)> = results.iter().map(|(_, r)| r).collect();
+    let got: Vec<(usize, &str)> = results.iter().map(|(_, r)| r.unwrap()).collect();
     assert_eq!(got, vec![(1000, "blocker"), (3, "fresh"), (4, "four")]);
 }
 
@@ -187,7 +186,7 @@ fn clear_and_drop_discard_jobs_that_have_not_started() {
     std::thread::sleep(Duration::from_millis(50));
     gate.open();
     dropper.join().unwrap();
-    let ran: Vec<usize> = results.iter().map(|(_, n)| n).collect();
+    let ran: Vec<usize> = results.iter().map(|(_, n)| n.unwrap()).collect();
     assert_eq!(ran, vec![1000], "only the job in flight finishes");
 }
 
@@ -199,6 +198,54 @@ fn workers_stop_when_the_receiver_is_gone() {
         pool.request(id(n), n, n);
     }
     pool.finish();
+}
+
+#[test]
+fn a_panicking_job_delivers_an_error_and_its_worker_carries_on() {
+    let (pool, results) = PriorityPool::new(1, |n: usize| {
+        if n == 3 {
+            panic!("job 3 is broken");
+        }
+        n * 10
+    });
+    for n in 0..6 {
+        pool.request(id(n), n, n);
+    }
+    pool.finish();
+    let got: Vec<(AssetId, Result<usize, JobPanicked>)> = results.iter().collect();
+    let broken = Err(JobPanicked("job 3 is broken".into()));
+    assert_eq!(
+        got,
+        vec![
+            (id(0), Ok(0)),
+            (id(1), Ok(10)),
+            (id(2), Ok(20)),
+            (id(3), broken),
+            (id(4), Ok(40)),
+            (id(5), Ok(50)),
+        ],
+        "the one worker ran 4 and 5 after 3 panicked with a &str, the others with a String"
+    );
+}
+
+#[test]
+fn every_job_panicking_on_every_worker_still_delivers_each_and_finishes() {
+    let (pool, results) = PriorityPool::new(2, |n: usize| -> usize { panic!("{}", n) });
+    for n in 0..20 {
+        pool.request(id(n), n, n);
+    }
+    pool.finish();
+    let mut got: Vec<(AssetId, Result<usize, JobPanicked>)> = results.iter().collect();
+    got.sort_by_key(|(asset, _)| *asset);
+    let mut expected: Vec<(AssetId, Result<usize, JobPanicked>)> = (0..20)
+        .map(|n| (id(n), Err(JobPanicked(n.to_string()))))
+        .collect();
+    expected.sort_by_key(|(asset, _)| *asset);
+    assert_eq!(got, expected);
+    assert_eq!(
+        JobPanicked("boom".into()).to_string(),
+        "the job panicked: boom"
+    );
 }
 
 #[test]
@@ -217,7 +264,7 @@ fn the_thumbnail_pool_delivers_each_asset_by_id() {
         pool.request(asset.id(), index, (asset.clone(), EditParams::default()));
     }
     pool.finish();
-    let by_id: HashMap<AssetId, _> = results.iter().collect();
+    let by_id: HashMap<AssetId, _> = results.iter().map(|(id, r)| (id, r.unwrap())).collect();
     assert_eq!(by_id.len(), 3);
     let source = |i: usize| by_id[&assets[i].id()].as_ref().map(|t| t.source);
     assert_eq!(source(0).unwrap(), ThumbSource::Encoded);

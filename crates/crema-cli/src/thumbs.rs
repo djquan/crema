@@ -49,18 +49,22 @@ pub fn run(dir: &Path, cache: Option<&Path>) -> Result<(), String> {
     let mut sources: BTreeMap<ThumbSource, (usize, Duration)> = BTreeMap::new();
     let mut failures: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
     let mut total = 0;
-    for (_, (result, took)) in results {
+    for (_, outcome) in results {
         total += 1;
-        match result {
-            Ok(thumb) => {
+        match outcome {
+            Ok((Ok(thumb), took)) => {
                 let (count, time) = sources.entry(thumb.source).or_default();
                 *count += 1;
                 *time += took;
             }
-            Err(e) => failures
+            Ok((Err(e), _)) => failures
                 .entry(failure_label(&e))
                 .or_default()
                 .push(e.to_string()),
+            Err(panicked) => failures
+                .entry("panicked")
+                .or_default()
+                .push(panicked.to_string()),
         }
     }
     let wall = started.elapsed();

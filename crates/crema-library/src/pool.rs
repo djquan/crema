@@ -1,6 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::ops::Range;
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -10,7 +11,8 @@ use crema_core::{Asset, AssetId, EditParams};
 use crate::thumbs::{ThumbCache, ThumbError, Thumbnail};
 
 /// Jobs keyed by asset, run on a fixed set of threads nearest-the-viewport first. Results
-/// arrive on the receiver returned by `new`, tagged with the asset's id.
+/// arrive on the receiver returned by `new`, tagged with the asset's id. A job that panics
+/// arrives as `Err(JobPanicked)` and its worker carries on.
 ///
 /// ```text
 ///   index:     6  7  8  9 [10 11] 12 13 14
@@ -21,6 +23,14 @@ pub struct PriorityPool<J> {
     shared: Arc<Shared<J>>,
     workers: Vec<JoinHandle<()>>,
 }
+
+/// A job that panicked instead of returning a result.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("the job panicked: {0}")]
+pub struct JobPanicked(pub String);
+
+/// Where a pool's results arrive, tagged with their asset's id.
+pub type PoolResults<R> = Receiver<(AssetId, Result<R, JobPanicked>)>;
 
 struct Shared<J> {
     state: Mutex<State<J>>,
@@ -80,7 +90,7 @@ impl<J: Send + 'static> PriorityPool<J> {
     pub fn new<R: Send + 'static>(
         workers: usize,
         work: impl Fn(J) -> R + Send + Sync + 'static,
-    ) -> (PriorityPool<J>, Receiver<(AssetId, R)>) {
+    ) -> (PriorityPool<J>, PoolResults<R>) {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 pending: HashMap::new(),
@@ -173,7 +183,11 @@ impl<J> Drop for PriorityPool<J> {
     }
 }
 
-fn run<J, R>(shared: &Shared<J>, work: &impl Fn(J) -> R, tx: &Sender<(AssetId, R)>) {
+fn run<J, R>(
+    shared: &Shared<J>,
+    work: &impl Fn(J) -> R,
+    tx: &Sender<(AssetId, Result<R, JobPanicked>)>,
+) {
     loop {
         let (id, job) = {
             let mut state = shared.state.lock().expect("pool state lock");
@@ -190,7 +204,16 @@ fn run<J, R>(shared: &Shared<J>, work: &impl Fn(J) -> R, tx: &Sender<(AssetId, R
                 state = shared.ready.wait(state).expect("pool state lock");
             }
         };
-        if tx.send((id, work(job))).is_err() {
+        let result = panic::catch_unwind(AssertUnwindSafe(|| work(job))).map_err(|payload| {
+            JobPanicked(
+                payload
+                    .downcast_ref::<&str>()
+                    .map(|s| (*s).to_string())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "no message".to_string()),
+            )
+        });
+        if tx.send((id, result)).is_err() {
             return;
         }
     }
@@ -202,7 +225,7 @@ pub type ThumbResult = Result<Thumbnail, ThumbError>;
 pub type ThumbPool = PriorityPool<(Asset, EditParams)>;
 
 /// Two workers making thumbnails through `cache`, each job using rayon inside.
-pub fn thumb_pool(cache: ThumbCache) -> (ThumbPool, Receiver<(AssetId, ThumbResult)>) {
+pub fn thumb_pool(cache: ThumbCache) -> (ThumbPool, PoolResults<ThumbResult>) {
     PriorityPool::new(THUMB_WORKERS, move |(asset, edits)| {
         cache.thumbnail(&asset, &edits)
     })

@@ -11,7 +11,7 @@ use rawler::formats::tiff::{Rational, SRational};
 use rawler::rawsource::RawSource;
 use rawler::tags::{DngTag, TiffCommonTag};
 
-use crate::decode::{DecodeError, HEAD, classify, head_source, open_raw, raw_error};
+use crate::decode::{DecodeError, HEAD, classify, contain, head_source, open_raw, raw_error};
 use crate::skeleton::tiff_skeleton;
 
 /// The info-panel facts about a file. Every field is optional because cameras and editors
@@ -59,9 +59,11 @@ pub enum ExifError {
 /// JPEG, PNG, TIFF, and HEIC. A file that carries no EXIF at all gets an empty summary.
 pub fn read_exif(path: &Path) -> Result<ExifSummary, ExifError> {
     if classify(path)?.is_raw() {
-        let source = open_raw(path)?;
-        let decoder = rawler::get_decoder(&source).map_err(|e| raw_error(path, e))?;
-        return Ok(read_raw(path, decoder.as_ref(), &source).map_err(|e| raw_error(path, e))?);
+        return Ok(contain(path, || {
+            let source = open_raw(path)?;
+            let decoder = rawler::get_decoder(&source).map_err(|e| raw_error(path, e))?;
+            read_raw(path, decoder.as_ref(), &source).map_err(|e| raw_error(path, e))
+        })?);
     }
     let summary = read_container(path)?;
     Ok(ExifSummary {
@@ -78,8 +80,13 @@ pub fn read_exif(path: &Path) -> Result<ExifSummary, ExifError> {
 pub fn read_shot_info(path: &Path) -> Result<ShotInfo, ExifError> {
     match classify(path)? {
         Format::Raw(kind) => {
-            let partial = partial_source(path, kind).and_then(|s| shot_from_source(path, &s));
-            Ok(partial.map_or_else(|| whole_shot_info(path), Ok)?)
+            let partial = contain(path, || {
+                Ok(partial_source(path, kind).and_then(|s| shot_from_source(path, &s)))
+            });
+            match partial {
+                Ok(Some(info)) => Ok(info),
+                _ => Ok(contain(path, || whole_shot_info(path))?),
+            }
         }
         _ => Ok(read_container(path)?.into()),
     }

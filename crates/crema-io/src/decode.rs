@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::Read;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -35,6 +36,8 @@ pub enum DecodeError {
     },
     #[error("{}: rawler developed an image with no RGB channels", .0.display())]
     NotRgb(PathBuf),
+    #[error("{}: rawler crashed reading it: {message}", path.display())]
+    Panicked { path: PathBuf, message: String },
 }
 
 /// A decoded image in the working space, plus what the file says about it. The pixels are
@@ -50,7 +53,7 @@ pub struct Decoded {
 /// inverted. HEIC returns `DecodeError::Unsupported`.
 pub fn decode(path: &Path) -> Result<Decoded, DecodeError> {
     match classify(path)? {
-        Format::Raw(_) => decode_raw(path),
+        Format::Raw(_) => contain(path, || decode_raw(path)),
         Format::Jpeg | Format::Png | Format::Tiff => decode_encoded(path),
         format @ Format::Heic => Err(DecodeError::Unsupported {
             path: path.to_path_buf(),
@@ -94,24 +97,26 @@ fn embedded_preview_with_head(path: &Path, head: u64) -> Result<Option<Preview>,
     if !classify(path)?.is_raw() {
         return Ok(None);
     }
-    if let Some(preview) = preview_from_head(path, head) {
+    if let Ok(Some(preview)) = contain(path, || Ok(preview_from_head(path, head))) {
         return Ok(Some(preview));
     }
-    let source = open_raw(path)?;
-    let decoder = rawler::get_decoder(&source).map_err(|e| raw_error(path, e))?;
-    let Some(image) = decoder
-        .preview_image(&source, &RawDecodeParams::default())
-        .map_err(|e| raw_error(path, e))?
-    else {
-        return Ok(None);
-    };
-    let orientation = exif::read_raw(path, decoder.as_ref(), &source)
-        .map_err(|e| raw_error(path, e))?
-        .orientation;
-    Ok(Some(Preview {
-        image: image.to_rgb8(),
-        orientation,
-    }))
+    contain(path, || {
+        let source = open_raw(path)?;
+        let decoder = rawler::get_decoder(&source).map_err(|e| raw_error(path, e))?;
+        let Some(image) = decoder
+            .preview_image(&source, &RawDecodeParams::default())
+            .map_err(|e| raw_error(path, e))?
+        else {
+            return Ok(None);
+        };
+        let orientation = exif::read_raw(path, decoder.as_ref(), &source)
+            .map_err(|e| raw_error(path, e))?
+            .orientation;
+        Ok(Some(Preview {
+            image: image.to_rgb8(),
+            orientation,
+        }))
+    })
 }
 
 /// `None` unless the first `len` bytes hold both the preview and an EXIF orientation.
@@ -128,6 +133,25 @@ fn preview_from_head(path: &Path, len: u64) -> Option<Preview> {
     Some(Preview {
         image: image.to_rgb8(),
         orientation: Orientation::from_exif(u32::from(orientation)),
+    })
+}
+
+/// Runs rawler on `path`, turning a panic into `DecodeError::Panicked`. rawler indexes
+/// unchecked and has `todo!` paths that a damaged file reaches: a truncated ARW panics.
+pub(crate) fn contain<T>(
+    path: &Path,
+    read: impl FnOnce() -> Result<T, DecodeError>,
+) -> Result<T, DecodeError> {
+    panic::catch_unwind(AssertUnwindSafe(read)).unwrap_or_else(|payload| {
+        let message = payload
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "no message".to_string());
+        Err(DecodeError::Panicked {
+            path: path.to_path_buf(),
+            message,
+        })
     })
 }
 
