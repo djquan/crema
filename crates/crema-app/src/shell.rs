@@ -4,7 +4,6 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs;
-use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,12 +18,12 @@ use iced::window::{self, Screenshot};
 use iced::{Element, Point, Size, Subscription, Task, Theme, event, keyboard};
 
 use crate::app::{App, Effect, Message, ThumbImage};
-use crate::decoder::Decoder;
 use crate::disk;
 use crate::keymap::{self, KeySpec, Mods};
 use crate::script::{Op, Script};
 use crate::style;
 use crate::view::GRID;
+use crate::workers::{Decoder, Renderer};
 use crate::writer::SidecarWriter;
 
 /// Ratings typed in quick succession on one asset become one sidecar write.
@@ -62,6 +61,7 @@ pub struct Shell {
     app: App,
     pool: PriorityPool<ThumbJob>,
     decoder: Decoder,
+    renderer: Renderer,
     writer: Option<SidecarWriter>,
     config_file: Option<PathBuf>,
     window: Option<window::Id>,
@@ -99,9 +99,15 @@ impl Shell {
                 }
             }
         });
-        let (decode_tx, decode_rx) = mpsc::unbounded();
-        let decoder = Decoder::new(move |message| {
-            let _ = decode_tx.unbounded_send(message);
+        let (worker_tx, worker_rx) = mpsc::unbounded();
+        let decoder = {
+            let tx = worker_tx.clone();
+            Decoder::new(move |message| {
+                let _ = tx.unbounded_send(message);
+            })
+        };
+        let renderer = Renderer::new(move |message| {
+            let _ = worker_tx.unbounded_send(message);
         });
         let (write_tx, write_rx) = mpsc::unbounded();
         let writer = SidecarWriter::new(WRITE_DEBOUNCE, move |written| {
@@ -113,6 +119,7 @@ impl Shell {
             app,
             pool,
             decoder,
+            renderer,
             writer: Some(writer),
             config_file: options.config_file,
             window: None,
@@ -122,7 +129,7 @@ impl Shell {
         };
         let mut tasks = vec![
             Task::run(thumb_rx, Event::App),
-            Task::run(decode_rx, Event::App),
+            Task::run(worker_rx, Event::App),
             Task::run(write_rx, Event::App),
         ];
         tasks.extend(effects.into_iter().map(|e| shell.run(e)));
@@ -321,16 +328,10 @@ impl Shell {
                 self.decoder.open(session, path);
                 Task::none()
             }
-            Effect::Render(job) => background(move || {
-                // A panic must still answer, or the viewer waits on this render forever.
-                let result = panic::catch_unwind(AssertUnwindSafe(|| job.run()))
-                    .map_err(|_| "the render crashed".to_string());
-                Event::App(Message::Rendered {
-                    session: job.session,
-                    generation: job.generation,
-                    result,
-                })
-            }),
+            Effect::Render(job) => {
+                self.renderer.render(job);
+                Task::none()
+            }
             Effect::SampleWhite {
                 session,
                 source,

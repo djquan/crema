@@ -14,9 +14,10 @@
 //!   +--------------------------------+
 //! ```
 //!
-//! Renders run one at a time per viewer, newest generation wins: a request made while one
-//! is running waits in a one-entry queue, replacing any older waiting request, and a result
-//! older than the frame on screen is dropped.
+//! Renders run one at a time per viewer on the shell's render worker, newest generation
+//! wins: a request made while one is running waits in the worker's one-entry mailbox,
+//! replacing any older waiting request, and a result older than the frame on screen is
+//! dropped.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,6 +28,7 @@ use crema_pipeline::{
     Histogram, OutputSpec, Pyramid, Window, frame_size, hue_saturation, render_window,
 };
 use iced::Rectangle;
+use iced::widget::canvas;
 use iced::widget::image::Handle;
 
 use crate::panel::{Section, nearest_band};
@@ -383,46 +385,33 @@ impl RenderJob {
     }
 }
 
-/// The one-in-flight, newest-wins render slot.
+/// Numbers the renders asked for and remembers which one is on screen.
 #[derive(Clone, Debug, Default)]
 pub struct Renders {
     next: u64,
     shown: u64,
-    in_flight: bool,
-    queued: Option<RenderJob>,
 }
 
 impl Renders {
-    /// Numbers `job` and returns it if nothing is running; otherwise it waits, replacing
-    /// whatever was waiting.
-    pub fn submit(&mut self, mut job: RenderJob) -> Option<RenderJob> {
+    /// Numbers `job`.
+    pub fn submit(&mut self, mut job: RenderJob) -> RenderJob {
         self.next += 1;
         job.generation = self.next;
-        if self.in_flight {
-            self.queued = Some(job);
-            None
-        } else {
-            self.in_flight = true;
-            Some(job)
-        }
+        job
     }
 
-    /// A render came back. Says whether to show it (it is newer than the frame on
-    /// screen) and hands out the waiting job, if any.
-    pub fn finished(&mut self, generation: u64) -> (bool, Option<RenderJob>) {
-        self.in_flight = false;
+    /// A render came back. Says whether to show it: it is newer than the frame on screen.
+    pub fn finished(&mut self, generation: u64) -> bool {
         let show = generation > self.shown;
         if show {
             self.shown = generation;
         }
-        let next = self.queued.take();
-        self.in_flight = next.is_some();
-        (show, next)
+        show
     }
 
-    /// Nothing is running or waiting.
+    /// The newest render asked for is on screen.
     pub fn idle(&self) -> bool {
-        !self.in_flight && self.queued.is_none()
+        self.shown == self.next
     }
 
     pub fn latest(&self) -> u64 {
@@ -488,6 +477,8 @@ pub struct Viewer {
     pub hsl_band: u8,
     pub curve_channel: Channel,
     pub histogram_channels: [bool; 3],
+    /// The histogram's drawn shape, kept until the frame or the shown channels change.
+    pub histogram_cache: canvas::Cache,
     pub info: Option<Result<Info, String>>,
     pub renders: Renders,
     pub picker: Option<Picker>,
@@ -515,6 +506,7 @@ impl Viewer {
             hsl_band: 0,
             curve_channel: Channel::Rgb,
             histogram_channels: [true; 3],
+            histogram_cache: canvas::Cache::new(),
             info: None,
             renders: Renders::default(),
             picker: None,
@@ -524,6 +516,12 @@ impl Viewer {
 
     pub fn history(&self) -> &History {
         &self.history
+    }
+
+    /// Puts `frame` on screen.
+    pub fn show(&mut self, frame: Frame) {
+        self.frame = Some(frame);
+        self.histogram_cache.clear();
     }
 
     pub fn drag(&self) -> Option<Drag> {
@@ -595,8 +593,7 @@ impl Viewer {
         Some(view(self.zoom, self.full()?, viewport))
     }
 
-    /// Asks for a render of what the viewer shows now. `None` when it waits behind one
-    /// in flight, or there is nothing decoded to render.
+    /// Asks for a render of what the viewer shows now, or `None` when nothing is decoded.
     pub fn render(&mut self, quality: Quality, viewport: (f32, f32)) -> Option<RenderJob> {
         let source = Arc::clone(self.pyramid()?);
         let view = self.view(viewport)?;
@@ -615,7 +612,7 @@ impl Viewer {
             quality,
             clipping: self.clipping,
         };
-        self.renders.submit(job)
+        Some(self.renders.submit(job))
     }
 
     /// The decoded image is on screen at full quality and nothing more is coming.
@@ -1055,18 +1052,16 @@ mod tests {
     }
 
     #[test]
-    fn one_render_runs_and_the_newest_request_waits() {
+    fn renders_are_numbered_and_the_viewer_is_idle_once_the_newest_is_on_screen() {
         let mut r = Renders::default();
-        let first = r.submit(job()).expect("nothing running, so it starts");
-        assert_eq!(first.generation, 1);
-        assert!(r.submit(job()).is_none(), "2 waits");
-        assert!(r.submit(job()).is_none(), "3 replaces 2");
+        assert!(r.idle());
+        assert_eq!(r.submit(job()).generation, 1);
+        assert_eq!(r.submit(job()).generation, 2);
+        assert_eq!(r.submit(job()).generation, 3);
         assert!(!r.idle());
-        let (show, next) = r.finished(1);
-        assert!(show);
-        assert_eq!(next.map(|j| j.generation), Some(3));
-        let (show, next) = r.finished(3);
-        assert!(show && next.is_none());
+        assert!(r.finished(1));
+        assert!(!r.idle(), "1 is on screen but 3 was asked for");
+        assert!(r.finished(3));
         assert!(r.idle());
         assert_eq!(r.latest(), 3);
     }
@@ -1075,12 +1070,11 @@ mod tests {
     fn a_result_older_than_the_frame_on_screen_is_dropped() {
         let mut r = Renders::default();
         r.submit(job());
-        r.finished(1);
+        assert!(r.finished(1));
         r.submit(job());
-        let (show, _) = r.finished(2);
-        assert!(show);
-        let (show, _) = r.finished(1);
-        assert!(!show, "generation 1 arriving after 2 is stale");
+        assert!(r.finished(2));
+        assert!(!r.finished(1), "generation 1 arriving after 2 is stale");
+        assert!(r.idle(), "2 is still the frame on screen");
     }
 
     #[test]

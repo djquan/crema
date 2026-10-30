@@ -167,12 +167,11 @@ impl Harness {
         }
     }
 
-    /// Runs the oldest waiting render and reports it back.
+    /// Runs the newest waiting render, as the worker's mailbox would, dropping the older
+    /// ones, and reports it back.
     fn render_one(&mut self) -> Option<u64> {
-        if self.renders.is_empty() {
-            return None;
-        }
-        let job = self.renders.remove(0);
+        let job = self.renders.pop()?;
+        self.renders.clear();
         let frame = job.run();
         self.send(Message::Rendered {
             session: job.session,
@@ -1445,17 +1444,18 @@ mod viewing {
         for ev in [0.2, 0.4, 0.6, 0.8, 1.0] {
             h.send(Message::Slide(Knob::Exposure, ev));
         }
-        assert_eq!(h.renders.len(), 1, "one render in flight, the rest wait");
-        assert_eq!(h.renders[0].quality, Quality::Draft);
-        assert_eq!(h.renders[0].edits.tone.params.exposure_ev, 0.2);
+        assert_eq!(h.renders.len(), 5, "every move asks for a draft");
+        assert!(h.renders.iter().all(|j| j.quality == Quality::Draft));
+        assert_eq!(h.renders[4].edits.tone.params.exposure_ev, 1.0);
         assert!(h.writes.is_empty(), "nothing is saved mid-drag");
+        let newest = h.viewer().renders.latest();
         let ran = h.render_all();
         assert_eq!(
-            ran.len(),
-            2,
-            "the queue kept only the newest of the waiting moves: {ran:?}"
+            ran,
+            [newest],
+            "the worker runs only the newest waiting move"
         );
-        assert_eq!(on_screen(&h).generation, *ran.last().unwrap());
+        assert_eq!(on_screen(&h).generation, newest);
         assert_eq!(on_screen(&h).quality, Quality::Draft);
 
         h.send(Message::SlideReleased);
@@ -1489,16 +1489,9 @@ mod viewing {
         h.send(Message::Slide(Knob::Exposure, 1.0));
         let old = h.renders.remove(0);
         h.send(Message::Slide(Knob::Exposure, 2.0));
-        assert!(h.renders.is_empty(), "the second waits behind the first");
-        let old_frame = old.run();
-        // The second finishes first: the slot is free once the first reports back.
-        h.send(Message::Rendered {
-            session: old.session,
-            generation: old.generation,
-            result: Ok(old_frame.clone()),
-        });
         let newer = h.renders.remove(0);
         assert_eq!(newer.generation, old.generation + 1);
+        let old_frame = old.run();
         h.send(Message::Rendered {
             session: newer.session,
             generation: newer.generation,

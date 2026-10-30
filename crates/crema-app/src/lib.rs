@@ -3,7 +3,6 @@
 
 mod app;
 mod canvas;
-mod decoder;
 mod disk;
 mod export;
 mod grid;
@@ -20,6 +19,7 @@ mod testing;
 mod view;
 mod viewer;
 mod widget;
+mod workers;
 mod writer;
 
 pub use script::{Script, parse as parse_script};

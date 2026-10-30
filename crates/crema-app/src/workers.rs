@@ -1,10 +1,15 @@
-//! The viewer's decode worker: one thread, one waiting request, the newest open wins.
+//! The viewer's worker threads: one decodes, one renders. Each is one long-lived thread
+//! behind a one-entry mailbox, so the newest request wins and nothing queues up.
 //!
-//! A flick through ten files must not run ten decodes. The worker takes the request that
+//! A flick through ten files must not run ten decodes. The decoder takes the request that
 //! waits, and at each costly step (the decode, then the pyramid) checks that its session
 //! is still the one on screen; a request that was replaced or closed is skipped, and a
 //! decode that finished for a closed session is dropped before its pyramid is built.
+//!
+//! The renderer runs whatever waits as soon as the last render is done, without a round
+//! trip through the UI thread, so drafts pipeline at the display's frame rate.
 
+use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,6 +20,40 @@ use crema_pipeline::Pyramid;
 use crate::app::Message;
 use crate::disk;
 use crate::mailbox::Mailbox;
+use crate::viewer::RenderJob;
+
+pub struct Renderer {
+    waiting: Arc<Mailbox<Box<RenderJob>>>,
+}
+
+impl Renderer {
+    /// Starts the worker; it reports through `send`.
+    pub fn new(send: impl Fn(Message) + Send + 'static) -> Renderer {
+        let waiting = Arc::new(Mailbox::default());
+        let renderer = Renderer {
+            waiting: Arc::clone(&waiting),
+        };
+        thread::spawn(move || {
+            loop {
+                let job = waiting.take();
+                // A panic must still answer, or the viewer waits on this render forever.
+                let result = panic::catch_unwind(AssertUnwindSafe(|| job.run()))
+                    .map_err(|_| "the render crashed".to_string());
+                send(Message::Rendered {
+                    session: job.session,
+                    generation: job.generation,
+                    result,
+                });
+            }
+        });
+        renderer
+    }
+
+    /// Asks for `job`, in place of any render still waiting.
+    pub fn render(&self, job: Box<RenderJob>) {
+        self.waiting.put(job);
+    }
+}
 
 struct Open {
     session: u64,
@@ -83,8 +122,11 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
+    use crema_core::{EditParams, LinearImage};
+
     use super::*;
     use crate::testing::fixture;
+    use crate::viewer::{Quality, Zoom, plan, view};
 
     const ARW: &str = "DSC00294.ARW";
     const JPEG: &str = "IMG_4002.JPG";
@@ -180,5 +222,66 @@ mod tests {
             })
             .collect();
         assert_eq!(kinds, ["preview", "info", "decoded"]);
+    }
+
+    fn renderer() -> (Renderer, mpsc::Receiver<Message>) {
+        let (tx, rx) = mpsc::channel();
+        let renderer = Renderer::new(move |message| {
+            let _ = tx.send(message);
+        });
+        (renderer, rx)
+    }
+
+    fn job(generation: u64, size: u32) -> Box<RenderJob> {
+        let pixels = vec![[0.5; 3]; (size * size) as usize];
+        let source = Arc::new(Pyramid::build(
+            LinearImage::new(size, size, pixels).unwrap(),
+        ));
+        let edits = EditParams::default();
+        let v = view(Zoom::Fit, (size, size), (64.0, 64.0));
+        Box::new(RenderJob {
+            session: 1,
+            generation,
+            plan: plan(&[(size, size)], &edits, &v, Quality::Full),
+            source,
+            edits,
+            quality: Quality::Full,
+            clipping: false,
+        })
+    }
+
+    #[test]
+    fn renders_run_one_after_another_and_a_burst_keeps_only_the_newest() {
+        let (renderer, rx) = renderer();
+        renderer.render(job(1, 4));
+        let first = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let Message::Rendered {
+            generation: 1,
+            result: Ok(frame),
+            ..
+        } = first
+        else {
+            panic!("{first:?}");
+        };
+        assert_eq!((frame.width, frame.height), (4, 4), "fit never enlarges");
+        // The worker is busy with a big render while the rest arrive.
+        renderer.render(job(2, 2000));
+        for generation in 3..=6 {
+            renderer.render(job(generation, 4));
+        }
+        let mut seen = Vec::new();
+        while let Ok(Message::Rendered { generation, .. }) =
+            rx.recv_timeout(Duration::from_secs(10))
+        {
+            seen.push(generation);
+            if generation == 6 {
+                break;
+            }
+        }
+        assert!(
+            seen == [2, 6] || seen == [6],
+            "only the newest of the waiting renders ran: {seen:?}"
+        );
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
     }
 }

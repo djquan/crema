@@ -38,7 +38,7 @@ impl App {
                         .as_ref()
                         .is_none_or(|f| f.placement == Placement::Fit && f.width < preview.width)
                 {
-                    viewer.frame = Some(stand_in(preview));
+                    viewer.show(stand_in(preview));
                 }
                 Vec::new()
             }
@@ -66,15 +66,13 @@ impl App {
                 let Some(viewer) = self.session_mut(session) else {
                     return Vec::new();
                 };
-                let (show, next) = viewer.renders.finished(generation);
+                let show = viewer.renders.finished(generation);
                 match result {
-                    Ok(frame) if show => viewer.frame = Some(frame),
+                    Ok(frame) if show => viewer.show(frame),
                     Ok(_) => {}
                     Err(reason) => self.notice = Some(reason),
                 }
-                next.map(|job| Effect::Render(Box::new(job)))
-                    .into_iter()
-                    .collect()
+                Vec::new()
             }
             Message::Sampled {
                 session,
@@ -202,6 +200,7 @@ impl App {
                     && let Some(on) = viewer.histogram_channels.get_mut(channel)
                 {
                     *on = !*on;
+                    viewer.histogram_cache.clear();
                 }
                 Vec::new()
             }

@@ -4,7 +4,7 @@
 use crema_core::CurvePoint;
 use crema_pipeline::Histogram;
 use iced::mouse::{self, Button, Cursor, ScrollDelta};
-use iced::widget::canvas::{Action, Event, Frame, Geometry, Image, Path, Program, Stroke};
+use iced::widget::canvas::{Action, Cache, Event, Frame, Geometry, Image, Path, Program, Stroke};
 use iced::{Color, Point, Rectangle, Renderer, Size, Theme};
 
 use crate::app::Message;
@@ -100,9 +100,11 @@ const CHANNEL_COLORS: [Color; 3] = [
 ];
 
 /// RGB histogram, each channel a filled area scaled to the tallest bin of the shown ones.
+/// Drawn once into `cache`; the viewer clears it when the histogram or channels change.
 pub struct HistogramChart<'a> {
     pub histogram: Option<&'a Histogram>,
     pub channels: [bool; 3],
+    pub cache: &'a Cache,
 }
 
 impl Program<Message> for HistogramChart<'_> {
@@ -116,13 +118,15 @@ impl Program<Message> for HistogramChart<'_> {
         bounds: Rectangle,
         _cursor: Cursor,
     ) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        frame.fill_rectangle(
-            Point::ORIGIN,
-            bounds.size(),
-            Color::from_rgb8(0x18, 0x18, 0x1a),
-        );
-        if let Some(histogram) = self.histogram {
+        let chart = self.cache.draw(renderer, bounds.size(), |frame| {
+            frame.fill_rectangle(
+                Point::ORIGIN,
+                bounds.size(),
+                Color::from_rgb8(0x18, 0x18, 0x1a),
+            );
+            let Some(histogram) = self.histogram else {
+                return;
+            };
             // The end bins hold every clipped pixel; leaving them out of the scale keeps
             // the rest of the curve readable.
             let peak = (0..3)
@@ -146,8 +150,8 @@ impl Program<Message> for HistogramChart<'_> {
                 });
                 frame.fill(&area, CHANNEL_COLORS[c]);
             }
-        }
-        vec![frame.into_geometry()]
+        });
+        vec![chart]
     }
 }
 

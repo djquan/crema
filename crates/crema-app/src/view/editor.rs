@@ -281,6 +281,7 @@ impl App {
         let chart = canvas(HistogramChart {
             histogram: viewer.frame.as_ref().and_then(|f| f.histogram.as_deref()),
             channels: viewer.histogram_channels,
+            cache: &viewer.histogram_cache,
         })
         .width(Fill)
         .height(84);
