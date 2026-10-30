@@ -1413,6 +1413,15 @@ impl App {
             Action::ToggleSidebar => self.update(Message::ToggleSidebar),
             Action::ToggleSide => self.update_viewer(Message::ToggleSide),
             Action::ClearFilter => self.clear_filter(),
+            Action::NextSort => {
+                let next = match self.config.last_query.sort {
+                    SortKey::Name => SortKey::Captured,
+                    SortKey::Captured => SortKey::Modified,
+                    SortKey::Modified => SortKey::Name,
+                };
+                self.update(Message::Sort(SortChoice(next)))
+            }
+            Action::ReverseSort => self.update(Message::ToggleDirection),
             Action::SwapCompare => self.swap_compare(),
             Action::SelectLeft => self.select_left(),
             Action::SyncPan => self.toggle_sync(),

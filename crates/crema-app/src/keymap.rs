@@ -225,6 +225,9 @@ pub enum Action {
     ToggleSide,
     /// Resets the rating, flag, and keyword filters.
     ClearFilter,
+    /// Sorts by the next key: name, capture date, modified date, and round again.
+    NextSort,
+    ReverseSort,
     /// Exchanges compare's sides.
     SwapCompare,
     /// Leaves compare for the viewer on the pinned left picture.
@@ -291,6 +294,8 @@ impl Action {
             Action::ToggleSidebar => "Show or hide the sidebar".into(),
             Action::ToggleSide => "RAW or JPEG of a pair".into(),
             Action::ClearFilter => "Clear the filter".into(),
+            Action::NextSort => "Sort by the next key".into(),
+            Action::ReverseSort => "Reverse the sort".into(),
             Action::SwapCompare => "Swap left and right".into(),
             Action::SelectLeft => "Select left item".into(),
             Action::SyncPan => "Synchronize pan".into(),
@@ -418,6 +423,8 @@ pub const KEYMAP: &[Binding] = {
         bind(ch('s'), M::ALT_COMMAND, Browse, ToggleSidebar),
         bind(ch('r'), M::NONE, Viewer, ToggleSide),
         bind(ch('l'), M::COMMAND, Grid, ClearFilter),
+        bind(ch('o'), M::NONE, Grid, NextSort),
+        bind(ch('o'), M::SHIFT, Grid, ReverseSort),
         bind(named(Named::Tab), M::NONE, Compare, SwitchPane),
         bind(ch('s'), M::NONE, Compare, SyncPan),
         bind(ch('0'), M::COMMAND, Compare, Zoom(ZoomTo::Fit)),

@@ -603,6 +603,26 @@ fn sort_by_modified_and_direction() {
 }
 
 #[test]
+fn keys_cycle_the_sort_and_reverse_it_in_the_grid() {
+    let mut h = Harness::fixtures();
+    let status = |h: &Harness| h.app.status().rsplit("; ").next().unwrap().to_owned();
+    assert_eq!(status(&h), "Sort: Name ↑");
+    h.key("o");
+    assert_eq!(status(&h), "Sort: Capture Date ↑");
+    h.key("o");
+    assert_eq!(status(&h), "Sort: Modified Date ↑");
+    h.key("shift+o");
+    assert_eq!(status(&h), "Sort: Modified Date ↓");
+    h.key("o");
+    assert_eq!(status(&h), "Sort: Name ↓", "round to the first key");
+    assert_eq!(h.saved.last().unwrap().last_query.sort, SortKey::Name);
+
+    h.view("IMG_4002.JPG");
+    h.key("o");
+    assert_eq!(status(&h), "Sort: Name ↓", "not from the viewer");
+}
+
+#[test]
 fn sort_by_capture_date_follows_exif() {
     let mut h = Harness::fixtures();
     h.send(Message::Sort(SortChoice(SortKey::Captured)));
