@@ -10,7 +10,7 @@ use crema_library::{AfterExport, ExportKind, MetadataPolicy};
 
 use crate::app::{App, Message, Thumb};
 use crate::export::{FormEdit, Phase};
-use crate::keymap::{Action, KeySpec, Mods};
+use crate::keymap::{self, Action, KeySpec, Mods};
 use crate::panel::{Knob, Section};
 use crate::viewer::{Panel, Pointer, Quality, ZoomTo};
 
@@ -99,17 +99,7 @@ fn parse_step(word: &str) -> Result<Step, String> {
         "wait-writes" => Step::WaitWrites,
         "wait" => Step::Wait(Duration::from_millis(number(arg)? as u64)),
         "key" => {
-            let mut mods = Mods::NONE;
-            let mut parts: Vec<&str> = arg.split('+').collect();
-            let key = parts.pop().filter(|k| !k.is_empty()).unwrap_or("+");
-            for part in parts {
-                match part {
-                    "shift" => mods.shift = true,
-                    "cmd" | "ctrl" => mods.command = true,
-                    other => return Err(format!("{word}: unknown modifier {other}")),
-                }
-            }
-            let key = KeySpec::parse(key).ok_or_else(|| format!("{word}: unknown key"))?;
+            let (key, mods) = keymap::parse_chord(arg)?;
             Step::Key(key, mods)
         }
         "click" => Step::Click(number(arg)? as usize),

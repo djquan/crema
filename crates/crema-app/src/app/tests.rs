@@ -68,18 +68,9 @@ impl Harness {
         self.perform(effects);
     }
 
-    fn key(&mut self, key: &str) {
-        let mut mods = Mods::NONE;
-        let mut parts: Vec<&str> = key.split('+').collect();
-        let key = parts.pop().expect("a key");
-        for part in parts {
-            match part {
-                "shift" => mods.shift = true,
-                "cmd" => mods.command = true,
-                other => panic!("unknown modifier {other}"),
-            }
-        }
-        self.send(Message::Key(KeySpec::parse(key).expect("known key"), mods));
+    fn key(&mut self, chord: &str) {
+        let (key, mods) = keymap::parse_chord(chord).unwrap();
+        self.send(Message::Key(key, mods));
     }
 
     fn click(&mut self, index: usize, mods: Mods) {

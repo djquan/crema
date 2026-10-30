@@ -66,6 +66,29 @@ const NAMED: &[(&str, Named)] = &[
     ("Space", Named::Space),
 ];
 
+/// A key with its modifiers as scripts and tests write it: `3`, `shift+Right`, `cmd+=`,
+/// `shift+cmd+z`. `ctrl` is another name for `cmd`, and `cmd++` is Command with `+`.
+pub fn parse_chord(text: &str) -> Result<(KeySpec, Mods), String> {
+    let (prefix, key) = match text.strip_suffix("++") {
+        Some(prefix) => (Some(prefix), "+"),
+        None if text == "+" => (None, "+"),
+        None => match text.rsplit_once('+') {
+            Some((prefix, key)) => (Some(prefix), key),
+            None => (None, text),
+        },
+    };
+    let mut mods = Mods::NONE;
+    for part in prefix.into_iter().flat_map(|prefix| prefix.split('+')) {
+        match part {
+            "shift" => mods.shift = true,
+            "cmd" | "ctrl" => mods.command = true,
+            other => return Err(format!("{text}: unknown modifier {other:?}")),
+        }
+    }
+    let key = KeySpec::parse(key).ok_or_else(|| format!("{text}: unknown key"))?;
+    Ok((key, mods))
+}
+
 /// Modifiers the keymap distinguishes. `command` is Cmd or Ctrl on macOS and Ctrl elsewhere.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Mods {
@@ -579,6 +602,25 @@ mod tests {
             Extend(Step::PageUp).describe(),
             "Extend selection a page up"
         );
+    }
+
+    #[test]
+    fn chords_parse_their_modifiers() {
+        assert_eq!(parse_chord("3"), Ok((ch('3'), M::NONE)));
+        assert_eq!(
+            parse_chord("shift+Right"),
+            Ok((named(Named::ArrowRight), M::SHIFT))
+        );
+        assert_eq!(parse_chord("cmd+a"), Ok((ch('a'), M::COMMAND)));
+        assert_eq!(parse_chord("ctrl+a"), Ok((ch('a'), M::COMMAND)));
+        assert_eq!(parse_chord("shift+cmd+z"), Ok((ch('z'), M::SHIFT_COMMAND)));
+        assert_eq!(parse_chord("cmd+="), Ok((ch('='), M::COMMAND)));
+        assert_eq!(parse_chord("cmd++"), Ok((ch('+'), M::COMMAND)));
+        assert_eq!(parse_chord("+"), Ok((ch('+'), M::NONE)));
+        assert!(parse_chord("alt+a").unwrap_err().contains("unknown modifier"));
+        assert!(parse_chord("+a").unwrap_err().contains("unknown modifier"));
+        assert!(parse_chord("cmd+Nope").unwrap_err().contains("unknown key"));
+        assert!(parse_chord("").is_err());
     }
 
     #[test]
