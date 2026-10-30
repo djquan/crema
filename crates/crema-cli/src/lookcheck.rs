@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use crema_core::{Asset, BaseLook, EditParams, LinearImage, Referred, group_into_assets};
-use crema_io::{decode_scaled, embedded_preview, write_atomically};
+use crema_io::{Extent, decode_extent, embedded_preview, write_atomically};
 use crema_library::image_orientation;
 use crema_pipeline::{OutputSpec, orient, render, render_linear};
 use image::{DynamicImage, ImageReader, RgbImage};
@@ -192,7 +192,7 @@ fn reference(asset: &Asset, cache: Option<&Path>) -> Result<Option<Pair>, String
 /// The default scene-linear develop of a RAW, upright at `size`, with its camera model and
 /// the exposure its file adds to the base look.
 fn develop(path: &Path, size: (u32, u32)) -> Result<(LinearImage, String, f32), String> {
-    let decoded = decode_scaled(path, EDGE * 2).map_err(|e| e.to_string())?;
+    let decoded = decode_extent(path, Extent::LongEdge(EDGE * 2)).map_err(|e| e.to_string())?;
     let upright = orient(&decoded.image, decoded.exif.orientation);
     let develop = render_linear(
         &upright,

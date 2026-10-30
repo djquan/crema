@@ -318,7 +318,8 @@ fn the_right_side_follows_navigation_and_only_two_pyramids_stay() {
         .compare_mut()
         .right
         .render(Quality::Full, viewport)
-        .unwrap();
+        .unwrap()
+        .job;
 
     h.key("Right");
     assert_eq!(h.sides(), (JPEG.to_string(), OTHER.to_string()));
@@ -412,4 +413,60 @@ impl Harness {
     fn compare_mut(&mut self) -> &mut Compare {
         self.app.compare_mut().expect("compare is open")
     }
+}
+
+/// Flags these fixtures, filters to the flagged, and opens compare with `pinned` on the
+/// left and `right` on the right.
+fn flagged_compare(flagged: &[&str], pinned: &str, right: &str) -> Harness {
+    let mut h = Harness::fixtures();
+    for name in flagged {
+        h.click(h.position(name), Mods::NONE);
+        h.key("p");
+    }
+    h.send(Message::Filter(FilterItem::Flagged));
+    h.click(h.position(right), Mods::NONE);
+    h.click(h.position(pinned), Mods::COMMAND);
+    h.compare_loaded();
+    assert_eq!(h.sides(), (pinned.to_string(), right.to_string()));
+    h
+}
+
+#[test]
+fn a_right_side_leaving_the_filter_moves_to_the_next_item_never_the_pinned_one() {
+    let mut names = vec![JPEG, DNG, OTHER];
+    let h = Harness::fixtures();
+    names.sort_by_key(|n| h.position(n));
+    let [first, second, third] = names[..] else {
+        panic!("three names");
+    };
+    let mut h = flagged_compare(&names, first, second);
+    h.key("x");
+    assert_eq!(
+        h.sides(),
+        (first.to_string(), third.to_string()),
+        "the next one in the filtered list"
+    );
+    assert_eq!(h.selected().len(), 2, "both sides stay selected");
+    h.load();
+    h.render_all();
+    assert!(h.app.settled());
+
+    let mut h = flagged_compare(&names, third, second);
+    h.key("x");
+    assert_eq!(
+        h.sides(),
+        (third.to_string(), first.to_string()),
+        "past the pinned end, the one before it"
+    );
+}
+
+#[test]
+fn compare_closes_when_only_the_pinned_item_is_left() {
+    let mut names = vec![JPEG, DNG];
+    let h = Harness::fixtures();
+    names.sort_by_key(|n| h.position(n));
+    let mut h = flagged_compare(&names, names[0], names[1]);
+    h.key("x");
+    assert!(h.app.compare().is_none(), "nothing left to compare with");
+    assert_eq!(h.focused().as_deref(), Some(names[0]));
 }

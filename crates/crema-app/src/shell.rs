@@ -429,6 +429,14 @@ impl Shell {
                 self.renderer.render(job);
                 Task::none()
             }
+            Effect::Detail {
+                session,
+                path,
+                rect,
+            } => {
+                self.decoder.detail(session, path, rect);
+                Task::none()
+            }
             Effect::Present { session, frame } => {
                 iced::widget::image::allocate(frame.image.clone()).map(move |allocation| {
                     let mut frame = frame.clone();

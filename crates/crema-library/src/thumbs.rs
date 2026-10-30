@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::UNIX_EPOCH;
 
 use crema_core::{Asset, EditParams, File, Format, Orientation};
-use crema_io::{DecodeError, decode_scaled, embedded_preview, write_atomically};
+use crema_io::{DecodeError, Extent, decode_extent, embedded_preview, write_atomically};
 use crema_pipeline::{OutputSpec, orient, render};
 use image::codecs::jpeg::JpegEncoder;
 use image::{DynamicImage, ImageReader, RgbImage, RgbaImage, metadata};
@@ -255,7 +255,7 @@ fn encoded(path: &Path) -> Result<RgbImage, ThumbError> {
 }
 
 fn develop(file: &File, edits: &EditParams) -> Result<Thumbnail, ThumbError> {
-    let decoded = decode_scaled(file.path(), THUMB_EDGE * 2)?;
+    let decoded = decode_extent(file.path(), Extent::LongEdge(THUMB_EDGE * 2))?;
     let upright = orient(&decoded.image, decoded.exif.orientation);
     let out = render(&upright, edits, OutputSpec::LongEdge(THUMB_EDGE));
     let rgba = RgbaImage::from_raw(out.width, out.height, out.rgba8)

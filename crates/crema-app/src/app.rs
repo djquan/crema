@@ -5,15 +5,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use crema_core::WhiteBalance;
 use crema_core::{
     Asset, AssetId, Direction, EditParams, Flag, Format, KeywordPath, Query, Rating, RatingFilter,
     SortKey,
 };
+use crema_core::{LinearImage, WhiteBalance};
 use crema_io::xmp::{EditsLock, SidecarChange};
 use crema_library::{Config, ExportItem, ExportSettings, Root, WindowPlacement};
-use crema_pipeline::Pyramid;
 use crema_pipeline::crop::Field;
+use crema_pipeline::{Pyramid, Window};
 use iced::widget::image::Handle;
 use iced::{Point, Size};
 
@@ -307,6 +307,12 @@ pub enum Message {
         session: u64,
         result: Result<Info, String>,
     },
+    /// The full-resolution part of a shrunk picture asked for as `rect`.
+    Detailed {
+        session: u64,
+        rect: Window,
+        result: Result<LinearImage, String>,
+    },
     Rendered {
         session: u64,
         generation: u64,
@@ -453,6 +459,12 @@ pub enum Effect {
         path: PathBuf,
     },
     Render(Box<RenderJob>),
+    /// Decode `rect` of the upright picture at full resolution for the viewer.
+    Detail {
+        session: u64,
+        path: PathBuf,
+        rect: Window,
+    },
     /// Have the renderer take `frame`'s image into memory, then hand it back to show.
     Present {
         session: u64,
@@ -894,6 +906,7 @@ impl App {
             | Message::KeyReleased(_)
             | Message::Previewed { .. }
             | Message::Decoded { .. }
+            | Message::Detailed { .. }
             | Message::Info { .. }
             | Message::Rendered { .. }
             | Message::Presented { .. }
@@ -1179,7 +1192,7 @@ impl App {
         let shown = self.library.shown();
         let fallback = old.and_then(|i| shown.get(i.min(shown.len().saturating_sub(1))).copied());
         self.selection.retain(shown, fallback);
-        let mut effects = self.recheck_compare();
+        let mut effects = self.recheck_compare(old);
         if let Some(viewer) = self.viewer()
             && self.library.position(viewer.asset).is_none()
         {

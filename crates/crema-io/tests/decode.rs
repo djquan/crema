@@ -5,8 +5,8 @@ use std::path::Path;
 use common::raw_fixture;
 use crema_core::{BaseLook, CameraInfo, CaptureTime, Format, LinearImage, Orientation, Referred};
 use crema_io::{
-    DecodeError, ShotInfo, decode, decode_scaled, embedded_preview, embedded_xmp, read_exif,
-    read_shot_info, xmp,
+    DecodeError, Extent, ShotInfo, decode, decode_extent, embedded_preview, embedded_xmp,
+    read_exif, read_shot_info, xmp,
 };
 
 fn mean(image: &LinearImage) -> [f64; 3] {
@@ -160,7 +160,7 @@ fn dng_baseline_exposure_goes_into_the_look() {
 fn scaled_decode_bounds_the_long_edge_and_keeps_the_mean() {
     let path = raw_fixture("P8050110.ORF");
     let full = decode(&path).unwrap();
-    let small = decode_scaled(&path, 1024).unwrap();
+    let small = decode_extent(&path, Extent::LongEdge(1024)).unwrap();
     assert_eq!(
         (small.image.width, small.image.height),
         (864, 648),
@@ -177,7 +177,7 @@ fn scaled_decode_bounds_the_long_edge_and_keeps_the_mean() {
     }
     assert_eq!(small.exif.camera, full.exif.camera);
 
-    let untouched = decode_scaled(&raw_fixture("IMG_4002.JPG"), 10_000).unwrap();
+    let untouched = decode_extent(&raw_fixture("IMG_4002.JPG"), Extent::LongEdge(10_000)).unwrap();
     assert_eq!(
         (untouched.image.width, untouched.image.height),
         (4032, 3024)
@@ -443,7 +443,7 @@ fn a_raw_that_crashes_rawler_is_an_error_not_a_panic() {
         other => panic!("expected a contained panic, got {other:?}"),
     }
     assert!(matches!(
-        decode_scaled(&half, 256),
+        decode_extent(&half, Extent::LongEdge(256)),
         Err(DecodeError::Panicked { .. })
     ));
     let full = ShotInfo::from(read_exif(&half).unwrap());
@@ -605,7 +605,9 @@ fn a_raw_whose_ifds_claim_more_than_the_file_is_refused_at_once() {
     let p = path.clone();
     let decoded = returns("decode", move || decode(&p).map(|_| ()));
     let p = path.clone();
-    let scaled = returns("decode_scaled", move || decode_scaled(&p, 64).map(|_| ()));
+    let scaled = returns("decode_scaled", move || {
+        decode_extent(&p, Extent::LongEdge(64)).map(|_| ())
+    });
     let took = started.elapsed();
     let expected = format!(
         "{}: its IFDs point to more sub-IFDs than any camera writes",
@@ -647,7 +649,7 @@ fn a_file_whose_ifd_chain_loops_is_an_error_not_a_hang() {
         }
         let p = path.clone();
         let scaled = returns(&format!("decode_scaled {name}"), move || {
-            decode_scaled(&p, 64).is_err()
+            decode_extent(&p, Extent::LongEdge(64)).is_err()
         });
         assert!(scaled, "{name}");
         let p = path.clone();

@@ -7,8 +7,9 @@ use crema_core::{
     Vignette, WhiteBalance,
 };
 use crema_pipeline::{
-    Kernel, OutputSpec, Window, auto_white_balance, base_look, curve_values, frame_size,
-    neutral_white_balance, render, render_linear, render_window, render16,
+    Kernel, OutputSpec, Part, Window, auto_white_balance, base_look, curve_values, frame_size,
+    neutral_white_balance, render, render_linear, render_part, render_window, render16,
+    source_window,
 };
 
 fn on<T>(params: T) -> Module<T> {
@@ -1116,6 +1117,75 @@ fn empty_source_renders_empty_output() {
     let out = render(&src, &random_edits(&mut rng), OutputSpec::LongEdge(10));
     assert!(out.rgba8.is_empty());
     assert_eq!(out.clipped.count(), 0);
+}
+
+/// `rect` of `image`.
+fn cut(image: &LinearImage, rect: Window) -> LinearImage {
+    let pixels = (rect.y..rect.y + rect.height)
+        .flat_map(|y| {
+            let row = (y * image.width) as usize;
+            image.pixels[row + rect.x as usize..row + (rect.x + rect.width) as usize].to_vec()
+        })
+        .collect();
+    image.with_pixels(rect.width, rect.height, pixels).unwrap()
+}
+
+#[test]
+fn a_part_holding_the_source_window_renders_exactly_what_the_whole_source_does() {
+    let mut rng = Rng::new(0xD37A);
+    let mut smaller = 0;
+    for case in 0..300 {
+        let (w, h) = (20 + rng.below(180), 20 + rng.below(180));
+        let src = noise_image(&mut rng, w, h);
+        let mut edits = random_edits(&mut rng);
+        if rng.chance(0.3) {
+            edits.geometry.enabled = false;
+        }
+        edits.detail.enabled = rng.chance(0.5);
+        let (sw, sh) = frame_size(w, h, &edits, OutputSpec::Full);
+        let zoom = [0.4, 1.0, 1.0, 2.0, 3.7][rng.below(5) as usize];
+        let frame = (
+            ((sw as f32 * zoom) as u32).max(1),
+            ((sh as f32 * zoom) as u32).max(1),
+        );
+        let x = rng.below(frame.0);
+        let y = rng.below(frame.1);
+        let window = Window {
+            x,
+            y,
+            width: 1 + rng.below((frame.0 - x).min(60)),
+            height: 1 + rng.below((frame.1 - y).min(60)),
+        };
+        let rect = source_window((w, h), &edits, frame, window);
+        assert!(
+            rect.x + rect.width <= w && rect.y + rect.height <= h,
+            "case {case}: {rect:?} runs off {w}x{h}"
+        );
+        if rect.width < w || rect.height < h {
+            smaller += 1;
+        }
+        let part = cut(&src, rect);
+        let got = render_part(
+            Part {
+                image: &part,
+                rect,
+                size: (w, h),
+            },
+            &edits,
+            frame,
+            window,
+            false,
+        );
+        let want = render_window(&src, &edits, frame, window, false);
+        assert!(
+            got.rgba8 == want.rgba8,
+            "case {case}: {w}x{h} {frame:?} {window:?} from {rect:?} for {edits:?}"
+        );
+    }
+    assert!(
+        smaller > 200,
+        "only {smaller} cases read less than the whole source"
+    );
 }
 
 #[test]

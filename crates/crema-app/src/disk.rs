@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use crema_core::{Asset, AssetId, EditParams, LinearImage, WhiteBalance};
-use crema_io::{DecodeError, decode, embedded_preview, read_exif, xmp};
+use crema_io::{DecodeError, Extent, Region, decode_extent, embedded_preview, read_exif, xmp};
 use crema_library::{DirBatch, ThumbError, Thumbnail, image_orientation};
 use crema_pipeline::{
-    OutputSpec, Pyramid, auto_white_balance, neutral_white_balance, orient, render_linear,
+    OutputSpec, Pyramid, Window, auto_white_balance, neutral_white_balance, orient, render_linear,
 };
 use iced::widget::image::Handle;
 use image::DynamicImage;
@@ -59,15 +59,59 @@ pub fn thumb_image(result: Result<Thumbnail, ThumbError>) -> Result<ThumbImage, 
     }
 }
 
-/// The file decoded and turned upright.
-pub fn decode_upright(path: &Path) -> Result<LinearImage, String> {
-    let decoded = decode(path).map_err(|e| match e {
+/// The most pixels of one picture the viewer holds whole in floats: a 61 MP picture is, a
+/// panorama is not.
+pub const HELD_PIXELS: u64 = 64_000_000;
+
+/// The file decoded, turned upright, and built into the viewer's pyramid. A picture past
+/// `held` pixels is shrunk to a third of that, more than any screen fits, and
+/// `decode_detail` reads parts of it at full resolution for closer zooms.
+pub fn decode_pyramid(path: &Path, held: u64) -> Result<Pyramid, String> {
+    let extent = Extent::Pixels {
+        whole: held,
+        shrunk: held / 3,
+    };
+    let decoded = decode_upright(path, extent)?;
+    Ok(Pyramid::shrunk(decoded.image, decoded.size))
+}
+
+/// The pixels of `rect` of the upright picture at full resolution.
+pub fn decode_detail(path: &Path, rect: Window) -> Result<LinearImage, String> {
+    let region = Region {
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
+    };
+    Ok(decode_upright(path, Extent::Region(region))?.image)
+}
+
+struct Upright {
+    image: LinearImage,
+    /// The whole picture's size, upright.
+    size: (u32, u32),
+}
+
+fn decode_upright(path: &Path, extent: Extent) -> Result<Upright, String> {
+    let decoded = decode_extent(path, extent).map_err(|e| match e {
         DecodeError::Unsupported { .. } => crate::app::NOT_DECODED.to_owned(),
         e => e.to_string(),
     })?;
-    Ok(match decoded.exif.orientation {
-        crema_core::Orientation::Normal => decoded.image,
-        orientation => orient(&decoded.image, orientation),
+    let orientation = decoded.exif.orientation;
+    let (w, h) = decoded
+        .exif
+        .dimensions
+        .unwrap_or((decoded.image.width, decoded.image.height));
+    Ok(Upright {
+        size: if orientation.transposes() {
+            (h, w)
+        } else {
+            (w, h)
+        },
+        image: match orientation {
+            crema_core::Orientation::Normal => decoded.image,
+            orientation => orient(&decoded.image, orientation),
+        },
     })
 }
 
@@ -96,7 +140,7 @@ pub fn info(path: &Path) -> Result<Info, String> {
 /// `edits` gives) grey, or the whole image's average when `point` is `None`. Reads the
 /// smallest proxy: a sample is an average anyway.
 pub fn sample_white(source: &Pyramid, edits: &EditParams, point: Option<[f32; 2]>) -> WhiteBalance {
-    let proxy = source.levels().last().unwrap_or(source.full());
+    let proxy = source.levels().last().unwrap_or(source.top());
     let image = render_linear(proxy, edits, OutputSpec::Full);
     match point {
         None => auto_white_balance(&image),
@@ -374,7 +418,9 @@ mod tests {
     fn decoding_turns_the_image_upright() {
         let dir = TempDir::new("load");
         let jpeg = dir.copy("IMG_4002.JPG");
-        let image = decode_upright(&jpeg).unwrap();
+        let pyramid = decode_pyramid(&jpeg, HELD_PIXELS).unwrap();
+        assert!(!pyramid.is_shrunk());
+        let image = pyramid.top();
         let exif = read_exif(&jpeg).unwrap();
         let (w, h) = exif.dimensions.unwrap();
         let upright = match exif.orientation {
@@ -382,11 +428,57 @@ mod tests {
             _ => (w, h),
         };
         assert_eq!((image.width, image.height), upright);
-        assert!(decode_upright(&dir.path().join("missing.jpg")).is_err());
+        assert!(decode_pyramid(&dir.path().join("missing.jpg"), HELD_PIXELS).is_err());
         assert_eq!(
-            decode_upright(&dir.copy("IMG_3324.HEIC")).unwrap_err(),
+            decode_pyramid(&dir.copy("IMG_3324.HEIC"), HELD_PIXELS).unwrap_err(),
             crate::app::NOT_DECODED,
             "the viewer says why a HEIC shows nothing"
+        );
+    }
+
+    #[test]
+    fn a_picture_over_the_hold_is_shrunk_and_its_details_read_at_full_size() {
+        let dir = TempDir::new("held");
+        let dng = dir.copy("IMG_4103.DNG");
+        let whole = decode_pyramid(&dng, HELD_PIXELS).unwrap();
+        assert_eq!(whole.size(), (3024, 4032), "turned upright");
+        assert!(!whole.is_shrunk(), "12 MP is held whole");
+        let shrunk = decode_pyramid(&dng, 3_100_000).unwrap();
+        assert_eq!(
+            shrunk.size(),
+            (3024, 4032),
+            "the picture's own size is kept"
+        );
+        assert!(shrunk.is_shrunk());
+        let top = shrunk.top();
+        assert!(
+            u64::from(top.width) * u64::from(top.height) <= 3_100_000 / 3,
+            "{}x{}",
+            top.width,
+            top.height
+        );
+        let rect = Window {
+            x: 500,
+            y: 3000,
+            width: 200,
+            height: 100,
+        };
+        let detail = decode_detail(&dng, rect).unwrap();
+        assert_eq!((detail.width, detail.height), (200, 100));
+        let full = whole.top();
+        let mut worst = 0.0f32;
+        for y in 4..96 {
+            for x in 4..196 {
+                let got = detail.pixels[(y * 200 + x) as usize];
+                let want = full.pixels[((rect.y + y) * full.width + rect.x + x) as usize];
+                for c in 0..3 {
+                    worst = worst.max((got[c] - want[c]).abs());
+                }
+            }
+        }
+        assert!(
+            worst < 1e-4,
+            "the detail is off the full picture by {worst}"
         );
     }
 

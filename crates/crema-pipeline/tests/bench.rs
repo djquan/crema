@@ -112,7 +112,7 @@ fn time_full_and_proxy_renders() {
     let start = Instant::now();
     let pyramid = Pyramid::build(full);
     eprintln!("pyramid build: {:?}", start.elapsed());
-    let full = pyramid.full();
+    let full = pyramid.top();
     let proxy = &pyramid.levels()[3];
     eprintln!("proxy 1/8: {}x{}", proxy.width, proxy.height);
 

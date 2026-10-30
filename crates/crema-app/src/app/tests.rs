@@ -30,6 +30,10 @@ struct Harness {
     /// Decodes and renders wait here until a test runs them, so it can interleave them.
     opens: Vec<(u64, PathBuf)>,
     renders: Vec<RenderJob>,
+    /// The full-resolution parts the viewer asked for, each decoded at once.
+    details: Vec<Window>,
+    /// The most pixels `load` holds of a picture, as the decoder's `HELD_PIXELS`.
+    hold: u64,
     /// Export batches wait here until a test runs them; cancels and reveals are recorded.
     exports: Vec<(u64, Vec<ExportItem>, ExportSettings)>,
     cancels: Vec<u64>,
@@ -63,6 +67,8 @@ impl Harness {
             scrolls: Vec::new(),
             opens: Vec::new(),
             renders: Vec::new(),
+            details: Vec::new(),
+            hold: disk::HELD_PIXELS,
             exports: Vec::new(),
             cancels: Vec::new(),
             reveals: Vec::new(),
@@ -129,6 +135,18 @@ impl Harness {
                 Effect::CancelThumbs => {}
                 Effect::Open { session, path } => self.opens.push((session, path)),
                 Effect::Render(job) => self.renders.push(*job),
+                Effect::Detail {
+                    session,
+                    path,
+                    rect,
+                } => {
+                    self.details.push(rect);
+                    self.send(Message::Detailed {
+                        session,
+                        rect,
+                        result: disk::decode_detail(&path, rect),
+                    });
+                }
                 Effect::Present { session, frame } => {
                     self.send(Message::Presented { session, frame })
                 }
@@ -207,7 +225,7 @@ impl Harness {
             });
             self.send(Message::Decoded {
                 session,
-                result: disk::decode_upright(&path).map(|image| Arc::new(Pyramid::build(image))),
+                result: disk::decode_pyramid(&path, self.hold).map(Arc::new),
             });
         }
     }
@@ -1645,7 +1663,7 @@ mod viewing {
         assert_eq!(old, first);
         h.send(Message::Decoded {
             session: old,
-            result: disk::decode_upright(&path).map(|image| Arc::new(Pyramid::build(image))),
+            result: disk::decode_pyramid(&path, disk::HELD_PIXELS).map(Arc::new),
         });
         assert!(
             matches!(h.viewer().source, Source::Loading),
@@ -2019,6 +2037,77 @@ mod viewing {
         assert_eq!(h.viewer().zoom, Zoom::Fit);
         h.send(Message::Pointer(Pointer::Wheel(3.0, 10.0, 10.0)));
         assert!(matches!(h.viewer().zoom, Zoom::Scale { .. }));
+    }
+
+    #[test]
+    fn a_picture_over_the_hold_zooms_in_from_a_full_resolution_detail() {
+        let mut whole = Harness::fixtures();
+        whole.view(JPEG);
+        whole.send(Message::Zoom(ZoomTo::Scale(1.0)));
+        whole.render_all();
+        assert!(
+            whole.details.is_empty(),
+            "a picture held whole asks for none"
+        );
+        let want = on_screen(&whole).clone();
+
+        let mut h = Harness::fixtures();
+        h.hold = 3_100_000;
+        h.view(JPEG);
+        let pyramid = h.viewer().pyramid().unwrap().clone();
+        assert!(pyramid.is_shrunk());
+        assert_eq!(pyramid.size(), whole.viewer().pyramid().unwrap().size());
+        assert_eq!(h.viewer().full(), whole.viewer().full());
+        assert!(h.details.is_empty(), "fit needs no detail");
+
+        h.send(Message::Zoom(ZoomTo::Scale(1.0)));
+        assert_eq!(h.details.len(), 1, "1:1 asks for one detail");
+        let rect = h.details[0];
+        h.render_all();
+        assert!(h.viewer().settled());
+        let shown = on_screen(&h);
+        assert_eq!(shown.placement, want.placement);
+        let pixels = |frame: &Frame| match &frame.image {
+            Handle::Rgba { pixels, .. } => pixels.clone(),
+            _ => panic!("an RGBA frame"),
+        };
+        assert!(
+            pixels(shown) == pixels(&want),
+            "1:1 shows the full-resolution pixels, not the shrunk ones"
+        );
+        let window = h.viewer().view(h.app.viewport()).unwrap().window;
+        assert!(rect.width > window.width && rect.height > window.height);
+        assert!(
+            u64::from(rect.width) * u64::from(rect.height)
+                < u64::from(pyramid.size().0) * u64::from(pyramid.size().1) / 2,
+            "the detail is a part, not the picture: {rect:?}"
+        );
+
+        h.send(Message::Pointer(Pointer::Pressed(100.0, 100.0)));
+        h.send(Message::Pointer(Pointer::Moved(60.0, 90.0)));
+        h.send(Message::Pointer(Pointer::Released));
+        h.render_all();
+        assert_eq!(h.details.len(), 1, "a short pan stays inside the detail");
+        assert!(h.viewer().settled());
+
+        h.send(Message::Zoom(ZoomTo::Fit));
+        h.render_all();
+        assert!(h.viewer().detail.is_none(), "fit lets the detail go");
+        assert!(h.viewer().settled());
+    }
+
+    #[test]
+    fn a_preview_landing_after_the_decode_is_ignored() {
+        let mut h = Harness::fixtures();
+        h.view("DSC00294.ARW");
+        let session = h.viewer().session;
+        let shown = on_screen(&h).clone();
+        let preview = disk::preview(&h.path("DSC00294.ARW")).expect("an ARW has a preview");
+        h.send(Message::Previewed { session, preview });
+        h.render_all();
+        assert_eq!(on_screen(&h).generation, shown.generation);
+        assert_eq!(on_screen(&h).placement, shown.placement);
+        assert!(h.viewer().settled());
     }
 
     #[test]

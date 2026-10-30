@@ -2,28 +2,48 @@ use crema_core::LinearImage;
 
 use crate::resample::resize;
 
-/// The decoded image plus proxies at 1/2, 1/4, and 1/8 scale, largest first.
+/// The decoded image plus proxies at 1/2, 1/4, and 1/8 scale, largest first. The decoded
+/// image may itself be a shrunk copy of a picture too big to hold whole; `size` is the
+/// picture's own.
 #[derive(Clone, Debug)]
 pub struct Pyramid {
     levels: Vec<LinearImage>,
+    size: (u32, u32),
 }
 
 impl Pyramid {
     pub const LEVELS: usize = 4;
 
     pub fn build(full: LinearImage) -> Pyramid {
-        let mut levels = vec![full];
+        let size = (full.width, full.height);
+        Pyramid::shrunk(full, size)
+    }
+
+    /// The pyramid of `top`, a shrunk copy of a picture `size` big.
+    pub fn shrunk(top: LinearImage, size: (u32, u32)) -> Pyramid {
+        let mut levels = vec![top];
         for _ in 1..Self::LEVELS {
             let prev = levels.last().expect("starts with the full image");
             let half = |n: u32| n.div_ceil(2);
             let next = resize(prev, half(prev.width), half(prev.height));
             levels.push(next);
         }
-        Pyramid { levels }
+        Pyramid { levels, size }
     }
 
-    pub fn full(&self) -> &LinearImage {
+    /// The largest level held.
+    pub fn top(&self) -> &LinearImage {
         &self.levels[0]
+    }
+
+    /// The picture's size, which the top level falls short of when the picture was shrunk.
+    pub fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    /// The top level holds fewer pixels than the picture.
+    pub fn is_shrunk(&self) -> bool {
+        (self.top().width, self.top().height) != self.size
     }
 
     /// Level `i` is downscaled by `2^i`.
@@ -38,7 +58,7 @@ impl Pyramid {
             .iter()
             .rev()
             .find(|l| l.width >= width && l.height >= height)
-            .unwrap_or(self.full())
+            .unwrap_or(self.top())
     }
 }
 

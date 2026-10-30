@@ -304,23 +304,41 @@ impl App {
     pub(super) fn render_pane(&mut self, pane: Pane, quality: Quality) -> Vec<Effect> {
         let viewport = self.pane_viewport();
         self.compare_mut()
-            .and_then(|c| c.pane_mut(pane).render(quality, viewport))
-            .map(|job| Effect::Render(Box::new(job)))
-            .into_iter()
-            .collect()
+            .map(|c| super::viewing::render_effects(c.pane_mut(pane), quality, viewport))
+            .unwrap_or_default()
     }
 
-    /// Keeps compare consistent with the library after a query or a trash: the right side
-    /// follows the focus, and compare closes when the focus or the pinned picture is gone.
-    pub(super) fn recheck_compare(&mut self) -> Vec<Effect> {
+    /// Keeps compare consistent with the library after a query or a trash. The right side
+    /// follows the focus. A right side the list no longer shows moves to the item that
+    /// took its place at `gone`, the position it had, skipping the pinned one. Compare
+    /// closes when the pinned picture is deleted or nothing else is left to show.
+    pub(super) fn recheck_compare(&mut self, gone: Option<usize>) -> Vec<Effect> {
         let Some(compare) = self.compare() else {
             return Vec::new();
         };
-        let pinned = self.library.asset(compare.left.asset).is_some();
-        match self.selection.focus() {
-            Some(focus) if pinned => self.follow(focus),
-            _ => self.leave_compare(),
+        let (left, right) = (compare.left.asset, compare.right.asset);
+        if self.library.asset(left).is_none() {
+            return self.leave_compare();
         }
+        let shown = self.library.shown();
+        if shown.contains(&right) {
+            return match self.selection.focus() {
+                Some(focus) if focus != left => self.follow(focus),
+                _ => Vec::new(),
+            };
+        }
+        let at = gone.unwrap_or(0).min(shown.len());
+        let next = shown[at..]
+            .iter()
+            .chain(shown[..at].iter().rev())
+            .copied()
+            .find(|&id| id != left);
+        let Some(next) = next else {
+            self.selection.select_only(left);
+            return self.leave_compare();
+        };
+        self.select_right(next);
+        self.follow(next)
     }
 }
 

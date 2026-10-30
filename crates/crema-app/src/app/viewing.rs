@@ -74,6 +74,19 @@ impl App {
                 };
                 self.render(Quality::Full)
             }
+            Message::Detailed {
+                session,
+                rect,
+                result,
+            } => {
+                let Some(viewer) = self.session_mut(session) else {
+                    return Vec::new();
+                };
+                if let Err(reason) = viewer.detailed(rect, result) {
+                    self.notice = Some(reason);
+                }
+                self.render(Quality::Full)
+            }
             Message::Info { session, result } => {
                 if let Some(viewer) = self.session_mut(session) {
                     viewer.info = Some(result);
@@ -306,6 +319,7 @@ impl App {
         self.next_session += 1;
         let mut viewer = Viewer::new(
             id,
+            path.clone(),
             self.next_session,
             side,
             meta.edits.clone(),
@@ -363,10 +377,8 @@ impl App {
         }
         let viewport = self.viewport();
         self.viewer_mut()
-            .and_then(|v| v.render(quality, viewport))
-            .map(|job| Effect::Render(Box::new(job)))
-            .into_iter()
-            .collect()
+            .map(|v| render_effects(v, quality, viewport))
+            .unwrap_or_default()
     }
 
     /// Applies `edit` to the viewer's edits as one history entry, then saves.
@@ -683,6 +695,27 @@ fn place(points: &mut [CurvePoint], index: usize, at: [f32; 2]) {
         x,
         y: at[1].clamp(0.0, 1.0),
     };
+}
+
+/// The effects of asking `viewer` for a render: the render, and a detail decode when it
+/// wants one.
+pub(super) fn render_effects(
+    viewer: &mut Viewer,
+    quality: Quality,
+    viewport: (f32, f32),
+) -> Vec<Effect> {
+    let Some(asked) = viewer.render(quality, viewport) else {
+        return Vec::new();
+    };
+    let mut effects = vec![Effect::Render(Box::new(asked.job))];
+    if let Some(rect) = asked.detail {
+        effects.push(Effect::Detail {
+            session: viewer.session,
+            path: viewer.path.clone(),
+            rect,
+        });
+    }
+    effects
 }
 
 #[cfg(test)]

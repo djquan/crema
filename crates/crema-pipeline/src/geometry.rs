@@ -13,8 +13,8 @@
 use crema_core::{CropRect, Geometry, LinearImage, Orientation, Rotation};
 use rayon::prelude::*;
 
-use crate::Window;
 use crate::param;
+use crate::{Part, Window};
 
 /// Nothing to do: the turn is none, the angle rounds to 0, and there is no crop.
 pub fn is_identity(geometry: &Geometry) -> bool {
@@ -103,9 +103,17 @@ impl Shape {
 
 /// `window` of the shaped image. A window reaching past it is cut to it. Pixels outside the
 /// turned image, which only a crop past the image's edges reaches, are black.
+#[cfg(test)]
 pub fn window(src: &LinearImage, geometry: &Geometry, window: Window) -> LinearImage {
-    let turned = Turned::new(src, geometry.rotation);
-    let shape = Shape::new(src.width as usize, src.height as usize, geometry);
+    window_of(Part::whole(src), geometry, window)
+}
+
+/// `window` of the shaped image of the picture `part` belongs to, reading only `part`.
+/// `part` must hold `source_rect(.., geometry, window)` of the picture.
+pub fn window_of(part: Part, geometry: &Geometry, window: Window) -> LinearImage {
+    let src = part.image;
+    let turned = Turned::new(part, geometry.rotation);
+    let shape = Shape::new(part.size.0 as usize, part.size.1 as usize, geometry);
     let (w, h) = (turned.width, turned.height);
     let (sw, sh) = shape.frame;
     let (cx, cy) = shape.origin;
@@ -141,15 +149,15 @@ pub fn window(src: &LinearImage, geometry: &Geometry, window: Window) -> LinearI
 
 /// The source read through its quarter turn, without copying it.
 struct Turned<'a> {
-    src: &'a LinearImage,
+    src: Part<'a>,
     rotation: Rotation,
     width: usize,
     height: usize,
 }
 
 impl<'a> Turned<'a> {
-    fn new(src: &'a LinearImage, rotation: Rotation) -> Turned<'a> {
-        let (width, height) = turned_size(src.width as usize, src.height as usize, rotation);
+    fn new(src: Part<'a>, rotation: Rotation) -> Turned<'a> {
+        let (width, height) = turned_size(src.size.0 as usize, src.size.1 as usize, rotation);
         Turned {
             src,
             rotation,
@@ -160,14 +168,19 @@ impl<'a> Turned<'a> {
 
     #[inline]
     fn at(&self, x: usize, y: usize) -> [f32; 3] {
-        let (w, h) = (self.src.width as usize, self.src.height as usize);
+        let (w, h) = (self.src.size.0 as usize, self.src.size.1 as usize);
         let (sx, sy) = match self.rotation {
             Rotation::Deg0 => (x, y),
             Rotation::Deg90 => (y, h - 1 - x),
             Rotation::Deg180 => (w - 1 - x, h - 1 - y),
             Rotation::Deg270 => (w - 1 - y, x),
         };
-        self.src.pixels[sy * w + sx]
+        let rect = self.src.rect;
+        let px = sx.saturating_sub(rect.x as usize);
+        let py = sy.saturating_sub(rect.y as usize);
+        let image = self.src.image;
+        image.pixels[py.min(image.height as usize - 1) * image.width as usize
+            + px.min(image.width as usize - 1)]
     }
 
     /// The image at `(x, y)`, pixel `(i, j)` covering `[i, i + 1)` by `[j, j + 1)`, or black
@@ -202,6 +215,69 @@ impl<'a> Turned<'a> {
     }
 }
 
+/// The rectangle of a `width` by `height` source that `window(.., geometry, window)` reads:
+/// the turned image under the window's corners, plus the pixel bilinear sampling reaches on
+/// each side, turned back to the source.
+pub fn source_rect(width: u32, height: u32, geometry: &Geometry, window: Window) -> Window {
+    let shape = Shape::new(width as usize, height as usize, geometry);
+    let window = window.clamp(shape.size.0 as u32, shape.size.1 as u32);
+    let (tw, th) = (shape.turned.0 as f64, shape.turned.1 as f64);
+    if window.width == 0 || window.height == 0 || tw == 0.0 || th == 0.0 {
+        return Window {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        };
+    }
+    let x0 = (i64::from(window.x) + shape.origin.0) as f64;
+    let y0 = (i64::from(window.y) + shape.origin.1) as f64;
+    let (x1, y1) = (x0 + f64::from(window.width), y0 + f64::from(window.height));
+    let ((left, top), (right, bottom)) = if shape.angle == 0.0 {
+        ((x0, y0), (x1, y1))
+    } else {
+        let (sin, cos) = shape.angle.to_radians().sin_cos();
+        let (sw, sh) = (shape.frame.0 as f64 / 2.0, shape.frame.1 as f64 / 2.0);
+        let turned = |x: f64, y: f64| {
+            let (u, v) = (x - sw, y - sh);
+            (cos * u + sin * v + tw / 2.0, -sin * u + cos * v + th / 2.0)
+        };
+        let corners = [
+            turned(x0, y0),
+            turned(x1, y0),
+            turned(x0, y1),
+            turned(x1, y1),
+        ];
+        let low = |f: fn(&(f64, f64)) -> f64| corners.iter().map(f).fold(f64::INFINITY, f64::min);
+        let high =
+            |f: fn(&(f64, f64)) -> f64| corners.iter().map(f).fold(f64::NEG_INFINITY, f64::max);
+        (
+            (low(|c| c.0) - 2.0, low(|c| c.1) - 2.0),
+            (high(|c| c.0) + 2.0, high(|c| c.1) + 2.0),
+        )
+    };
+    let span = |a: f64, b: f64, size: f64| {
+        let a = a.floor().clamp(0.0, size) as u32;
+        let b = b.ceil().clamp(0.0, size) as u32;
+        (a, b.max(a))
+    };
+    let (a, b) = span(left, right, tw);
+    let (c, d) = span(top, bottom, th);
+    let (w, h) = (width, height);
+    let (x, xe, y, ye) = match geometry.rotation {
+        Rotation::Deg0 => (a, b, c, d),
+        Rotation::Deg90 => (c, d, h - b, h - a),
+        Rotation::Deg180 => (w - b, w - a, h - d, h - c),
+        Rotation::Deg270 => (w - d, w - c, a, b),
+    };
+    Window {
+        x,
+        y,
+        width: xe - x,
+        height: ye - y,
+    }
+}
+
 fn turned_size(width: usize, height: usize, rotation: Rotation) -> (usize, usize) {
     match rotation {
         Rotation::Deg0 | Rotation::Deg180 => (width, height),
@@ -213,30 +289,16 @@ fn turned_size(width: usize, height: usize, rotation: Rotation) -> (usize, usize
 /// never resampled.
 pub fn orient(src: &LinearImage, orientation: Orientation) -> LinearImage {
     let (w, h) = (src.width as usize, src.height as usize);
-    let (dw, dh) = match orientation {
-        Orientation::Normal
-        | Orientation::FlipHorizontal
-        | Orientation::Rotate180
-        | Orientation::FlipVertical => (w, h),
-        Orientation::Transpose
-        | Orientation::Rotate90
-        | Orientation::Transverse
-        | Orientation::Rotate270 => (h, w),
+    let (dw, dh) = if orientation.transposes() {
+        (h, w)
+    } else {
+        (w, h)
     };
     let mut pixels = vec![[0.0; 3]; dw * dh];
     if dw > 0 {
         pixels.par_chunks_mut(dw).enumerate().for_each(|(dy, row)| {
             for (dx, p) in row.iter_mut().enumerate() {
-                let (sx, sy) = match orientation {
-                    Orientation::Normal => (dx, dy),
-                    Orientation::FlipHorizontal => (w - 1 - dx, dy),
-                    Orientation::Rotate180 => (w - 1 - dx, h - 1 - dy),
-                    Orientation::FlipVertical => (dx, h - 1 - dy),
-                    Orientation::Transpose => (dy, dx),
-                    Orientation::Rotate90 => (dy, h - 1 - dx),
-                    Orientation::Transverse => (w - 1 - dy, h - 1 - dx),
-                    Orientation::Rotate270 => (w - 1 - dy, dx),
-                };
+                let (sx, sy) = orientation.stored_at(dx, dy, w, h);
                 *p = src.pixels[sy * w + sx];
             }
         });

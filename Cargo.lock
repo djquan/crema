@@ -870,6 +870,7 @@ dependencies = [
  "kamadak-exif",
  "quick-xml 0.42.0",
  "rawler",
+ "rayon",
  "serde",
  "thiserror 2.0.21",
  "toml 1.1.8+spec-1.1.0",

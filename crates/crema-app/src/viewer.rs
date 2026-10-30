@@ -19,13 +19,15 @@
 //! replacing any older waiting request, and a result older than the frame on screen is
 //! dropped.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crema_core::{AssetId, EditParams, History, Orientation};
+use crema_core::{AssetId, EditParams, History, LinearImage, Orientation};
 use crema_io::ExifSummary;
 use crema_pipeline::{
-    Histogram, OutputSpec, Pyramid, Window, frame_size, hue_saturation, render_window,
+    Histogram, OutputSpec, Part, Pyramid, Window, frame_size, hue_saturation, render_part,
+    render_window, source_window,
 };
 use iced::Rectangle;
 use iced::widget::canvas;
@@ -380,6 +382,9 @@ pub struct RenderJob {
     pub session: u64,
     pub generation: u64,
     pub source: Arc<Pyramid>,
+    /// A full-resolution part of a shrunk picture holding what the plan reads, rendered
+    /// from in place of the pyramid.
+    pub detail: Option<Arc<Detail>>,
     pub edits: EditParams,
     pub plan: Plan,
     pub quality: Quality,
@@ -391,14 +396,22 @@ impl RenderJob {
     /// Renders on the calling thread; the shell calls this on a worker.
     pub fn run(&self) -> Frame {
         let started = std::time::Instant::now();
-        let level = &self.source.levels()[self.plan.level.min(self.source.levels().len() - 1)];
-        let out = render_window(
-            level,
-            &self.edits,
-            self.plan.frame,
-            self.plan.window,
-            self.clipping,
-        );
+        let (frame, window) = (self.plan.frame, self.plan.window);
+        let out = match &self.detail {
+            Some(detail) => {
+                let part = Part {
+                    image: &detail.image,
+                    rect: detail.rect,
+                    size: self.source.size(),
+                };
+                render_part(part, &self.edits, frame, window, self.clipping)
+            }
+            None => {
+                let levels = self.source.levels();
+                let level = &levels[self.plan.level.min(levels.len() - 1)];
+                render_window(level, &self.edits, frame, window, self.clipping)
+            }
+        };
         Frame {
             generation: self.generation,
             image: Handle::from_rgba(out.width, out.height, out.rgba8),
@@ -410,6 +423,43 @@ impl RenderJob {
             quality: self.quality,
             elapsed: started.elapsed(),
         }
+    }
+}
+
+/// `rect` of the upright picture at full resolution.
+#[derive(Debug)]
+pub struct Detail {
+    pub rect: Window,
+    pub image: LinearImage,
+}
+
+/// A render to run, and the part of the picture to decode at full resolution for a
+/// sharper one, when the shrunk pyramid falls short of the view.
+#[derive(Debug)]
+pub struct Asked {
+    pub job: RenderJob,
+    pub detail: Option<Window>,
+}
+
+/// Whether `outer` holds all of `inner`.
+fn holds(outer: Window, inner: Window) -> bool {
+    inner.x >= outer.x
+        && inner.y >= outer.y
+        && inner.x + inner.width <= outer.x + outer.width
+        && inner.y + inner.height <= outer.y + outer.height
+}
+
+/// `rect` grown by half its size on each side, inside a `size` picture, so a pan within
+/// the view's own width or height needs no new detail.
+fn widen(rect: Window, size: (u32, u32)) -> Window {
+    let (dx, dy) = (rect.width / 2, rect.height / 2);
+    let x = rect.x.saturating_sub(dx);
+    let y = rect.y.saturating_sub(dy);
+    Window {
+        x,
+        y,
+        width: (rect.x + rect.width + dx).min(size.0) - x,
+        height: (rect.y + rect.height + dy).min(size.1) - y,
     }
 }
 
@@ -516,10 +566,16 @@ pub struct Info {
 
 pub struct Viewer {
     pub asset: AssetId,
+    /// The file the viewer shows.
+    pub path: PathBuf,
     /// Unique per opening, so results for an asset left behind are dropped.
     pub session: u64,
     pub side: Side,
     pub source: Source,
+    /// A full-resolution part of a shrunk picture, for zooms the pyramid falls short of.
+    pub detail: Option<Arc<Detail>>,
+    /// The part asked for and not decoded yet.
+    pub asked: Option<Window>,
     history: History,
     drag: Option<Drag>,
     pub frame: Option<Frame>,
@@ -549,6 +605,7 @@ pub struct Viewer {
 impl Viewer {
     pub fn new(
         asset: AssetId,
+        path: PathBuf,
         session: u64,
         side: Side,
         edits: EditParams,
@@ -556,9 +613,12 @@ impl Viewer {
     ) -> Viewer {
         Viewer {
             asset,
+            path,
             session,
             side,
             source: Source::Loading,
+            detail: None,
+            asked: None,
             history: History::new(edits),
             drag: None,
             frame: None,
@@ -653,8 +713,7 @@ impl Viewer {
 
     /// The decoded source's size, upright.
     pub fn source_size(&self) -> Option<(u32, u32)> {
-        let full = self.pyramid()?.full();
-        Some((full.width, full.height))
+        Some(self.pyramid()?.size())
     }
 
     /// Between the crop tool's canvas and the stage, while the tool is open.
@@ -676,10 +735,10 @@ impl Viewer {
 
     /// The edited image's size at full resolution, once decoded.
     pub fn full(&self) -> Option<(u32, u32)> {
-        let full = self.pyramid()?.full();
+        let (width, height) = self.pyramid()?.size();
         Some(frame_size(
-            full.width,
-            full.height,
+            width,
+            height,
             &self.shown_edits(),
             OutputSpec::Full,
         ))
@@ -690,7 +749,9 @@ impl Viewer {
     }
 
     /// Asks for a render of what the viewer shows now, or `None` when nothing is decoded.
-    pub fn render(&mut self, quality: Quality, viewport: (f32, f32)) -> Option<RenderJob> {
+    /// A view the shrunk pyramid of a large picture falls short of renders from the
+    /// detail decoded for it; until that is decoded, from the pyramid, asking for it.
+    pub fn render(&mut self, quality: Quality, viewport: (f32, f32)) -> Option<Asked> {
         let source = Arc::clone(self.pyramid()?);
         let view = self.view(viewport)?;
         let edits = self.shown_edits();
@@ -699,22 +760,67 @@ impl Viewer {
             .iter()
             .map(|l| (l.width, l.height))
             .collect();
+        let plan = plan(&levels, &edits, &view, quality);
+        let top = frame_size(levels[0].0, levels[0].1, &edits, OutputSpec::Full);
+        let short =
+            source.is_shrunk() && plan.level == 0 && (top.0 < plan.frame.0 || top.1 < plan.frame.1);
+        let mut wanted = None;
+        let detail = if short {
+            let needed = source_window(source.size(), &edits, plan.frame, plan.window);
+            match &self.detail {
+                Some(d) if holds(d.rect, needed) => Some(Arc::clone(d)),
+                _ => {
+                    let asked = self.asked.is_some_and(|a| holds(a, needed));
+                    if quality == Quality::Full && !asked {
+                        let rect = widen(needed, source.size());
+                        self.asked = Some(rect);
+                        wanted = Some(rect);
+                    }
+                    None
+                }
+            }
+        } else {
+            if quality == Quality::Full {
+                self.detail = None;
+                self.asked = None;
+            }
+            None
+        };
         let job = RenderJob {
             session: self.session,
             generation: 0,
-            plan: plan(&levels, &edits, &view, quality),
+            plan,
             source,
+            detail,
             edits,
             quality,
             clipping: self.clipping,
         };
-        Some(self.renders.submit(job))
+        Some(Asked {
+            job: self.renders.submit(job),
+            detail: wanted,
+        })
+    }
+
+    /// A detail decode finished: show it if it is what the viewer still wants.
+    pub fn detailed(
+        &mut self,
+        rect: Window,
+        result: Result<LinearImage, String>,
+    ) -> Result<(), String> {
+        if self.asked == Some(rect) {
+            self.asked = None;
+        }
+        let image = result?;
+        self.detail = Some(Arc::new(Detail { rect, image }));
+        Ok(())
     }
 
     /// The decoded image is on screen at full quality and nothing more is coming.
     pub fn settled(&self) -> bool {
         matches!(self.source, Source::Failed(_))
             || (self.renders.idle()
+                && self.asked.is_none()
                 && self.frame.as_ref().is_some_and(|f| {
                     f.generation == self.renders.latest() && f.quality == Quality::Full
                 }))
@@ -1163,6 +1269,7 @@ mod tests {
             source: Arc::new(Pyramid::build(
                 LinearImage::new(2, 2, vec![[0.5; 3]; 4]).unwrap(),
             )),
+            detail: None,
             edits: EditParams::default(),
             plan: plan(
                 &[(2, 2)],

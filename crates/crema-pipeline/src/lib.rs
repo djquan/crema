@@ -120,6 +120,24 @@ impl Window {
     }
 }
 
+/// Part of a picture: `image` holds the pixels of `rect` of a picture `size` big.
+#[derive(Clone, Copy, Debug)]
+pub struct Part<'a> {
+    pub image: &'a LinearImage,
+    pub rect: Window,
+    pub size: (u32, u32),
+}
+
+impl<'a> Part<'a> {
+    pub fn whole(image: &'a LinearImage) -> Part<'a> {
+        Part {
+            image,
+            rect: Window::whole(image.width, image.height),
+            size: (image.width, image.height),
+        }
+    }
+}
+
 /// The size of the frame `render(src, edits, spec)` produces for a `width` by `height`
 /// source: the edit geometry, then `spec`.
 pub fn frame_size(width: u32, height: u32, edits: &EditParams, spec: OutputSpec) -> (u32, u32) {
@@ -135,37 +153,28 @@ pub fn frame_size(width: u32, height: u32, edits: &EditParams, spec: OutputSpec)
 /// `window` of a `frame`-sized output plus the margin detail needs. Borrows the source when
 /// nothing changes it.
 fn linear<'a>(
-    src: &'a LinearImage,
+    src: Part<'a>,
     edits: &EditParams,
     frame: (u32, u32),
     window: Window,
 ) -> Cow<'a, LinearImage> {
-    let geometry = edits
-        .geometry
-        .enabled
-        .then_some(&edits.geometry.params)
-        .filter(|g| !geometry::is_identity(g));
-    let shaped = match geometry {
-        Some(g) => geometry::shaped_size(src.width, src.height, g),
-        None => (src.width, src.height),
-    };
+    let (geometry, shaped, outer) = reach(src.size, edits, frame, window);
     let (fw, fh) = frame;
     let window = window.clamp(fw, fh);
     let detail = edits.detail.enabled && local::has_effect(&edits.detail.params);
     let vignette = edits.vignette.enabled && local::vignette_has_effect(&edits.vignette.params);
-    let margin = if detail {
-        local::detail_margin(&edits.detail.params, fw.max(fh))
-    } else {
-        0
-    };
-    let outer = window.grow(margin, fw, fh);
+    let whole = src.rect == Window::whole(src.size.0, src.size.1);
     let mut image = match geometry {
-        None if shaped == frame && outer == Window::whole(fw, fh) => Cow::Borrowed(src),
-        None => Cow::Owned(resample::resize_window(src, fw, fh, outer)),
-        Some(g) if shaped == frame => Cow::Owned(geometry::window(src, g, outer)),
+        None if whole && shaped == frame && outer == Window::whole(fw, fh) => {
+            Cow::Borrowed(src.image)
+        }
+        None => Cow::Owned(resample::resize_part(
+            src.image, src.rect, src.size, fw, fh, outer,
+        )),
+        Some(g) if shaped == frame => Cow::Owned(geometry::window_of(src, g, outer)),
         Some(g) => {
             let rect = resample::source_rect(shaped, fw, fh, outer);
-            let part = geometry::window(src, g, rect);
+            let part = geometry::window_of(src, g, rect);
             Cow::Owned(resample::resize_part(&part, rect, shaped, fw, fh, outer))
         }
     };
@@ -196,6 +205,55 @@ fn linear<'a>(
     image
 }
 
+/// The geometry `linear` applies, the size it shapes a `size` picture to, and the window
+/// of the frame it computes: `window` plus the margin detail needs.
+fn reach(
+    size: (u32, u32),
+    edits: &EditParams,
+    frame: (u32, u32),
+    window: Window,
+) -> (Option<&crema_core::Geometry>, (u32, u32), Window) {
+    let geometry = edits
+        .geometry
+        .enabled
+        .then_some(&edits.geometry.params)
+        .filter(|g| !geometry::is_identity(g));
+    let shaped = match geometry {
+        Some(g) => geometry::shaped_size(size.0, size.1, g),
+        None => size,
+    };
+    let (fw, fh) = frame;
+    let window = window.clamp(fw, fh);
+    let margin = if edits.detail.enabled && local::has_effect(&edits.detail.params) {
+        local::detail_margin(&edits.detail.params, fw.max(fh))
+    } else {
+        0
+    };
+    (geometry, shaped, window.grow(margin, fw, fh))
+}
+
+/// The rectangle of a `size` picture that `render_part` reads to render `window` of a
+/// `frame`-sized output.
+pub fn source_window(
+    size: (u32, u32),
+    edits: &EditParams,
+    frame: (u32, u32),
+    window: Window,
+) -> Window {
+    let (geometry, shaped, outer) = reach(size, edits, frame, window);
+    let (fw, fh) = frame;
+    match geometry {
+        None => resample::source_rect(size, fw, fh, outer),
+        Some(g) if shaped == frame => geometry::source_rect(size.0, size.1, g, outer),
+        Some(g) => geometry::source_rect(
+            size.0,
+            size.1,
+            g,
+            resample::source_rect(shaped, fw, fh, outer),
+        ),
+    }
+}
+
 fn trim(image: &LinearImage, window: Window) -> LinearImage {
     let w = image.width as usize;
     let (x0, x1) = (window.x as usize, (window.x + window.width) as usize);
@@ -213,7 +271,7 @@ fn trim(image: &LinearImage, window: Window) -> LinearImage {
 
 fn whole<'a>(src: &'a LinearImage, edits: &EditParams, spec: OutputSpec) -> Cow<'a, LinearImage> {
     let (w, h) = frame_size(src.width, src.height, edits, spec);
-    linear(src, edits, (w, h), Window::whole(w, h))
+    linear(Part::whole(src), edits, (w, h), Window::whole(w, h))
 }
 
 /// The curve as the Curves module applies it, sampled at `samples` evenly spaced inputs
@@ -252,7 +310,19 @@ pub fn render_window(
     window: Window,
     mark_clipping: bool,
 ) -> RenderOutput {
-    encode8(&linear(src, edits, frame, window), mark_clipping)
+    render_part(Part::whole(src), edits, frame, window, mark_clipping)
+}
+
+/// `render_window` of the picture `part` belongs to, reading only `part`, which must hold
+/// `source_window(part.size, edits, frame, window)`.
+pub fn render_part(
+    part: Part,
+    edits: &EditParams,
+    frame: (u32, u32),
+    window: Window,
+    mark_clipping: bool,
+) -> RenderOutput {
+    encode8(&linear(part, edits, frame, window), mark_clipping)
 }
 
 fn encode8(image: &LinearImage, mark_clipping: bool) -> RenderOutput {

@@ -10,7 +10,9 @@ mod opcode;
 mod tiff;
 pub mod xmp;
 
-pub use decode::{DecodeError, Decoded, Preview, decode, decode_scaled, embedded_preview};
+pub use decode::{
+    DecodeError, Decoded, Extent, Preview, Region, decode, decode_extent, embedded_preview,
+};
 pub use embedded::embedded_xmp;
 pub use exif::{ExifError, ExifSummary, ShotInfo, read_exif, read_shot_info};
 pub use export::{

@@ -3,10 +3,11 @@
 //! wins and nothing queues up. Compare shows two sessions; neither cancels the other.
 //!
 //! A flick through ten files must not run ten decodes. The decoder takes the request that
-//! waits, and at each costly step (the decode, then the pyramid) checks that its session
-//! is still on screen; a request that was replaced or closed is skipped, and a decode that
-//! finished for a closed session is dropped before its pyramid is built. So at most one
-//! pyramid is built per session on screen, and memory holds two at most. The decode itself
+//! waits and checks that its session is still on screen; a request that was replaced or
+//! closed is skipped, and a decode that finished for a closed session is dropped. So
+//! memory holds at most one pyramid per session on screen. A picture too big to hold whole
+//! comes back shrunk, and a session zoomed past it asks for detail: a full-resolution part
+//! decoded the same way. The preview and the info run on a helper beside the decode. The decode itself
 //! cannot be stopped (rawler has no cancellation), so a picture opened while another
 //! decodes waits for that one to finish: up to one extra decode of latency, the price of
 //! never holding two full decodes at once.
@@ -19,7 +20,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use crema_pipeline::Pyramid;
+use crema_pipeline::Window;
 
 use crate::app::Message;
 use crate::disk;
@@ -64,15 +65,25 @@ impl Renderer {
     }
 }
 
+/// What a session asks the decoder for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Request {
+    /// The picture, with its preview and info meanwhile.
+    Open(PathBuf),
+    /// A part of the upright picture at full resolution.
+    Detail(PathBuf, Window),
+}
+
 pub struct Decoder {
-    waiting: Arc<Mailbox<PathBuf>>,
+    waiting: Arc<Mailbox<Request>>,
     /// The sessions on screen.
     live: Arc<Mutex<Vec<u64>>>,
 }
 
 impl Decoder {
     /// Starts the worker; it reports through `send`.
-    pub fn new(send: impl Fn(Message) + Send + 'static) -> Decoder {
+    pub fn new(send: impl Fn(Message) + Send + Sync + 'static) -> Decoder {
+        let send = Arc::new(send);
         let waiting = Arc::new(Mailbox::default());
         let live = Arc::new(Mutex::new(Vec::new()));
         let decoder = Decoder {
@@ -80,30 +91,52 @@ impl Decoder {
             live: Arc::clone(&live),
         };
         thread::spawn(move || {
+            let sessions = live;
             loop {
-                let (session, path) = waiting.take();
-                let live = || live.lock().unwrap().contains(&session);
+                let (session, request) = waiting.take();
+                let live = || sessions.lock().unwrap().contains(&session);
                 if !live() {
                     continue;
                 }
-                if let Some(preview) = disk::preview(&path) {
-                    send(Message::Previewed { session, preview });
+                match request {
+                    Request::Open(path) => {
+                        // The preview and info are a tenth of the decode; they run beside
+                        // it rather than before it, and the viewer ignores a preview that
+                        // lands after the decode.
+                        let (aside, send_aside) = (path.clone(), Arc::clone(&send));
+                        let shown = Arc::clone(&sessions);
+                        thread::spawn(move || {
+                            let live = || shown.lock().unwrap().contains(&session);
+                            if let Some(preview) = disk::preview(&aside)
+                                && live()
+                            {
+                                send_aside(Message::Previewed { session, preview });
+                            }
+                            let result = disk::info(&aside);
+                            if live() {
+                                send_aside(Message::Info { session, result });
+                            }
+                        });
+                        let decoded = disk::decode_pyramid(&path, disk::HELD_PIXELS);
+                        if !live() {
+                            continue;
+                        }
+                        send(Message::Decoded {
+                            session,
+                            result: decoded.map(Arc::new),
+                        });
+                    }
+                    Request::Detail(path, rect) => {
+                        let result = disk::decode_detail(&path, rect);
+                        if live() {
+                            send(Message::Detailed {
+                                session,
+                                rect,
+                                result,
+                            });
+                        }
+                    }
                 }
-                send(Message::Info {
-                    session,
-                    result: disk::info(&path),
-                });
-                if !live() {
-                    continue;
-                }
-                let decoded = disk::decode_upright(&path);
-                if !live() {
-                    continue;
-                }
-                send(Message::Decoded {
-                    session,
-                    result: decoded.map(|image| Arc::new(Pyramid::build(image))),
-                });
             }
         });
         decoder
@@ -111,7 +144,13 @@ impl Decoder {
 
     /// Asks for `path` as `session`, which `watch` has put on screen.
     pub fn open(&self, session: u64, path: PathBuf) {
-        self.waiting.put(session, path);
+        self.waiting.put(session, Request::Open(path));
+    }
+
+    /// Asks for `rect` of `session`'s upright picture at full resolution, in place of any
+    /// request the session still has waiting.
+    pub fn detail(&self, session: u64, path: PathBuf, rect: Window) {
+        self.waiting.put(session, Request::Detail(path, rect));
     }
 
     /// Tells the worker which sessions are on screen now, dropping the others' requests.
@@ -127,6 +166,8 @@ mod tests {
     use std::time::Duration;
 
     use crema_core::{EditParams, LinearImage};
+
+    use crema_pipeline::Pyramid;
 
     use super::*;
     use crate::testing::fixture;
@@ -146,12 +187,13 @@ mod tests {
     }
 
     impl Held {
-        fn new() -> (Held, impl Fn(Message) + Send + 'static) {
+        fn new() -> (Held, impl Fn(Message) + Send + Sync + 'static) {
             let (tx, reports) = mpsc::channel();
             let (go, wait) = mpsc::channel::<()>();
+            let wait = Mutex::new(wait);
             let send = move |message| {
                 let _ = tx.send(message);
-                let _ = wait.recv();
+                let _ = wait.lock().unwrap().recv();
             };
             (
                 Held {
@@ -241,13 +283,11 @@ mod tests {
         else {
             panic!("{last:?}");
         };
-        assert_eq!((pyramid.full().width, pyramid.full().height), (3024, 4032));
-        assert!(
-            messages
-                .iter()
-                .any(|m| matches!(m, Message::Info { session: 5, .. })),
-            "the newest session's info arrives before its decode"
-        );
+        assert_eq!(pyramid.size(), (3024, 4032));
+        let info = |m: &Message| matches!(m, Message::Info { session: 5, .. });
+        if !messages.iter().any(info) {
+            assert!(info(&held.next()), "the newest session's info arrives");
+        }
         no_decode_was_left_waiting(&decoder, &held);
     }
 
@@ -324,6 +364,7 @@ mod tests {
             generation,
             plan: plan(&[(size, size)], &edits, &v, Quality::Full),
             source,
+            detail: None,
             edits,
             quality: Quality::Full,
             clipping: false,

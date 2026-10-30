@@ -9,7 +9,7 @@ use crema_core::{BaseLook, Format, LinearImage, Orientation, Referred};
 use image::{DynamicImage, ImageReader, RgbImage};
 use rawler::RawImage;
 use rawler::decoders::{Decoder, RawDecodeParams, WellKnownIFD};
-use rawler::formats::tiff::Value;
+use rawler::formats::tiff::{Rational, Value};
 use rawler::imgop::develop::{Intermediate, ProcessingStep, RawDevelop};
 use rawler::imgop::sensor::bayer::superpixel::Superpixel3Channel;
 use rawler::imgop::sensor::{Demosaic, SensorType};
@@ -18,6 +18,7 @@ use rawler::pixarray::PixF32;
 use rawler::rawimage::{RawImageData, RawPhotometricInterpretation};
 use rawler::rawsource::RawSource;
 use rawler::tags::DngTag;
+use rayon::prelude::*;
 
 use crate::embedded;
 use crate::exif::{self, ExifSummary};
@@ -63,38 +64,153 @@ pub struct Decoded {
     pub exif: ExifSummary,
 }
 
+/// How much of a file's picture a decode develops, after its default crop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Extent {
+    Full,
+    /// Shrunk by the smallest whole factor that brings the long edge to this or below.
+    LongEdge(u32),
+    /// Whole at up to `whole` pixels; past that, shrunk by the smallest whole factor that
+    /// leaves at most `shrunk`.
+    Pixels {
+        whole: u64,
+        shrunk: u64,
+    },
+    /// This part of the picture as it shows upright, at full resolution, cut to the
+    /// picture. The part comes back stored as the file stores it, as every decode does.
+    Region(Region),
+}
+
+/// A rectangle of a picture, in its pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Region {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Region {
+    /// The part of this rectangle inside a `width` by `height` picture.
+    pub fn within(self, width: u32, height: u32) -> Region {
+        let x = self.x.min(width);
+        let y = self.y.min(height);
+        Region {
+            x,
+            y,
+            width: self.width.min(width - x),
+            height: self.height.min(height - y),
+        }
+    }
+}
+
+impl Extent {
+    /// The factor a `width` by `height` picture shrinks by; 1 for a region.
+    fn factor(self, width: u32, height: u32) -> u32 {
+        match self {
+            Extent::Full | Extent::Region(_) => 1,
+            Extent::LongEdge(edge) => width.max(height).div_ceil(edge.max(1)).max(1),
+            Extent::Pixels { whole, shrunk } => {
+                if u64::from(width) * u64::from(height) <= whole {
+                    return 1;
+                }
+                let fits = |f: u32| {
+                    u64::from(width.div_ceil(f)) * u64::from(height.div_ceil(f)) <= shrunk.max(1)
+                };
+                (1..=width.max(height).max(1))
+                    .find(|&f| fits(f))
+                    .unwrap_or(1)
+            }
+        }
+    }
+}
+
 /// Decodes a RAW, JPEG, PNG, or TIFF to linear Rec.709. RAWs get the camera's as-shot white
 /// balance and color matrix and come back scene-referred; everything else is assumed sRGB,
 /// has its transfer curve inverted, and comes back display-referred. HEIC returns
 /// `DecodeError::Unsupported`.
 pub fn decode(path: &Path) -> Result<Decoded, DecodeError> {
-    decode_at_least(path, None)
+    decode_extent(path, Extent::Full)
 }
 
-/// `decode`, then box-downsampled by the smallest integer factor that brings the long edge to
-/// `max_edge` or below. A Bayer RAW whose half size still reaches `max_edge` is demosaiced at
-/// half size, each 2×2 block of the sensor becoming one pixel, rather than in full.
-pub fn decode_scaled(path: &Path, max_edge: u32) -> Result<Decoded, DecodeError> {
-    let max_edge = max_edge.max(1);
-    let mut decoded = decode_at_least(path, Some(max_edge))?;
-    let long_edge = decoded.image.width.max(decoded.image.height);
-    let factor = long_edge.div_ceil(max_edge);
+/// `decode`, developing only `extent` of the picture. `exif.dimensions` stays the full
+/// picture's size. A shrunk picture is box-downsampled; a Bayer RAW shrunk by 2 or more is
+/// demosaiced at half size, each 2×2 block of the sensor becoming one pixel, and a linear
+/// RAW is averaged down before it is developed, so neither is ever held at full size in
+/// floats. A region of a RAW is cut from the sensor data before it is developed.
+pub fn decode_extent(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
+    let mut decoded = match classify(path)? {
+        Format::Raw(_) => contain(path, || decode_raw(path, extent)),
+        Format::Jpeg | Format::Png | Format::Tiff => contain(path, || decode_encoded(path, extent)),
+        format @ Format::Heic => Err(DecodeError::Unsupported {
+            path: path.to_path_buf(),
+            format,
+        }),
+    }?;
+    // A half-size develop may have left it past the shrunk limit but under the whole one.
+    let (w, h) = decoded
+        .exif
+        .dimensions
+        .unwrap_or((decoded.image.width, decoded.image.height));
+    let remaining = match extent {
+        Extent::Pixels { shrunk, .. } if extent.factor(w, h) > 1 => Extent::Pixels {
+            whole: shrunk,
+            shrunk,
+        },
+        _ => extent,
+    };
+    let factor = remaining.factor(decoded.image.width, decoded.image.height);
     if factor > 1 {
         decoded.image = box_downsample(&decoded.image, factor);
     }
     Ok(decoded)
 }
 
-/// A RAW is developed at half size when that keeps its long edge at `min_edge` or more.
-fn decode_at_least(path: &Path, min_edge: Option<u32>) -> Result<Decoded, DecodeError> {
-    match classify(path)? {
-        Format::Raw(_) => contain(path, || decode_raw(path, min_edge)),
-        Format::Jpeg | Format::Png | Format::Tiff => contain(path, || decode_encoded(path)),
-        format @ Format::Heic => Err(DecodeError::Unsupported {
-            path: path.to_path_buf(),
-            format,
-        }),
+/// Decodes hold their working sets under this many bytes between them, so the thumbnail
+/// workers and the viewer never each develop a panorama at once. A decode costing more than
+/// all of it waits for the others and then runs alone.
+const DECODE_BUDGET: u64 = 2 << 30;
+
+#[derive(Default)]
+struct Gate {
+    used: std::sync::Mutex<u64>,
+    freed: std::sync::Condvar,
+}
+
+static GATE: std::sync::LazyLock<Gate> = std::sync::LazyLock::new(Gate::default);
+
+/// Holds `cost` bytes of a gate's budget until dropped.
+struct Permit {
+    gate: &'static Gate,
+    cost: u64,
+}
+
+impl Gate {
+    fn admit(&'static self, cost: u64, budget: u64) -> Permit {
+        let cost = cost.clamp(1, budget);
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        while *used + cost > budget {
+            used = self.freed.wait(used).unwrap_or_else(|e| e.into_inner());
+        }
+        *used += cost;
+        Permit { gate: self, cost }
     }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        let mut used = self.gate.used.lock().unwrap_or_else(|e| e.into_inner());
+        *used -= self.cost;
+        self.gate.freed.notify_all();
+    }
+}
+
+/// What a decode of `path` holds at its peak, from the file's size: the file itself, and
+/// the sensor data it unpacks to, which compressed RAWs hold in about twice their size.
+/// An encoded picture unpacks to bytes and then floats, about 40 times a JPEG's size.
+fn decode_cost(path: &Path, raw: bool) -> u64 {
+    let len = fs::metadata(path).map_or(0, |m| m.len());
+    if raw { len * 3 } else { len * 40 }
 }
 
 /// The camera-made JPEG inside a RAW. It is stored as the sensor saw it, so it carries the
@@ -335,7 +451,8 @@ const LINEAR_DEVELOP: &[ProcessingStep] = &[
     ProcessingStep::CropDefault,
 ];
 
-fn decode_raw(path: &Path, min_edge: Option<u32>) -> Result<Decoded, DecodeError> {
+fn decode_raw(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
+    let _permit = GATE.admit(decode_cost(path, true), DECODE_BUDGET);
     let source = open_raw(path)?;
     let decoder = raw_decoder(path, &source)?;
     let params = RawDecodeParams::default();
@@ -344,11 +461,17 @@ fn decode_raw(path: &Path, min_edge: Option<u32>) -> Result<Decoded, DecodeError
         .map_err(|e| raw_error(path, e))?;
     let summary = exif::from_raw(decoder.as_ref(), &source, exif::Frame::of(&raw))
         .map_err(|e| raw_error(path, e))?;
+    drop(source);
     correct_shading(&mut raw, &shading_opcodes(decoder.as_ref()))
         .map_err(|e| raw_error(path, e))?;
 
-    let half = min_edge.and_then(|edge| HalfSize::of(&raw, edge));
-    let developed = develop(raw, half).map_err(|e| raw_error(path, e))?;
+    let full = picture_rect(&raw);
+    let extent = stored_extent(
+        extent,
+        summary.orientation,
+        (dim_u32(full.d.w), dim_u32(full.d.h)),
+    );
+    let developed = develop(raw, full, extent).map_err(|e| raw_error(path, e))?;
     let make = summary.camera.as_ref().map(|c| c.make.as_str());
     let look = BaseLook::default()
         .plus_exposure(baseline_exposure_ev(decoder.as_ref()) + maker_rendering_ev(make));
@@ -365,9 +488,9 @@ fn decode_raw(path: &Path, min_edge: Option<u32>) -> Result<Decoded, DecodeError
     }
     .expect("rawler's develop holds width × height pixels")
     .with_referred(Referred::Scene(look));
-    let dimensions = match half {
-        Some(_) => summary.dimensions,
-        None => Some((image.width, image.height)),
+    let dimensions = match extent {
+        Extent::Full => Some((image.width, image.height)),
+        _ => summary.dimensions,
     };
     Ok(Decoded {
         exif: ExifSummary {
@@ -378,43 +501,201 @@ fn decode_raw(path: &Path, min_edge: Option<u32>) -> Result<Decoded, DecodeError
     })
 }
 
-fn develop(raw: RawImage, half: Option<HalfSize>) -> rawler::Result<Intermediate> {
-    match half {
-        Some(half) => half.develop(raw),
-        None if matches!(raw.photometric, RawPhotometricInterpretation::Cfa(_)) => {
-            RawDevelop::new_with(LINEAR_DEVELOP).develop_intermediate(&raw)
-        }
-        None => RawDevelop::new_with(LINEAR_DEVELOP).develop_intermediate(&cut_linear(raw)?),
+/// The sensor rectangle the developed picture shows: the default crop, else the active
+/// area, else the whole sensor. A linear RAW whose rectangle runs off its sensor shows the
+/// whole sensor, as rawler develops it.
+fn picture_rect(raw: &RawImage) -> Rect {
+    let whole = Rect::new(Point::default(), raw.dim());
+    let rect = raw.crop_area.or(raw.active_area).unwrap_or(whole);
+    let inside = rect.p.x + rect.d.w <= raw.width && rect.p.y + rect.d.h <= raw.height;
+    match raw.photometric {
+        RawPhotometricInterpretation::Cfa(_) => rect,
+        _ if inside => rect,
+        _ => whole,
     }
 }
 
-/// rawler cuts the active area out while demosaicing, so it never cuts a linear RAW's, and
-/// then places the default crop as if it had, at the sensor's corner. The default crop, else
-/// the active area, is cut here in sensor coordinates instead, leaving rawler nothing to cut.
-fn cut_linear(mut raw: RawImage) -> rawler::Result<RawImage> {
-    let Some(rect) = raw.crop_area.or(raw.active_area) else {
-        return Ok(raw);
+/// `extent` with a region of the upright picture turned to the stored picture's pixels, for
+/// a picture stored `size` big.
+fn stored_extent(extent: Extent, orientation: Orientation, size: (u32, u32)) -> Extent {
+    let Extent::Region(region) = extent else {
+        return extent;
     };
-    if rect.p.x + rect.d.w > raw.width || rect.p.y + rect.d.h > raw.height {
+    let (w, h) = size;
+    let upright = if orientation.transposes() {
+        (h, w)
+    } else {
+        (w, h)
+    };
+    let r = region.within(upright.0, upright.1);
+    if r.width == 0 || r.height == 0 {
+        return Extent::Region(Region {
+            width: 0,
+            height: 0,
+            ..r
+        });
+    }
+    let (w, h) = (w as usize, h as usize);
+    let a = orientation.stored_at(r.x as usize, r.y as usize, w, h);
+    let b = orientation.stored_at(
+        (r.x + r.width - 1) as usize,
+        (r.y + r.height - 1) as usize,
+        w,
+        h,
+    );
+    Extent::Region(Region {
+        x: dim_u32(a.0.min(b.0)),
+        y: dim_u32(a.1.min(b.1)),
+        width: dim_u32(a.0.abs_diff(b.0) + 1),
+        height: dim_u32(a.1.abs_diff(b.1) + 1),
+    })
+}
+
+/// `region` of the picture `full` shows, as a sensor rectangle at least a pixel big.
+fn sensor_rect(full: Rect, region: Region) -> Rect {
+    let (w, h) = (dim_u32(full.d.w).max(1), dim_u32(full.d.h).max(1));
+    let region = Region {
+        x: region.x.min(w - 1),
+        y: region.y.min(h - 1),
+        width: region.width.max(1),
+        height: region.height.max(1),
+    }
+    .within(w, h);
+    Rect::new(
+        Point::new(full.p.x + region.x as usize, full.p.y + region.y as usize),
+        rawler::imgop::Dim2::new(region.width as usize, region.height as usize),
+    )
+}
+
+fn develop(mut raw: RawImage, full: Rect, extent: Extent) -> rawler::Result<Intermediate> {
+    let factor = extent.factor(dim_u32(full.d.w), dim_u32(full.d.h));
+    if !matches!(raw.photometric, RawPhotometricInterpretation::Cfa(_)) {
+        let (rect, factor) = match extent {
+            Extent::Region(region) => (sensor_rect(full, region), 1),
+            _ => (full, factor),
+        };
+        return develop_in_strips(cut_linear(raw, rect, factor)?);
+    }
+    if let Extent::Region(region) = extent {
+        raw.active_area = Some(sensor_rect(full, region));
+        raw.crop_area = None;
+    } else if let Some(half) = HalfSize::of(&raw, extent, full) {
+        return half.develop(raw);
+    }
+    RawDevelop::new_with(LINEAR_DEVELOP).develop_intermediate(&raw)
+}
+
+/// Bytes of floats a linear RAW develops at a time. macOS's allocator keeps up to 64 freed
+/// blocks each, so strips this small leave it holding a hundred megabytes; strips of tens of
+/// megabytes left it holding 3 GB of a 202 MP panorama after the decode was done.
+const STRIP_BYTES: usize = 2 << 20;
+
+/// `LINEAR_DEVELOP` of a linear RAW, a strip of rows at a time. Every step it takes on a
+/// linear RAW works pixel by pixel, so the strips join into exactly the whole develop,
+/// while rawler's three working copies of the image shrink to copies of one strip.
+fn develop_in_strips(mut raw: RawImage) -> rawler::Result<Intermediate> {
+    let develop = RawDevelop::new_with(LINEAR_DEVELOP);
+    let row = raw.width * raw.cpp;
+    let strip_rows = (STRIP_BYTES / (row * size_of::<f32>()).max(1)).max(1);
+    if raw.height <= strip_rows {
+        return develop.develop_intermediate(&raw);
+    }
+    let data = std::mem::replace(&mut raw.data, RawImageData::Float(Vec::new()));
+    let (width, height) = (raw.width, raw.height);
+    let pixels = width * height;
+    let mut rgb: Vec<[f32; 3]> = Vec::with_capacity(if raw.cpp == 1 { 0 } else { pixels });
+    let mut gray: Vec<f32> = Vec::with_capacity(if raw.cpp == 1 { pixels } else { 0 });
+    for top in (0..height).step_by(strip_rows) {
+        let rows = strip_rows.min(height - top);
+        let span = top * row..(top + rows) * row;
+        let mut strip = raw.clone();
+        strip.height = rows;
+        strip.data = match &data {
+            RawImageData::Integer(d) => RawImageData::Integer(d[span].to_vec()),
+            RawImageData::Float(d) => RawImageData::Float(d[span].to_vec()),
+        };
+        match develop.develop_intermediate(&strip)? {
+            Intermediate::ThreeColor(part) => rgb.extend(part.into_inner()),
+            Intermediate::Monochrome(part) => gray.extend(part.into_inner()),
+            Intermediate::FourColor(_) => unreachable!("Calibrate maps four colors to three"),
+        }
+    }
+    Ok(if gray.is_empty() {
+        Intermediate::ThreeColor(rawler::pixarray::Color2D::new_with(rgb, width, height))
+    } else {
+        Intermediate::Monochrome(PixF32::new_with(gray, width, height))
+    })
+}
+
+/// A linear RAW's `rect`, scaled to black 0 and white 1 and averaged over `factor`×`factor`
+/// blocks, edge blocks over the samples they have. rawler would scale and copy the whole
+/// sensor in floats, then cut it; this reads each sample once and holds only the result.
+/// rawler also never cuts a linear RAW's active area itself, and places the default crop as
+/// if it had; cutting here leaves it nothing to cut.
+fn cut_linear(mut raw: RawImage, rect: Rect, factor: u32) -> rawler::Result<RawImage> {
+    let whole = Rect::new(Point::default(), raw.dim());
+    if rect == whole && factor == 1 && raw.crop_area.is_none() && raw.active_area.is_none() {
         return Ok(raw);
     }
-    raw.apply_scaling()?;
-    let RawImageData::Float(data) = &raw.data else {
-        unreachable!("apply_scaling leaves floats");
+    let cpp = raw.cpp;
+    let black = raw.blacklevel.as_vec();
+    let white = raw.whitelevel.as_vec();
+    let level = |c: usize| {
+        let at = |levels: &[f32]| levels.get(c).or(levels.first()).copied().unwrap_or(0.0);
+        let (b, w) = (at(&black), at(&white));
+        (b, 1.0 / (w - b))
     };
-    let row = rect.d.w * raw.cpp;
-    let cut = (rect.p.y..rect.p.y + rect.d.h)
-        .flat_map(|y| {
-            let at = (y * raw.width + rect.p.x) * raw.cpp;
-            &data[at..at + row]
-        })
-        .copied()
-        .collect();
-    raw.data = RawImageData::Float(cut);
-    (raw.width, raw.height) = (rect.d.w, rect.d.h);
+    let levels: Vec<(f32, f32)> = (0..cpp).map(level).collect();
+    let f = factor.max(1) as usize;
+    let (width, height) = (rect.d.w.div_ceil(f), rect.d.h.div_ceil(f));
+    let out = match &raw.data {
+        RawImageData::Integer(data) => average(data, raw.width, cpp, &levels, rect, f),
+        RawImageData::Float(data) => average(data, raw.width, cpp, &levels, rect, f),
+    };
+    raw.data = RawImageData::Float(out);
+    (raw.width, raw.height) = (width, height);
+    raw.blacklevel
+        .levels
+        .iter_mut()
+        .for_each(|x| *x = Rational::new(0, 1));
+    raw.whitelevel.0.iter_mut().for_each(|x| *x = 1);
     raw.active_area = None;
     raw.crop_area = None;
     Ok(raw)
+}
+
+/// `cut_linear`'s averaging over samples of any type, a row of blocks per task.
+fn average<T: Copy + Into<f32> + Sync>(
+    data: &[T],
+    sensor_width: usize,
+    cpp: usize,
+    levels: &[(f32, f32)],
+    rect: Rect,
+    f: usize,
+) -> Vec<f32> {
+    let width = rect.d.w.div_ceil(f);
+    let height = rect.d.h.div_ceil(f);
+    let mut out = vec![0.0f32; width * height * cpp];
+    out.par_chunks_mut((width * cpp).max(1))
+        .enumerate()
+        .for_each(|(by, row)| {
+            let ys = rect.p.y + by * f..rect.p.y + ((by + 1) * f).min(rect.d.h);
+            for bx in 0..width {
+                let xs = rect.p.x + bx * f..rect.p.x + ((bx + 1) * f).min(rect.d.w);
+                let n = (ys.len() * xs.len()) as f32;
+                for (c, &(black, scale)) in levels.iter().enumerate() {
+                    let mut sum = 0.0;
+                    for y in ys.clone() {
+                        let line = &data[(y * sensor_width + xs.start) * cpp..];
+                        for x in 0..xs.len() {
+                            sum += (line[x * cpp + c].into() - black).max(0.0) * scale;
+                        }
+                    }
+                    row[bx * cpp + c] = sum / n;
+                }
+            }
+        });
+    out
 }
 
 /// A Bayer RAW developed at half size: each 2×2 block of the default crop becomes one pixel
@@ -426,9 +707,10 @@ struct HalfSize {
 }
 
 impl HalfSize {
-    /// `None` when `raw` is not a plain Bayer mosaic, or when half its default crop falls short
-    /// of `min_edge` on the long side.
-    fn of(raw: &RawImage, min_edge: u32) -> Option<HalfSize> {
+    /// `None` when `raw` is not a plain Bayer mosaic or `extent` keeps it whole. A long
+    /// edge shrinks at half size only when half the picture still reaches it, so the
+    /// result is as sharp as a full develop shrunk the same way.
+    fn of(raw: &RawImage, extent: Extent, crop: Rect) -> Option<HalfSize> {
         let RawPhotometricInterpretation::Cfa(config) = &raw.photometric else {
             return None;
         };
@@ -436,12 +718,13 @@ impl HalfSize {
         if !bayer || raw.cpp != 1 || raw.fuji_rotation_width.is_some() {
             return None;
         }
-        let crop = raw
-            .crop_area
-            .or(raw.active_area)
-            .unwrap_or(Rect::new(Point::default(), raw.dim()));
-        let long_edge = crop.width().max(crop.height()) / 2;
-        (long_edge >= min_edge as usize).then_some(HalfSize { crop })
+        let (w, h) = (dim_u32(crop.d.w), dim_u32(crop.d.h));
+        let half = match extent {
+            Extent::Full | Extent::Region(_) => false,
+            Extent::LongEdge(edge) => w.max(h) / 2 >= edge,
+            Extent::Pixels { .. } => extent.factor(w, h) >= 2,
+        };
+        half.then_some(HalfSize { crop })
     }
 
     fn develop(self, mut raw: RawImage) -> rawler::Result<Intermediate> {
@@ -576,7 +859,8 @@ fn dim_u32(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
 
-fn decode_encoded(path: &Path) -> Result<Decoded, DecodeError> {
+fn decode_encoded(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
+    let _permit = GATE.admit(decode_cost(path, false), DECODE_BUDGET);
     let image_error = |source| DecodeError::Image {
         path: path.to_path_buf(),
         source,
@@ -593,11 +877,16 @@ fn decode_encoded(path: &Path) -> Result<Decoded, DecodeError> {
         })?
         .decode()
         .map_err(image_error)?;
-    let image = srgb_to_linear_image(decoded);
+    let dimensions = (decoded.width(), decoded.height());
     let summary = exif::read_exif(path).unwrap_or_default();
+    let decoded = match stored_extent(extent, summary.orientation, dimensions) {
+        Extent::Region(r) => decoded.crop_imm(r.x, r.y, r.width, r.height),
+        _ => decoded,
+    };
+    let image = srgb_to_linear_image(decoded);
     Ok(Decoded {
         exif: ExifSummary {
-            dimensions: Some((image.width, image.height)),
+            dimensions: Some(dimensions),
             ..summary
         },
         image,
@@ -679,6 +968,13 @@ mod tests {
     use crate::fixture;
     use std::io::Cursor;
 
+    fn pixels(most: u64) -> Extent {
+        Extent::Pixels {
+            whole: most,
+            shrunk: most,
+        }
+    }
+
     /// A TIFF with `magic` whose IFDs, one entry each, sit at 8, 26, 44, ... and name the
     /// next IFDs in `next`.
     fn chained(big: bool, magic: u16, next: &[u32]) -> Vec<u8> {
@@ -743,28 +1039,362 @@ mod tests {
             raw.active_area = Some(active);
             raw.crop_area = crop;
             assert!(
-                HalfSize::of(&raw, 1).is_none(),
+                HalfSize::of(&raw, pixels(1), picture_rect(&raw)).is_none(),
                 "only a mosaic develops at half size"
             );
             let reference = linear_raw((cut.p.x, cut.p.y), (cut.d.w, cut.d.h));
-            let (Intermediate::ThreeColor(got), Intermediate::ThreeColor(want)) = (
-                develop(raw, None).unwrap(),
-                develop(reference, None).unwrap(),
-            ) else {
-                panic!("three colors");
-            };
-            assert_eq!((got.width, got.height), (cut.d.w, cut.d.h), "{crop:?}");
-            let worst = got
-                .data
-                .iter()
-                .zip(&want.data)
-                .flat_map(|(g, w)| (0..3).map(move |c| (g[c] - w[c]).abs()))
-                .fold(0.0, f32::max);
+            let got = developed(raw, Extent::Full);
+            let want = developed(reference, Extent::Full);
+            assert_eq!(
+                (got.width as usize, got.height as usize),
+                (cut.d.w, cut.d.h),
+                "{crop:?}"
+            );
+            let worst = largest_difference(&got, &want);
             assert!(
                 worst < 1e-6,
                 "{crop:?}: the develop is off the sensor by {worst}"
             );
         }
+    }
+
+    fn developed(raw: RawImage, extent: Extent) -> LinearImage {
+        let full = picture_rect(&raw);
+        let Intermediate::ThreeColor(rgb) = develop(raw, full, extent).unwrap() else {
+            panic!("three colors");
+        };
+        LinearImage::new(dim_u32(rgb.width), dim_u32(rgb.height), rgb.into_inner()).unwrap()
+    }
+
+    fn largest_difference(a: &LinearImage, b: &LinearImage) -> f32 {
+        assert_eq!((a.width, a.height), (b.width, b.height));
+        a.pixels
+            .iter()
+            .zip(&b.pixels)
+            .flat_map(|(g, w)| (0..3).map(move |c| (g[c] - w[c]).abs()))
+            .fold(0.0, f32::max)
+    }
+
+    fn cut(image: &LinearImage, r: Region) -> LinearImage {
+        let pixels = (r.y..r.y + r.height)
+            .flat_map(|y| {
+                let row = (y * image.width) as usize;
+                image.pixels[row + r.x as usize..row + (r.x + r.width) as usize].to_vec()
+            })
+            .collect();
+        image.with_pixels(r.width, r.height, pixels).unwrap()
+    }
+
+    /// A linear RAW's scaled samples as an image.
+    fn samples(raw: &RawImage) -> LinearImage {
+        let RawImageData::Float(data) = &raw.data else {
+            panic!("cut to floats");
+        };
+        let pixels = data.as_chunks::<3>().0.to_vec();
+        LinearImage::new(dim_u32(raw.width), dim_u32(raw.height), pixels).unwrap()
+    }
+
+    #[test]
+    fn a_linear_raw_is_averaged_down_before_it_develops() {
+        let active = Rect::new(Point::new(3, 2), rawler::imgop::Dim2::new(31, 23));
+        let mut raw = linear_raw((0, 0), (40, 30));
+        raw.active_area = Some(active);
+        let whole = samples(&cut_linear(raw.clone(), active, 1).unwrap());
+        assert_eq!((whole.width, whole.height), (31, 23));
+        assert_eq!(
+            whole.pixels[0],
+            [3000.0 / 65535.0, 2000.0 / 65535.0, 30000.0 / 65535.0],
+            "black 0 and white 65535 scale to 0 and 1"
+        );
+        for factor in [2, 3, 4, 31] {
+            let shrunk = cut_linear(raw.clone(), active, factor).unwrap();
+            assert_eq!((shrunk.active_area, shrunk.crop_area), (None, None));
+            let worst = largest_difference(&samples(&shrunk), &box_downsample(&whole, factor));
+            assert!(worst < 1e-6, "{factor}: off by {worst}");
+        }
+        for (extent, factor) in [
+            (pixels(31 * 23), 1),
+            (pixels(16 * 12), 2),
+            (pixels(16 * 12 - 1), 3),
+            (Extent::LongEdge(8), 4),
+        ] {
+            let shrunk = developed(raw.clone(), extent);
+            assert_eq!(
+                (shrunk.width, shrunk.height),
+                (31u32.div_ceil(factor), 23u32.div_ceil(factor)),
+                "{extent:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_linear_raw_developed_in_strips_is_the_whole_develop() {
+        let w = 7;
+        let h = 2 * STRIP_BYTES / (w * 3 * size_of::<f32>()) + 3;
+        let mut raw = linear_raw((0, 0), (w, 1));
+        let data = (0..w * h * 3).map(|i| (i * 7919 % 60_000) as u16).collect();
+        raw.data = RawImageData::Integer(data);
+        raw.height = h;
+        let whole = RawDevelop::new_with(LINEAR_DEVELOP)
+            .develop_intermediate(&raw)
+            .unwrap();
+        let strips = develop_in_strips(raw).unwrap();
+        let (Intermediate::ThreeColor(whole), Intermediate::ThreeColor(strips)) = (whole, strips)
+        else {
+            panic!("three colors");
+        };
+        assert_eq!((strips.width, strips.height), (whole.width, whole.height));
+        assert!(
+            strips.data == whole.data,
+            "strip by strip is pixel for pixel"
+        );
+    }
+
+    #[test]
+    fn a_region_of_a_linear_raw_is_that_part_of_its_full_develop() {
+        let mut raw = linear_raw((0, 0), (40, 30));
+        raw.crop_area = Some(Rect::new(
+            Point::new(5, 4),
+            rawler::imgop::Dim2::new(30, 20),
+        ));
+        let full = developed(raw.clone(), Extent::Full);
+        for region in [
+            Region {
+                x: 0,
+                y: 0,
+                width: 30,
+                height: 20,
+            },
+            Region {
+                x: 7,
+                y: 3,
+                width: 9,
+                height: 11,
+            },
+            Region {
+                x: 29,
+                y: 19,
+                width: 1,
+                height: 1,
+            },
+        ] {
+            let part = developed(raw.clone(), Extent::Region(region));
+            assert_eq!(
+                largest_difference(&part, &cut(&full, region)),
+                0.0,
+                "{region:?}"
+            );
+        }
+        let past = developed(
+            raw,
+            Extent::Region(Region {
+                x: 25,
+                y: 15,
+                width: 50,
+                height: 50,
+            }),
+        );
+        assert_eq!(
+            (past.width, past.height),
+            (5, 5),
+            "a region past the picture is cut to it"
+        );
+    }
+
+    #[test]
+    fn the_shrink_factor_is_the_smallest_that_fits() {
+        assert_eq!(Extent::Full.factor(30291, 6667), 1);
+        assert_eq!(
+            pixels(64_000_000).factor(9504, 6336),
+            1,
+            "61 MP stays whole"
+        );
+        assert_eq!(pixels(64_000_000).factor(30291, 6667), 2);
+        assert_eq!(pixels(1).factor(3, 2), 3);
+        assert_eq!(pixels(0).factor(3, 2), 3);
+        assert_eq!(Extent::LongEdge(1024).factor(5184, 3888), 6);
+        assert_eq!(Extent::LongEdge(0).factor(4, 4), 4);
+        let region = Region {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        };
+        assert_eq!(Extent::Region(region).factor(30291, 6667), 1);
+    }
+
+    #[test]
+    fn an_upright_region_is_the_stored_rectangle_that_shows_there() {
+        let size = (6, 4);
+        let region = Region {
+            x: 1,
+            y: 1,
+            width: 2,
+            height: 3,
+        };
+        for value in 1..=8 {
+            let orientation = Orientation::from_exif(value);
+            let Extent::Region(stored) = stored_extent(Extent::Region(region), orientation, size)
+            else {
+                panic!("a region stays a region");
+            };
+            let expected: std::collections::BTreeSet<(usize, usize)> = (region.y..region.y + 3)
+                .flat_map(|y| (region.x..region.x + 2).map(move |x| (x as usize, y as usize)))
+                .map(|(x, y)| orientation.stored_at(x, y, 6, 4))
+                .collect();
+            let got: std::collections::BTreeSet<(usize, usize)> = (stored.y
+                ..stored.y + stored.height)
+                .flat_map(|y| {
+                    (stored.x..stored.x + stored.width).map(move |x| (x as usize, y as usize))
+                })
+                .collect();
+            assert_eq!(got, expected, "{orientation:?}");
+        }
+        assert_eq!(
+            stored_extent(Extent::Full, Orientation::Rotate90, size),
+            Extent::Full
+        );
+    }
+
+    #[test]
+    fn a_picture_past_the_whole_limit_shrinks_to_the_shrunk_one() {
+        let held = Extent::Pixels {
+            whole: 64_000_000,
+            shrunk: 24_000_000,
+        };
+        assert_eq!(held.factor(9504, 6336), 1, "61 MP stays whole");
+        assert_eq!(held.factor(30291, 6667), 3, "202 MP drops to 22 MP");
+        assert_eq!(held.factor(12000, 8000), 2, "96 MP drops to 24 MP");
+    }
+
+    #[test]
+    fn regions_cut_to_the_picture() {
+        let r = Region {
+            x: 10,
+            y: 20,
+            width: 30,
+            height: 40,
+        };
+        assert_eq!(
+            r.within(25, 100),
+            Region {
+                x: 10,
+                y: 20,
+                width: 15,
+                height: 40
+            }
+        );
+        assert_eq!(
+            r.within(5, 5),
+            Region {
+                x: 5,
+                y: 5,
+                width: 0,
+                height: 0
+            }
+        );
+    }
+
+    #[test]
+    fn the_gate_holds_decodes_to_its_budget() {
+        static LOCAL: std::sync::LazyLock<Gate> = std::sync::LazyLock::new(Gate::default);
+        let first = LOCAL.admit(6, 10);
+        let second = LOCAL.admit(4, 10);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let _third = LOCAL.admit(1, 10);
+            tx.send(()).unwrap();
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "a full budget makes the next decode wait"
+        );
+        drop(second);
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("freeing room lets it in");
+        waiter.join().unwrap();
+        drop(first);
+        let alone = LOCAL.admit(1000, 10);
+        assert_eq!(alone.cost, 10, "one decode over the budget runs alone");
+        drop(alone);
+        assert_eq!(*LOCAL.used.lock().unwrap(), 0);
+    }
+
+    /// `image` as it shows upright.
+    fn upright(image: &LinearImage, orientation: Orientation) -> LinearImage {
+        let (w, h) = (image.width as usize, image.height as usize);
+        let (dw, dh) = if orientation.transposes() {
+            (h, w)
+        } else {
+            (w, h)
+        };
+        let pixels = (0..dh)
+            .flat_map(|y| (0..dw).map(move |x| (x, y)))
+            .map(|(x, y)| {
+                let (sx, sy) = orientation.stored_at(x, y, w, h);
+                image.pixels[sy * w + sx]
+            })
+            .collect();
+        image.with_pixels(dim_u32(dw), dim_u32(dh), pixels).unwrap()
+    }
+
+    #[test]
+    fn a_region_of_a_bayer_raw_matches_its_full_develop_inside() {
+        for name in ["DSC00294.ARW", "IMG_4103.DNG"] {
+            let path = fixture(name);
+            let full = decode(&path).unwrap();
+            let shown = upright(&full.image, full.exif.orientation);
+            let regions = [
+                (1001, 777, 640, 480),
+                (0, 0, 300, 200),
+                (2000, 3000, 100, 40),
+            ];
+            for (x, y, width, height) in regions {
+                let region = Region {
+                    x,
+                    y,
+                    width,
+                    height,
+                };
+                let part = decode_extent(&path, Extent::Region(region)).unwrap();
+                assert_eq!(
+                    part.exif, full.exif,
+                    "{name}: the full size is still reported"
+                );
+                assert_eq!(part.image.referred, full.image.referred);
+                let part = upright(&part.image, full.exif.orientation);
+                assert_eq!((part.width, part.height), (width, height), "{name}");
+                let inner = Region {
+                    x: 4,
+                    y: 4,
+                    width: width - 8,
+                    height: height - 8,
+                };
+                let want = cut(&cut(&shown, region), inner);
+                let worst = largest_difference(&cut(&part, inner), &want);
+                assert!(worst < 1e-4, "{name} {region:?}: off by {worst}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_region_of_a_jpeg_is_that_part_of_it() {
+        let path = fixture("IMG_4002.JPG");
+        let full = decode(&path).unwrap();
+        let orientation = full.exif.orientation;
+        let region = Region {
+            x: 100,
+            y: 50,
+            width: 64,
+            height: 32,
+        };
+        let part = decode_extent(&path, Extent::Region(region)).unwrap();
+        assert_eq!(
+            upright(&part.image, orientation).pixels,
+            cut(&upright(&full.image, orientation), region).pixels
+        );
+        assert_eq!(part.exif, full.exif);
     }
 
     #[test]
@@ -1019,7 +1649,9 @@ mod tests {
         for name in RAWS {
             let path = fixture(name);
             let full = decode(&path).unwrap();
-            let half = decode_at_least(&path, Some(1024)).unwrap();
+            let (w, h) = (full.image.width, full.image.height);
+            let quarter = u64::from(w.div_ceil(2)) * u64::from(h.div_ceil(2));
+            let half = decode_extent(&path, pixels(quarter)).unwrap();
             assert_eq!(
                 (half.image.width, half.image.height),
                 (full.image.width / 2, full.image.height / 2),
@@ -1039,12 +1671,15 @@ mod tests {
     fn a_raw_whose_half_size_falls_short_is_developed_in_full() {
         let path = fixture("IMG_4095.DNG");
         let full = decode(&path).unwrap();
-        for edge in [2017, 10_000] {
-            let decoded = decode_at_least(&path, Some(edge)).unwrap();
-            assert_eq!(decoded.image.pixels, full.image.pixels, "{edge}");
-        }
-        let scaled = decode_scaled(&path, 2017).unwrap();
+        let whole = decode_extent(&path, Extent::LongEdge(10_000)).unwrap();
+        assert_eq!(whole.image.pixels, full.image.pixels);
+        let scaled = decode_extent(&path, Extent::LongEdge(2017)).unwrap();
         assert_eq!((scaled.image.width, scaled.image.height), (2016, 1512));
+        assert_eq!(
+            scaled.image.pixels,
+            box_downsample(&full.image, 2).pixels,
+            "developed in full, then shrunk"
+        );
     }
 
     #[test]
