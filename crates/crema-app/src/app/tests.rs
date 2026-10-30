@@ -1424,6 +1424,24 @@ mod viewing {
     }
 
     #[test]
+    fn a_picture_that_does_not_decode_draws_its_panel_disabled() {
+        let mut h = Harness::fixtures();
+        h.send(Message::CellOpened(h.id("IMG_3324.HEIC")));
+        h.load();
+        let Source::Failed(reason) = &h.viewer().source else {
+            panic!("{:?}", h.viewer().source);
+        };
+        assert_eq!(reason, NOT_DECODED, "the stage says why");
+        assert!(!h.viewer().editable(), "the panel draws disabled");
+        h.send(Message::SetKnob(Knob::Exposure, 1.0));
+        h.key("]");
+        h.key("c");
+        assert_eq!(h.viewer().history().current(), &EditParams::default());
+        assert!(h.viewer().crop.is_none());
+        assert!(h.writes.is_empty(), "nothing is written for it");
+    }
+
+    #[test]
     fn a_render_goes_on_screen_only_once_the_renderer_holds_it() {
         let mut h = Harness::fixtures();
         h.view(JPEG);

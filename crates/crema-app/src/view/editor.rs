@@ -623,21 +623,21 @@ fn crop_panel(session: &CropSession) -> Element<'_, Message> {
         text("Drag the dots to resize, inside to move, outside to straighten.")
             .size(11)
             .color(style::MUTED),
-        Space::new().height(Fill),
-        row![
-            Space::new().width(Fill),
-            small_button("Cancel", Some(Message::Action(Action::CancelCrop))),
-            button(text("Done").size(11))
-                .on_press(Message::Action(Action::FinishCrop))
-                .padding([2, 12])
-                .style(style::segment(true)),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center),
     ]
     .spacing(8)
     .padding([4, 6]);
-    container(body).height(Fill).into()
+    let finish = row![
+        Space::new().width(Fill),
+        small_button("Cancel", Some(Message::Action(Action::CancelCrop))),
+        button(text("Done").size(11))
+            .on_press(Message::Action(Action::FinishCrop))
+            .padding([2, 12])
+            .style(style::segment(true)),
+    ]
+    .spacing(6)
+    .padding([4, 6])
+    .align_y(Alignment::Center);
+    column![scrollable(body).height(Fill), finish].into()
 }
 
 /// Label, stepper, value, then the slider.
@@ -656,6 +656,13 @@ fn knob_row<'a>(knob: Knob, value: f32, editable: bool) -> Element<'a, Message> 
     .height(14);
     if editable {
         track = track.on_release(Message::SlideReleased);
+    } else {
+        track = track.style(|theme, status| {
+            let mut style = slider::default(theme, status);
+            style.rail.backgrounds = (style::TILE.into(), style::TILE.into());
+            style.handle.background = style::MUTED.into();
+            style
+        });
     }
     let track = release_after_keys(track, Message::SlideReleased);
     column![
