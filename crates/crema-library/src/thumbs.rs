@@ -13,7 +13,7 @@ use image::{DynamicImage, ImageReader, RgbImage, RgbaImage, metadata};
 pub const THUMB_EDGE: u32 = 512;
 const JPEG_QUALITY: u8 = 85;
 /// Bumped whenever thumbnail rendering changes, so old cache entries stop matching.
-const KEY_VERSION: &str = "crema-thumb-1";
+const KEY_VERSION: &str = "crema-thumb-2";
 
 /// Where a thumbnail's pixels came from, cheapest first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]

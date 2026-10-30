@@ -16,9 +16,9 @@ const USAGE: &str = "usage:
   crema rate <file> <0-5>
   crema flag <file> <picked|rejected|none>
   crema thumbs <dir> [--cache <dir>]
-  crema lookcheck <dir> [--limit N] [--cache <dir>]";
+  crema lookcheck <dir> [--limit N] [--cache <dir>] [--look none|ev,contrast,skew,white]";
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 enum Command {
     Scan(PathBuf),
     Render {
@@ -36,6 +36,7 @@ enum Command {
         dir: PathBuf,
         limit: Option<usize>,
         cache: Option<PathBuf>,
+        look: lookcheck::Look,
     },
 }
 
@@ -89,9 +90,10 @@ fn parse(args: &[String]) -> Result<Command, String> {
             cache: Some(cache.into()),
         }),
         ["lookcheck", dir, rest @ ..] => {
-            let (mut limit, mut cache) = (None, None);
+            let (mut limit, mut cache, mut look) = (None, None, lookcheck::Look::Default);
             for pair in rest.chunks(2) {
                 match pair {
+                    ["--look", text] => look = lookcheck::Look::parse(text)?,
                     ["--limit", n] => {
                         limit =
                             Some(n.parse::<usize>().ok().filter(|n| *n > 0).ok_or_else(|| {
@@ -106,6 +108,7 @@ fn parse(args: &[String]) -> Result<Command, String> {
                 dir: dir.into(),
                 limit,
                 cache,
+                look,
             })
         }
         _ => Err("unknown command".into()),
@@ -145,7 +148,12 @@ fn main() -> ExitCode {
             },
         ),
         Command::Thumbs { dir, cache } => thumbs::run(&dir, cache.as_deref()),
-        Command::Lookcheck { dir, limit, cache } => lookcheck::run(&dir, limit, cache.as_deref()),
+        Command::Lookcheck {
+            dir,
+            limit,
+            cache,
+            look,
+        } => lookcheck::run(&dir, limit, cache.as_deref(), look),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -221,14 +229,27 @@ mod tests {
                 dir: "/p".into(),
                 limit: None,
                 cache: None,
+                look: lookcheck::Look::Default,
             })
         );
         assert_eq!(
-            parse(&args("lookcheck /p --cache /c --limit 40")),
+            parse(&args("lookcheck /p --cache /c --limit 40 --look none")),
             Ok(Command::Lookcheck {
                 dir: "/p".into(),
                 limit: Some(40),
                 cache: Some("/c".into()),
+                look: lookcheck::Look::None,
+            })
+        );
+        assert_eq!(
+            parse(&args("lookcheck /p --look 0.5,1.3,1.1,1")),
+            Ok(Command::Lookcheck {
+                dir: "/p".into(),
+                limit: None,
+                cache: None,
+                look: lookcheck::Look::Custom(
+                    crema_core::BaseLook::new(0.5, 1.3, 1.1, 1.0).unwrap()
+                ),
             })
         );
     }
@@ -254,6 +275,8 @@ mod tests {
             "lookcheck /p --limit",
             "lookcheck /p --cache",
             "lookcheck /p --look 1",
+            "lookcheck /p --look",
+            "lookcheck /p --look 0,0,1,1",
             "export a.ORF",
         ] {
             assert!(parse(&args(line)).is_err(), "{line:?}");

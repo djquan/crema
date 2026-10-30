@@ -1,9 +1,11 @@
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
-use crema_core::LinearImage;
+use crema_core::{LinearImage, Referred};
 use rayon::prelude::*;
 
 use crate::color::encode;
+use crate::look;
 use crate::lut::SqrtLut;
 
 /// Counts of display-encoded 8-bit values per channel, over the rendered pixels.
@@ -62,16 +64,19 @@ impl ClipMask {
     }
 }
 
-fn encode_lut() -> &'static SqrtLut<1> {
+/// The sRGB-encoded value in 0 to 1 of a display-referred value. Negative and NaN input
+/// give 0, and anything at or above 1 gives 1.
+fn display_lut() -> &'static SqrtLut<1> {
     static LUT: OnceLock<SqrtLut<1>> = OnceLock::new();
     LUT.get_or_init(|| SqrtLut::bake(1.0, |x| [encode(x)]))
 }
 
-/// The sRGB-encoded value in 0 to 1. Negative and NaN input give 0, and anything at or
-/// above 1 gives 1.
-#[inline]
-fn display(v: f32) -> f32 {
-    encode_lut().sample(v)[0]
+/// The output transform the image's referred state calls for, as a table over its values.
+fn transfer(referred: Referred) -> Cow<'static, SqrtLut<1>> {
+    match referred {
+        Referred::Display => Cow::Borrowed(display_lut()),
+        Referred::Scene(look) => Cow::Owned(look::transfer(&look, encode)),
+    }
 }
 
 pub struct Encoded<T> {
@@ -91,6 +96,7 @@ fn finish<T: Copy + Send + Sync, const C: usize>(
     let words_per_row = w.div_ceil(64);
     let mut samples = vec![alpha; w * h * C];
     let mut bits = vec![0u64; words_per_row * h];
+    let transfer = transfer(image.referred);
     // Partial histograms are boxed: rayon nests stolen jobs on a worker's stack, and 3 KB
     // values in every frame overflowed the 2 MB worker stack in unoptimized builds.
     let histogram = if w == 0 || h == 0 {
@@ -105,7 +111,7 @@ fn finish<T: Copy + Send + Sync, const C: usize>(
                 |mut hist, ((out, mask), row)| {
                     for (x, (o, p)) in out.as_chunks_mut::<C>().0.iter_mut().zip(row).enumerate() {
                         for c in 0..3 {
-                            let q = quantize(display(p[c]));
+                            let q = quantize(transfer.sample(p[c])[0]);
                             o[c] = q;
                             hist.channels[c][bin(q)] += 1;
                         }
@@ -153,6 +159,10 @@ pub fn rgb16(image: &LinearImage) -> Encoded<u16> {
 mod tests {
     use super::*;
 
+    fn display(v: f32) -> f32 {
+        display_lut().sample(v)[0]
+    }
+
     #[test]
     fn display_lut_matches_exact_transfer() {
         for i in 0..=200_000 {
@@ -167,6 +177,26 @@ mod tests {
         assert_eq!(display(f32::NAN), 0.0);
         assert_eq!(display(1.0), 1.0);
         assert_eq!(display(7.0), 1.0);
+    }
+
+    #[test]
+    fn a_scene_referred_image_is_encoded_through_its_look() {
+        let look = crema_core::BaseLook::new(1.0, 1.3, 1.1, 1.0).unwrap();
+        let values = [0.0, 0.01, 0.09, 0.18, 0.5, 1.0, 3.0];
+        let img = LinearImage::new(values.len() as u32, 1, values.map(|v| [v; 3]).to_vec())
+            .unwrap()
+            .with_referred(Referred::Scene(look));
+        let out = rgb16(&img);
+        for (i, v) in values.iter().enumerate() {
+            let exact = encode(look::apply(&look, f64::from(*v)));
+            let got = f64::from(out.samples[i * 3]) / 65535.0;
+            assert!(
+                (got - exact).abs() <= 1.0 / 65535.0,
+                "{v}: {got} vs {exact}"
+            );
+        }
+        assert_eq!(out.samples[0], 0);
+        assert_eq!(out.clipped.count(), 2, "sensor white and above still clip");
     }
 
     #[test]

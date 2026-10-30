@@ -31,7 +31,8 @@ pub fn resize_window(src: &LinearImage, width: u32, height: u32, window: Window)
     let (sw, sh) = (src.width as usize, src.height as usize);
     let (ww, wh) = (window.width as usize, window.height as usize);
     if sw == 0 || sh == 0 || ww == 0 || wh == 0 {
-        return LinearImage::new(window.width, window.height, vec![[0.0; 3]; ww * wh])
+        return src
+            .with_pixels(window.width, window.height, vec![[0.0; 3]; ww * wh])
             .expect("sized to match");
     }
     let xs = &footprints(sw, width as usize)[window.x as usize..][..ww];
@@ -64,7 +65,8 @@ pub fn resize_window(src: &LinearImage, width: u32, height: u32, window: Window)
                 }
             }
         });
-    LinearImage::new(window.width, window.height, pixels).expect("sized to match")
+    src.with_pixels(window.width, window.height, pixels)
+        .expect("sized to match")
 }
 
 #[cfg(test)]

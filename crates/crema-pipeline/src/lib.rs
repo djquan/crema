@@ -1,10 +1,12 @@
-//! Pure image math: edits applied to scene-linear Rec.709, then encoded for display.
+//! Pure image math: edits applied to linear Rec.709, then encoded for display. A
+//! scene-referred source gets its base look as part of that encoding.
 
 mod balance;
 mod color;
 mod geometry;
 mod kernel;
 mod local;
+mod look;
 mod lut;
 mod output;
 mod param;
@@ -18,6 +20,7 @@ use crema_core::{Curve, EditParams, LinearImage};
 pub use balance::{auto_white_balance, neutral_white_balance};
 pub use geometry::orient;
 pub use kernel::Kernel;
+pub use look::apply as base_look;
 pub use output::{ClipMask, Histogram};
 pub use pyramid::Pyramid;
 
@@ -192,7 +195,9 @@ fn trim(image: &LinearImage, window: Window) -> LinearImage {
                 .copied()
         })
         .collect();
-    LinearImage::new(window.width, window.height, pixels).expect("sized to match")
+    image
+        .with_pixels(window.width, window.height, pixels)
+        .expect("sized to match")
 }
 
 fn whole<'a>(src: &'a LinearImage, edits: &EditParams, spec: OutputSpec) -> Cow<'a, LinearImage> {
@@ -214,7 +219,8 @@ pub fn curve_values(curve: &Curve, samples: usize) -> Vec<f32> {
         .collect()
 }
 
-/// The edited image before display encoding, still scene-linear.
+/// The edited image before display encoding, still linear and still referred as the
+/// source was.
 pub fn render_linear(src: &LinearImage, edits: &EditParams, spec: OutputSpec) -> LinearImage {
     whole(src, edits, spec).into_owned()
 }

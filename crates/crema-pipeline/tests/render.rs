@@ -2,11 +2,12 @@ mod common;
 
 use common::{Rng, exact_srgb, noise_image};
 use crema_core::{
-    BlackWhite, CropRect, Curve, CurvePoint, Curves, Detail, EditParams, Enhance, Geometry, Hsl,
-    HslBand, Levels, LinearImage, Module, Rotation, SplitToning, Tone, Vignette, WhiteBalance,
+    BaseLook, BlackWhite, CropRect, Curve, CurvePoint, Curves, Detail, EditParams, Enhance,
+    Geometry, Hsl, HslBand, Levels, LinearImage, Module, Referred, Rotation, SplitToning, Tone,
+    Vignette, WhiteBalance,
 };
 use crema_pipeline::{
-    Kernel, OutputSpec, Window, auto_white_balance, curve_values, frame_size,
+    Kernel, OutputSpec, Window, auto_white_balance, base_look, curve_values, frame_size,
     neutral_white_balance, render, render_linear, render_window, render16,
 };
 
@@ -150,6 +151,25 @@ fn random_edits(rng: &mut Rng) -> EditParams {
     edits
 }
 
+/// Looks to anchor scene-referred renders on: the default and one unlike it, so no test
+/// passes only because the default happens to be gentle.
+fn looks() -> [BaseLook; 2] {
+    [
+        BaseLook::default(),
+        BaseLook::new(1.5, 1.7, 1.2, 1.0).unwrap(),
+    ]
+}
+
+fn exposure(ev: f32) -> EditParams {
+    EditParams {
+        tone: on(Tone {
+            exposure_ev: ev,
+            ..Tone::default()
+        }),
+        ..EditParams::default()
+    }
+}
+
 #[test]
 fn default_edits_compile_to_an_empty_kernel() {
     assert!(Kernel::compile(&EditParams::default()).is_identity());
@@ -185,6 +205,89 @@ fn identity_reproduces_input_within_one_16_bit_code() {
             );
         }
         assert_eq!(out8.rgba8[i * 4 + 3], 255);
+    }
+}
+
+/// The anchor for a scene-referred source: identity edits leave the linear values alone and
+/// the output is the base look alone, followed by the sRGB curve.
+#[test]
+fn scene_referred_identity_is_the_base_look_alone() {
+    let mut rng = Rng::new(21);
+    for look in looks() {
+        let src = noise_image(&mut rng, 61, 37).with_referred(Referred::Scene(look));
+        let linear = render_linear(&src, &EditParams::default(), OutputSpec::Full);
+        assert_eq!(linear, src, "{look:?}: render_linear applies no look");
+
+        let out16 = render16(&src, &EditParams::default(), OutputSpec::Full);
+        let out8 = render(&src, &EditParams::default(), OutputSpec::Full);
+        for (i, p) in src.pixels.iter().enumerate() {
+            for (c, v) in p.iter().enumerate() {
+                let exact = exact_srgb(base_look(&look, f64::from(*v)) as f32);
+                let got16 = f64::from(out16.rgb16[i * 3 + c]) / 65535.0;
+                assert!(
+                    (got16 - exact).abs() <= 1.0 / 65535.0,
+                    "{look:?}: 16-bit pixel {i} channel {c}: {got16} vs {exact}"
+                );
+                let got8 = f64::from(out8.rgba8[i * 4 + c]) / 255.0;
+                assert!(
+                    (got8 - exact).abs() <= 0.5 / 255.0 + 1e-6,
+                    "{look:?}: 8-bit pixel {i} channel {c}: {got8} vs {exact}"
+                );
+            }
+        }
+    }
+}
+
+/// Exposure doubles the linear values before the look, so +1 EV on the edit is the same
+/// picture as +1 EV in the look's own exposure.
+#[test]
+fn exposure_doubles_scene_values_before_the_look() {
+    let mut rng = Rng::new(22);
+    for look in looks() {
+        let src = noise_image(&mut rng, 31, 17).with_referred(Referred::Scene(look));
+        let doubled = render_linear(&src, &exposure(1.0), OutputSpec::Full);
+        assert_eq!(doubled.referred, src.referred);
+        for (a, b) in src.pixels.iter().zip(&doubled.pixels) {
+            assert_eq!(b.map(|v| v / 2.0), *a);
+        }
+        let edited = render(&src, &exposure(1.0), OutputSpec::Full);
+        let relit = render(
+            &src.clone()
+                .with_referred(Referred::Scene(look.plus_exposure(1.0))),
+            &EditParams::default(),
+            OutputSpec::Full,
+        );
+        assert_eq!(edited.rgba8, relit.rgba8, "{look:?}");
+    }
+}
+
+/// Every output path encodes a scene-referred source the same way: a window of the frame,
+/// the whole frame, and the 16-bit export agree, and the look changes the picture.
+#[test]
+fn scene_referred_outputs_agree_across_paths_and_differ_from_display() {
+    let mut rng = Rng::new(23);
+    let plain = noise_image(&mut rng, 70, 50);
+    for look in looks() {
+        let src = plain.clone().with_referred(Referred::Scene(look));
+        let edits = EditParams {
+            detail: on(Detail {
+                clarity: 0.4,
+                sharpen: 0.3,
+            }),
+            ..exposure(0.3)
+        };
+        let whole = render(&src, &edits, OutputSpec::Full);
+        let part = render_window(&src, &edits, (70, 50), Window::whole(70, 50));
+        assert_eq!(whole.rgba8, part.rgba8, "{look:?}");
+        let out16 = render16(&src, &edits, OutputSpec::Full);
+        for (p8, p16) in whole.rgba8.chunks(4).zip(out16.rgb16.chunks(3)) {
+            for c in 0..3 {
+                let diff = (f64::from(p8[c]) / 255.0 - f64::from(p16[c]) / 65535.0).abs();
+                assert!(diff <= 0.5 / 255.0 + 1e-5, "{look:?}");
+            }
+        }
+        let display = render(&plain, &edits, OutputSpec::Full);
+        assert_ne!(whole.rgba8, display.rgba8, "{look:?}");
     }
 }
 
@@ -925,6 +1028,13 @@ fn clip_mask_marks_exactly_pixels_at_or_above_white() {
         &src,
         &render16(&src, &EditParams::default(), OutputSpec::Full).clipped,
     );
+    for look in looks() {
+        let scene = src.clone().with_referred(Referred::Scene(look));
+        expect(
+            &scene,
+            &render(&scene, &EditParams::default(), OutputSpec::Full).clipped,
+        );
+    }
 
     let mut rng = Rng::new(10);
     let wide = noise_image(&mut rng, 131, 9);

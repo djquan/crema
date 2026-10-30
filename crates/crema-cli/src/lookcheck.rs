@@ -5,7 +5,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use crema_core::{Asset, EditParams, LinearImage, group_into_assets};
+use crema_core::{Asset, BaseLook, EditParams, LinearImage, Referred, group_into_assets};
 use crema_io::{decode_scaled, embedded_preview, write_atomically};
 use crema_library::image_orientation;
 use crema_pipeline::{OutputSpec, orient, render, render_linear};
@@ -14,14 +14,64 @@ use image::{DynamicImage, ImageReader, RgbImage};
 /// Long edge of the compared images. A camera preview is 1616 wide on a Sony; shrinking
 /// both sides to this keeps a cached develop at 2 MB.
 const EDGE: u32 = 512;
-const CACHE_MAGIC: &[u8] = b"crema-lookcheck-1\n";
+const CACHE_MAGIC: &[u8] = b"crema-lookcheck-2\n";
+
+/// The output transform to measure: the default base look, another look to try, or none,
+/// which shows a RAW as if it were display-referred.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Look {
+    Default,
+    None,
+    Custom(BaseLook),
+}
+
+impl Look {
+    /// `none`, or `exposure_ev,contrast,skew,white`.
+    pub fn parse(text: &str) -> Result<Look, String> {
+        if text == "none" {
+            return Ok(Look::None);
+        }
+        let numbers: Vec<f32> = text
+            .split(',')
+            .map(|n| n.trim().parse::<f32>())
+            .collect::<Result<_, _>>()
+            .map_err(|_| format!("--look wants none or four numbers, not {text}"))?;
+        match numbers[..] {
+            [exposure_ev, contrast, skew, white] => {
+                BaseLook::new(exposure_ev, contrast, skew, white)
+                    .map(Look::Custom)
+                    .ok_or_else(|| {
+                        format!(
+                            "--look {text}: contrast and skew must be positive and white above 0.18"
+                        )
+                    })
+            }
+            _ => Err(format!("--look wants none or four numbers, not {text}")),
+        }
+    }
+
+    /// The referred state a RAW gets, keeping its own baseline exposure on top.
+    fn referred(self, baseline_ev: f32) -> Referred {
+        match self {
+            Look::Default => Referred::Scene(BaseLook::default().plus_exposure(baseline_ev)),
+            Look::None => Referred::Display,
+            Look::Custom(look) => Referred::Scene(look.plus_exposure(baseline_ev)),
+        }
+    }
+}
 
 /// Compares the default develop of every RAW under `dir` that has a reference (its embedded
 /// preview, else the JPEG it is paired with) against that reference, and prints the mean
 /// luma and per-channel differences plus the earth mover's distance between the luma
 /// histograms, per file and per camera. `limit` takes every k-th asset so a sample spans the
-/// folder; `cache` keeps the scene-linear develops so a rerun skips the decodes.
-pub fn run(dir: &Path, limit: Option<usize>, cache: Option<&Path>) -> Result<(), String> {
+/// folder; `cache` keeps the scene-linear develops so a rerun with another `look` skips the
+/// decodes.
+pub fn run(
+    dir: &Path,
+    limit: Option<usize>,
+    cache: Option<&Path>,
+    look: Look,
+) -> Result<(), String> {
     let mut paths: Vec<PathBuf> = fs::read_dir(dir)
         .map_err(|e| format!("{}: {e}", dir.display()))?
         .filter_map(|entry| entry.ok().map(|e| e.path()))
@@ -53,7 +103,8 @@ pub fn run(dir: &Path, limit: Option<usize>, cache: Option<&Path>) -> Result<(),
                 continue;
             }
         };
-        let rendered = render(&pair.develop, &EditParams::default(), OutputSpec::Full);
+        let develop = pair.develop.with_referred(look.referred(pair.baseline_ev));
+        let rendered = render(&develop, &EditParams::default(), OutputSpec::Full);
         let row = Row {
             camera: pair.camera,
             diff: compare(&rendered.rgba8, 4, pair.reference.as_raw(), 3),
@@ -70,6 +121,14 @@ pub fn run(dir: &Path, limit: Option<usize>, cache: Option<&Path>) -> Result<(),
         rows.push(row);
     }
     print!("{}", summary(&rows, without_reference));
+    println!(
+        "look {}",
+        match look {
+            Look::Default => format!("{:?} (default)", BaseLook::default()),
+            Look::None => "none".to_string(),
+            Look::Custom(look) => format!("{look:?}"),
+        }
+    );
     Ok(())
 }
 
@@ -88,12 +147,13 @@ enum ReferenceSource {
 }
 
 /// A RAW's scene-linear default develop beside the camera's own rendering of it, both
-/// upright at the same size.
+/// upright at the same size, and the baseline exposure the file states.
 struct Pair {
     camera: String,
     source: ReferenceSource,
     reference: RgbImage,
     develop: LinearImage,
+    baseline_ev: f32,
 }
 
 fn reference(asset: &Asset, cache: Option<&Path>) -> Result<Option<Pair>, String> {
@@ -125,6 +185,10 @@ fn reference(asset: &Asset, cache: Option<&Path>) -> Result<Option<Pair>, String
             height: reference.height(),
         },
     );
+    let baseline_ev = match decoded.image.referred {
+        Referred::Scene(look) => look.exposure_ev() - BaseLook::default().exposure_ev(),
+        Referred::Display => 0.0,
+    };
     let pair = Pair {
         camera: decoded
             .exif
@@ -134,6 +198,7 @@ fn reference(asset: &Asset, cache: Option<&Path>) -> Result<Option<Pair>, String
         source,
         reference,
         develop,
+        baseline_ev,
     };
     if let Some(key) = &key {
         store_cached(key, &pair)?;
@@ -192,8 +257,8 @@ fn develop_path(key: &Path) -> PathBuf {
     key.with_extension("linear")
 }
 
-/// The `.linear` file: the magic, the source kind, the camera model, the size, then f32
-/// little-endian RGB samples.
+/// The `.linear` file: the magic, the source kind, the camera model, the baseline exposure
+/// and size, then f32 little-endian RGB samples, scene-linear with no look applied.
 fn store_cached(key: &Path, pair: &Pair) -> Result<(), String> {
     let dir = key.parent().unwrap_or(Path::new(""));
     fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -205,6 +270,7 @@ fn store_cached(key: &Path, pair: &Pair) -> Result<(), String> {
     });
     bytes.extend_from_slice(pair.camera.as_bytes());
     bytes.push(b'\n');
+    bytes.extend_from_slice(&pair.baseline_ev.to_le_bytes());
     bytes.extend_from_slice(&pair.develop.width.to_le_bytes());
     bytes.extend_from_slice(&pair.develop.height.to_le_bytes());
     for v in pair.develop.pixels.iter().flatten() {
@@ -237,9 +303,10 @@ fn load_cached(key: &Path) -> Result<Option<Pair>, String> {
     let newline = rest.iter().position(|b| *b == b'\n').ok_or_else(bad)?;
     let camera = String::from_utf8(rest[..newline].to_vec()).map_err(|_| bad())?;
     let rest = &rest[newline + 1..];
-    let (size, samples) = rest.split_at_checked(8).ok_or_else(bad)?;
-    let width = u32::from_le_bytes(size[..4].try_into().expect("four bytes"));
-    let height = u32::from_le_bytes(size[4..].try_into().expect("four bytes"));
+    let (header, samples) = rest.split_at_checked(12).ok_or_else(bad)?;
+    let baseline_ev = f32::from_le_bytes(header[..4].try_into().expect("four bytes"));
+    let width = u32::from_le_bytes(header[4..8].try_into().expect("four bytes"));
+    let height = u32::from_le_bytes(header[8..].try_into().expect("four bytes"));
     let (chunks, tail) = samples.as_chunks::<12>();
     if !tail.is_empty() {
         return Err(bad());
@@ -266,6 +333,7 @@ fn load_cached(key: &Path) -> Result<Option<Pair>, String> {
         source,
         reference,
         develop,
+        baseline_ev,
     }))
 }
 
@@ -399,6 +467,40 @@ mod tests {
         assert_eq!(stride(&items, None).len(), 10);
         assert_eq!(stride(&items, Some(0)), [&0]);
         assert!(stride::<u32>(&[], Some(3)).is_empty());
+    }
+
+    #[test]
+    fn look_parses_none_and_four_numbers() {
+        assert_eq!(Look::parse("none"), Ok(Look::None));
+        assert_eq!(
+            Look::parse("0.5, 1.3,1.1,1"),
+            Ok(Look::Custom(BaseLook::new(0.5, 1.3, 1.1, 1.0).unwrap()))
+        );
+        for bad in [
+            "",
+            "default",
+            "1,2,3",
+            "1,2,3,4,5",
+            "0,0,1,1",
+            "0,1,1,0.1",
+            "a,b,c,d",
+        ] {
+            assert!(Look::parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_baseline_rides_on_every_look_but_none() {
+        let custom = BaseLook::new(0.5, 1.3, 1.1, 1.0).unwrap();
+        assert_eq!(
+            Look::Custom(custom).referred(2.0),
+            Referred::Scene(BaseLook::new(2.5, 1.3, 1.1, 1.0).unwrap())
+        );
+        assert_eq!(
+            Look::Default.referred(1.0),
+            Referred::Scene(BaseLook::default().plus_exposure(1.0))
+        );
+        assert_eq!(Look::None.referred(3.0), Referred::Display);
     }
 
     #[test]

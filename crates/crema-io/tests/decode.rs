@@ -3,7 +3,7 @@ mod common;
 use std::path::Path;
 
 use common::raw_fixture;
-use crema_core::{CameraInfo, CaptureTime, Format, LinearImage, Orientation};
+use crema_core::{BaseLook, CameraInfo, CaptureTime, Format, LinearImage, Orientation, Referred};
 use crema_io::{
     DecodeError, ShotInfo, decode, decode_scaled, embedded_preview, embedded_xmp, read_exif,
     read_shot_info, xmp,
@@ -28,11 +28,17 @@ fn assert_sane(image: &LinearImage, name: &str) {
             .all(|v| v.is_finite() && *v >= 0.0),
         "{name}: every sample is finite and non-negative"
     );
-    let [r, g, b] = mean(image);
+    let gain = match image.referred {
+        Referred::Display => 1.0,
+        Referred::Scene(look) => {
+            f64::from(look.exposure_ev() - BaseLook::default().exposure_ev()).exp2()
+        }
+    };
+    let [r, g, b] = mean(image).map(|m| m * gain);
     for (channel, m) in [("r", r), ("g", g), ("b", b)] {
         assert!(
             (0.05..0.6).contains(&m),
-            "{name}: mean {channel} {m} is a plausible exposure"
+            "{name}: mean {channel} {m} is a plausible exposure after the file's baseline"
         );
     }
 }
@@ -64,6 +70,10 @@ fn raws_decode_to_developed_dimensions_and_orientation() {
         );
         assert_eq!(decoded.exif.dimensions, Some((width, height)), "{name}");
         assert_eq!(decoded.exif.orientation, Orientation::Normal, "{name}");
+        assert!(
+            matches!(decoded.image.referred, Referred::Scene(_)),
+            "{name}: a RAW is scene-referred"
+        );
         assert_sane(&decoded.image, name);
     }
 }
@@ -81,6 +91,11 @@ fn jpegs_decode_with_their_orientation() {
             "{name}"
         );
         assert_eq!(decoded.exif.orientation, orientation, "{name}");
+        assert_eq!(
+            decoded.image.referred,
+            Referred::Display,
+            "{name}: a JPEG is display-referred"
+        );
         assert_sane(&decoded.image, name);
     }
 }
@@ -102,12 +117,29 @@ fn orf_color_balance_matches_its_camera_jpeg() {
     }
 }
 
-/// iPhone ProRAW stores BaselineExposure of about +2.64 EV. Without it the decode averages
-/// near 0.02, which is the bound below.
+/// iPhone ProRAW stores BaselineExposure of about +2.64 EV. It goes into the look's
+/// exposure, not the pixels, so 1.0 stays sensor white for the clip mask.
 #[test]
-fn dng_applies_baseline_exposure() {
-    let [_, g, _] = mean(&decode(&raw_fixture("IMG_4095.DNG")).unwrap().image);
-    assert!(g > 0.1, "green mean {g}");
+fn dng_baseline_exposure_goes_into_the_look() {
+    let decoded = decode(&raw_fixture("IMG_4095.DNG")).unwrap();
+    let Referred::Scene(look) = decoded.image.referred else {
+        panic!("a DNG is scene-referred");
+    };
+    let baseline = look.exposure_ev() - BaseLook::default().exposure_ev();
+    assert!((baseline - 2.64).abs() < 0.05, "baseline {baseline}");
+    assert_eq!(
+        BaseLook::default().plus_exposure(baseline),
+        look,
+        "only the exposure differs from the default look"
+    );
+    let [_, g, _] = mean(&decoded.image);
+    assert!(g < 0.05, "green mean {g} is the sensor's, not raised");
+    let sony = decode(&raw_fixture("DSC00294.ARW")).unwrap();
+    assert_eq!(
+        sony.image.referred,
+        Referred::Scene(BaseLook::default()),
+        "a RAW without a baseline gets the default look"
+    );
 }
 
 #[test]

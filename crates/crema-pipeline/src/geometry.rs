@@ -45,12 +45,9 @@ pub fn shaped_size(width: u32, height: u32, geometry: &Geometry) -> (u32, u32) {
     (w as u32, h as u32)
 }
 
-fn image(width: usize, height: usize, pixels: Vec<[f32; 3]>) -> LinearImage {
-    LinearImage {
-        width: width as u32,
-        height: height as u32,
-        pixels,
-    }
+fn image(src: &LinearImage, width: usize, height: usize, pixels: Vec<[f32; 3]>) -> LinearImage {
+    src.with_pixels(width as u32, height as u32, pixels)
+        .expect("sized to match")
 }
 
 /// Exact clockwise quarter turns.
@@ -98,7 +95,7 @@ pub fn orient(src: &LinearImage, orientation: Orientation) -> LinearImage {
             }
         });
     }
-    image(dw, dh, pixels)
+    image(src, dw, dh, pixels)
 }
 
 fn straightened_size(w: usize, h: usize, degrees: f64) -> (usize, usize) {
@@ -151,7 +148,7 @@ pub fn straighten(src: &LinearImage, degrees: f64) -> LinearImage {
             );
         }
     });
-    image(dw, dh, pixels)
+    image(src, dw, dh, pixels)
 }
 
 /// Pixel bounds `[start, end)` of a fractional span, at least one pixel wide.
@@ -178,7 +175,7 @@ pub fn crop(src: &LinearImage, rect: CropRect) -> LinearImage {
     let pixels = (y0..y1)
         .flat_map(|y| src.pixels[y * w + x0..y * w + x1].iter().copied())
         .collect();
-    image(x1 - x0, y1 - y0, pixels)
+    image(src, x1 - x0, y1 - y0, pixels)
 }
 
 #[cfg(test)]

@@ -4,7 +4,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crema_core::{Format, LinearImage, Orientation};
+use crema_core::{BaseLook, Format, LinearImage, Orientation, Referred};
 use image::{DynamicImage, ImageReader, RgbImage};
 use rawler::decoders::{Decoder, RawDecodeParams, WellKnownIFD};
 use rawler::imgop::develop::{Intermediate, ProcessingStep, RawDevelop};
@@ -42,6 +42,8 @@ pub enum DecodeError {
 
 /// A decoded image in the working space, plus what the file says about it. The pixels are
 /// stored as the sensor or encoder laid them out; `exif.orientation` says how to show them.
+/// A RAW's image is scene-referred with the base look, plus the file's own baseline
+/// exposure; an encoded file's image is display-referred.
 #[derive(Clone, Debug)]
 pub struct Decoded {
     pub image: LinearImage,
@@ -49,8 +51,9 @@ pub struct Decoded {
 }
 
 /// Decodes a RAW, JPEG, PNG, or TIFF to linear Rec.709. RAWs get the camera's as-shot white
-/// balance and color matrix; everything else is assumed sRGB and has its transfer curve
-/// inverted. HEIC returns `DecodeError::Unsupported`.
+/// balance and color matrix and come back scene-referred; everything else is assumed sRGB,
+/// has its transfer curve inverted, and comes back display-referred. HEIC returns
+/// `DecodeError::Unsupported`.
 pub fn decode(path: &Path) -> Result<Decoded, DecodeError> {
     match classify(path)? {
         Format::Raw(_) => contain(path, || decode_raw(path)),
@@ -211,7 +214,8 @@ fn decode_raw(path: &Path) -> Result<Decoded, DecodeError> {
     let developed = RawDevelop::new_with(LINEAR_DEVELOP)
         .develop_intermediate(&raw)
         .map_err(|e| raw_error(path, e))?;
-    let mut image = match developed {
+    let look = BaseLook::default().plus_exposure(baseline_exposure_ev(decoder.as_ref()));
+    let image = match developed {
         Intermediate::ThreeColor(rgb) => {
             LinearImage::new(dim_u32(rgb.width), dim_u32(rgb.height), rgb.into_inner())
         }
@@ -222,14 +226,8 @@ fn decode_raw(path: &Path) -> Result<Decoded, DecodeError> {
         ),
         Intermediate::FourColor(_) => None,
     }
-    .ok_or_else(|| DecodeError::NotRgb(path.to_path_buf()))?;
-    let gain = baseline_exposure_ev(decoder.as_ref()).exp2();
-    if gain != 1.0 {
-        image
-            .pixels
-            .iter_mut()
-            .for_each(|p| *p = p.map(|v| v * gain));
-    }
+    .ok_or_else(|| DecodeError::NotRgb(path.to_path_buf()))?
+    .with_referred(Referred::Scene(look));
     Ok(Decoded {
         exif: ExifSummary {
             dimensions: Some((image.width, image.height)),
@@ -239,8 +237,9 @@ fn decode_raw(path: &Path) -> Result<Decoded, DecodeError> {
     })
 }
 
-/// DNG's BaselineExposure: how far the file's own rendering raises exposure. iPhone ProRAW
-/// stores about +2.6 EV here; ignoring it leaves those files that much too dark.
+/// DNG's BaselineExposure: how far the file's own rendering raises exposure, added to the
+/// base look's. iPhone ProRAW stores about +2.6 EV here; ignoring it leaves those files that
+/// much too dark.
 fn baseline_exposure_ev(decoder: &dyn Decoder) -> f32 {
     decoder
         .ifd(WellKnownIFD::Root)
@@ -318,11 +317,7 @@ fn srgb_to_linear_image(decoded: DynamicImage) -> LinearImage {
                 .collect()
         }
     };
-    LinearImage {
-        width,
-        height,
-        pixels,
-    }
+    LinearImage::new(width, height, pixels).expect("one pixel per decoded pixel")
 }
 
 /// The sRGB transfer curve, encoded value to linear light (IEC 61966-2-1).
@@ -355,11 +350,8 @@ fn box_downsample(src: &LinearImage, factor: u32) -> LinearImage {
             pixels.push(sum.map(|s| s / n));
         }
     }
-    LinearImage {
-        width,
-        height,
-        pixels,
-    }
+    src.with_pixels(width, height, pixels)
+        .expect("one pixel per block")
 }
 
 #[cfg(test)]
