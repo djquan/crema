@@ -205,7 +205,7 @@ fn tone_op(tone: &Tone) -> Option<PixelOp> {
     })))
 }
 
-fn curve_fn(curve: &Curve) -> Option<MonotoneCubic> {
+pub fn curve_fn(curve: &Curve) -> Option<MonotoneCubic> {
     MonotoneCubic::new(
         curve
             .points

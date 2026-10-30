@@ -13,7 +13,7 @@ mod resample;
 
 use std::borrow::Cow;
 
-use crema_core::{EditParams, LinearImage};
+use crema_core::{Curve, EditParams, LinearImage};
 
 pub use balance::{auto_white_balance, neutral_white_balance};
 pub use geometry::orient;
@@ -198,6 +198,20 @@ fn trim(image: &LinearImage, window: Window) -> LinearImage {
 fn whole<'a>(src: &'a LinearImage, edits: &EditParams, spec: OutputSpec) -> Cow<'a, LinearImage> {
     let (w, h) = frame_size(src.width, src.height, edits, spec);
     linear(src, edits, (w, h), Window::whole(w, h))
+}
+
+/// The curve as the Curves module applies it, sampled at `samples` evenly spaced inputs
+/// from 0 to 1 (at least two), for drawing it. A curve with no usable points is the
+/// identity.
+pub fn curve_values(curve: &Curve, samples: usize) -> Vec<f32> {
+    let n = samples.max(2);
+    let cubic = kernel::curve_fn(curve);
+    (0..n)
+        .map(|i| {
+            let x = i as f64 / (n - 1) as f64;
+            cubic.as_ref().map_or(x, |c| c.eval(x).clamp(0.0, 1.0)) as f32
+        })
+        .collect()
 }
 
 /// The edited image before display encoding, still scene-linear.

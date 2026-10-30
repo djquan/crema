@@ -6,8 +6,8 @@ use crema_core::{
     HslBand, Levels, LinearImage, Module, Rotation, SplitToning, Tone, Vignette, WhiteBalance,
 };
 use crema_pipeline::{
-    Kernel, OutputSpec, Window, auto_white_balance, frame_size, neutral_white_balance, render,
-    render_linear, render_window, render16,
+    Kernel, OutputSpec, Window, auto_white_balance, curve_values, frame_size,
+    neutral_white_balance, render, render_linear, render_window, render16,
 };
 
 fn on<T>(params: T) -> Module<T> {
@@ -1202,5 +1202,41 @@ fn auto_white_balance_greys_the_average_and_ignores_clipped_pixels() {
     assert_eq!(
         auto_white_balance(&flat(4, 4, [0.0; 3])),
         WhiteBalance::default()
+    );
+}
+
+#[test]
+fn curve_values_follow_the_curve_the_kernel_applies() {
+    assert_eq!(
+        curve_values(&Curve::default(), 5),
+        [0.0, 0.25, 0.5, 0.75, 1.0]
+    );
+    let lifted = Curve {
+        points: vec![
+            CurvePoint { x: 0.0, y: 0.0 },
+            CurvePoint { x: 0.5, y: 0.7 },
+            CurvePoint { x: 1.0, y: 1.0 },
+        ],
+    };
+    let values = curve_values(&lifted, 101);
+    assert_eq!(values.len(), 101);
+    assert!((values[50] - 0.7).abs() < 1e-6, "{}", values[50]);
+    assert!(values.windows(2).all(|w| w[1] >= w[0]), "monotone");
+    let edits = EditParams {
+        curves: on(Curves {
+            rgb: lifted,
+            ..Curves::default()
+        }),
+        ..EditParams::default()
+    };
+    let out = one([0.2140411; 3], &edits);
+    assert!(
+        (exact_srgb(out[0]) - 0.7).abs() < 2e-3,
+        "the kernel maps display 0.5 to the drawn 0.7: {}",
+        exact_srgb(out[0])
+    );
+    assert_eq!(
+        curve_values(&Curve { points: Vec::new() }, 3),
+        [0.0, 0.5, 1.0]
     );
 }
