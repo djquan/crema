@@ -484,7 +484,17 @@ impl App {
                     .width(Fill)
                     .height(Fill)
                     .into(),
-                _ => Space::new().into(),
+                _ => center(
+                    text(
+                        self.library
+                            .asset(id)
+                            .map(super::format_label)
+                            .unwrap_or_default(),
+                    )
+                    .size(11)
+                    .color(style::MUTED),
+                )
+                .into(),
             };
             mouse_area(
                 container(picture)

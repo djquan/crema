@@ -1602,7 +1602,21 @@ mod viewing {
         assert!(on_screen(&h).clip.is_none());
         h.key("j");
         h.render_all();
-        assert!(on_screen(&h).clip.is_some());
+        let marked = |h: &Harness| {
+            let Some(Handle::Rgba { pixels, .. }) = on_screen(h).clip.as_ref() else {
+                panic!("an RGBA overlay");
+            };
+            pixels.chunks(4).filter(|p| p[3] > 0).count()
+        };
+        let before = marked(&h);
+        h.send(Message::SetKnob(Knob::Exposure, 5.0));
+        h.render_all();
+        let blown = marked(&h);
+        let frame = on_screen(&h);
+        assert!(
+            blown > before && blown > (frame.width * frame.height / 4) as usize,
+            "+5 EV clips much of the picture: {before} -> {blown}"
+        );
         h.key("i");
         assert_eq!(h.viewer().panel, Panel::Info);
         h.key("i");

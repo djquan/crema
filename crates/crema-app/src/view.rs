@@ -135,6 +135,17 @@ impl App {
         )
         .step(16.0_f32)
         .width(110);
+        let sizes: Element<'_, Message> = match &self.route {
+            Route::Grid => row![
+                tool("−", Message::Action(Action::Smaller)),
+                size,
+                tool("+", Message::Action(Action::Larger)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into(),
+            Route::Viewer(_) => Space::new().width(0).into(),
+        };
         container(
             row![
                 tool("◧", Message::ToggleSidebar),
@@ -150,9 +161,7 @@ impl App {
                 .text_size(12)
                 .padding([3, 8]),
                 tool(arrow, Message::ToggleDirection),
-                tool("−", Message::Action(Action::Smaller)),
-                size,
-                tool("+", Message::Action(Action::Larger)),
+                sizes,
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -428,7 +437,7 @@ fn badge<'a>(label: &str, color: iced::Color) -> Element<'a, Message> {
 }
 
 /// What a cell with no thumbnail says: its format, as `HEIC`.
-fn format_label(asset: &Asset) -> String {
+pub(crate) fn format_label(asset: &Asset) -> String {
     asset
         .primary()
         .path()
