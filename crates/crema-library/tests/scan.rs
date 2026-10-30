@@ -217,7 +217,7 @@ fn reads_sidecar_rating_flag_keywords_and_edits_with_exif_per_asset() {
     assert_eq!(orf.meta.edits, edits);
     assert_eq!(
         orf.meta.captured,
-        CaptureTime::from_civil(2026, 8, 5, 15, 36, 24)
+        CaptureTime::from_civil(2026, 8, 5, 15, 36, 24).and_then(|t| t.at_offset(-480))
     );
     let camera = orf.meta.camera.as_ref().unwrap();
     assert_eq!(camera.model, "OM-1 Mark II");
@@ -247,7 +247,7 @@ fn reads_sidecar_rating_flag_keywords_and_edits_with_exif_per_asset() {
     );
     assert_eq!(
         heic.meta.captured,
-        CaptureTime::from_civil(2025, 7, 26, 19, 36, 22)
+        CaptureTime::from_civil(2025, 7, 26, 19, 36, 22).and_then(|t| t.at_offset(-240))
     );
 }
 

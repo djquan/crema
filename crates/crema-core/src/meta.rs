@@ -20,10 +20,16 @@ pub struct AssetMeta {
     pub exposure: Option<ExposureInfo>,
 }
 
-/// A wall-clock capture time as cameras record it in EXIF, with no time zone. Stored as
-/// seconds since 1970-01-01 00:00:00 of that same unzoned clock, so it orders correctly.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct CaptureTime(i64);
+/// A capture time as cameras record it in EXIF: the wall clock where the picture was taken,
+/// and, when the file says, that clock's offset from UTC (EXIF's OffsetTimeOriginal). Times
+/// order by the instant they name; a time without an offset counts its wall clock as UTC, as
+/// no zone can be known for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CaptureTime {
+    /// Seconds since 1970-01-01 00:00:00 of the same wall clock.
+    local: i64,
+    offset_minutes: Option<i16>,
+}
 
 impl CaptureTime {
     pub fn from_civil(
@@ -41,22 +47,43 @@ impl CaptureTime {
             && second < 60;
         valid.then(|| {
             let days = days_from_civil(i64::from(year), i64::from(month), i64::from(day));
-            CaptureTime(
-                days * 86_400
+            CaptureTime {
+                local: days * 86_400
                     + i64::from(hour) * 3_600
                     + i64::from(minute) * 60
                     + i64::from(second),
-            )
+                offset_minutes: None,
+            }
         })
     }
 
-    pub fn seconds(self) -> i64 {
-        self.0
+    /// This wall clock at `minutes` east of UTC. `None` past ±14 hours, beyond any zone.
+    pub fn at_offset(self, minutes: i16) -> Option<CaptureTime> {
+        (minutes.unsigned_abs() <= 14 * 60).then_some(CaptureTime {
+            offset_minutes: Some(minutes),
+            ..self
+        })
     }
 
-    /// `(year, month, day, hour, minute, second)`, the inverse of `from_civil`.
+    pub fn offset_minutes(self) -> Option<i16> {
+        self.offset_minutes
+    }
+
+    /// Seconds since the Unix epoch of the instant this names, reading the wall clock as UTC
+    /// when the offset is unknown.
+    pub fn instant(self) -> i64 {
+        self.local - 60 * i64::from(self.offset_minutes.unwrap_or(0))
+    }
+
+    /// Seconds since 1970-01-01 00:00:00 of the wall clock, ignoring the offset.
+    pub fn seconds(self) -> i64 {
+        self.local
+    }
+
+    /// The wall clock's `(year, month, day, hour, minute, second)`, the inverse of
+    /// `from_civil`.
     pub fn civil(self) -> (i32, u8, u8, u8, u8, u8) {
-        let (days, secs) = (self.0.div_euclid(86_400), self.0.rem_euclid(86_400));
+        let (days, secs) = (self.local.div_euclid(86_400), self.local.rem_euclid(86_400));
         let (year, month, day) = civil_from_days(days);
         (
             year as i32,
@@ -66,6 +93,19 @@ impl CaptureTime {
             (secs / 60 % 60) as u8,
             (secs % 60) as u8,
         )
+    }
+}
+
+impl Ord for CaptureTime {
+    fn cmp(&self, other: &CaptureTime) -> std::cmp::Ordering {
+        let key = |t: &CaptureTime| (t.instant(), t.local, t.offset_minutes);
+        key(self).cmp(&key(other))
+    }
+}
+
+impl PartialOrd for CaptureTime {
+    fn partial_cmp(&self, other: &CaptureTime) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -177,7 +217,11 @@ mod tests {
             assert_eq!(time.civil(), (y, mo, d, h, mi, s));
         }
         for seconds in (-3_000_000_000i64..3_000_000_000).step_by(7_777_777) {
-            let (y, mo, d, h, mi, s) = CaptureTime(seconds).civil();
+            let time = CaptureTime {
+                local: seconds,
+                offset_minutes: None,
+            };
+            let (y, mo, d, h, mi, s) = time.civil();
             assert_eq!(at(y, mo, d, h, mi, s), Some(seconds));
         }
     }
@@ -192,5 +236,54 @@ mod tests {
             CaptureTime::from_civil(2027, 1, 1, 0, 0, 0),
         ];
         assert!(times.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    fn zoned(h: u8, mi: u8, offset: i16) -> CaptureTime {
+        CaptureTime::from_civil(2026, 10, 4, h, mi, 0)
+            .unwrap()
+            .at_offset(offset)
+            .unwrap()
+    }
+
+    #[test]
+    fn times_with_offsets_order_by_the_instant_they_name() {
+        assert!(
+            zoned(16, 35, -420) < zoned(16, 0, -480),
+            "an iPhone at 23:35 UTC before a Sony at 00:00 UTC the next day"
+        );
+        assert!(
+            zoned(18, 0, -600) > zoned(19, 30, -480),
+            "a GoPro at 04:00 UTC after a Sony at 03:30 UTC"
+        );
+        assert!(
+            zoned(9, 0, 60) < zoned(8, 30, 0),
+            "08:00 UTC before 08:30 UTC"
+        );
+        assert_eq!(zoned(10, 0, -420).instant(), zoned(17, 0, 0).instant());
+        assert_eq!(zoned(10, 0, -420).civil(), (2026, 10, 4, 10, 0, 0));
+    }
+
+    #[test]
+    fn a_time_without_an_offset_orders_as_utc_and_ties_stay_distinct() {
+        let unzoned = CaptureTime::from_civil(2026, 10, 4, 10, 0, 0).unwrap();
+        assert_eq!(unzoned.offset_minutes(), None);
+        assert!(unzoned < zoned(10, 0, -60), "10:00 UTC before 11:00 UTC");
+        assert!(unzoned > zoned(10, 30, 60), "10:00 UTC after 09:30 UTC");
+        let utc = zoned(10, 0, 0);
+        assert_ne!(unzoned, utc);
+        assert_ne!(
+            unzoned.cmp(&utc),
+            std::cmp::Ordering::Equal,
+            "Ord agrees with Eq"
+        );
+    }
+
+    #[test]
+    fn offsets_beyond_any_zone_are_refused() {
+        let t = CaptureTime::from_civil(2026, 10, 4, 10, 0, 0).unwrap();
+        assert!(t.at_offset(14 * 60).is_some());
+        assert!(t.at_offset(-14 * 60).is_some());
+        assert_eq!(t.at_offset(14 * 60 + 1), None);
+        assert_eq!(t.at_offset(i16::MIN), None);
     }
 }

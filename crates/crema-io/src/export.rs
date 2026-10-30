@@ -401,6 +401,12 @@ fn kept_fields(metadata: &KeptMetadata, width: u32, height: u32) -> Vec<Field> {
         let (y, mo, d, h, mi, s) = captured.civil();
         let text = format!("{y:04}:{mo:02}:{d:02} {h:02}:{mi:02}:{s:02}");
         fields.push(field(Tag::DateTimeOriginal, ascii(&text)));
+        if let Some(minutes) = captured.offset_minutes() {
+            let sign = if minutes < 0 { '-' } else { '+' };
+            let (h, m) = (minutes.unsigned_abs() / 60, minutes.unsigned_abs() % 60);
+            let text = format!("{sign}{h:02}:{m:02}");
+            fields.push(field(Tag::OffsetTimeOriginal, ascii(&text)));
+        }
     }
     fields
 }

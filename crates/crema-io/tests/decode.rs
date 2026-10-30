@@ -43,16 +43,29 @@ fn assert_sane(image: &LinearImage, name: &str) {
     }
 }
 
+/// `YYYY:MM:DD HH:MM:SS`, as exiftool prints DateTimeOriginal, then OffsetTimeOriginal's
+/// `±HH:MM` when the file has one.
 fn captured(text: &str) -> Option<CaptureTime> {
-    let n: Vec<u32> = text.split([':', ' ']).map(|s| s.parse().unwrap()).collect();
-    CaptureTime::from_civil(
+    let (date, offset) = text.split_at(19);
+    let n: Vec<u32> = date.split([':', ' ']).map(|s| s.parse().unwrap()).collect();
+    let time = CaptureTime::from_civil(
         n[0] as i32,
         n[1] as u8,
         n[2] as u8,
         n[3] as u8,
         n[4] as u8,
         n[5] as u8,
-    )
+    )?;
+    let Some(offset) = offset.trim().strip_prefix(['+', '-']) else {
+        return Some(time);
+    };
+    let (h, m) = offset.split_once(':').unwrap();
+    let minutes = h.parse::<i16>().unwrap() * 60 + m.parse::<i16>().unwrap();
+    time.at_offset(if text.contains(" -") {
+        -minutes
+    } else {
+        minutes
+    })
 }
 
 #[test]
@@ -238,7 +251,7 @@ fn exif_summaries_match_exiftool() {
             f_number: 8.0,
             iso: 160,
             focal_mm: 483.0,
-            captured: "2025:03:30 10:34:22",
+            captured: "2025:03:30 10:34:22 -08:00",
             dimensions: (9504, 6336),
         },
         Expect {
@@ -250,7 +263,7 @@ fn exif_summaries_match_exiftool() {
             f_number: 2.8,
             iso: 640,
             focal_mm: 16.9,
-            captured: "2026:10:04 08:04:58",
+            captured: "2026:10:04 08:04:58 -07:00",
             dimensions: (4032, 3024),
         },
         Expect {
@@ -262,7 +275,7 @@ fn exif_summaries_match_exiftool() {
             f_number: 2.8,
             iso: 125,
             focal_mm: 200.0,
-            captured: "2026:08:05 15:36:24",
+            captured: "2026:08:05 15:36:24 -08:00",
             dimensions: (5184, 3888),
         },
         Expect {
@@ -274,7 +287,7 @@ fn exif_summaries_match_exiftool() {
             f_number: 2.8,
             iso: 125,
             focal_mm: 200.0,
-            captured: "2026:08:05 15:36:24",
+            captured: "2026:08:05 15:36:24 -08:00",
             dimensions: (5184, 3888),
         },
         Expect {
@@ -286,7 +299,7 @@ fn exif_summaries_match_exiftool() {
             f_number: 2.2,
             iso: 1250,
             focal_mm: 2.22,
-            captured: "2025:07:26 19:36:22",
+            captured: "2025:07:26 19:36:22 -04:00",
             dimensions: (4032, 3024),
         },
     ] {

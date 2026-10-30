@@ -375,11 +375,13 @@ fn shot(metadata: &RawMetadata, orientation: Orientation) -> ShotInfo {
             exposure_bias_ev: exif.exposure_bias.and_then(signed_ratio).map(|v| v as f32),
             focal_length_mm: exif.focal_length.and_then(ratio).map(|v| v as f32),
         }),
-        captured: exif
-            .date_time_original
-            .as_deref()
-            .or(exif.create_date.as_deref())
-            .and_then(parse_exif_datetime),
+        captured: match &exif.date_time_original {
+            Some(date) => captured(date, exif.offset_time_original.as_deref()),
+            None => exif
+                .create_date
+                .as_deref()
+                .and_then(|date| captured(date, exif.offset_time_digitized.as_deref())),
+        },
         orientation,
     }
 }
@@ -427,10 +429,11 @@ fn from_kamadak(exif: &exif::Exif) -> ExifSummary {
     ExifSummary {
         camera,
         exposure,
-        captured: text(Tag::DateTimeOriginal)
-            .or_else(|| text(Tag::DateTime))
-            .as_deref()
-            .and_then(parse_exif_datetime),
+        captured: match text(Tag::DateTimeOriginal) {
+            Some(date) => captured(&date, text(Tag::OffsetTimeOriginal).as_deref()),
+            None => text(Tag::DateTime)
+                .and_then(|date| captured(&date, text(Tag::OffsetTime).as_deref())),
+        },
         dimensions,
         orientation: uint(Tag::Orientation)
             .map_or_else(Orientation::default, Orientation::from_exif),
@@ -467,6 +470,37 @@ fn ratio(r: Rational) -> Option<f64> {
 
 fn signed_ratio(r: SRational) -> Option<f64> {
     (r.d != 0).then(|| f64::from(r.n) / f64::from(r.d))
+}
+
+/// An EXIF date and the offset tag that goes with it. An offset that does not parse leaves
+/// the time unzoned.
+fn captured(date: &str, offset: Option<&str>) -> Option<CaptureTime> {
+    let time = parse_exif_datetime(date)?;
+    Some(
+        offset
+            .and_then(parse_exif_offset)
+            .and_then(|minutes| time.at_offset(minutes))
+            .unwrap_or(time),
+    )
+}
+
+/// `+HH:MM` or `-HH:MM`, EXIF's OffsetTime layout, in minutes east of UTC.
+fn parse_exif_offset(text: &str) -> Option<i16> {
+    let bytes = text.trim().as_bytes();
+    let [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2] = *bytes else {
+        return None;
+    };
+    let digits = [h1, h2, m1, m2];
+    if !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let [h1, h2, m1, m2] = digits.map(|d| i16::from(d - b'0'));
+    let (hours, minutes) = (h1 * 10 + h2, m1 * 10 + m2);
+    if minutes >= 60 {
+        return None;
+    }
+    let total = hours * 60 + minutes;
+    Some(if sign == b'-' { -total } else { total })
 }
 
 /// `YYYY:MM:DD HH:MM:SS`, the EXIF DateTime layout. Dashes are accepted in the date too.
@@ -737,6 +771,33 @@ mod tests {
         assert_eq!(parse_exif_datetime("2026:08:05 15:36:02"), expected);
         assert_eq!(parse_exif_datetime("2026-08-05T15:36:02"), expected);
         assert_eq!(parse_exif_datetime("2026:08:05 15:36:02.123"), expected);
+    }
+
+    #[test]
+    fn pairs_a_datetime_with_its_offset() {
+        let wall = CaptureTime::from_civil(2026, 10, 4, 8, 4, 58).unwrap();
+        for (offset, minutes) in [
+            ("-07:00", Some(-420)),
+            ("+05:30", Some(330)),
+            ("+00:00", Some(0)),
+            ("-00:30", Some(-30)),
+            (" +14:00 ", Some(840)),
+        ] {
+            let time = captured("2026:10:04 08:04:58", Some(offset)).unwrap();
+            assert_eq!(time.offset_minutes(), minutes, "{offset:?}");
+            assert_eq!(time.civil(), wall.civil(), "{offset:?}");
+        }
+        for offset in [
+            "", "   :  ", "07:00", "+7:00", "+07:60", "+0700", "+15:00", "-99:99", "+0a:00",
+        ] {
+            assert_eq!(
+                captured("2026:10:04 08:04:58", Some(offset)),
+                Some(wall),
+                "{offset:?} leaves the time unzoned"
+            );
+        }
+        assert_eq!(captured("2026:10:04 08:04:58", None), Some(wall));
+        assert_eq!(captured("garbage", Some("-07:00")), None);
     }
 
     #[test]

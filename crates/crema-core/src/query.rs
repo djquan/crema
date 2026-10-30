@@ -433,6 +433,30 @@ mod tests {
     }
 
     #[test]
+    fn sorts_by_the_capture_instant_across_time_zones() {
+        let mut library = Library::new();
+        for (name, (h, mi), offset) in [
+            ("sony.ARW", (16, 0), Some(-480)),
+            ("iphone.DNG", (16, 35), Some(-420)),
+            ("gopro.JPG", (18, 0), Some(-600)),
+            ("unzoned.JPG", (23, 50), None),
+        ] {
+            let mut meta = meta(0, Flag::None);
+            let wall = CaptureTime::from_civil(2026, 10, 4, h, mi, 0).unwrap();
+            meta.captured = Some(offset.map_or(wall, |m| wall.at_offset(m).unwrap()));
+            library.add(single(name), Some(meta));
+        }
+        assert_eq!(
+            library.names(&Query {
+                sort: SortKey::Captured,
+                ..Query::default()
+            }),
+            ["iphone.DNG", "unzoned.JPG", "sony.ARW", "gopro.JPG"],
+            "23:35 UTC, the unzoned 23:50 read as UTC, then 00:00 and 04:00 UTC the next day"
+        );
+    }
+
+    #[test]
     fn sorts_by_modified_date_both_directions_with_undated_last() {
         let library = dated_library();
         let sorted = |dir| {

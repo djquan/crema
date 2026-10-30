@@ -112,7 +112,7 @@ fn kept() -> KeptMetadata {
             exposure_bias_ev: Some(-0.7),
             focal_length_mm: Some(35.0),
         }),
-        captured: CaptureTime::from_civil(2026, 9, 2, 10, 15, 30),
+        captured: CaptureTime::from_civil(2026, 9, 2, 10, 15, 30).and_then(|t| t.at_offset(-570)),
         rating: Rating::new(4).unwrap(),
     }
 }
@@ -466,7 +466,7 @@ fn an_unrated_export_keeps_rating_zero_and_partial_exif() {
     let dir = TempDir::new("partial");
     let path = dir.path().join("p.jpg");
     let metadata = KeptMetadata {
-        captured: CaptureTime::from_civil(2020, 1, 2, 3, 4, 5),
+        captured: CaptureTime::from_civil(2020, 1, 2, 3, 4, 5).and_then(|t| t.at_offset(345)),
         ..KeptMetadata::default()
     };
     std::fs::write(
