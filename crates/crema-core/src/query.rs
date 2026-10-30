@@ -335,6 +335,7 @@ mod tests {
         let pair = Asset::Pair {
             raw: File::new(PathBuf::from("/p/X.ORF")).unwrap(),
             jpeg: File::new(PathBuf::from("/p/X.jpg")).unwrap(),
+            sidecar: SidecarName::Stem,
         };
         library.add(pair, None);
         for prefix in ["x", "X.O", "x.j", "X.JPG"] {

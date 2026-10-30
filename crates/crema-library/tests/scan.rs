@@ -385,6 +385,66 @@ fn assets_sharing_a_stem_each_read_their_own_sidecar() {
     );
 }
 
+/// Writes a distinct rating and flag through each listed file's asset, then checks every
+/// asset reads back its own, so no two of them share a sidecar on this filesystem.
+fn assert_independent_sidecars(dir: &TempDir, names: &[&str]) {
+    let assets: Vec<Asset> = names
+        .iter()
+        .map(|name| {
+            crema_library::asset_of(&dir.path().join(name))
+                .unwrap()
+                .unwrap()
+        })
+        .collect();
+    let flags = [Flag::Picked, Flag::Rejected, Flag::None];
+    for (n, asset) in assets.iter().enumerate() {
+        let change = SidecarChange {
+            rating: Rating::new(n as u8 + 1),
+            flag: Some(flags[n % 3]),
+            ..SidecarChange::default()
+        };
+        xmp::write(asset, &change).unwrap();
+    }
+    for (n, asset) in assets.iter().enumerate() {
+        let read = xmp::read(asset).unwrap();
+        assert_eq!(
+            (read.rating, read.flag),
+            (Rating::new(n as u8 + 1).unwrap(), flags[n % 3]),
+            "{} reads its own sidecar {}",
+            names[n],
+            asset.sidecar_path().display()
+        );
+    }
+}
+
+#[test]
+fn stems_differing_only_by_case_never_share_a_sidecar() {
+    let dir = TempDir::new("case-stems");
+    dir.copy_fixture("P8020007.ORF", "X.ORF");
+    dir.write("x.png", b"not decoded here");
+    assert_independent_sidecars(&dir, &["X.ORF", "x.png"]);
+}
+
+#[test]
+fn a_raw_and_jpeg_whose_stems_differ_only_by_case_are_one_pair() {
+    let dir = TempDir::new("case-pair");
+    let raw = dir.copy_fixture("P8020007.ORF", "X.ORF");
+    let jpeg = dir.copy_fixture("IMG_4002.JPG", "x.jpg");
+    let pair = crema_library::asset_of(&raw).unwrap().unwrap();
+    assert!(matches!(pair, Asset::Pair { .. }), "{pair:?}");
+    assert_eq!(crema_library::asset_of(&jpeg).unwrap(), Some(pair.clone()));
+    assert_eq!(pair.sidecar_path(), dir.path().join("X.xmp"));
+}
+
+#[test]
+fn a_stem_named_after_another_file_never_shares_its_sidecar() {
+    let dir = TempDir::new("stem-is-a-name");
+    dir.copy_fixture("IMG_3324.HEIC", "IMG_1.HEIC");
+    dir.copy_fixture("IMG_4002.JPG", "IMG_1.jpg");
+    dir.write("IMG_1.jpg.png", b"not decoded here");
+    assert_independent_sidecars(&dir, &["IMG_1.HEIC", "IMG_1.jpg", "IMG_1.jpg.png"]);
+}
+
 #[test]
 fn asset_of_finds_the_whole_pair_from_either_file() {
     let dir = TempDir::new("asset-of");

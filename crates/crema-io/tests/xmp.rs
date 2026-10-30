@@ -424,6 +424,7 @@ fn write_patches_an_existing_sidecar_and_leaves_the_pair_untouched() {
     let asset = Asset::Pair {
         raw: File::new(raw.clone()).unwrap(),
         jpeg: File::new(jpeg.clone()).unwrap(),
+        sidecar: SidecarName::Stem,
     };
 
     xmp::write(&asset, &full_change()).unwrap();
