@@ -190,8 +190,11 @@ impl Shell {
 
     pub fn subscription(&self) -> Subscription<Event> {
         let input = event::listen_with(|event, status, id| match event {
+            // A focused text field takes Escape to let go of the focus; a sheet still
+            // hears it, as Cancel.
             iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
-                if status == event::Status::Ignored =>
+                if status == event::Status::Ignored
+                    || key == keyboard::Key::Named(keyboard::key::Named::Escape) =>
             {
                 KeySpec::from_iced(&key)
                     .map(|key| Event::App(Message::Key(key, Mods::from_iced(modifiers))))

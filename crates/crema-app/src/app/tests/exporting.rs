@@ -391,7 +391,7 @@ fn cancelling_stops_the_batch_and_keeps_the_sheet_until_it_ends() {
 }
 
 #[test]
-fn switching_folders_mid_export_cancels_it() {
+fn the_running_export_sheet_keeps_the_folder_from_switching() {
     let dir = TempDir::new("export-switch");
     dir.copy("IMG_4002.JPG");
     let other = TempDir::new("export-switch-other");
@@ -409,10 +409,10 @@ fn switching_folders_mid_export_cancels_it() {
     let out = h.dir.path().join("out");
     open_over(&mut h, &[0], &out);
     h.key("Enter");
-    let batch = h.exports[0].0;
     h.send(Message::SelectFolder(1));
-    assert_eq!(h.cancels, [batch]);
-    assert!(h.app.dialog.is_none());
+    assert!(h.cancels.is_empty(), "the sheet covers the sidebar");
+    assert_eq!(h.app.folder, Some(0));
+    assert!(h.app.export_sheet().is_some());
 }
 
 #[test]

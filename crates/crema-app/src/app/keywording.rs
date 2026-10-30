@@ -99,6 +99,15 @@ impl App {
                 self.keyword_entry = text;
                 Vec::new()
             }
+            KeywordEdit::Submit if self.keyword_entry.trim().is_empty() => {
+                match self.dialog.take() {
+                    Some(Dialog::Keywords(sheet)) => self.close_keyword_sheet(*sheet, true),
+                    other => {
+                        self.dialog = other;
+                        Vec::new()
+                    }
+                }
+            }
             KeywordEdit::Submit => match KeywordPath::parse(&self.keyword_entry) {
                 Ok(path) => {
                     self.keyword_entry.clear();

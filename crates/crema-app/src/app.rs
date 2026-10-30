@@ -529,6 +529,9 @@ impl App {
     }
 
     pub fn update(&mut self, message: Message) -> Vec<Effect> {
+        if self.dialog.is_some() && acts_behind_a_dialog(&message) {
+            return Vec::new();
+        }
         match message {
             Message::Scanned {
                 generation,
@@ -653,7 +656,7 @@ impl App {
                 Vec::new()
             }
             Message::Key(key, mods) => match keymap::lookup(key, mods, self.scope()) {
-                Some(action) if !self.text_focus => self.act(action),
+                Some(action) if !self.text_focus || action == Action::Cancel => self.act(action),
                 _ => Vec::new(),
             },
             Message::Modifiers(mods) => {
@@ -1390,6 +1393,29 @@ impl App {
         effects.extend(self.refresh_thumbs());
         effects
     }
+}
+
+/// Input meant for the grid, sidebar, or filter bar, which a dialog covers. Keys are not
+/// here: they reach the dialog's own scope.
+fn acts_behind_a_dialog(message: &Message) -> bool {
+    matches!(
+        message,
+        Message::CellPressed(_)
+            | Message::CellOpened(_)
+            | Message::FilmPressed(_)
+            | Message::Sort(_)
+            | Message::ToggleDirection
+            | Message::Filter(_)
+            | Message::ClearFilter
+            | Message::Search(_)
+            | Message::ThumbSize(_)
+            | Message::SelectFolder(_)
+            | Message::ToggleSubfolders(_)
+            | Message::RemoveFolder(_)
+            | Message::AddFolder
+            | Message::ToggleSidebar
+            | Message::Keyword(KeywordEdit::Filter(_) | KeywordEdit::Unfilter(_))
+    )
 }
 
 /// A typed folder path, with a leading `~` meaning the home directory.

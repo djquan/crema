@@ -562,3 +562,61 @@ fn a_keyword_write_changes_only_the_keyword_bags_of_a_lightroom_sidecar() {
         "everything else is byte for byte the same"
     );
 }
+
+#[test]
+fn escape_in_the_focused_add_field_cancels_the_sheet() {
+    let mut h = tagged();
+    select(&mut h, &[0, 2]);
+    h.key("cmd+shift+k");
+    h.send(Message::TextFocus(true));
+    submit(&mut h, "Temp");
+    assert!(h.meta("DSC00294.ARW").keywords.contains(&path("Temp")));
+    h.key("Escape");
+    assert_eq!(h.app.dialog, None, "Escape closes the sheet with the field focused");
+    assert_eq!(keywords_of(&h, "DSC00294.ARW"), ["Animals > Dog", "Beach"]);
+    assert_eq!(
+        keywords_of(&h, "IMG_4002.JPG"),
+        ["Animals > Cat", "Beach", "Sunset"],
+        "and puts every keyword back, as Cancel"
+    );
+}
+
+#[test]
+fn enter_in_an_empty_add_field_is_done() {
+    let mut h = tagged();
+    select(&mut h, &[0]);
+    h.key("cmd+shift+k");
+    h.send(Message::TextFocus(true));
+    submit(&mut h, "Temp");
+    assert!(h.app.keyword_sheet().is_some(), "Enter with text adds it");
+    h.send(Message::Keyword(KeywordEdit::Submit));
+    assert_eq!(h.app.dialog, None, "Enter with nothing typed is Done");
+    assert_eq!(keywords_of(&h, "DSC00294.ARW"), ["Animals > Dog", "Beach", "Temp"]);
+}
+
+#[test]
+fn escape_in_a_focused_field_outside_a_sheet_only_lets_go_of_the_field() {
+    let mut h = tagged();
+    h.view("DSC00294.ARW");
+    h.send(Message::TextFocus(true));
+    h.key("Escape");
+    assert!(h.app.viewer().is_some(), "the viewer stays open");
+}
+
+#[test]
+fn the_sheet_blocks_the_grid_and_filter_bar_behind_it() {
+    let mut h = tagged();
+    select(&mut h, &[0]);
+    h.key("cmd+shift+k");
+    let before = (h.selected(), h.app.config().last_query.clone());
+    h.click(2, Mods::NONE);
+    h.send(Message::CellOpened(h.app.library.shown()[2]));
+    h.send(Message::Filter(FilterItem::Five));
+    h.send(Message::Search("IMG".into()));
+    h.send(Message::Keyword(KeywordEdit::Filter(path("Beach"))));
+    h.key("alt+cmd+v");
+    assert_eq!((h.selected(), h.app.config().last_query.clone()), before);
+    assert_eq!(h.viewing(), None);
+    assert!(h.app.keyword_sheet().is_some());
+    assert!(h.writes.is_empty(), "nothing pasted under the sheet");
+}
