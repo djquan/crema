@@ -9,8 +9,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use common::{TempDir, raw_fixture, xmp_fixture};
 use crema_core::{Asset, EditParams, File, Flag, KeywordPath, Rating, SidecarName};
-use crema_io::{embedded_xmp, write_atomically};
 use crema_io::xmp::{self, EditsError, EditsLock, KeywordChange, SidecarChange, XmpError};
+use crema_io::{embedded_xmp, write_atomically};
 
 const LIGHTROOM: &str = "lightroom-attribute-form.xmp";
 
@@ -943,7 +943,11 @@ fn write_atomically_sweeps_stale_temps_beside_its_file() {
     write_atomically(&dir.path().join("config.toml"), b"new").unwrap();
     assert_eq!(
         dir.entries(),
-        [".config.toml.crema-12345-8.tmp", ".other.tmp", "config.toml"]
+        [
+            ".config.toml.crema-12345-8.tmp",
+            ".other.tmp",
+            "config.toml"
+        ]
     );
 }
 

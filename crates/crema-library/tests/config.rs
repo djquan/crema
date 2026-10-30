@@ -8,9 +8,8 @@ use common::TempDir;
 use crema_core::{Direction, Flag, KeywordPath, Query, Rating, RatingFilter, SortKey};
 use crema_io::{Copyright, Dpi, ExportFormat, JpegQuality};
 use crema_library::{
-    AfterExport, Border, BorderWidth, Config, Dirs, ExportDefaults, ExportKind,
-    MetadataPolicy, NamePattern, Root, Srgb8, UnknownSettings, WindowPlacement,
-    default_export_folder,
+    AfterExport, Border, BorderWidth, Config, Dirs, ExportDefaults, ExportKind, MetadataPolicy,
+    NamePattern, Root, Srgb8, UnknownSettings, WindowPlacement, default_export_folder,
 };
 
 fn dirs(base: &TempDir) -> Dirs {
@@ -344,7 +343,10 @@ fn a_file_that_cannot_be_read_is_kept_aside_and_defaults_load() {
         )),
         "{notice}"
     );
-    assert!(!dirs.config_file().exists(), "a directory in the way moves too");
+    assert!(
+        !dirs.config_file().exists(),
+        "a directory in the way moves too"
+    );
     Config::default().save(&dirs.config_file()).unwrap();
 }
 

@@ -463,7 +463,10 @@ fn a_raw_that_crashes_rawler_is_an_error_not_a_panic() {
     let path = dir.path().join("crashing.ARW");
     fs::write(&path, crashing_arw()).unwrap();
     match decode(&path) {
-        Err(DecodeError::Panicked { path: named, message }) => {
+        Err(DecodeError::Panicked {
+            path: named,
+            message,
+        }) => {
             assert_eq!(named, path);
             assert!(!message.is_empty());
         }
