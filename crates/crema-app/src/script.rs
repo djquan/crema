@@ -11,7 +11,9 @@ use crema_library::{AfterExport, BorderWidth, ExportKind, MetadataPolicy};
 
 use crema_pipeline::crop::Handle;
 
-use crate::app::{App, CropEdit, Message, Thumb};
+use crema_core::KeywordPath;
+
+use crate::app::{App, CropEdit, KeywordEdit, Message, Thumb};
 use crate::compare::Pane;
 use crate::crop::{Grip, Guides, Mapping, Preset};
 use crate::export::{BorderColor, FormEdit, Phase};
@@ -36,7 +38,7 @@ pub enum Step {
     Sweep(f32),
     Focus,
     Shot(PathBuf),
-    /// Writes `name rating flag` per shown asset.
+    /// Writes `name rating flag` per shown asset, then its keywords as `A|B,C` if any.
     Dump(PathBuf),
     /// Opens the focused asset in the viewer, or the shown asset at this index.
     Open(Option<usize>),
@@ -53,6 +55,8 @@ pub enum Step {
         frames: u32,
     },
     Toggle(Toggle),
+    Panel(Panel),
+    Keyword(KeywordStep),
     Zoom(ZoomTo),
     Expand(Section),
     /// Scrolls the wheel this many lines over the middle of the image.
@@ -96,6 +100,16 @@ pub enum ExportStep {
     Start,
 }
 
+/// Text in a keyword step spells spaces as underscores.
+#[derive(Clone, Debug, PartialEq)]
+pub enum KeywordStep {
+    /// Types into the Add field without pressing Enter.
+    Type(String),
+    /// Types into the Add field and presses Enter.
+    Add(String),
+    Filter(KeywordPath),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Toggle {
     Before,
@@ -107,8 +121,8 @@ pub enum Toggle {
 
 /// `wait-scan wait-thumbs key:3 key:shift+Right scroll:2000 sweep:40 shot:/tmp/a.png
 /// open:0 wait-render edit:tone.exposure=1 drag:tone.exposure=0..2/90 toggle:before
-/// zoom:100 expand:hsl wheel:3 thumb:/tmp/t.png`, separated by spaces, commas, or
-/// semicolons.
+/// panel:keywords keyword:Animals>Dog keyword-type:an keyword-filter:Beach zoom:100
+/// expand:hsl wheel:3 thumb:/tmp/t.png`, separated by spaces, commas, or semicolons.
 pub fn parse(text: &str) -> Result<Vec<Step>, String> {
     text.split([' ', ',', ';', '\n'])
         .filter(|word| !word.is_empty())
@@ -171,6 +185,22 @@ fn parse_step(word: &str) -> Result<Step, String> {
                 ));
             }
         }),
+        "panel" => Step::Panel(match arg {
+            "edit" => Panel::Edit,
+            "info" => Panel::Info,
+            "keywords" => Panel::Keywords,
+            _ => return Err(format!("{word}: panel edit, info, or keywords")),
+        }),
+        "keyword" | "keyword-type" | "keyword-filter" => {
+            let text = arg.replace('_', " ");
+            Step::Keyword(match name {
+                "keyword" => KeywordStep::Add(text),
+                "keyword-type" => KeywordStep::Type(text),
+                _ => KeywordStep::Filter(
+                    KeywordPath::parse(&text).map_err(|e| format!("{word}: {e}"))?,
+                ),
+            })
+        }
         "zoom" => Step::Zoom(match arg {
             "fit" => ZoomTo::Fit,
             "in" => ZoomTo::In,
@@ -467,6 +497,19 @@ impl Script {
                 };
                 vec![Op::Dispatch(message)]
             }
+            Step::Panel(panel) => vec![Op::Dispatch(Message::Panel(panel))],
+            Step::Keyword(step) => match step {
+                KeywordStep::Type(text) => {
+                    vec![Op::Dispatch(Message::Keyword(KeywordEdit::Type(text)))]
+                }
+                KeywordStep::Add(text) => vec![
+                    Op::Dispatch(Message::Keyword(KeywordEdit::Type(text))),
+                    Op::Dispatch(Message::Keyword(KeywordEdit::Submit)),
+                ],
+                KeywordStep::Filter(path) => {
+                    vec![Op::Dispatch(Message::Keyword(KeywordEdit::Filter(path)))]
+                }
+            },
             Step::Zoom(to) => vec![Op::Dispatch(Message::Zoom(to))],
             Step::Expand(section) => vec![Op::Dispatch(Message::Expand(section))],
             Step::Wheel(lines) => {
@@ -930,13 +973,18 @@ fn dump(app: &App) -> String {
         let (Some(asset), Some(meta)) = (app.library.asset(id), app.library.meta(id)) else {
             continue;
         };
-        let _ = writeln!(
+        let _ = write!(
             out,
             "{} {} {:?}",
             asset.primary().name().to_string_lossy(),
             meta.rating.stars(),
             meta.flag
         );
+        if !meta.keywords.is_empty() {
+            let keywords: Vec<String> = meta.keywords.iter().map(KeywordPath::lightroom).collect();
+            let _ = write!(out, " {}", keywords.join(","));
+        }
+        out.push('\n');
     }
     out
 }
@@ -1113,6 +1161,23 @@ mod tests {
     }
 
     #[test]
+    fn parses_keyword_steps() {
+        assert_eq!(
+            parse("panel:keywords panel:info keyword:Animals_>_Dog keyword-type:an keyword-filter:Places|Rome key:alt+cmd+v").unwrap(),
+            [
+                Step::Panel(Panel::Keywords),
+                Step::Panel(Panel::Info),
+                Step::Keyword(KeywordStep::Add("Animals > Dog".into())),
+                Step::Keyword(KeywordStep::Type("an".into())),
+                Step::Keyword(KeywordStep::Filter(
+                    KeywordPath::parse("Places > Rome").unwrap()
+                )),
+                Step::Key(KeySpec::Char('v'), Mods::ALT_COMMAND),
+            ]
+        );
+    }
+
+    #[test]
     fn key_plus_and_minus_parse() {
         assert_eq!(
             parse("key:cmd+= key:cmd+-").unwrap(),
@@ -1128,7 +1193,10 @@ mod tests {
         for bad in [
             "jump",
             "key:Nope",
-            "key:alt+3",
+            "key:meta+3",
+            "panel:exif",
+            "keyword-filter:a,b",
+            "keyword-filter:_",
             "scroll:far",
             "shot:",
             "wait:soon",

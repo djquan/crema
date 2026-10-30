@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use crema_core::{Asset, AssetId, EditParams};
 use crema_library::{Config, JobPanicked, PriorityPool, ThumbCache, export_batch, thumb_workers};
 use iced::futures::channel::{mpsc, oneshot};
-use iced::widget::operation::{AbsoluteOffset, scroll_to};
+use iced::widget::operation::{AbsoluteOffset, focus, scroll_to};
 use iced::window::{self, Screenshot};
 use iced::{Element, Point, Size, Subscription, Task, Theme, event, keyboard};
 
@@ -373,6 +373,7 @@ impl Shell {
                     Err(e) => Task::done(Event::App(Message::Failed(e))),
                 })
             }
+            Effect::Focus(id) => focus(id),
         }
     }
 

@@ -424,6 +424,7 @@ impl Renders {
 pub enum Panel {
     Edit,
     Info,
+    Keywords,
 }
 
 /// Curves editor channel.

@@ -1,0 +1,338 @@
+//! Keywords: the viewer's panel, the Add / Remove Keywords sheet, the keyword clipboard,
+//! and the keyword filter. Every change is written to the sidecars at once, as ratings are.
+
+use std::collections::BTreeSet;
+
+use crema_core::{AssetId, KeywordPath};
+use crema_io::xmp::SidecarChange;
+
+use super::{App, Dialog, Effect};
+use crate::viewer::Panel;
+
+/// The id of the Add field, in the panel and in the sheet.
+pub const KEYWORD_FIELD: &str = "keyword-field";
+
+/// How many completions the Add field offers at most.
+pub(super) const SUGGESTIONS: usize = 8;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum KeywordEdit {
+    /// The Add field's text changed.
+    Type(String),
+    /// Enter in the Add field: adds what it holds.
+    Submit,
+    Add(KeywordPath),
+    Remove(KeywordPath),
+    /// Narrows the grid to assets with this keyword too.
+    Filter(KeywordPath),
+    Unfilter(KeywordPath),
+}
+
+/// Add / Remove Keywords over the assets selected when it opened. Changes are written as
+/// they are made; Cancel writes back what each asset had at the start.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeywordSheet {
+    pub ids: Vec<AssetId>,
+    before: Vec<(AssetId, BTreeSet<KeywordPath>)>,
+    /// The rows: every keyword the assets had at the start or were given since, so one
+    /// removed from all of them can be added back.
+    pub listed: BTreeSet<KeywordPath>,
+}
+
+impl App {
+    pub fn keyword_sheet(&self) -> Option<&KeywordSheet> {
+        match &self.dialog {
+            Some(Dialog::Keywords(sheet)) => Some(sheet),
+            _ => None,
+        }
+    }
+
+    pub fn keyword_entry(&self) -> &str {
+        &self.keyword_entry
+    }
+
+    /// The asset whose keywords the panel lists and Copy Keywords copies: compare's
+    /// focused side, the viewer's picture, or the grid's focus.
+    pub fn keyword_focus(&self) -> Option<AssetId> {
+        self.focused_asset()
+            .or(self.viewer().map(|v| v.asset))
+            .or(self.selection.focus())
+    }
+
+    /// What adding or removing a keyword changes: the sheet's assets, compare's focused
+    /// side, or the selection.
+    pub fn keyword_targets(&self) -> Vec<AssetId> {
+        match (self.keyword_sheet(), self.focused_asset()) {
+            (Some(sheet), _) => sheet.ids.clone(),
+            (None, Some(id)) => vec![id],
+            (None, None) => self.selection.in_order(self.library.shown()),
+        }
+    }
+
+    /// Library keywords that complete the Add field's text: those with a level that starts
+    /// with it, ignoring case, leaving out ones every target already has.
+    pub fn keyword_suggestions(&self) -> Vec<&KeywordPath> {
+        let typed = normalize(&self.keyword_entry);
+        if typed.is_empty() {
+            return Vec::new();
+        }
+        let targets = self.keyword_targets();
+        let everywhere = |path: &KeywordPath| {
+            !targets.is_empty()
+                && targets.iter().all(|&id| {
+                    self.library
+                        .meta(id)
+                        .is_some_and(|m| m.keywords.contains(path))
+                })
+        };
+        self.library
+            .keywords()
+            .iter()
+            .filter(|path| completes(path, &typed) && !everywhere(path))
+            .take(SUGGESTIONS)
+            .collect()
+    }
+
+    pub(super) fn update_keywords(&mut self, edit: KeywordEdit) -> Vec<Effect> {
+        match edit {
+            KeywordEdit::Type(text) => {
+                self.keyword_entry = text;
+                Vec::new()
+            }
+            KeywordEdit::Submit => match KeywordPath::parse(&self.keyword_entry) {
+                Ok(path) => {
+                    self.keyword_entry.clear();
+                    self.add_keyword(path)
+                }
+                Err(_) => Vec::new(),
+            },
+            KeywordEdit::Add(path) => {
+                self.keyword_entry.clear();
+                self.add_keyword(path)
+            }
+            KeywordEdit::Remove(path) => {
+                let ids = self.keyword_targets();
+                self.retag(&ids, |keywords| {
+                    keywords.remove(&path);
+                })
+            }
+            KeywordEdit::Filter(path) => {
+                if self.config.last_query.keywords.insert(path) {
+                    self.query_changed()
+                } else {
+                    Vec::new()
+                }
+            }
+            KeywordEdit::Unfilter(path) => {
+                if self.config.last_query.keywords.remove(&path) {
+                    self.query_changed()
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+    }
+
+    /// Adds `path` to the targets, spelled as the library already spells it when they
+    /// differ only in case, so `dog` does not become a second `Dog`.
+    fn add_keyword(&mut self, path: KeywordPath) -> Vec<Effect> {
+        let path = self
+            .library
+            .keywords()
+            .iter()
+            .find(|known| same_ignoring_case(known, &path))
+            .cloned()
+            .unwrap_or(path);
+        if let Some(Dialog::Keywords(sheet)) = &mut self.dialog {
+            sheet.listed.insert(path.clone());
+        }
+        let ids = self.keyword_targets();
+        self.retag(&ids, |keywords| {
+            keywords.insert(path.clone());
+        })
+    }
+
+    /// Edits each asset's keywords, in memory at once and in its sidecar through the
+    /// writer, skipping assets the edit leaves as they were.
+    fn retag(&mut self, ids: &[AssetId], edit: impl Fn(&mut BTreeSet<KeywordPath>)) -> Vec<Effect> {
+        let sets: Vec<(AssetId, BTreeSet<KeywordPath>)> = ids
+            .iter()
+            .filter_map(|&id| {
+                let mut keywords = self.library.meta(id)?.keywords.clone();
+                edit(&mut keywords);
+                Some((id, keywords))
+            })
+            .collect();
+        self.set_keywords(sets)
+    }
+
+    fn set_keywords(&mut self, sets: Vec<(AssetId, BTreeSet<KeywordPath>)>) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        for (id, keywords) in sets {
+            let Some(asset) = self.library.asset(id).cloned() else {
+                continue;
+            };
+            let Some(meta) = self.library.meta_mut(id) else {
+                continue;
+            };
+            if meta.keywords == keywords {
+                continue;
+            }
+            meta.keywords = keywords.clone();
+            let change = SidecarChange {
+                keywords: Some(keywords),
+                ..SidecarChange::default()
+            };
+            effects.push(self.write(id, asset, change));
+        }
+        if !effects.is_empty() {
+            effects.extend(self.requery());
+        }
+        effects
+    }
+
+    /// Cmd+K: the viewer's Keywords panel, with the cursor in its Add field.
+    pub(super) fn focus_keywords(&mut self) -> Vec<Effect> {
+        match self.viewer_mut() {
+            Some(viewer) if viewer.crop.is_none() => {
+                viewer.panel = Panel::Keywords;
+                vec![Effect::Focus(KEYWORD_FIELD)]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    pub(super) fn open_keyword_sheet(&mut self) -> Vec<Effect> {
+        let ids = self.keyword_targets();
+        if self.dialog.is_some() || ids.is_empty() {
+            return Vec::new();
+        }
+        let before: Vec<(AssetId, BTreeSet<KeywordPath>)> = ids
+            .iter()
+            .filter_map(|&id| Some((id, self.library.meta(id)?.keywords.clone())))
+            .collect();
+        let listed = before.iter().flat_map(|(_, k)| k.iter().cloned()).collect();
+        self.keyword_entry.clear();
+        self.dialog = Some(Dialog::Keywords(Box::new(KeywordSheet {
+            ids,
+            before,
+            listed,
+        })));
+        vec![Effect::Focus(KEYWORD_FIELD)]
+    }
+
+    /// Done keeps what the sheet did; Cancel puts every asset's keywords back.
+    pub(super) fn close_keyword_sheet(&mut self, sheet: KeywordSheet, keep: bool) -> Vec<Effect> {
+        self.keyword_entry.clear();
+        if keep {
+            Vec::new()
+        } else {
+            self.set_keywords(sheet.before)
+        }
+    }
+
+    pub(super) fn copy_keywords(&mut self) {
+        if let Some(meta) = self.keyword_focus().and_then(|id| self.library.meta(id)) {
+            self.keyword_clipboard = Some(meta.keywords.clone());
+        }
+    }
+
+    /// Adds the copied keywords to every target, keeping the ones they have.
+    pub(super) fn paste_keywords(&mut self) -> Vec<Effect> {
+        let Some(copied) = self.keyword_clipboard.clone() else {
+            return Vec::new();
+        };
+        let ids = self.keyword_targets();
+        self.retag(&ids, |keywords| keywords.extend(copied.iter().cloned()))
+    }
+
+    pub(super) fn clear_filter(&mut self) -> Vec<Effect> {
+        let query = &mut self.config.last_query;
+        query.rating = Default::default();
+        query.flag = None;
+        query.keywords.clear();
+        self.query_changed()
+    }
+}
+
+/// What a person typed, lowercased with its levels trimmed and joined as the panel shows
+/// them, so `animals|d` and `Animals > D` read alike. A trailing separator stays.
+fn normalize(typed: &str) -> String {
+    let levels: Vec<&str> = typed.split(['>', '|']).map(str::trim).collect();
+    let joined = levels.join(" > ");
+    if joined.chars().all(|c| c == '>' || c.is_whitespace()) {
+        return String::new();
+    }
+    joined.to_lowercase()
+}
+
+/// Whether some level of `path`, read from there to the leaf, starts with `typed`.
+fn completes(path: &KeywordPath, typed: &str) -> bool {
+    let levels: Vec<String> = path
+        .levels()
+        .iter()
+        .map(|k| k.as_str().to_lowercase())
+        .collect();
+    (0..levels.len()).any(|from| levels[from..].join(" > ").starts_with(typed))
+}
+
+fn same_ignoring_case(a: &KeywordPath, b: &KeywordPath) -> bool {
+    a.levels().len() == b.levels().len()
+        && a.levels()
+            .iter()
+            .zip(b.levels())
+            .all(|(x, y)| x.as_str().to_lowercase() == y.as_str().to_lowercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn path(text: &str) -> KeywordPath {
+        KeywordPath::parse(text).unwrap()
+    }
+
+    #[test]
+    fn typed_text_normalizes_either_separator() {
+        assert_eq!(normalize("Animals|D"), "animals > d");
+        assert_eq!(normalize("  Animals >  Dog "), "animals > dog");
+        assert_eq!(normalize("Animals >"), "animals > ");
+        assert_eq!(normalize("  "), "");
+        assert_eq!(normalize(">"), "");
+    }
+
+    #[test]
+    fn completion_matches_the_start_of_any_level_ignoring_case() {
+        let puppy = path("Animals > Dog > Puppy");
+        for typed in [
+            "a",
+            "animals",
+            "animals > d",
+            "animals > dog > p",
+            "do",
+            "dog > pu",
+            "pup",
+        ] {
+            assert!(completes(&puppy, &normalize(typed)), "{typed}");
+        }
+        for typed in ["nimals", "og", "animals > p", "puppy > x", "animals dog"] {
+            assert!(!completes(&puppy, &normalize(typed)), "{typed}");
+        }
+    }
+
+    #[test]
+    fn case_only_differences_are_the_same_keyword() {
+        assert!(same_ignoring_case(
+            &path("animals > DOG"),
+            &path("Animals > Dog")
+        ));
+        assert!(!same_ignoring_case(
+            &path("Animals"),
+            &path("Animals > Dog")
+        ));
+        assert!(!same_ignoring_case(
+            &path("Animals > Cat"),
+            &path("Animals > Dog")
+        ));
+    }
+}

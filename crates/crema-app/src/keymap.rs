@@ -68,7 +68,8 @@ const NAMED: &[(&str, Named)] = &[
 ];
 
 /// A key with its modifiers as scripts and tests write it: `3`, `shift+Right`, `cmd+=`,
-/// `shift+cmd+z`. `ctrl` is another name for `cmd`, and `cmd++` is Command with `+`.
+/// `shift+cmd+z`, `alt+cmd+c`. `ctrl` is another name for `cmd`, `opt` for `alt`, and
+/// `cmd++` is Command with `+`.
 pub fn parse_chord(text: &str) -> Result<(KeySpec, Mods), String> {
     let (prefix, key) = match text.strip_suffix("++") {
         Some(prefix) => (Some(prefix), "+"),
@@ -83,6 +84,7 @@ pub fn parse_chord(text: &str) -> Result<(KeySpec, Mods), String> {
         match part {
             "shift" => mods.shift = true,
             "cmd" | "ctrl" => mods.command = true,
+            "alt" | "opt" => mods.alt = true,
             other => return Err(format!("{text}: unknown modifier {other:?}")),
         }
     }
@@ -90,35 +92,45 @@ pub fn parse_chord(text: &str) -> Result<(KeySpec, Mods), String> {
     Ok((key, mods))
 }
 
-/// Modifiers the keymap distinguishes. `command` is Cmd or Ctrl on macOS and Ctrl elsewhere.
+/// Modifiers the keymap distinguishes. `command` is Cmd or Ctrl on macOS and Ctrl elsewhere;
+/// `alt` is Option on macOS.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Mods {
     pub shift: bool,
     pub command: bool,
+    pub alt: bool,
 }
 
 impl Mods {
     pub const NONE: Mods = Mods {
         shift: false,
         command: false,
+        alt: false,
     };
     pub const SHIFT: Mods = Mods {
         shift: true,
-        command: false,
+        ..Mods::NONE
     };
     pub const COMMAND: Mods = Mods {
-        shift: false,
         command: true,
+        ..Mods::NONE
     };
     pub const SHIFT_COMMAND: Mods = Mods {
         shift: true,
         command: true,
+        alt: false,
+    };
+    pub const ALT_COMMAND: Mods = Mods {
+        command: true,
+        alt: true,
+        ..Mods::NONE
     };
 
     pub fn from_iced(modifiers: Modifiers) -> Mods {
         Mods {
             shift: modifiers.shift(),
             command: modifiers.control() || (cfg!(target_os = "macos") && modifiers.logo()),
+            alt: modifiers.alt(),
         }
     }
 }
@@ -206,6 +218,13 @@ pub enum Action {
     SwitchPane,
     /// Opens the export sheet over the selection.
     Export,
+    /// Shows the viewer's Keywords panel and puts the cursor in its Add field.
+    FocusKeywords,
+    /// Opens the keyword sheet over the selection.
+    EditKeywords,
+    CopyKeywords,
+    /// Adds the copied keywords to the selection.
+    PasteKeywords,
     /// Shows or hides the keyboard help.
     Help,
 }
@@ -252,6 +271,10 @@ impl Action {
             Action::SyncPan => "Synchronize pan".into(),
             Action::SwitchPane => "Focus the other side".into(),
             Action::Export => "Export selection".into(),
+            Action::FocusKeywords => "Add a keyword".into(),
+            Action::EditKeywords => "Add or remove keywords".into(),
+            Action::CopyKeywords => "Copy keywords".into(),
+            Action::PasteKeywords => "Paste keywords".into(),
             Action::Help => "Keyboard help".into(),
         }
     }
@@ -371,6 +394,10 @@ pub const KEYMAP: &[Binding] = {
         bind(ch('='), M::COMMAND, Compare, Zoom(ZoomTo::In)),
         bind(ch('-'), M::COMMAND, Compare, Zoom(ZoomTo::Out)),
         bind(ch('e'), M::COMMAND, Browse, Export),
+        bind(ch('k'), M::COMMAND, Viewer, FocusKeywords),
+        bind(ch('k'), M::SHIFT_COMMAND, Browse, EditKeywords),
+        bind(ch('c'), M::ALT_COMMAND, Browse, CopyKeywords),
+        bind(ch('v'), M::ALT_COMMAND, Browse, PasteKeywords),
         bind(ch('?'), M::SHIFT, Browse, Help),
         bind(ch('/'), M::COMMAND, Browse, Help),
         bind(ch('?'), M::SHIFT, Dialog, Help),
@@ -438,6 +465,13 @@ pub fn help() -> Vec<HelpSection> {
 /// A key with its modifiers as the help overlay shows it: `⇧⌘Z`, `→`, `Delete`.
 pub fn chord(key: KeySpec, mods: Mods) -> String {
     let mut out = String::new();
+    if mods.alt {
+        out.push_str(if cfg!(target_os = "macos") {
+            "⌥"
+        } else {
+            "Alt+"
+        });
+    }
     if mods.shift && key != KeySpec::Char('?') {
         out.push('⇧');
     }
@@ -571,7 +605,17 @@ mod tests {
             }
         );
         assert_eq!(Mods::from_iced(Modifiers::SHIFT), M::SHIFT);
-        assert_eq!(Mods::from_iced(Modifiers::ALT), M::NONE);
+        assert_eq!(
+            Mods::from_iced(Modifiers::ALT),
+            Mods {
+                alt: true,
+                ..M::NONE
+            }
+        );
+        assert_eq!(
+            Mods::from_iced(Modifiers::ALT | Modifiers::CTRL),
+            M::ALT_COMMAND
+        );
     }
 
     #[test]
@@ -734,6 +778,31 @@ mod tests {
     }
 
     #[test]
+    fn keyword_keys_open_the_panel_field_the_sheet_and_the_clipboard() {
+        assert_eq!(lookup(ch('k'), M::COMMAND, Viewer), Some(FocusKeywords));
+        assert_eq!(lookup(ch('k'), M::COMMAND, Grid), None);
+        for scope in [Grid, Viewer, Compare] {
+            assert_eq!(lookup(ch('k'), M::SHIFT_COMMAND, scope), Some(EditKeywords));
+            assert_eq!(lookup(ch('c'), M::ALT_COMMAND, scope), Some(CopyKeywords));
+            assert_eq!(lookup(ch('v'), M::ALT_COMMAND, scope), Some(PasteKeywords));
+        }
+        assert_eq!(
+            lookup(ch('k'), M::NONE, Grid),
+            Some(ToggleCompare),
+            "plain K stays compare"
+        );
+        assert_eq!(lookup(ch('c'), M::SHIFT_COMMAND, Grid), Some(CopyEdits));
+        assert_eq!(lookup(ch('k'), M::SHIFT_COMMAND, Dialog), None);
+        assert_eq!(lookup(ch('3'), M::ALT_COMMAND, Grid), None);
+        let cmd = if cfg!(target_os = "macos") {
+            "⌥⌘"
+        } else {
+            "Alt+Ctrl+"
+        };
+        assert_eq!(chord(ch('c'), M::ALT_COMMAND), format!("{cmd}C"));
+    }
+
+    #[test]
     fn chords_parse_their_modifiers() {
         assert_eq!(parse_chord("3"), Ok((ch('3'), M::NONE)));
         assert_eq!(
@@ -746,8 +815,10 @@ mod tests {
         assert_eq!(parse_chord("cmd+="), Ok((ch('='), M::COMMAND)));
         assert_eq!(parse_chord("cmd++"), Ok((ch('+'), M::COMMAND)));
         assert_eq!(parse_chord("+"), Ok((ch('+'), M::NONE)));
+        assert_eq!(parse_chord("alt+cmd+c"), Ok((ch('c'), M::ALT_COMMAND)));
+        assert_eq!(parse_chord("opt+cmd+c"), Ok((ch('c'), M::ALT_COMMAND)));
         assert!(
-            parse_chord("alt+a")
+            parse_chord("meta+a")
                 .unwrap_err()
                 .contains("unknown modifier")
         );

@@ -1,7 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::time::SystemTime;
 
-use crema_core::{Asset, AssetId, AssetMeta, Metadata, Query, select};
+use crema_core::{Asset, AssetId, AssetMeta, KeywordPath, Metadata, Query, select};
 use crema_library::Scanned;
 
 /// One scanned asset and the sidecar mtime its metadata was read at (`None` when it had no
@@ -12,8 +12,8 @@ pub struct Arrival {
     pub sidecar_mtime: Option<SystemTime>,
 }
 
-/// Every asset of the open folder with its metadata, and the ids the current query shows,
-/// in order.
+/// Every asset of the open folder with its metadata, the ids the current query shows, in
+/// order, and every keyword the folder's assets have.
 #[derive(Debug, Default)]
 pub struct Library {
     assets: Vec<Asset>,
@@ -22,6 +22,7 @@ pub struct Library {
     by_id: HashMap<AssetId, usize>,
     shown: Vec<AssetId>,
     position: HashMap<AssetId, usize>,
+    keywords: BTreeSet<KeywordPath>,
 }
 
 impl Library {
@@ -59,7 +60,13 @@ impl Library {
             .collect();
     }
 
+    /// Recomputes the shown ids and the keywords from the current metadata.
     pub fn requery(&mut self, query: &Query) {
+        self.keywords = self
+            .meta
+            .values()
+            .flat_map(|meta| meta.keywords.iter().cloned())
+            .collect();
         self.shown = select(&self.assets, &self.meta, query);
         self.position = self
             .shown
@@ -67,6 +74,11 @@ impl Library {
             .enumerate()
             .map(|(i, &id)| (id, i))
             .collect();
+    }
+
+    /// Every keyword of every asset, shown or not, as of the last `requery`.
+    pub fn keywords(&self) -> &BTreeSet<KeywordPath> {
+        &self.keywords
     }
 
     pub fn shown(&self) -> &[AssetId] {

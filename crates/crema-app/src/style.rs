@@ -232,3 +232,16 @@ pub fn secondary_small(theme: &Theme, status: button::Status) -> button::Style {
     style.border.radius = 4.0.into();
     style
 }
+
+/// A keyword shown as a removable pill.
+pub fn chip(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(color!(0x45444a).into()),
+        text_color: Some(TEXT),
+        border: Border {
+            radius: 10.0.into(),
+            ..Border::default()
+        },
+        ..container::Style::default()
+    }
+}

@@ -1,4 +1,4 @@
-//! The one-up viewer: left rail, image stage, edit or info panel, and filmstrip.
+//! The one-up viewer: left rail, image stage, edit, info, or keywords panel, and filmstrip.
 
 use crema_core::{Asset, Flag};
 use crema_pipeline::{BAND_CENTERS, curve_values};
@@ -167,11 +167,17 @@ impl App {
                 .padding([3, 0])
                 .style(style::segment(viewer.panel == panel))
         };
-        let tabs = row![tab("Edit", Panel::Edit), tab("Info", Panel::Info)].spacing(2);
+        let tabs = row![
+            tab("Edit", Panel::Edit),
+            tab("Info", Panel::Info),
+            tab("Keywords", Panel::Keywords),
+        ]
+        .spacing(2);
         let body = match (&viewer.crop, viewer.panel) {
             (Some(session), _) => crop_panel(session),
             (None, Panel::Edit) => self.edit_panel(viewer),
             (None, Panel::Info) => self.info_panel(viewer),
+            (None, Panel::Keywords) => self.keywords_panel(),
         };
         container(column![tabs, body].spacing(8))
             .width(PANEL_W)

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::ops::Range;
 use std::path::PathBuf;
@@ -7,7 +7,7 @@ use std::time::SystemTime;
 
 use crema_core::WhiteBalance;
 use crema_core::{
-    Asset, AssetId, Direction, EditParams, Flag, Query, Rating, RatingFilter, SortKey,
+    Asset, AssetId, Direction, EditParams, Flag, KeywordPath, Query, Rating, RatingFilter, SortKey,
 };
 use crema_io::xmp::SidecarChange;
 use crema_library::{Config, ExportItem, ExportSettings, Root, WindowPlacement};
@@ -32,7 +32,10 @@ mod comparing;
 pub use comparing::{CAPTION_H, COMPARE_BAR_H, PANE_GAP};
 mod cropping;
 mod exporting;
+mod keywording;
 mod viewing;
+
+pub use keywording::{KEYWORD_FIELD, KeywordEdit, KeywordSheet};
 
 pub const SIDEBAR_W: f32 = 200.0;
 pub const TOOLBAR_H: f32 = 38.0;
@@ -86,6 +89,7 @@ pub enum Dialog {
     /// Move these assets to the trash, in grid order.
     Trash(Vec<AssetId>),
     Export(Box<ExportSheet>),
+    Keywords(Box<KeywordSheet>),
     /// The keyboard help overlay.
     Help,
 }
@@ -175,6 +179,7 @@ pub struct Reread {
     pub sidecar_mtime: Option<SystemTime>,
     pub rating: Rating,
     pub flag: Flag,
+    pub keywords: BTreeSet<KeywordPath>,
     pub edits: EditParams,
 }
 
@@ -221,7 +226,10 @@ pub enum Message {
     Sort(SortChoice),
     ToggleDirection,
     Filter(FilterItem),
+    /// Resets the rating, flag, and keyword filters.
+    ClearFilter,
     Search(String),
+    Keyword(KeywordEdit),
     ThumbSize(u32),
     SelectFolder(usize),
     ToggleSubfolders(usize),
@@ -387,6 +395,8 @@ pub enum Effect {
     CancelExport(u64),
     /// Show these files in the file manager.
     Reveal(Vec<PathBuf>),
+    /// Put the keyboard focus in the text field with this id.
+    Focus(&'static str),
 }
 
 pub struct App {
@@ -418,6 +428,9 @@ pub struct App {
     /// Physical pixels per logical pixel.
     pub(crate) scale_factor: f32,
     pub(crate) clipboard: Option<EditParams>,
+    pub(crate) keyword_clipboard: Option<BTreeSet<KeywordPath>>,
+    /// What the keyword Add field holds.
+    keyword_entry: String,
     next_batch: u64,
 }
 
@@ -480,6 +493,8 @@ impl App {
             next_session: 0,
             scale_factor: 1.0,
             clipboard: None,
+            keyword_clipboard: None,
+            keyword_entry: String::new(),
             next_batch: 0,
         };
         app.grid_size = app.grid_size_for(window);
@@ -562,6 +577,7 @@ impl App {
                     if let Some(meta) = self.library.meta_mut(reread.id) {
                         meta.rating = reread.rating;
                         meta.flag = reread.flag;
+                        meta.keywords = reread.keywords;
                         if meta.edits != reread.edits {
                             meta.edits = reread.edits.clone();
                             redo.push(reread.id);
@@ -668,6 +684,8 @@ impl App {
                 (self.config.last_query.rating, self.config.last_query.flag) = item.criteria();
                 self.query_changed()
             }
+            Message::ClearFilter => self.clear_filter(),
+            Message::Keyword(edit) => self.update_keywords(edit),
             Message::Search(prefix) => {
                 self.config.last_query.name_prefix = prefix;
                 self.query_changed()
@@ -1167,13 +1185,22 @@ impl App {
                     vec![Effect::DropWrites(ids), Effect::Trash(assets)]
                 }
                 Some(Dialog::Export(sheet)) => self.confirm_export(sheet),
+                Some(Dialog::Keywords(sheet)) => self.close_keyword_sheet(*sheet, true),
                 Some(Dialog::Help) | None => Vec::new(),
             },
             Action::Cancel => match self.dialog.take() {
                 Some(Dialog::Export(sheet)) => self.cancel_export(sheet),
+                Some(Dialog::Keywords(sheet)) => self.close_keyword_sheet(*sheet, false),
                 Some(Dialog::Trash(_) | Dialog::Help) | None => Vec::new(),
             },
             Action::Export => self.open_export(),
+            Action::FocusKeywords => self.focus_keywords(),
+            Action::EditKeywords => self.open_keyword_sheet(),
+            Action::CopyKeywords => {
+                self.copy_keywords();
+                Vec::new()
+            }
+            Action::PasteKeywords => self.paste_keywords(),
             Action::Help => {
                 match self.dialog {
                     None => self.dialog = Some(Dialog::Help),

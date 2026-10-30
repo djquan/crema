@@ -34,6 +34,8 @@ struct Harness {
     exports: Vec<(u64, Vec<ExportItem>, ExportSettings)>,
     cancels: Vec<u64>,
     reveals: Vec<Vec<PathBuf>>,
+    /// Text fields the app asked to focus.
+    focuses: Vec<&'static str>,
 }
 
 impl Harness {
@@ -58,6 +60,7 @@ impl Harness {
             exports: Vec::new(),
             cancels: Vec::new(),
             reveals: Vec::new(),
+            focuses: Vec::new(),
         };
         harness.perform(effects);
         harness
@@ -132,6 +135,7 @@ impl Harness {
                 } => self.exports.push((batch, items, settings)),
                 Effect::CancelExport(batch) => self.cancels.push(batch),
                 Effect::Reveal(paths) => self.reveals.push(paths),
+                Effect::Focus(id) => self.focuses.push(id),
             }
         }
     }
@@ -1954,4 +1958,5 @@ mod comparing;
 mod cropping;
 mod editing;
 mod exporting;
+mod keywording;
 mod settings;

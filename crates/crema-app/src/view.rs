@@ -18,6 +18,7 @@ use crate::widget::watch_text_focus;
 
 mod compare;
 mod editor;
+mod keywords;
 mod sheet;
 
 /// The grid's scrollable, which `Effect::ScrollTo` moves.
@@ -203,15 +204,17 @@ impl App {
     fn filter_bar(&self) -> Element<'_, Message> {
         let query = &self.config.last_query;
         let current = FilterItem::of(query);
-        let clear: Element<'_, Message> = if current == Some(FilterItem::UnratedOrBetter) {
-            Space::new().width(0).into()
-        } else {
-            tool("Clear Filter", Message::Filter(FilterItem::UnratedOrBetter))
-        };
+        let clear: Element<'_, Message> =
+            if current == Some(FilterItem::UnratedOrBetter) && query.keywords.is_empty() {
+                Space::new().width(0).into()
+            } else {
+                tool("Clear Filter", Message::ClearFilter)
+            };
         container(
             row![
                 Space::new().width(Fill),
                 clear,
+                self.keyword_filter(),
                 pick_list(&FilterItem::ALL[..], current, Message::Filter)
                     .placeholder("Quick Filter")
                     .text_size(12)
@@ -413,6 +416,7 @@ impl App {
         let card = match dialog {
             Dialog::Trash(ids) => trash_card(ids),
             Dialog::Export(sheet) => self.export_card(sheet),
+            Dialog::Keywords(sheet) => self.keyword_card(sheet),
             Dialog::Help => self.help_card(),
         };
         opaque(center(card).style(style::backdrop))
