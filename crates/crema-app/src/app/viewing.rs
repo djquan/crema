@@ -457,6 +457,8 @@ impl App {
         effects
     }
 
+    /// Samples the picture on screen, under the geometry it shows: the original's while
+    /// "before" is held, so `point` is where the click was.
     fn sample_white(&mut self, point: Option<[f32; 2]>) -> Vec<Effect> {
         let Some(viewer) = self.editor() else {
             return Vec::new();
@@ -464,9 +466,8 @@ impl App {
         let Some(source) = viewer.pyramid().cloned() else {
             return Vec::new();
         };
-        let current = viewer.history().current();
         let edits = EditParams {
-            geometry: current.geometry.clone(),
+            geometry: viewer.shown_edits().geometry,
             ..EditParams::default()
         };
         vec![Effect::SampleWhite {

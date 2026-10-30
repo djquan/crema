@@ -194,3 +194,43 @@ fn a_slide_released_at_once_is_one_entry_per_step() {
         "undo takes back one step, not every step"
     );
 }
+
+/// Where the frame point `at` (a fraction of the frame on screen) is, in logical pixels of
+/// the image area.
+fn cursor_at(h: &Harness, at: [f32; 2]) -> (f32, f32) {
+    let view = h.viewer().view(h.app.viewport()).unwrap();
+    let k = h.app.scale_factor;
+    (
+        (view.offset.0 + at[0] * view.frame.0 as f32 - view.window.x as f32) / k,
+        (view.offset.1 + at[1] * view.frame.1 as f32 - view.window.y as f32) / k,
+    )
+}
+
+#[test]
+fn the_eyedropper_samples_the_spot_clicked_while_the_original_shows() {
+    let mut h = Harness::fixtures();
+    h.view(JPEG);
+    h.send(Message::Aspect(AspectChoice::Ratio(1, 1)));
+    assert!(h.viewer().history().current().geometry.params.crop.is_some());
+    h.send(Message::Before(true));
+    let spot = [0.85, 0.85];
+    let expected = disk::sample_white(
+        h.viewer().pyramid().unwrap(),
+        &EditParams::default(),
+        Some(spot),
+    );
+    let cropped = disk::sample_white(
+        h.viewer().pyramid().unwrap(),
+        h.viewer().history().current(),
+        Some(spot),
+    );
+    assert_ne!(expected, cropped, "the crop moves what sits at that fraction");
+    h.send(Message::Pick(Picker::WhiteBalance));
+    let (x, y) = cursor_at(&h, spot);
+    h.send(Message::Pointer(Pointer::Pressed(x, y)));
+    assert_eq!(
+        h.viewer().history().current().white_balance.params,
+        expected,
+        "the uncropped original is on screen, so its pixel is the one sampled"
+    );
+}
