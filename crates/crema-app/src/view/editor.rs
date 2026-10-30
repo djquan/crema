@@ -1,7 +1,7 @@
 //! The one-up viewer: left rail, image stage, edit or info panel, and filmstrip.
 
 use crema_core::{Asset, Flag};
-use crema_pipeline::curve_values;
+use crema_pipeline::{BAND_CENTERS, curve_values};
 use iced::widget::text::Wrapping;
 use iced::widget::{
     Column, Row, Space, button, canvas, center, checkbox, column, container, image, mouse_area,
@@ -12,7 +12,7 @@ use iced::{Alignment, Color, ContentFit, Element, Fill, Rectangle};
 use crate::app::{App, FILM_H, Message, PANEL_W, RAIL_W, Thumb};
 use crate::canvas::{CurveEditor, HistogramChart, Stage};
 use crate::keymap::Action;
-use crate::panel::{AspectChoice, BAND_HUES, BANDS, Knob, Section};
+use crate::panel::{AspectChoice, BANDS, Knob, Section};
 use crate::style;
 use crate::widget::release_after_keys;
 use crate::viewer::{
@@ -432,7 +432,7 @@ impl App {
                             .on_press(Message::HslBand(band))
                             .padding(0)
                             .style(style::swatch(
-                                hue_color(BAND_HUES[band as usize]),
+                                hue_color(BAND_CENTERS[band as usize] as f32),
                                 viewer.hsl_band == band,
                             ))
                             .into()
@@ -453,7 +453,7 @@ impl App {
                         .into(),
                 );
                 parts.push(
-                    text(capitalized(BANDS[viewer.hsl_band as usize]))
+                    text(BANDS[viewer.hsl_band as usize].label)
                         .size(11)
                         .color(style::MUTED)
                         .into(),
@@ -588,12 +588,4 @@ fn hue_color(hue: f32) -> Color {
         _ => (1.0, 0.0, x),
     };
     Color::from_rgb(0.15 + 0.75 * r, 0.15 + 0.75 * g, 0.15 + 0.75 * b)
-}
-
-fn capitalized(word: &str) -> String {
-    let mut chars = word.chars();
-    chars
-        .next()
-        .map(|c| c.to_uppercase().chain(chars).collect())
-        .unwrap_or_default()
 }

@@ -21,6 +21,7 @@ pub use balance::{auto_white_balance, neutral_white_balance};
 pub use geometry::orient;
 pub use kernel::Kernel;
 pub use look::apply as base_look;
+pub use lut::{BAND_CENTERS, hue_saturation};
 pub use output::{ClipMask, Histogram};
 pub use pyramid::Pyramid;
 

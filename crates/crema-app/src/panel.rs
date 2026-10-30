@@ -2,6 +2,59 @@
 //! its range, its step, how it reads and writes `EditParams`, and how it prints.
 
 use crema_core::{Aspect, CropRect, EditParams, Geometry};
+use crema_pipeline::BAND_CENTERS;
+
+/// The module `$section` edits, borrowed as `$borrow` and bound to `$m` for `$body`.
+macro_rules! section_module {
+    ($section:expr, $e:expr, $m:ident => $body:expr, $($borrow:tt)+) => {
+        match $section {
+            Section::Crop => {
+                let $m = $($borrow)+ $e.geometry;
+                $body
+            }
+            Section::WhiteBalance => {
+                let $m = $($borrow)+ $e.white_balance;
+                $body
+            }
+            Section::Tone => {
+                let $m = $($borrow)+ $e.tone;
+                $body
+            }
+            Section::Enhance => {
+                let $m = $($borrow)+ $e.enhance;
+                $body
+            }
+            Section::Detail => {
+                let $m = $($borrow)+ $e.detail;
+                $body
+            }
+            Section::Levels => {
+                let $m = $($borrow)+ $e.levels;
+                $body
+            }
+            Section::Curves => {
+                let $m = $($borrow)+ $e.curves;
+                $body
+            }
+            Section::Hsl => {
+                let $m = $($borrow)+ $e.hsl;
+                $body
+            }
+            Section::BlackWhite => {
+                let $m = $($borrow)+ $e.black_white;
+                $body
+            }
+            Section::SplitToning => {
+                let $m = $($borrow)+ $e.split_toning;
+                $body
+            }
+            Section::Vignette => {
+                let $m = $($borrow)+ $e.vignette;
+                $body
+            }
+        }
+    };
+}
 
 /// One accordion section, in the order `EditParams::enabled` lists the modules.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -75,46 +128,17 @@ impl Section {
         Section::ALL.into_iter().find(|s| s.name() == name)
     }
 
-    fn flag(self, e: &mut EditParams) -> &mut bool {
-        match self {
-            Section::Crop => &mut e.geometry.enabled,
-            Section::WhiteBalance => &mut e.white_balance.enabled,
-            Section::Tone => &mut e.tone.enabled,
-            Section::Enhance => &mut e.enhance.enabled,
-            Section::Detail => &mut e.detail.enabled,
-            Section::Levels => &mut e.levels.enabled,
-            Section::Curves => &mut e.curves.enabled,
-            Section::Hsl => &mut e.hsl.enabled,
-            Section::BlackWhite => &mut e.black_white.enabled,
-            Section::SplitToning => &mut e.split_toning.enabled,
-            Section::Vignette => &mut e.vignette.enabled,
-        }
-    }
-
     pub fn enabled(self, e: &EditParams) -> bool {
-        e.enabled()[self.index()]
+        section_module!(self, e, m => m.enabled, &)
     }
 
     pub fn set_enabled(self, e: &mut EditParams, on: bool) {
-        *self.flag(e) = on;
+        section_module!(self, e, m => m.enabled = on, &mut);
     }
 
     /// Back to the module's defaults, unchecked.
     pub fn reset(self, e: &mut EditParams) {
-        let d = EditParams::default();
-        match self {
-            Section::Crop => e.geometry = d.geometry,
-            Section::WhiteBalance => e.white_balance = d.white_balance,
-            Section::Tone => e.tone = d.tone,
-            Section::Enhance => e.enhance = d.enhance,
-            Section::Detail => e.detail = d.detail,
-            Section::Levels => e.levels = d.levels,
-            Section::Curves => e.curves = d.curves,
-            Section::Hsl => e.hsl = d.hsl,
-            Section::BlackWhite => e.black_white = d.black_white,
-            Section::SplitToning => e.split_toning = d.split_toning,
-            Section::Vignette => e.vignette = d.vignette,
-        }
+        section_module!(self, e, m => *m = Default::default(), &mut);
     }
 
     /// The sliders the section shows. HSL shows the selected band's four.
@@ -145,22 +169,40 @@ impl Section {
     }
 }
 
-/// Hue bands in the order `Hsl::bands` and `BlackWhite::mix` use.
-pub const BANDS: [&str; 8] = [
-    "red", "orange", "yellow", "green", "aqua", "blue", "purple", "magenta",
-];
-/// Each band's center hue in degrees, for the swatches and the picker.
-pub const BAND_HUES: [f32; 8] = [0.0, 30.0, 60.0, 120.0, 180.0, 240.0, 270.0, 300.0];
+/// A hue band, centered on its `crema_pipeline::BAND_CENTERS` entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Band {
+    /// How scripts name it.
+    pub name: &'static str,
+    pub label: &'static str,
+}
+
+/// The bands in the order `Hsl::bands`, `BlackWhite::mix`, and `BAND_CENTERS` use.
+pub const BANDS: [Band; 8] = {
+    const fn band(name: &'static str, label: &'static str) -> Band {
+        Band { name, label }
+    }
+    [
+        band("red", "Red"),
+        band("orange", "Orange"),
+        band("yellow", "Yellow"),
+        band("green", "Green"),
+        band("aqua", "Aqua"),
+        band("blue", "Blue"),
+        band("purple", "Purple"),
+        band("magenta", "Magenta"),
+    ]
+};
 
 /// The band whose center is nearest `hue_deg`.
 pub fn nearest_band(hue_deg: f32) -> u8 {
-    let distance = |center: f32| {
-        let d = (hue_deg - center).rem_euclid(360.0);
+    let distance = |center: f64| {
+        let d = (f64::from(hue_deg) - center).rem_euclid(360.0);
         d.min(360.0 - d)
     };
     (0..8u8)
         .min_by(|&a, &b| {
-            distance(BAND_HUES[a as usize]).total_cmp(&distance(BAND_HUES[b as usize]))
+            distance(BAND_CENTERS[a as usize]).total_cmp(&distance(BAND_CENTERS[b as usize]))
         })
         .unwrap_or(0)
 }
@@ -256,6 +298,53 @@ const fn spec(label: &'static str, min: f32, max: f32, step: f32, unit: Unit) ->
 
 const SIGNED: (f32, f32) = (-1.0, 1.0);
 
+/// The field a knob reads and writes, borrowed as `$borrow` (`&` or `&mut`), so one table
+/// serves both without cloning the edits to read one value.
+macro_rules! knob_field {
+    ($knob:expr, $e:expr, $($borrow:tt)+) => {{
+        use Knob::*;
+        match $knob {
+            Straighten => $($borrow)+ $e.geometry.params.straighten_deg,
+            Temperature => $($borrow)+ $e.white_balance.params.temperature_k,
+            Tint => $($borrow)+ $e.white_balance.params.tint,
+            Exposure => $($borrow)+ $e.tone.params.exposure_ev,
+            Highlights => $($borrow)+ $e.tone.params.highlights,
+            Shadows => $($borrow)+ $e.tone.params.shadows,
+            Midtones => $($borrow)+ $e.tone.params.midtones,
+            Recovery => $($borrow)+ $e.tone.params.recovery,
+            Deepen => $($borrow)+ $e.enhance.params.deepen,
+            Lighten => $($borrow)+ $e.enhance.params.lighten,
+            Contrast => $($borrow)+ $e.enhance.params.contrast,
+            Saturation => $($borrow)+ $e.enhance.params.saturation,
+            Vibrancy => $($borrow)+ $e.enhance.params.vibrancy,
+            Clarity => $($borrow)+ $e.detail.params.clarity,
+            Sharpen => $($borrow)+ $e.detail.params.sharpen,
+            Black => $($borrow)+ $e.levels.params.black,
+            White => $($borrow)+ $e.levels.params.white,
+            Gamma => $($borrow)+ $e.levels.params.gamma,
+            Hsl(band, part) => {
+                let b = $($borrow)+ $e.hsl.params.bands[band as usize % 8];
+                match part {
+                    HslPart::Hue => $($borrow)+ b.hue,
+                    HslPart::Saturation => $($borrow)+ b.saturation,
+                    HslPart::Luminance => $($borrow)+ b.luminance,
+                    HslPart::Range => $($borrow)+ b.range,
+                }
+            }
+            Mix(band) => $($borrow)+ $e.black_white.params.mix[band as usize % 8],
+            HighlightHue => $($borrow)+ $e.split_toning.params.highlight_hue,
+            HighlightSaturation => $($borrow)+ $e.split_toning.params.highlight_saturation,
+            ShadowHue => $($borrow)+ $e.split_toning.params.shadow_hue,
+            ShadowSaturation => $($borrow)+ $e.split_toning.params.shadow_saturation,
+            Balance => $($borrow)+ $e.split_toning.params.balance,
+            Amount => $($borrow)+ $e.vignette.params.amount,
+            Midpoint => $($borrow)+ $e.vignette.params.midpoint,
+            Roundness => $($borrow)+ $e.vignette.params.roundness,
+            Feather => $($borrow)+ $e.vignette.params.feather,
+        }
+    }};
+}
+
 impl Knob {
     pub fn all() -> Vec<Knob> {
         Section::ALL
@@ -319,7 +408,7 @@ impl Knob {
             Hsl(_, HslPart::Saturation) => spec("Saturation", lo, hi, 0.01, Percent),
             Hsl(_, HslPart::Luminance) => spec("Luminance", lo, hi, 0.01, Percent),
             Hsl(_, HslPart::Range) => spec("Range", 0.05, 2.0, 0.05, Plain),
-            Mix(band) => spec(LABELS[band as usize % 8], lo, hi, 0.01, Percent),
+            Mix(band) => spec(BANDS[band as usize % 8].label, lo, hi, 0.01, Percent),
             HighlightHue => spec("Highlight Hue", 0.0, 360.0, 1.0, Degrees),
             HighlightSaturation => spec("Highlight Saturation", 0.0, 1.0, 0.01, Percent),
             ShadowHue => spec("Shadow Hue", 0.0, 360.0, 1.0, Degrees),
@@ -337,7 +426,7 @@ impl Knob {
         let field = match self {
             Knob::Hsl(band, part) => format!(
                 "{}.{}",
-                BANDS[band as usize % 8],
+                BANDS[band as usize % 8].name,
                 match part {
                     HslPart::Hue => "hue",
                     HslPart::Saturation => "saturation",
@@ -345,7 +434,7 @@ impl Knob {
                     HslPart::Range => "range",
                 }
             ),
-            Knob::Mix(band) => BANDS[band as usize % 8].to_string(),
+            Knob::Mix(band) => BANDS[band as usize % 8].name.to_string(),
             _ => self.spec().label.to_lowercase().replace(' ', "_"),
         };
         format!("{}.{field}", self.section().name())
@@ -356,50 +445,11 @@ impl Knob {
     }
 
     fn slot(self, e: &mut EditParams) -> &mut f32 {
-        use Knob::*;
-        match self {
-            Straighten => &mut e.geometry.params.straighten_deg,
-            Temperature => &mut e.white_balance.params.temperature_k,
-            Tint => &mut e.white_balance.params.tint,
-            Exposure => &mut e.tone.params.exposure_ev,
-            Highlights => &mut e.tone.params.highlights,
-            Shadows => &mut e.tone.params.shadows,
-            Midtones => &mut e.tone.params.midtones,
-            Recovery => &mut e.tone.params.recovery,
-            Deepen => &mut e.enhance.params.deepen,
-            Lighten => &mut e.enhance.params.lighten,
-            Contrast => &mut e.enhance.params.contrast,
-            Saturation => &mut e.enhance.params.saturation,
-            Vibrancy => &mut e.enhance.params.vibrancy,
-            Clarity => &mut e.detail.params.clarity,
-            Sharpen => &mut e.detail.params.sharpen,
-            Black => &mut e.levels.params.black,
-            White => &mut e.levels.params.white,
-            Gamma => &mut e.levels.params.gamma,
-            Hsl(band, part) => {
-                let b = &mut e.hsl.params.bands[band as usize % 8];
-                match part {
-                    HslPart::Hue => &mut b.hue,
-                    HslPart::Saturation => &mut b.saturation,
-                    HslPart::Luminance => &mut b.luminance,
-                    HslPart::Range => &mut b.range,
-                }
-            }
-            Mix(band) => &mut e.black_white.params.mix[band as usize % 8],
-            HighlightHue => &mut e.split_toning.params.highlight_hue,
-            HighlightSaturation => &mut e.split_toning.params.highlight_saturation,
-            ShadowHue => &mut e.split_toning.params.shadow_hue,
-            ShadowSaturation => &mut e.split_toning.params.shadow_saturation,
-            Balance => &mut e.split_toning.params.balance,
-            Amount => &mut e.vignette.params.amount,
-            Midpoint => &mut e.vignette.params.midpoint,
-            Roundness => &mut e.vignette.params.roundness,
-            Feather => &mut e.vignette.params.feather,
-        }
+        knob_field!(self, e, &mut)
     }
 
     pub fn get(self, e: &EditParams) -> f32 {
-        *self.slot(&mut e.clone())
+        *knob_field!(self, e, &)
     }
 
     /// Stores `value` clamped to the knob's range and checks its section, since moving a
@@ -450,10 +500,6 @@ impl Knob {
         }
     }
 }
-
-const LABELS: [&str; 8] = [
-    "Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple", "Magenta",
-];
 
 /// Crop presets. `Free` takes the crop off; the others crop to the largest centered
 /// rectangle of that shape.

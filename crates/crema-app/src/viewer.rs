@@ -23,7 +23,9 @@ use std::time::Duration;
 
 use crema_core::{AssetId, EditParams, History, Orientation};
 use crema_io::ExifSummary;
-use crema_pipeline::{Histogram, OutputSpec, Pyramid, Window, frame_size, render_window};
+use crema_pipeline::{
+    Histogram, OutputSpec, Pyramid, Window, frame_size, hue_saturation, render_window,
+};
 use iced::Rectangle;
 use iced::widget::image::Handle;
 
@@ -497,7 +499,7 @@ pub struct Viewer {
     pub before: bool,
     pub clipping: bool,
     pub panel: Panel,
-    pub expanded: [bool; 11],
+    pub expanded: [bool; Section::ALL.len()],
     pub hsl_band: u8,
     pub curve_channel: Channel,
     pub histogram_channels: [bool; 3],
@@ -510,7 +512,7 @@ pub struct Viewer {
 
 impl Viewer {
     pub fn new(asset: AssetId, session: u64, side: Side, edits: EditParams) -> Viewer {
-        let mut expanded = [false; 11];
+        let mut expanded = [false; Section::ALL.len()];
         expanded[Section::Tone.index()] = true;
         Viewer {
             asset,
@@ -681,22 +683,13 @@ pub fn rgb_at(handle: &Handle, x: i64, y: i64) -> Option<[u8; 3]> {
     Some([pixels[i], pixels[i + 1], pixels[i + 2]])
 }
 
-/// Hue in degrees, or `None` for a grey.
-fn hue([r, g, b]: [u8; 3]) -> Option<f32> {
-    let (r, g, b) = (f32::from(r), f32::from(g), f32::from(b));
-    let max = r.max(g).max(b);
-    let d = max - r.min(g).min(b);
-    if d < 4.0 {
-        return None;
-    }
-    let h = if max == r {
-        (g - b) / d
-    } else if max == g {
-        (b - r) / d + 2.0
-    } else {
-        (r - g) / d + 4.0
-    };
-    Some((h * 60.0).rem_euclid(360.0))
+/// Hue in degrees, or `None` for a grey: less than 4 code values between the largest and
+/// smallest channel.
+fn hue(rgb: [u8; 3]) -> Option<f32> {
+    let p = rgb.map(f32::from);
+    let (sector, saturation) = hue_saturation(p);
+    let chroma = saturation * p[0].max(p[1]).max(p[2]);
+    (chroma > 3.5).then_some(sector * 60.0)
 }
 
 /// The info panel's rows, in Nitro's order.
@@ -1165,6 +1158,14 @@ mod tests {
         assert_eq!(hue([200, 20, 20]).map(nearest_band), Some(0));
         assert_eq!(hue([20, 40, 220]).map(nearest_band), Some(5));
         assert_eq!(hue([128, 128, 129]), None);
+        assert_eq!(hue([128, 128, 131]), None, "3 code values is still grey");
+        assert_eq!(hue([0, 255, 255]), Some(180.0));
+        assert_eq!(hue([3, 7, 7]), Some(180.0), "4 code values has a hue");
+        assert!((hue([255, 128, 0]).unwrap() - 30.1).abs() < 0.1);
+        assert!(
+            (hue([255, 0, 128]).unwrap() - 329.9).abs() < 0.1,
+            "hues below red wrap to just under 360"
+        );
         let handle = Handle::from_rgba(2, 1, vec![255, 0, 0, 255, 0, 255, 0, 255]);
         assert_eq!(rgb_at(&handle, 1, 0), Some([0, 255, 0]));
         assert_eq!(rgb_at(&handle, 2, 0), None);
