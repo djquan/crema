@@ -292,11 +292,7 @@ fn decode_raw(path: &Path, min_edge: Option<u32>) -> Result<Decoded, DecodeError
         .map_err(|e| raw_error(path, e))?;
 
     let half = min_edge.and_then(|edge| HalfSize::of(&raw, edge));
-    let developed = match half {
-        Some(half) => half.develop(raw),
-        None => RawDevelop::new_with(LINEAR_DEVELOP).develop_intermediate(&raw),
-    }
-    .map_err(|e| raw_error(path, e))?;
+    let developed = develop(raw, half).map_err(|e| raw_error(path, e))?;
     let make = summary.camera.as_ref().map(|c| c.make.as_str());
     let look = BaseLook::default()
         .plus_exposure(baseline_exposure_ev(decoder.as_ref()) + maker_rendering_ev(make));
@@ -324,6 +320,45 @@ fn decode_raw(path: &Path, min_edge: Option<u32>) -> Result<Decoded, DecodeError
         },
         image,
     })
+}
+
+fn develop(raw: RawImage, half: Option<HalfSize>) -> rawler::Result<Intermediate> {
+    match half {
+        Some(half) => half.develop(raw),
+        None if matches!(raw.photometric, RawPhotometricInterpretation::Cfa(_)) => {
+            RawDevelop::new_with(LINEAR_DEVELOP).develop_intermediate(&raw)
+        }
+        None => RawDevelop::new_with(LINEAR_DEVELOP).develop_intermediate(&cut_linear(raw)?),
+    }
+}
+
+/// rawler cuts the active area out while demosaicing, so it never cuts a linear RAW's, and
+/// then places the default crop as if it had, at the sensor's corner. The default crop, else
+/// the active area, is cut here in sensor coordinates instead, leaving rawler nothing to cut.
+fn cut_linear(mut raw: RawImage) -> rawler::Result<RawImage> {
+    let Some(rect) = raw.crop_area.or(raw.active_area) else {
+        return Ok(raw);
+    };
+    if rect.p.x + rect.d.w > raw.width || rect.p.y + rect.d.h > raw.height {
+        return Ok(raw);
+    }
+    raw.apply_scaling()?;
+    let RawImageData::Float(data) = &raw.data else {
+        unreachable!("apply_scaling leaves floats");
+    };
+    let row = rect.d.w * raw.cpp;
+    let cut = (rect.p.y..rect.p.y + rect.d.h)
+        .flat_map(|y| {
+            let at = (y * raw.width + rect.p.x) * raw.cpp;
+            &data[at..at + row]
+        })
+        .copied()
+        .collect();
+    raw.data = RawImageData::Float(cut);
+    (raw.width, raw.height) = (rect.d.w, rect.d.h);
+    raw.active_area = None;
+    raw.crop_area = None;
+    Ok(raw)
 }
 
 /// A Bayer RAW developed at half size: each 2×2 block of the default crop becomes one pixel
@@ -617,6 +652,63 @@ mod tests {
             out.extend(u32b(*n));
         }
         out
+    }
+
+    /// A `w`×`h` linear (three samples per pixel) RAW whose sensor pixel (x, y) holds red
+    /// 1000 x, green 1000 y, blue 30000, for sensor pixels from `origin` on.
+    fn linear_raw(origin: (usize, usize), (w, h): (usize, usize)) -> RawImage {
+        let data = (origin.1..origin.1 + h)
+            .flat_map(|y| {
+                (origin.0..origin.0 + w)
+                    .flat_map(move |x| [1000 * x as u16, 1000 * y as u16, 30000])
+            })
+            .collect();
+        RawImage::new(
+            rawler::decoders::Camera::new(),
+            rawler::pixarray::PixU16::new_with(data, w * 3, h),
+            3,
+            [0.8, 1.0, 1.4, f32::NAN],
+            RawPhotometricInterpretation::LinearRaw,
+            Some(rawler::rawimage::BlackLevel::new(&[0u16; 3], 1, 1, 3)),
+            Some(rawler::rawimage::WhiteLevel::new(vec![65535; 3])),
+            false,
+        )
+    }
+
+    #[test]
+    fn a_linear_raw_is_cut_to_its_active_area_and_default_crop_where_they_lie() {
+        let rect = |x, y, w, h| Rect::new(Point::new(x, y), rawler::imgop::Dim2::new(w, h));
+        let active = rect(4, 6, 30, 20);
+        for (crop, cut) in [
+            (None, active),
+            (Some(rect(7, 9, 20, 10)), rect(7, 9, 20, 10)),
+        ] {
+            let mut raw = linear_raw((0, 0), (40, 30));
+            raw.active_area = Some(active);
+            raw.crop_area = crop;
+            assert!(
+                HalfSize::of(&raw, 1).is_none(),
+                "only a mosaic develops at half size"
+            );
+            let reference = linear_raw((cut.p.x, cut.p.y), (cut.d.w, cut.d.h));
+            let (Intermediate::ThreeColor(got), Intermediate::ThreeColor(want)) = (
+                develop(raw, None).unwrap(),
+                develop(reference, None).unwrap(),
+            ) else {
+                panic!("three colors");
+            };
+            assert_eq!((got.width, got.height), (cut.d.w, cut.d.h), "{crop:?}");
+            let worst = got
+                .data
+                .iter()
+                .zip(&want.data)
+                .flat_map(|(g, w)| (0..3).map(move |c| (g[c] - w[c]).abs()))
+                .fold(0.0, f32::max);
+            assert!(
+                worst < 1e-6,
+                "{crop:?}: the develop is off the sensor by {worst}"
+            );
+        }
     }
 
     #[test]
