@@ -15,7 +15,7 @@ pub use export::{
     ExportItem, ExportSettings, NameFields, NamePattern, PatternError, develop, export_batch,
     export_item, extension, write_new,
 };
-pub use pool::{JobPanicked, PoolResults, PriorityPool, THUMB_WORKERS};
+pub use pool::{JobPanicked, PoolResults, PriorityPool, thumb_workers};
 pub use scan::{
     BATCH_ASSETS, DirBatch, Listing, Problem, Root, ScanWarning, Scanned, Walk, asset_of, scan,
     walk,

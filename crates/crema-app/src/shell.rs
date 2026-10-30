@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crema_core::{Asset, AssetId, EditParams};
-use crema_library::{Config, JobPanicked, PriorityPool, THUMB_WORKERS, ThumbCache, export_batch};
+use crema_library::{Config, JobPanicked, PriorityPool, ThumbCache, export_batch, thumb_workers};
 use iced::futures::channel::{mpsc, oneshot};
 use iced::widget::operation::{AbsoluteOffset, scroll_to};
 use iced::window::{self, Screenshot};
@@ -85,7 +85,7 @@ impl Shell {
     pub fn new(options: Options, config: Config) -> (Shell, Task<Event>) {
         let cache = ThumbCache::new(options.thumbs);
         let (pool, results) =
-            PriorityPool::new(THUMB_WORKERS, move |job: &ThumbJob| -> ThumbOutcome {
+            PriorityPool::new(thumb_workers(), move |job: &ThumbJob| -> ThumbOutcome {
                 (
                     job.ticket,
                     disk::thumb_image(cache.thumbnail(&job.asset, &job.edits)),

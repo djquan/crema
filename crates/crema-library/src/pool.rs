@@ -231,4 +231,8 @@ fn run<J, R>(
     }
 }
 
-pub const THUMB_WORKERS: usize = 2;
+/// Workers for the thumbnail pool: half the cores, at least two. Most jobs read an embedded
+/// preview or decode a JPEG on one thread; `ThumbCache` bounds the RAW develops among them.
+pub fn thumb_workers() -> usize {
+    thread::available_parallelism().map_or(2, |n| (n.get() / 2).max(2))
+}

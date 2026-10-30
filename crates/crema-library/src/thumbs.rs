@@ -1,6 +1,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::UNIX_EPOCH;
 
 use crema_core::{Asset, EditParams, File, Format, Orientation};
@@ -53,15 +54,24 @@ pub enum ThumbError {
     Io { path: PathBuf, source: io::Error },
 }
 
-/// Thumbnails on disk, one JPEG per (files, sizes, mtimes, edits) under `dir`.
+/// RAW develops a cache runs at once, across its clones. Each holds 0.5 to 1 GB of a large
+/// RAW while it runs.
+const DEVELOPS: usize = 2;
+
+/// Thumbnails on disk, one JPEG per (files, sizes, mtimes, edits) under `dir`. Clones share
+/// the bound on develops.
 #[derive(Clone, Debug)]
 pub struct ThumbCache {
     dir: PathBuf,
+    develops: Arc<Gate>,
 }
 
 impl ThumbCache {
     pub fn new(dir: PathBuf) -> ThumbCache {
-        ThumbCache { dir }
+        ThumbCache {
+            dir,
+            develops: Arc::new(Gate::new(DEVELOPS)),
+        }
     }
 
     pub fn dir(&self) -> &Path {
@@ -86,7 +96,7 @@ impl ThumbCache {
                 source: ThumbSource::Cache,
             });
         }
-        let thumbnail = make(asset, edits)?;
+        let thumbnail = make(asset, edits, &self.develops)?;
         self.store(&path, &thumbnail.image)?;
         Ok(thumbnail)
     }
@@ -138,10 +148,10 @@ impl ThumbCache {
     }
 }
 
-fn make(asset: &Asset, edits: &EditParams) -> Result<Thumbnail, ThumbError> {
+fn make(asset: &Asset, edits: &EditParams, develops: &Gate) -> Result<Thumbnail, ThumbError> {
     let primary = asset.primary();
     if edits.any_enabled() {
-        return develop(primary, edits);
+        return develops.pass(|| develop(primary, edits));
     }
     if primary.format().is_raw() {
         if let Some(preview) = embedded_preview(primary.path())? {
@@ -159,7 +169,7 @@ fn make(asset: &Asset, edits: &EditParams) -> Result<Thumbnail, ThumbError> {
                 image: encoded(jpeg.path())?,
                 source: ThumbSource::PairedJpeg,
             }),
-            Asset::Single { .. } => develop(primary, edits),
+            Asset::Single { .. } => develops.pass(|| develop(primary, edits)),
         };
     }
     Ok(Thumbnail {
@@ -203,6 +213,45 @@ fn develop(file: &File, edits: &EditParams) -> Result<Thumbnail, ThumbError> {
     })
 }
 
+/// Lets at most `limit` callers run at once; the rest wait their turn.
+#[derive(Debug)]
+struct Gate {
+    inside: Mutex<usize>,
+    left: Condvar,
+    limit: usize,
+}
+
+impl Gate {
+    fn new(limit: usize) -> Gate {
+        Gate {
+            inside: Mutex::new(0),
+            left: Condvar::new(),
+            limit,
+        }
+    }
+
+    fn pass<T>(&self, run: impl FnOnce() -> T) -> T {
+        let mut inside = self.inside.lock().expect("gate lock");
+        while *inside >= self.limit {
+            inside = self.left.wait(inside).expect("gate lock");
+        }
+        *inside += 1;
+        drop(inside);
+        let _leave = Leave(self);
+        run()
+    }
+}
+
+/// Leaves the gate when dropped, so a caller that panics still makes room.
+struct Leave<'a>(&'a Gate);
+
+impl Drop for Leave<'_> {
+    fn drop(&mut self) {
+        *self.0.inside.lock().expect("gate lock") -= 1;
+        self.0.left.notify_one();
+    }
+}
+
 fn shrink(image: DynamicImage) -> DynamicImage {
     if image.width().max(image.height()) > THUMB_EDGE {
         image.thumbnail(THUMB_EDGE, THUMB_EDGE)
@@ -235,6 +284,53 @@ pub fn image_orientation(orientation: Orientation) -> metadata::Orientation {
 mod tests {
     use super::*;
     use crema_core::LinearImage;
+    use std::panic;
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread;
+    use std::time::Duration;
+
+    #[test]
+    fn a_gate_lets_its_limit_in_at_once_and_no_more() {
+        let gate = Arc::new(Gate::new(2));
+        let inside = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let start = Arc::new(Barrier::new(6));
+        let threads: Vec<_> = (0..6)
+            .map(|_| {
+                let (gate, inside, most, start) = (
+                    Arc::clone(&gate),
+                    Arc::clone(&inside),
+                    Arc::clone(&most),
+                    Arc::clone(&start),
+                );
+                thread::spawn(move || {
+                    start.wait();
+                    gate.pass(|| {
+                        let now = inside.fetch_add(1, Ordering::SeqCst) + 1;
+                        most.fetch_max(now, Ordering::SeqCst);
+                        thread::sleep(Duration::from_millis(30));
+                        inside.fetch_sub(1, Ordering::SeqCst);
+                    })
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(most.load(Ordering::SeqCst), 2);
+        assert_eq!(*gate.inside.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn a_caller_that_panics_leaves_the_gate() {
+        let gate = Gate::new(1);
+        let panicked = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            gate.pass(|| panic!("boom"));
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(gate.pass(|| 7), 7, "the gate is open again");
+    }
 
     #[test]
     fn image_crate_orientation_matches_pipeline_orient() {

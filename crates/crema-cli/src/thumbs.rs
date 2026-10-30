@@ -3,10 +3,10 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crema_library::{
-    Dirs, PriorityPool, Problem, Root, THUMB_WORKERS, ThumbCache, ThumbError, ThumbSource, scan,
+    Dirs, PriorityPool, Problem, Root, ThumbCache, ThumbError, ThumbSource, scan, thumb_workers,
 };
 
-/// Scans `dir` with its subfolders and makes every thumbnail on `THUMB_WORKERS` pool workers,
+/// Scans `dir` with its subfolders and makes every thumbnail on `thumb_workers()` pool workers,
 /// as the grid would on a cold cache, timing each job. `cache` is the cache base (thumbnails go in
 /// `cache/thumbs`); the platform cache directory is the default.
 pub fn run(dir: &Path, cache: Option<&Path>) -> Result<(), String> {
@@ -36,7 +36,8 @@ pub fn run(dir: &Path, cache: Option<&Path>) -> Result<(), String> {
 
     let edited = jobs.iter().filter(|(_, edits)| edits.any_enabled()).count();
     let cache = ThumbCache::new(thumbs.clone());
-    let (pool, results) = PriorityPool::new(THUMB_WORKERS, move |(asset, edits)| {
+    let workers = thumb_workers();
+    let (pool, results) = PriorityPool::new(workers, move |(asset, edits)| {
         let started = Instant::now();
         let result = cache.thumbnail(asset, edits);
         (result, started.elapsed())
@@ -72,10 +73,11 @@ pub fn run(dir: &Path, cache: Option<&Path>) -> Result<(), String> {
 
     println!("{} -> {}", dir.display(), thumbs.display());
     println!(
-        "{total} assets ({edited} edited), scan {:.2} s (first batch {:.2} s), thumbnails {:.2} s on {THUMB_WORKERS} workers ({:.1} ms each), wall {:.2} s",
+        "{total} assets ({edited} edited), scan {:.2} s (first batch {:.2} s), thumbnails {:.2} s on {} workers ({:.1} ms each), wall {:.2} s",
         scanned.as_secs_f64(),
         first_batch.unwrap_or_default().as_secs_f64(),
         made.as_secs_f64(),
+        workers,
         made.as_secs_f64() * 1000.0 / total.max(1) as f64,
         wall.as_secs_f64(),
     );

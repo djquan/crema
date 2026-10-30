@@ -9,7 +9,7 @@ use std::time::Duration;
 use common::TempDir;
 use crema_core::{Asset, AssetId, EditParams, File, SidecarName};
 use crema_library::{
-    JobPanicked, PoolResults, PriorityPool, THUMB_WORKERS, ThumbCache, ThumbError, ThumbSource,
+    JobPanicked, PoolResults, PriorityPool, ThumbCache, ThumbError, ThumbSource, thumb_workers,
 };
 
 fn id(n: usize) -> AssetId {
@@ -271,7 +271,7 @@ fn the_thumbnail_pool_delivers_each_asset_by_id() {
         .collect();
     let cache = ThumbCache::new(cache_dir.path().join("thumbs"));
     let (pool, results) = PriorityPool::new(
-        THUMB_WORKERS,
+        thumb_workers(),
         move |(asset, edits): &(Asset, EditParams)| cache.thumbnail(asset, edits),
     );
     for (index, asset) in assets.iter().enumerate() {
