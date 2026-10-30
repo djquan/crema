@@ -3,13 +3,22 @@ use std::path::Path;
 use std::time::Instant;
 
 use crema_core::EditParams;
-use crema_io::{ExportFormat, JpegQuality, Tags, export, xmp};
-use crema_library::develop;
+use crema_io::{Copyright, Dpi, ExportFormat, JpegQuality, Tags, export, xmp};
+use crema_library::{Border, develop};
+
+/// How `crema render` writes its file, matching the export sheet's fields.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Options {
+    pub long_edge: Option<NonZeroU32>,
+    pub border: Option<Border>,
+    pub dpi: Dpi,
+    pub copyright: Option<Copyright>,
+}
 
 /// Develops `file` with the edits in its asset's sidecar, the way the app's export does, and
-/// exports to `out` in the format its extension names. The given file is rendered even when
-/// it is the JPEG half of a pair, with the pair's shared edits.
-pub fn run(file: &Path, out: &Path, long_edge: Option<NonZeroU32>) -> Result<(), String> {
+/// exports to `out` in the format its extension names, with no source metadata. The given
+/// file is rendered even when it is the JPEG half of a pair, with the pair's shared edits.
+pub fn run(file: &Path, out: &Path, options: &Options) -> Result<(), String> {
     let format = format_for(out)?;
     let started = Instant::now();
     let asset = crate::tag::asset(file)?;
@@ -29,11 +38,17 @@ pub fn run(file: &Path, out: &Path, long_edge: Option<NonZeroU32>) -> Result<(),
     let read = started.elapsed();
 
     let t = Instant::now();
-    let image = develop(file, &edits, long_edge, None).map_err(|e| e.to_string())?;
+    let image =
+        develop(file, &edits, options.long_edge, options.border).map_err(|e| e.to_string())?;
     let develop_time = t.elapsed();
 
     let t = Instant::now();
-    export(&image, format, &Tags::default(), out).map_err(|e| e.to_string())?;
+    let tags = Tags {
+        dpi: options.dpi,
+        copyright: options.copyright.as_ref(),
+        kept: None,
+    };
+    export(&image, format, &tags, out).map_err(|e| e.to_string())?;
     let export_time = t.elapsed();
 
     let enabled = edits.enabled().iter().filter(|e| **e).count();

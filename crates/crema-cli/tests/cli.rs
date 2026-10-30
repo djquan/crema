@@ -170,6 +170,56 @@ fn render_writes_each_format_upright_at_the_requested_size() {
 }
 
 #[test]
+fn render_writes_the_border_resolution_and_copyright_it_is_given() {
+    let dir = TempDir::new("render-extras");
+    let dng = dir.copy("IMG_4103.DNG");
+    for name in ["out.jpg", "out.png", "out.tif"] {
+        let out = dir.path().join(name);
+        ok(&[
+            "render",
+            s(&dng),
+            "--out",
+            s(&out),
+            "--long-edge",
+            "300",
+            "--border",
+            "5",
+            "--border-color",
+            "#ff0000",
+            "--dpi",
+            "150",
+            "--copyright",
+            "© 2026 Dan Quan",
+        ]);
+        let decoded = image::open(&out).unwrap().to_rgb8();
+        assert_eq!(
+            decoded.dimensions(),
+            (225 + 30, 300 + 30),
+            "{name}: 5% of the 300 pixel long edge on each side"
+        );
+        for (x, y) in [(0, 0), (254, 329), (7, 100), (127, 7), (247, 322)] {
+            let [r, g, b] = decoded.get_pixel(x, y).0;
+            assert!(
+                r > 240 && g < 15 && b < 15,
+                "{name}: ({x}, {y}) is the red border, not {:?}",
+                [r, g, b]
+            );
+        }
+        let exif = Command::new("exiftool")
+            .args(["-s3", "-f", "-n", "-EXIF:XResolution", "-EXIF:Copyright"])
+            .args(["-XMP-dc:Rights", "-EXIF:Make"])
+            .arg(&out)
+            .output()
+            .expect("exiftool must be installed for the interoperability tests");
+        assert_eq!(
+            String::from_utf8(exif.stdout).unwrap(),
+            "150\n© 2026 Dan Quan\n© 2026 Dan Quan\n-\n",
+            "{name}: the resolution and copyright, and no camera"
+        );
+    }
+}
+
+#[test]
 fn render_of_a_full_size_jpeg_keeps_its_dimensions() {
     let dir = TempDir::new("render-full");
     let jpeg = dir.copy("IMG_4002.JPG");

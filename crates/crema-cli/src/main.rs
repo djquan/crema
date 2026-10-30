@@ -9,10 +9,13 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use crema_core::{Flag, Rating};
+use crema_io::{Copyright, Dpi};
+use crema_library::{Border, BorderWidth, Srgb8};
 
 const USAGE: &str = "usage:
   crema scan <dir>
-  crema render <file> --out <x.jpg|x.png|x.tif> [--long-edge N]
+  crema render <file> --out <x.jpg|x.png|x.tif> [--long-edge N] [--dpi N]
+               [--copyright TEXT] [--border PERCENT [--border-color #rrggbb]]
   crema rate <file> <0-5>
   crema flag <file> <picked|rejected|none>
   crema thumbs <dir> [--cache <dir>]
@@ -24,7 +27,7 @@ enum Command {
     Render {
         file: PathBuf,
         out: PathBuf,
-        long_edge: Option<NonZeroU32>,
+        options: render::Options,
     },
     Rate(PathBuf, Rating),
     Flag(PathBuf, Flag),
@@ -45,23 +48,49 @@ fn parse(args: &[String]) -> Result<Command, String> {
     match strs.as_slice() {
         ["scan", dir] => Ok(Command::Scan(dir.into())),
         ["render", file, rest @ ..] => {
-            let (mut out, mut long_edge) = (None, None);
+            let mut out = None;
+            let mut options = render::Options::default();
+            let (mut border_width, mut border_color) = (None, None);
             for pair in rest.chunks(2) {
                 match pair {
                     ["--out", path] => out = Some(PathBuf::from(path)),
                     ["--long-edge", n] => {
-                        long_edge =
+                        options.long_edge =
                             Some(n.parse::<NonZeroU32>().map_err(|_| {
                                 format!("--long-edge wants a positive number, not {n}")
+                            })?)
+                    }
+                    ["--dpi", n] => {
+                        options.dpi = n.parse().ok().and_then(Dpi::new).ok_or_else(|| {
+                            format!("--dpi wants a number from 1 to 65535, not {n}")
+                        })?
+                    }
+                    ["--copyright", text] => {
+                        options.copyright =
+                            Some(Copyright::new(text).map_err(|e| format!("--copyright: {e}"))?)
+                    }
+                    ["--border", percent] => border_width = Some(border_percent(percent)?),
+                    ["--border-color", hex] => {
+                        border_color =
+                            Some(Srgb8::parse(hex).ok_or_else(|| {
+                                format!("--border-color wants #rrggbb, not {hex}")
                             })?)
                     }
                     _ => return Err(format!("unexpected arguments: {}", pair.join(" "))),
                 }
             }
+            options.border = match (border_width, border_color) {
+                (Some(width), color) => Some(Border {
+                    width,
+                    color: color.unwrap_or(Border::default().color),
+                }),
+                (None, Some(_)) => return Err("--border-color needs --border".into()),
+                (None, None) => None,
+            };
             Ok(Command::Render {
                 file: file.into(),
                 out: out.ok_or("render needs --out")?,
-                long_edge,
+                options,
             })
         }
         ["rate", file, stars] => {
@@ -115,6 +144,15 @@ fn parse(args: &[String]) -> Result<Command, String> {
     }
 }
 
+/// A border width in percent of the long edge, to a tenth of a percent: `2` or `2.5`.
+fn border_percent(text: &str) -> Result<BorderWidth, String> {
+    let tenths = text.parse::<f64>().ok().map(|p| p * 10.0);
+    tenths
+        .filter(|t| (t - t.round()).abs() < 1e-9 && (0.0..=f64::from(u16::MAX)).contains(t))
+        .and_then(|t| BorderWidth::new(t.round() as u16))
+        .ok_or_else(|| format!("--border wants a percent from 0.5 to 10 in tenths, not {text}"))
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let command = match parse(&args) {
@@ -128,11 +166,7 @@ fn main() -> ExitCode {
         Command::Scan(dir) => scan::scan(&dir)
             .map(|report| print!("{report}"))
             .map_err(|e| e.to_string()),
-        Command::Render {
-            file,
-            out,
-            long_edge,
-        } => render::run(&file, &out, long_edge),
+        Command::Render { file, out, options } => render::run(&file, &out, &options),
         Command::Rate(file, rating) => tag::run(
             &file,
             crema_io::xmp::SidecarChange {
@@ -180,7 +214,10 @@ mod tests {
             Ok(Command::Render {
                 file: "a.ORF".into(),
                 out: "b.jpg".into(),
-                long_edge: NonZeroU32::new(512),
+                options: render::Options {
+                    long_edge: NonZeroU32::new(512),
+                    ..render::Options::default()
+                },
             })
         );
         assert_eq!(
@@ -188,8 +225,57 @@ mod tests {
             Ok(Command::Render {
                 file: "a.ORF".into(),
                 out: "b.png".into(),
-                long_edge: NonZeroU32::new(64),
+                options: render::Options {
+                    long_edge: NonZeroU32::new(64),
+                    ..render::Options::default()
+                },
             })
+        );
+        let mut line = args("render a.ORF --out b.tif --dpi 240 --border 2.5");
+        line.extend(
+            [
+                "--border-color",
+                "#1A2b3c",
+                "--copyright",
+                " © 2026 Dan Quan ",
+            ]
+            .map(String::from),
+        );
+        assert_eq!(
+            parse(&line),
+            Ok(Command::Render {
+                file: "a.ORF".into(),
+                out: "b.tif".into(),
+                options: render::Options {
+                    long_edge: None,
+                    border: Some(Border {
+                        width: BorderWidth::new(25).unwrap(),
+                        color: Srgb8([0x1a, 0x2b, 0x3c]),
+                    }),
+                    dpi: Dpi::new(240).unwrap(),
+                    copyright: Some(Copyright::new("© 2026 Dan Quan").unwrap()),
+                },
+            })
+        );
+        for (percent, permille) in [("0.5", 5), ("2", 20), ("10", 100), ("7.3", 73)] {
+            let Ok(Command::Render { options, .. }) =
+                parse(&args(&format!("render a --out b.jpg --border {percent}")))
+            else {
+                panic!("--border {percent}");
+            };
+            assert_eq!(
+                options.border,
+                Some(Border {
+                    width: BorderWidth::new(permille).unwrap(),
+                    color: Srgb8::WHITE,
+                }),
+                "--border {percent} is white by default"
+            );
+        }
+        assert_eq!(
+            render::Options::default().dpi.get(),
+            300,
+            "the CLI's default matches the export sheet's"
         );
         assert_eq!(
             parse(&args("rate a.ORF 5")),
@@ -264,6 +350,19 @@ mod tests {
             "render a.ORF --out b.jpg --long-edge 0",
             "render a.ORF --out b.jpg --long-edge big",
             "render a.ORF --out b.jpg --size 3",
+            "render a.ORF --out b.jpg --dpi 0",
+            "render a.ORF --out b.jpg --dpi 70000",
+            "render a.ORF --out b.jpg --dpi high",
+            "render a.ORF --out b.jpg --copyright",
+            "render a.ORF --out b.jpg --border 0.4",
+            "render a.ORF --out b.jpg --border 10.1",
+            "render a.ORF --out b.jpg --border 2.55",
+            "render a.ORF --out b.jpg --border -1",
+            "render a.ORF --out b.jpg --border wide",
+            "render a.ORF --out b.jpg --border NaN",
+            "render a.ORF --out b.jpg --border 2 --border-color red",
+            "render a.ORF --out b.jpg --border 2 --border-color #fff",
+            "render a.ORF --out b.jpg --border-color #ffffff",
             "rate a.ORF 6",
             "rate a.ORF -1",
             "rate a.ORF",
