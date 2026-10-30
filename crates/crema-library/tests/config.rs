@@ -2,14 +2,15 @@ mod common;
 
 use std::fs;
 use std::num::NonZeroU32;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use common::TempDir;
 use crema_core::{Direction, Flag, KeywordPath, Query, Rating, RatingFilter, SortKey};
 use crema_io::{Copyright, Dpi, ExportFormat, JpegQuality};
 use crema_library::{
     AfterExport, Border, BorderWidth, Config, ConfigError, Dirs, ExportDefaults, ExportKind,
-    MetadataPolicy, NamePattern, Root, Srgb8, WindowPlacement, default_export_folder,
+    MetadataPolicy, NamePattern, Root, Srgb8, UnknownSettings, WindowPlacement,
+    default_export_folder,
 };
 
 fn dirs(base: &TempDir) -> Dirs {
@@ -62,18 +63,34 @@ fn customized() -> Config {
             folder: Some(PathBuf::from("/exports/web")),
             name_pattern: NamePattern::parse("{date}-{name}").unwrap(),
             after: AfterExport::Reveal,
+            unknown: UnknownSettings::default(),
         },
+        unknown: UnknownSettings::default(),
     }
+}
+
+/// `Config::load` for a file that is expected to read whole.
+fn load(path: &Path) -> Config {
+    let loaded = Config::load(path).unwrap();
+    assert_eq!(loaded.notice, None, "{:?}", loaded.notice);
+    loaded.config
+}
+
+fn bad_files(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".bad-"))
+        .collect();
+    names.sort();
+    names
 }
 
 #[test]
 fn a_missing_file_loads_the_defaults_and_writes_nothing() {
     let base = TempDir::new("config-missing");
     let dirs = dirs(&base);
-    assert_eq!(
-        Config::load(&dirs.config_file()).unwrap(),
-        Config::default()
-    );
+    assert_eq!(load(&dirs.config_file()), Config::default());
     assert!(!dirs.config.exists());
 }
 
@@ -119,7 +136,7 @@ fn save_then_load_round_trips_and_creates_the_directory() {
     let dirs = dirs(&base);
     let config = customized();
     config.save(&dirs.config_file()).unwrap();
-    assert_eq!(Config::load(&dirs.config_file()).unwrap(), config);
+    assert_eq!(load(&dirs.config_file()), config);
 
     let names: Vec<String> = fs::read_dir(&dirs.config)
         .unwrap()
@@ -175,7 +192,7 @@ fn a_partial_file_fills_in_defaults() {
         "[[roots]]\npath = \"/photos\"\n\n[export]\nformat = \"png\"\n",
     )
     .unwrap();
-    let config = Config::load(&dirs.config_file()).unwrap();
+    let config = load(&dirs.config_file());
     assert_eq!(
         config.roots,
         vec![Root {
@@ -190,53 +207,127 @@ fn a_partial_file_fills_in_defaults() {
     assert_eq!(config.last_query, Query::default());
 }
 
+/// A value this version rejects, or a newer one it does not know, never stops a launch:
+/// the file is kept aside under a new name, the sections that parse are kept, the rest take
+/// defaults, and the notice names the file, the reason, and what was reset.
 #[test]
-fn invalid_values_are_parse_errors_naming_the_file() {
+fn an_unreadable_file_is_kept_aside_and_the_rest_loads() {
     let base = TempDir::new("config-invalid");
     let dirs = dirs(&base);
     fs::create_dir_all(&dirs.config).unwrap();
-    for text in [
-        "[export]\njpeg_quality = 0\n",
-        "[export]\nlong_edge = 0\n",
-        "[export]\nname_pattern = \"{size}\"\n",
-        "[export]\nmetadata = \"some\"\n",
-        "[export]\ndpi = 0\n",
-        "[export]\ncopyright = \"  \"\n",
-        "[export.border]\nwidth = 101\n",
-        "[export.border]\ncolor = \"red\"\n",
-        "[window]\nwidth = 800.0\n",
-        "[last_query]\nrating = { at_least = 9 }\n",
-        "thumbnail_size = \"big\"\n",
-        "[[roots]\n",
+    let roots = "thumbnail_size = 300\n\n[[roots]]\npath = \"/photos\"\n\n";
+    for (bad, reset) in [
+        ("[export]\njpeg_quality = 0\n", "export"),
+        ("[export]\nlong_edge = 0\n", "export"),
+        ("[export]\nname_pattern = \"{size}\"\n", "export"),
+        ("[export]\nmetadata = \"some\"\n", "export"),
+        ("[export]\nformat = \"avif\"\n", "export"),
+        ("[export]\ndpi = 0\n", "export"),
+        ("[export]\ncopyright = \"  \"\n", "export"),
+        ("[export.border]\nwidth = 101\n", "export"),
+        ("[export.border]\ncolor = \"red\"\n", "export"),
+        ("[window]\nwidth = 800.0\n", "window"),
+        ("[last_query]\nrating = { at_least = 9 }\n", "last_query"),
     ] {
+        let text = format!("{roots}{bad}");
+        fs::write(dirs.config_file(), &text).unwrap();
+        let loaded = Config::load(&dirs.config_file()).unwrap();
+        let notice = loaded.notice.clone().unwrap_or_else(|| panic!("{bad:?}: no notice"));
+        assert!(
+            notice.starts_with(&format!("{} could not be read (", dirs.config_file().display())),
+            "{notice}"
+        );
+        assert!(notice.contains(&format!("{reset} took defaults")), "{bad:?}: {notice}");
+        assert_eq!(
+            loaded.config.roots,
+            vec![Root {
+                path: PathBuf::from("/photos"),
+                subfolders: true,
+            }],
+            "{bad:?}: the sections that parse are kept"
+        );
+        assert_eq!(loaded.config.thumbnail_size, 300, "{bad:?}");
+        assert_eq!(loaded.config.export, ExportDefaults::default(), "{bad:?}");
+        assert!(!dirs.config_file().exists(), "{bad:?}: kept aside, not left to be overwritten");
+        let kept = bad_files(&dirs.config);
+        assert_eq!(kept.len(), 1, "{bad:?}: {kept:?}");
+        assert!(kept[0].starts_with("config.toml.bad-"), "{kept:?}");
+        assert!(notice.contains(&format!("it was kept as {}", dirs.config.join(&kept[0]).display())), "{notice}");
+        assert_eq!(fs::read_to_string(dirs.config.join(&kept[0])).unwrap(), text, "byte for byte");
+        fs::remove_file(dirs.config.join(&kept[0])).unwrap();
+
+        Config::default().save(&dirs.config_file()).unwrap();
+        assert_eq!(load(&dirs.config_file()), Config::default(), "a launch can save over it");
+    }
+
+    for text in ["thumbnail_size = \"big\"\n", "[[roots]\n", "roots = [ { path = \"/tmp\"\n"] {
         fs::write(dirs.config_file(), text).unwrap();
-        match Config::load(&dirs.config_file()) {
-            Err(e @ ConfigError::Parse { .. }) => {
-                assert!(
-                    e.to_string()
-                        .starts_with(&dirs.config_file().display().to_string()),
-                    "{e}"
-                );
-            }
-            other => panic!("{text:?}: expected a parse error, got {other:?}"),
+        let loaded = Config::load(&dirs.config_file()).unwrap();
+        assert_eq!(loaded.config, Config::default(), "{text:?}");
+        let notice = loaded.notice.unwrap();
+        assert!(
+            notice.contains("thumbnail_size took defaults") || notice.contains("all settings took defaults"),
+            "{text:?}: {notice}"
+        );
+        for kept in bad_files(&dirs.config) {
+            fs::remove_file(dirs.config.join(kept)).unwrap();
         }
     }
 }
 
 #[test]
-fn unknown_keys_are_ignored() {
+fn a_file_that_cannot_be_read_at_all_is_an_io_error_naming_it() {
+    let base = TempDir::new("config-unreadable");
+    let dirs = dirs(&base);
+    fs::create_dir_all(dirs.config_file()).unwrap();
+    match Config::load(&dirs.config_file()) {
+        Err(e @ ConfigError::Io { .. }) => assert!(
+            e.to_string().starts_with(&dirs.config_file().display().to_string()),
+            "{e}"
+        ),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Settings a newer Crema wrote are not this version's to drop: they load, survive a save,
+/// and come back byte for byte in meaning.
+#[test]
+fn unknown_keys_survive_a_save() {
     let base = TempDir::new("config-unknown");
     let dirs = dirs(&base);
     fs::create_dir_all(&dirs.config).unwrap();
     fs::write(
         dirs.config_file(),
-        "future_setting = 1\nthumbnail_size = 300\n",
+        "future_setting = 1\nthumbnail_size = 300\n\n[export]\nformat = \"png\"\nwatermark = \"© me\"\n\n[plugins.denoise]\nenabled = true\nstrength = 0.5\n",
     )
     .unwrap();
-    assert_eq!(
-        Config::load(&dirs.config_file()).unwrap().thumbnail_size,
-        300
-    );
+    let config = load(&dirs.config_file());
+    assert_eq!(config.thumbnail_size, 300);
+    assert_eq!(config.export.format, ExportKind::Png);
+    assert_ne!(config.unknown, UnknownSettings::default());
+    assert_ne!(config.export.unknown, UnknownSettings::default());
+
+    let mut changed = config.clone();
+    changed.thumbnail_size = 160;
+    changed.export.jpeg_quality = JpegQuality::new(70).unwrap();
+    changed.save(&dirs.config_file()).unwrap();
+    let text = fs::read_to_string(dirs.config_file()).unwrap();
+    for expected in [
+        "future_setting = 1",
+        "thumbnail_size = 160",
+        "watermark = \"© me\"",
+        "jpeg_quality = 70",
+        "[plugins.denoise]",
+        "enabled = true",
+        "strength = 0.5",
+    ] {
+        assert!(text.contains(expected), "{expected:?} missing from\n{text}");
+    }
+    assert_eq!(load(&dirs.config_file()), changed);
+    let plain = toml::from_str::<toml::Table>(&text).unwrap();
+    assert_eq!(plain["future_setting"], toml::Value::Integer(1));
+    assert_eq!(plain["export"]["watermark"], toml::Value::String("© me".into()));
+    assert_eq!(plain["plugins"]["denoise"]["strength"], toml::Value::Float(0.5));
 }
 
 #[test]

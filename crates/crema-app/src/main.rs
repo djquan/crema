@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use crema_app::{Options, Script, Shell, parse_script};
-use crema_library::{Config, Dirs};
+use crema_library::{Config, Dirs, Loaded};
 use iced::window::Position;
 use iced::{Point, Size};
 
@@ -68,10 +68,16 @@ fn run() -> Result<(), String> {
         }
         .config_file()
     });
-    let config = match &config_file {
+    let Loaded { config, notice } = match &config_file {
         Some(path) => Config::load(path).map_err(|e| e.to_string())?,
-        None => Config::default(),
+        None => Loaded {
+            config: Config::default(),
+            notice: None,
+        },
     };
+    if let Some(notice) = &notice {
+        eprintln!("crema-app: {notice}");
+    }
 
     let (window, position) = match std::env::var("CREMA_WINDOW") {
         Ok(text) => (
@@ -106,6 +112,7 @@ fn run() -> Result<(), String> {
         .thumbs(),
         window,
         script,
+        notice,
     };
     let options = std::cell::Cell::new(Some(options));
     iced::application(

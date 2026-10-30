@@ -2,6 +2,7 @@ use std::fs;
 use std::io;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crema_core::Query;
 use crema_io::{Copyright, Dpi, ExportFormat, JpegQuality, write_atomically};
@@ -65,7 +66,15 @@ pub struct Config {
     /// Where the window was when the app last closed.
     pub window: Option<WindowPlacement>,
     pub export: ExportDefaults,
+    #[serde(flatten)]
+    pub unknown: UnknownSettings,
 }
+
+/// Keys of a section this version does not know, kept so a newer Crema's settings survive
+/// a save by this one.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct UnknownSettings(toml::Table);
 
 impl Default for Config {
     fn default() -> Config {
@@ -76,8 +85,16 @@ impl Default for Config {
             thumbnail_size: 192,
             window: None,
             export: ExportDefaults::default(),
+            unknown: UnknownSettings::default(),
         }
     }
+}
+
+/// A config as loaded, with the notice to show when the file could not be read whole.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Loaded {
+    pub config: Config,
+    pub notice: Option<String>,
 }
 
 /// A window's inner size and outer position, in logical pixels. The position is missing
@@ -91,7 +108,7 @@ pub struct WindowPlacement {
 }
 
 /// The export sheet's settings, as last used.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ExportDefaults {
     pub format: ExportKind,
@@ -110,6 +127,8 @@ pub struct ExportDefaults {
     pub folder: Option<PathBuf>,
     pub name_pattern: NamePattern,
     pub after: AfterExport,
+    #[serde(flatten)]
+    pub unknown: UnknownSettings,
 }
 
 impl Default for ExportDefaults {
@@ -126,6 +145,7 @@ impl Default for ExportDefaults {
             folder: None,
             name_pattern: NamePattern::default(),
             after: AfterExport::default(),
+            unknown: UnknownSettings::default(),
         }
     }
 }
@@ -183,11 +203,18 @@ pub enum ExportKind {
 }
 
 impl Config {
-    /// The config at `path`, or the default when the file does not exist.
-    pub fn load(path: &Path) -> Result<Config, ConfigError> {
+    /// The config at `path`, or the default when the file does not exist. A file that does
+    /// not parse never stops a launch: it is moved aside as `config.toml.bad-<time>`, the
+    /// sections that do parse are kept, the rest take defaults, and the notice says so.
+    pub fn load(path: &Path) -> Result<Loaded, ConfigError> {
         let text = match fs::read_to_string(path) {
             Ok(text) => text,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Config::default()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Ok(Loaded {
+                    config: Config::default(),
+                    notice: None,
+                });
+            }
             Err(source) => {
                 return Err(ConfigError::Io {
                     path: path.to_path_buf(),
@@ -195,10 +222,69 @@ impl Config {
                 });
             }
         };
-        toml::from_str(&text).map_err(|source| ConfigError::Parse {
-            path: path.to_path_buf(),
-            source,
+        let error = match toml::from_str(&text) {
+            Ok(config) => {
+                return Ok(Loaded {
+                    config,
+                    notice: None,
+                });
+            }
+            Err(e) => e,
+        };
+        let (config, reset) = Config::salvage(&text);
+        let kept = Config::keep_aside(path);
+        let mut notice = format!(
+            "{} could not be read ({}); ",
+            path.display(),
+            error.message()
+        );
+        match &kept {
+            Ok(aside) => notice.push_str(&format!("it was kept as {} and ", aside.display())),
+            Err(e) => notice.push_str(&format!("it could not be moved aside ({e}) and ")),
+        }
+        notice.push_str(&if reset.is_empty() {
+            "defaults are used".to_string()
+        } else {
+            format!("{} took defaults", reset.join(", "))
+        });
+        Ok(Loaded {
+            config,
+            notice: Some(notice),
         })
+    }
+
+    /// What loads of a file that does not parse whole: every top-level section that parses
+    /// on its own, and the names of those that did not. A file that is not TOML at all
+    /// gives the defaults.
+    fn salvage(text: &str) -> (Config, Vec<String>) {
+        let Ok(table) = toml::from_str::<toml::Table>(text) else {
+            return (Config::default(), vec!["all settings".to_string()]);
+        };
+        let mut kept = toml::Table::new();
+        let mut reset = Vec::new();
+        for (key, value) in table {
+            let alone = toml::Table::from_iter([(key.clone(), value.clone())]);
+            if alone.try_into::<Config>().is_ok() {
+                kept.insert(key, value);
+            } else {
+                reset.push(key);
+            }
+        }
+        let config = kept.try_into().unwrap_or_default();
+        (config, reset)
+    }
+
+    /// Renames the unreadable file to `<name>.bad-<unix seconds>` beside itself, so the
+    /// next save cannot overwrite the only copy of what a person or a newer Crema wrote.
+    fn keep_aside(path: &Path) -> io::Result<PathBuf> {
+        let seconds = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(format!(".bad-{seconds}"));
+        let aside = path.with_file_name(name);
+        fs::rename(path, &aside)?;
+        Ok(aside)
     }
 
     /// Writes atomically, creating the directory if needed.

@@ -10,8 +10,8 @@ mod thumbs;
 
 pub use border::{Border, BorderWidth, Srgb8, add_border};
 pub use config::{
-    AfterExport, Config, ConfigError, Dirs, ExportDefaults, ExportKind, MetadataPolicy,
-    WindowPlacement, default_export_folder,
+    AfterExport, Config, ConfigError, Dirs, ExportDefaults, ExportKind, Loaded, MetadataPolicy,
+    UnknownSettings, WindowPlacement, default_export_folder,
 };
 pub use export::{
     ExportItem, ExportSettings, NameFields, NamePattern, PatternError, develop, export_batch,

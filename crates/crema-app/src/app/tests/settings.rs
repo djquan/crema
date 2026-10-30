@@ -75,7 +75,7 @@ fn a_command_line_folder_becomes_the_last_folder() {
     let (app, effects) = App::new(config, vec![b.path().to_path_buf()], WINDOW);
     assert_eq!(app.folder, Some(1));
     let saved = effects.iter().find_map(|e| match e {
-        Effect::SaveConfig(c) => Some(c.clone()),
+        Effect::SaveConfig(c) => Some((**c).clone()),
         _ => None,
     });
     assert_eq!(saved.unwrap().last_folder.as_deref(), Some(b.path()));

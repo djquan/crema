@@ -8,7 +8,8 @@ use crema_core::{Asset, AssetId, AssetMeta};
 use crema_io::{Copyright, CopyrightError, Dpi, JpegQuality, KeptMetadata};
 use crema_library::{
     AfterExport, Border, BorderWidth, ExportDefaults, ExportItem, ExportKind, ExportSettings,
-    MetadataPolicy, NameFields, NamePattern, PatternError, Srgb8, default_export_folder, extension,
+    MetadataPolicy, NameFields, NamePattern, PatternError, Srgb8, UnknownSettings,
+    default_export_folder, extension,
 };
 
 /// A change to one field of the form.
@@ -48,6 +49,8 @@ pub struct ExportForm {
     pub folder: String,
     pub pattern: String,
     pub after: AfterExport,
+    /// Settings of a newer Crema the form knows nothing about, handed back as they came.
+    pub unknown: UnknownSettings,
 }
 
 /// Why the form cannot start an export.
@@ -123,6 +126,7 @@ impl ExportForm {
             folder,
             pattern: defaults.name_pattern.to_string(),
             after: defaults.after,
+            unknown: defaults.unknown.clone(),
         }
     }
 
@@ -193,6 +197,7 @@ impl ExportForm {
             folder: Some(folder),
             name_pattern: NamePattern::parse(&self.pattern).map_err(FormError::Pattern)?,
             after: self.after,
+            unknown: self.unknown.clone(),
         })
     }
 }
@@ -321,6 +326,7 @@ mod tests {
             folder: Some(PathBuf::from("/exports/print")),
             name_pattern: NamePattern::parse("{date}_{n}").unwrap(),
             after: AfterExport::Reveal,
+            unknown: UnknownSettings::default(),
         };
         assert_eq!(ExportForm::new(&defaults).validate(), Ok(defaults.clone()));
         let full = ExportDefaults {

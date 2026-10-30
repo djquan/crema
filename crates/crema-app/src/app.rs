@@ -400,7 +400,7 @@ pub enum Effect {
     /// Close the window and end the program.
     Exit,
     Trash(Vec<(AssetId, Asset)>),
-    SaveConfig(Config),
+    SaveConfig(Box<Config>),
     ScrollTo(f32),
     /// Decode a file for the viewer, showing its embedded preview and info meanwhile.
     Open {
@@ -493,7 +493,7 @@ impl App {
         if let Some(index) = first {
             config.last_folder = Some(config.roots[index].path.clone());
             if config != before {
-                effects.push(Effect::SaveConfig(config.clone()));
+                effects.push(Effect::SaveConfig(Box::new(config.clone())));
             }
         }
         let last = config
@@ -1009,7 +1009,7 @@ impl App {
     }
 
     fn save(&self) -> Effect {
-        Effect::SaveConfig(self.config.clone())
+        Effect::SaveConfig(Box::new(self.config.clone()))
     }
 
     fn open_folder(&mut self, index: usize) -> Vec<Effect> {

@@ -121,7 +121,7 @@ impl Harness {
                     .writes
                     .retain(|write| !matches!(write, Effect::Write { id, .. } if ids.contains(id))),
                 Effect::Trash(assets) => self.trash.push(assets),
-                Effect::SaveConfig(config) => self.saved.push(config),
+                Effect::SaveConfig(config) => self.saved.push(*config),
                 Effect::ScrollTo(y) => self.scrolls.push(y),
                 Effect::CancelThumbs => {}
                 Effect::Open { session, path } => self.opens.push((session, path)),

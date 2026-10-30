@@ -35,6 +35,8 @@ pub struct Options {
     pub thumbs: PathBuf,
     pub window: Size,
     pub script: Option<Script>,
+    /// Shown in the status bar at launch: the config file could not be read whole.
+    pub notice: Option<String>,
 }
 
 pub(crate) struct ThumbJob {
@@ -114,7 +116,8 @@ impl Shell {
             let _ = write_tx.unbounded_send(Message::Written(written));
         });
 
-        let (app, effects) = App::new(config, options.open, options.window);
+        let (mut app, effects) = App::new(config, options.open, options.window);
+        app.notice = options.notice;
         let mut shell = Shell {
             app,
             pool,
@@ -513,6 +516,7 @@ mod tests {
             thumbs: dir.path().join("thumbs"),
             window: Size::new(800.0, 600.0),
             script: None,
+            notice: None,
         };
         let (mut shell, _) = Shell::new(options, Config::default());
         let settings = ExportSettings {
