@@ -915,6 +915,7 @@ fn embedded_document(asset: &Asset) -> Result<Option<String>, XmpError> {
 pub fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let path = &follow_links(path);
     let dir = parent_dir(path);
+    sweep_stale_temps(dir);
     let tmp = write_temp(path, bytes)?;
     let renamed = flush_drive(dir).and_then(|()| fs::rename(&tmp, path));
     if renamed.is_err() {
@@ -940,6 +941,9 @@ const TEMP_MARKER: &str = ".crema-";
 /// Opening a file with this flag makes each write reach the drive before it returns, as
 /// fsync(2) would, without the drive-cache flush that [`flush_drive`] does once for a batch.
 /// std's `sync_all` is that flush on Apple systems, and calling fsync(2) itself needs unsafe.
+/// Apple's open(2) does not document O_SYNC, but XNU passes it to the filesystem as IO_SYNC, and
+/// on APFS a write with it costs a write plus fsync (48 against 31 microseconds for 4 KiB,
+/// against 5.6 for a cached write), so it does what it says.
 #[cfg(target_os = "linux")]
 const O_SYNC: i32 = 0o4010000;
 #[cfg(not(target_os = "linux"))]

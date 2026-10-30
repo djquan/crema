@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use common::{TempDir, raw_fixture, xmp_fixture};
 use crema_core::{Asset, EditParams, File, Flag, KeywordPath, Rating, SidecarName};
-use crema_io::embedded_xmp;
+use crema_io::{embedded_xmp, write_atomically};
 use crema_io::xmp::{self, EditsError, EditsLock, KeywordChange, SidecarChange, XmpError};
 
 const LIGHTROOM: &str = "lightroom-attribute-form.xmp";
@@ -919,6 +919,31 @@ fn stale_temp_files_of_a_killed_writer_are_swept_by_the_next_write() {
             "IMG_4002.JPG",
             "IMG_4002.xmp"
         ]
+    );
+}
+
+#[test]
+fn write_atomically_sweeps_stale_temps_beside_its_file() {
+    let dir = TempDir::new("stale-temps-atomic");
+    let old = dir.path().join(".config.toml.crema-12345-7.tmp");
+    let fresh = dir.path().join(".config.toml.crema-12345-8.tmp");
+    let foreign = dir.path().join(".other.tmp");
+    for path in [&old, &fresh, &foreign] {
+        fs::write(path, b"leftover").unwrap();
+    }
+    let an_hour_ago = SystemTime::now() - Duration::from_secs(3600);
+    for path in [&old, &foreign] {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(an_hour_ago)
+            .unwrap();
+    }
+    write_atomically(&dir.path().join("config.toml"), b"new").unwrap();
+    assert_eq!(
+        dir.entries(),
+        [".config.toml.crema-12345-8.tmp", ".other.tmp", "config.toml"]
     );
 }
 
