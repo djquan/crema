@@ -739,6 +739,7 @@ fn a_write_during_another_apps_in_place_rewrite_keeps_that_apps_document() {
     let crs_lines = lightroom.lines().filter(|l| l.contains("crs:")).count();
     assert!(crs_lines > 100, "the fixture holds a full develop");
 
+    let (truncated, emptied) = std::sync::mpsc::channel();
     let other_app = {
         let (sidecar, lightroom) = (sidecar.clone(), lightroom.clone());
         thread::spawn(move || {
@@ -747,11 +748,12 @@ fn a_write_during_another_apps_in_place_rewrite_keeps_that_apps_document() {
                 .truncate(true)
                 .open(&sidecar)
                 .unwrap();
+            truncated.send(()).unwrap();
             thread::sleep(Duration::from_millis(400));
             std::io::Write::write_all(&mut file, lightroom.as_bytes()).unwrap();
         })
     };
-    thread::sleep(Duration::from_millis(100));
+    emptied.recv().unwrap();
     let change = SidecarChange {
         rating: Some(rating(5)),
         ..SidecarChange::default()

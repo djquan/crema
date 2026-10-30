@@ -179,16 +179,27 @@ fn clear_and_drop_discard_jobs_that_have_not_started() {
     pool.request(id(42), 0, 42);
     assert_eq!(drain(pool, results, &gate), vec![42]);
 
-    let (pool, results, gate) = parked(1);
+    let (started, started_rx) = mpsc::channel();
+    let started = Mutex::new(started);
+    let (pool, results) = PriorityPool::new(1, move |&n: &usize| {
+        if n == 1000 {
+            started.lock().unwrap().send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        n
+    });
+    pool.request(id(1000), 0, 1000);
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     for n in 0..10 {
         pool.request(id(n), n, n);
     }
-    let dropper = std::thread::spawn(move || drop(pool));
-    std::thread::sleep(Duration::from_millis(50));
-    gate.open();
-    dropper.join().unwrap();
+    drop(pool);
     let ran: Vec<usize> = results.iter().map(|(_, n)| n.unwrap()).collect();
-    assert_eq!(ran, vec![1000], "only the job in flight finishes");
+    assert_eq!(
+        ran,
+        vec![1000],
+        "only the job in flight, 300 ms of work when the drop began, finishes"
+    );
 }
 
 #[test]
