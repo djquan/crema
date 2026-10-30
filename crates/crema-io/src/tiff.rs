@@ -7,6 +7,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 pub(crate) struct Entry {
     pub tag: u16,
     pub kind: u16,
+    pub count: u32,
     inline: [u8; 4],
     value_at: u64,
     value_len: u64,
@@ -82,10 +83,12 @@ impl<R: Read + Seek> Tiff<R> {
             .take(count)
             .map(|raw| {
                 let kind = self.u16(&raw[2..4]);
-                let value_len = value_size(kind).saturating_mul(u64::from(self.u32(&raw[4..8])));
+                let count = self.u32(&raw[4..8]);
+                let value_len = value_size(kind).saturating_mul(u64::from(count));
                 Entry {
                     tag: self.u16(&raw[..2]),
                     kind,
+                    count,
                     inline: [raw[8], raw[9], raw[10], raw[11]],
                     value_at: u64::from(self.u32(&raw[8..12])),
                     value_len,
@@ -102,6 +105,24 @@ impl<R: Read + Seek> Tiff<R> {
             return Ok(Some(entry.inline[..entry.value_len as usize].to_vec()));
         }
         self.read(entry.value_at, entry.value_len)
+    }
+
+    /// The entry's first value when it is a SHORT or LONG, as the TIFF tags that hold one
+    /// number may be either.
+    pub(crate) fn number(&mut self, entry: &Entry) -> io::Result<Option<u32>> {
+        let bytes = match entry.kind {
+            3 | 4 => self.value(entry)?,
+            _ => None,
+        };
+        Ok(bytes.and_then(|b| match entry.kind {
+            3 => b.get(..2).map(|b| u32::from(self.u16(b))),
+            _ => b.get(..4).map(|b| self.u32(b)),
+        }))
+    }
+
+    /// The `len` bytes at `offset`, or `None` when they run past the end of the file.
+    pub(crate) fn bytes(&mut self, offset: u32, len: u32) -> io::Result<Option<Vec<u8>>> {
+        self.read(u64::from(offset), u64::from(len))
     }
 
     /// `len` bytes at `offset`, or `None` when they run past the end of the file.

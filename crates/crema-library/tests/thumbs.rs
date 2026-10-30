@@ -167,10 +167,25 @@ fn jpegs_are_decoded_upright() {
 }
 
 #[test]
-fn developed_raws_are_turned_upright() {
+fn an_iphone_dng_uses_the_preview_in_its_ifd0_upright() {
     let setup = Setup::new();
     let asset = setup.asset(&[("IMG_4103.DNG", "IMG_4103.DNG")]);
     let thumb = make(&setup.cache(), &asset, &EditParams::default());
+    assert_eq!(thumb.source, ThumbSource::EmbeddedPreview);
+    assert_eq!(
+        thumb.image.dimensions(),
+        (384, 512),
+        "4032x3024 stored, EXIF Rotate90, so portrait"
+    );
+}
+
+#[test]
+fn developed_raws_are_turned_upright() {
+    let setup = Setup::new();
+    let asset = setup.asset(&[("IMG_4103.DNG", "IMG_4103.DNG")]);
+    let mut edits = EditParams::default();
+    edits.tone.enabled = true;
+    let thumb = make(&setup.cache(), &asset, &edits);
     assert_eq!(thumb.source, ThumbSource::Develop);
     let (w, h) = thumb.image.dimensions();
     assert_eq!(h, THUMB_EDGE);

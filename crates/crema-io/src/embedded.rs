@@ -73,6 +73,46 @@ fn jpeg_xmp(reader: &mut (impl Read + Seek)) -> io::Result<Option<Vec<u8>>> {
     }
 }
 
+/// A reduced-resolution JPEG stored as IFD0's one strip, with IFD0's EXIF orientation, as
+/// an iPhone DNG keeps its preview. `None` when IFD0 holds anything else.
+pub(crate) fn ifd0_jpeg(path: &Path) -> io::Result<Option<(Vec<u8>, u32)>> {
+    const NEW_SUBFILE_TYPE: u16 = 254;
+    const COMPRESSION: u16 = 259;
+    const STRIP_OFFSETS: u16 = 273;
+    const ORIENTATION: u16 = 274;
+    const STRIP_BYTE_COUNTS: u16 = 279;
+    const REDUCED: u32 = 1;
+    const OLD_JPEG: u32 = 6;
+    const JPEG: u32 = 7;
+
+    let Some(mut tiff) = Tiff::open(BufReader::new(fs::File::open(path)?))? else {
+        return Ok(None);
+    };
+    let ifd0 = tiff.ifd0();
+    let (entries, _) = tiff.entries(ifd0)?;
+    let mut number = |tag| match entries.iter().find(|e| e.tag == tag) {
+        Some(entry) => tiff.number(entry),
+        None => Ok(None),
+    };
+    let reduced = number(NEW_SUBFILE_TYPE)? == Some(REDUCED);
+    let jpeg = matches!(number(COMPRESSION)?, Some(OLD_JPEG | JPEG));
+    let one_strip = entries
+        .iter()
+        .filter(|e| matches!(e.tag, STRIP_OFFSETS | STRIP_BYTE_COUNTS))
+        .all(|e| e.count == 1);
+    let (Some(offset), Some(len)) = (number(STRIP_OFFSETS)?, number(STRIP_BYTE_COUNTS)?) else {
+        return Ok(None);
+    };
+    let orientation = number(ORIENTATION)?.unwrap_or(1);
+    if !(reduced && jpeg && one_strip) {
+        return Ok(None);
+    }
+    Ok(tiff
+        .bytes(offset, len)?
+        .filter(|jpeg| jpeg.starts_with(&[0xFF, 0xD8]))
+        .map(|jpeg| (jpeg, orientation)))
+}
+
 /// Reads tag 700 from IFD0 without loading the rest of the file.
 fn tiff_xmp(reader: &mut (impl Read + Seek)) -> io::Result<Option<Vec<u8>>> {
     let Some(mut tiff) = Tiff::open(reader)? else {

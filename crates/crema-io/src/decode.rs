@@ -20,6 +20,7 @@ use rawler::rawimage::{RawImageData, RawPhotometricInterpretation};
 use rawler::rawsource::RawSource;
 use rawler::tags::DngTag;
 
+use crate::embedded;
 use crate::exif::{self, ExifSummary};
 use crate::opcode::{Shading, Target, shading};
 
@@ -129,7 +130,7 @@ fn embedded_preview_with_head(path: &Path, head: u64) -> Result<Option<Preview>,
             .preview_image(&source, &RawDecodeParams::default())
             .map_err(|e| raw_error(path, e))?
         else {
-            return Ok(None);
+            return ifd0_preview(path);
         };
         let orientation = exif::read_raw(path, decoder.as_ref(), &source)
             .map_err(|e| raw_error(path, e))?
@@ -139,6 +140,29 @@ fn embedded_preview_with_head(path: &Path, head: u64) -> Result<Option<Preview>,
             orientation,
         }))
     })
+}
+
+/// The JPEG preview in IFD0 that rawler does not look for: it reads a DNG's previews from
+/// its SubIFDs, and an iPhone DNG keeps its one preview in IFD0.
+fn ifd0_preview(path: &Path) -> Result<Option<Preview>, DecodeError> {
+    let io_error = |source| DecodeError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let Some((jpeg, orientation)) = embedded::ifd0_jpeg(path).map_err(io_error)? else {
+        return Ok(None);
+    };
+    let image =
+        image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg).map_err(|source| {
+            DecodeError::Image {
+                path: path.to_path_buf(),
+                source,
+            }
+        })?;
+    Ok(Some(Preview {
+        image: image.into_rgb8(),
+        orientation: Orientation::from_exif(orientation),
+    }))
 }
 
 /// `None` unless the first `len` bytes hold both the preview and an EXIF orientation.
@@ -826,10 +850,9 @@ mod tests {
     }
 
     #[test]
-    fn rotated_raws_without_a_head_preview_still_report_none() {
-        for name in ["P8020007.ORF", "IMG_4103.DNG"] {
-            assert_eq!(embedded_preview(&fixture(name)).unwrap(), None, "{name}");
-        }
+    fn a_rotated_raw_without_a_preview_still_reports_none() {
+        let orf = fixture("P8020007.ORF");
+        assert_eq!(embedded_preview(&orf).unwrap(), None);
     }
 
     /// Read-only. Run with `CREMA_LIBRARY=~/Pictures/Photos cargo test --release -p crema-io

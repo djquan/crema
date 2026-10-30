@@ -455,10 +455,12 @@ fn lookcheck_measures_each_raw_against_its_camera_rendering() {
     );
     let orf = out.lines().find(|l| l.starts_with("P8050110.ORF")).unwrap();
     assert!(orf.ends_with("(paired jpeg)"), "{orf}");
+    let iphone = out.lines().find(|l| l.starts_with("IMG_4095.DNG")).unwrap();
     assert!(
-        out.contains("\nno reference 1\n"),
-        "the iPhone DNG has none: {out}"
+        iphone.ends_with("(preview)"),
+        "the iPhone DNG's preview sits in IFD0: {iphone}"
     );
+    assert!(out.contains("\nno reference 0\n"), "{out}");
     assert!(out.contains("(default)"), "{out}");
     assert!(
         number_after(&out, "DSC00294.ARW", "luma").abs() < 8.0,
@@ -471,7 +473,7 @@ fn lookcheck_measures_each_raw_against_its_camera_rendering() {
     );
     assert_eq!(
         fs::read_dir(&cache_dir).unwrap().count(),
-        4,
+        6,
         "a .linear and a .png per RAW"
     );
     assert_eq!(photos.entries().len(), 5, "the photo folder is only read");

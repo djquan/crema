@@ -499,10 +499,33 @@ fn embedded_previews() {
         .unwrap();
     assert_eq!(arw.image.dimensions(), (1616, 1080));
     assert_eq!(arw.orientation, Orientation::Normal);
+    for (name, orientation) in [
+        ("IMG_4095.DNG", Orientation::Normal),
+        ("IMG_4103.DNG", Orientation::Rotate90),
+    ] {
+        let path = raw_fixture(name);
+        let preview = embedded_preview(&path).unwrap().expect(name);
+        assert_eq!(
+            preview.image.dimensions(),
+            (4032, 3024),
+            "{name}: IFD0's JPEG"
+        );
+        assert_eq!(preview.orientation, orientation, "{name}");
+        let exiftool = std::process::Command::new("exiftool")
+            .args(["-b", "-PreviewImage"])
+            .arg(&path)
+            .output()
+            .unwrap()
+            .stdout;
+        let apple = image::load_from_memory(&exiftool).unwrap().to_rgb8();
+        assert_eq!(
+            preview.image, apple,
+            "{name}: the same pixels exiftool extracts"
+        );
+    }
     for name in [
         "P8050110.ORF",
         "P8020007.ORF",
-        "IMG_4095.DNG",
         "P8050110.JPG",
         "IMG_3324.HEIC",
     ] {
