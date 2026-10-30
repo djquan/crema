@@ -12,7 +12,8 @@ pub use decode::{DecodeError, Decoded, Preview, decode, decode_scaled, embedded_
 pub use embedded::embedded_xmp;
 pub use exif::{ExifError, ExifSummary, ShotInfo, read_exif, read_shot_info};
 pub use export::{
-    ExportError, ExportFormat, JpegQuality, KeptMetadata, Rgb16Image, encode, export,
+    Copyright, CopyrightError, Dpi, ExportError, ExportFormat, JpegQuality, KeptMetadata,
+    Rgb16Image, Tags, encode, export,
 };
 pub use image::RgbImage;
 pub use xmp::write_atomically;

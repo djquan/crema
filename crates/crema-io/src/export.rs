@@ -1,20 +1,24 @@
+use std::fmt;
 use std::io::Cursor;
+use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 
-use image::codecs::jpeg::JpegEncoder;
+use image::codecs::jpeg::{JpegEncoder, PixelDensity};
 use image::codecs::png::PngEncoder;
-use image::codecs::tiff::TiffEncoder;
 use image::{ExtendedColorType, ImageEncoder};
 
 use crema_core::{CameraInfo, CaptureTime, ExposureInfo, Rating};
-use exif::{Field, In, Rational, SRational, Tag, Value};
+use exif::{Context, Field, In, Rational, SRational, Tag, Value};
 
 use crate::embedded::JPEG_XMP_SIGNATURE;
-use crate::xmp::{MINIMAL_DOCUMENT, SidecarChange, patch, write_atomically};
+use crate::xmp::{escape_text, write_atomically};
 
 /// The `iTXt` keyword, compression flag and method, and empty language and translated
 /// keyword that mark a PNG's XMP packet.
 const PNG_XMP_KEYWORD: &[u8] = b"XML:com.adobe.xmp\0";
+
+/// TIFF tag 700, which holds an XMP packet as bytes.
+const TIFF_XMP: Tag = Tag(Context::Tiff, 700);
 
 /// A rendered image, sRGB-encoded, 16 bits per channel, interleaved RGB.
 #[derive(Clone, Debug, PartialEq)]
@@ -84,6 +88,116 @@ impl From<JpegQuality> for u8 {
     }
 }
 
+/// Print resolution in dots per inch, from 1 to 65535 (the JFIF density's range).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "u16", into = "u16")]
+pub struct Dpi(NonZeroU16);
+
+impl Dpi {
+    /// The choices the export sheet offers.
+    pub const PRESETS: [Dpi; 6] = [
+        Dpi::preset(72),
+        Dpi::preset(96),
+        Dpi::preset(150),
+        Dpi::preset(240),
+        Dpi::preset(300),
+        Dpi::preset(360),
+    ];
+
+    const fn preset(dpi: u16) -> Dpi {
+        Dpi(NonZeroU16::new(dpi).expect("a preset is positive"))
+    }
+
+    pub fn new(dpi: u16) -> Option<Dpi> {
+        NonZeroU16::new(dpi).map(Dpi)
+    }
+
+    pub fn get(self) -> u16 {
+        self.0.get()
+    }
+
+    /// PNG's `pHYs` unit, rounded to the nearest whole pixel per metre.
+    pub fn pixels_per_metre(self) -> u32 {
+        (f64::from(self.get()) / 0.0254).round() as u32
+    }
+}
+
+impl Default for Dpi {
+    fn default() -> Dpi {
+        Dpi::preset(300)
+    }
+}
+
+impl fmt::Display for Dpi {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} dpi", self.get())
+    }
+}
+
+impl TryFrom<u16> for Dpi {
+    type Error = String;
+
+    fn try_from(dpi: u16) -> Result<Dpi, String> {
+        Dpi::new(dpi).ok_or_else(|| "DPI must be positive".to_owned())
+    }
+}
+
+impl From<Dpi> for u16 {
+    fn from(dpi: Dpi) -> u16 {
+        dpi.get()
+    }
+}
+
+/// A copyright notice: trimmed, one line, and short enough for any container's metadata.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Copyright(String);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum CopyrightError {
+    #[error("the copyright is empty")]
+    Blank,
+    #[error("the copyright must be one line")]
+    Control,
+    #[error("the copyright is longer than {} bytes", Copyright::MAX_BYTES)]
+    TooLong,
+}
+
+impl Copyright {
+    pub const MAX_BYTES: usize = 1024;
+
+    pub fn new(text: &str) -> Result<Copyright, CopyrightError> {
+        let text = text.trim();
+        if text.is_empty() {
+            Err(CopyrightError::Blank)
+        } else if text.chars().any(char::is_control) {
+            Err(CopyrightError::Control)
+        } else if text.len() > Copyright::MAX_BYTES {
+            Err(CopyrightError::TooLong)
+        } else {
+            Ok(Copyright(text.to_owned()))
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for Copyright {
+    type Error = CopyrightError;
+
+    fn try_from(text: String) -> Result<Copyright, CopyrightError> {
+        Copyright::new(&text)
+    }
+}
+
+impl From<Copyright> for String {
+    fn from(copyright: Copyright) -> String {
+        copyright.0
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExportFormat {
     Jpeg(JpegQuality),
@@ -117,86 +231,119 @@ pub struct KeptMetadata {
     pub rating: Rating,
 }
 
-/// Encodes `img`, writing `metadata` into it when given. JPEG carries both EXIF and XMP and
-/// PNG carries both; the `image` crate's TIFF encoder takes neither, so a TIFF is always
-/// stripped. Pixels are written as given: resizing and the transfer curve are the pipeline's
-/// job.
-pub fn encode(
-    img: &Rgb16Image,
-    format: ExportFormat,
-    metadata: Option<&KeptMetadata>,
-) -> Result<Vec<u8>, ExportError> {
-    let exif = metadata
-        .map(|m| exif_blob(m, img.width, img.height))
-        .transpose()?;
+/// Everything an export says about itself besides its pixels. The resolution is always
+/// written, in the container's own field (JFIF density, PNG `pHYs`, TIFF tags) and in EXIF
+/// whenever there is EXIF. A copyright is written to EXIF and XMP whether or not the
+/// source's metadata is kept.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Tags<'a> {
+    pub dpi: Dpi,
+    pub copyright: Option<&'a Copyright>,
+    pub kept: Option<&'a KeptMetadata>,
+}
+
+/// Encodes `img` with `tags`. Pixels are written as given: resizing and the transfer curve
+/// are the pipeline's job.
+pub fn encode(img: &Rgb16Image, format: ExportFormat, tags: &Tags) -> Result<Vec<u8>, ExportError> {
+    let mut fields = exif_fields(tags, img.width, img.height);
+    let packet = xmp_packet(tags);
+    let quality = match format {
+        ExportFormat::Tiff16 => return tiff(img, tags.dpi, fields, packet.as_deref()),
+        ExportFormat::Jpeg(quality) => Some(quality),
+        ExportFormat::Png => None,
+    };
+    let exif = if fields.is_empty() {
+        None
+    } else {
+        fields.extend(resolution_fields(tags.dpi));
+        Some(exif_blob(&fields)?)
+    };
+    let pixels = img.to_rgb8();
     let mut encoded = Vec::new();
-    match format {
-        ExportFormat::Jpeg(quality) => {
-            let mut encoder = JpegEncoder::new_with_quality(&mut encoded, quality.get());
-            if let Some(exif) = exif {
-                encoder
-                    .set_exif_metadata(exif)
-                    .expect("the JPEG encoder takes EXIF");
-            }
-            encoder.write_image(
-                &img.to_rgb8(),
-                img.width,
-                img.height,
-                ExtendedColorType::Rgb8,
-            )?;
+    if let Some(quality) = quality {
+        let mut encoder = JpegEncoder::new_with_quality(&mut encoded, quality.get());
+        encoder.set_pixel_density(PixelDensity::dpi(tags.dpi.get()));
+        if let Some(exif) = exif {
+            encoder
+                .set_exif_metadata(exif)
+                .expect("the JPEG encoder takes EXIF");
         }
-        ExportFormat::Png => {
-            let mut encoder = PngEncoder::new(&mut encoded);
-            if let Some(exif) = exif {
-                encoder
-                    .set_exif_metadata(exif)
-                    .expect("the PNG encoder takes EXIF");
-            }
-            encoder.write_image(
-                &img.to_rgb8(),
-                img.width,
-                img.height,
-                ExtendedColorType::Rgb8,
-            )?;
+        encoder.write_image(&pixels, img.width, img.height, ExtendedColorType::Rgb8)?;
+        if let Some(packet) = &packet {
+            encoded = insert_jpeg_xmp(encoded, packet);
         }
-        ExportFormat::Tiff16 => {
-            let bytes: Vec<u8> = img.samples.iter().flat_map(|v| v.to_ne_bytes()).collect();
-            TiffEncoder::new(Cursor::new(&mut encoded)).write_image(
-                &bytes,
-                img.width,
-                img.height,
-                ExtendedColorType::Rgb16,
-            )?;
+    } else {
+        let mut encoder = PngEncoder::new(&mut encoded);
+        if let Some(exif) = exif {
+            encoder
+                .set_exif_metadata(exif)
+                .expect("the PNG encoder takes EXIF");
         }
-    }
-    if let Some(metadata) = metadata {
-        let packet = rating_packet(metadata.rating);
-        match format {
-            ExportFormat::Jpeg(_) => encoded = insert_jpeg_xmp(encoded, &packet),
-            ExportFormat::Png => encoded = insert_png_xmp(encoded, &packet),
-            ExportFormat::Tiff16 => {}
+        encoder.write_image(&pixels, img.width, img.height, ExtendedColorType::Rgb8)?;
+        let ppm = tags.dpi.pixels_per_metre().to_be_bytes();
+        let phys = [&ppm[..], &ppm[..], &[1]].concat();
+        encoded = insert_png_chunk(encoded, b"pHYs", &phys);
+        if let Some(packet) = &packet {
+            let itxt = [PNG_XMP_KEYWORD, &[0, 0, 0, 0], packet.as_bytes()].concat();
+            encoded = insert_png_chunk(encoded, b"iTXt", &itxt);
         }
     }
     Ok(encoded)
 }
 
-/// Encodes `img` with no metadata and writes it atomically to `dest`, replacing any file
-/// there.
-pub fn export(img: &Rgb16Image, format: ExportFormat, dest: &Path) -> Result<(), ExportError> {
-    let encoded = encode(img, format, None)?;
+/// Encodes `img` and writes it atomically to `dest`, replacing any file there.
+pub fn export(
+    img: &Rgb16Image,
+    format: ExportFormat,
+    tags: &Tags,
+    dest: &Path,
+) -> Result<(), ExportError> {
+    let encoded = encode(img, format, tags)?;
     write_atomically(dest, &encoded).map_err(|source| ExportError::Io {
         path: dest.to_path_buf(),
         source,
     })
 }
 
-fn exif_blob(metadata: &KeptMetadata, width: u32, height: u32) -> Result<Vec<u8>, ExportError> {
-    let field = |tag, value| Field {
+fn field(tag: Tag, value: Value) -> Field {
+    Field {
         tag,
         ifd_num: In::PRIMARY,
         value,
-    };
-    let ascii = |text: &str| Value::Ascii(vec![text.as_bytes().to_vec()]);
+    }
+}
+
+fn ascii(text: &str) -> Value {
+    Value::Ascii(vec![text.as_bytes().to_vec()])
+}
+
+fn short(value: u16) -> Value {
+    Value::Short(vec![value])
+}
+
+/// XResolution, YResolution, and ResolutionUnit 2 (inches).
+fn resolution_fields(dpi: Dpi) -> [Field; 3] {
+    let per_inch = || Value::Rational(vec![Rational::from((u32::from(dpi.get()), 1))]);
+    [
+        field(Tag::XResolution, per_inch()),
+        field(Tag::YResolution, per_inch()),
+        field(Tag::ResolutionUnit, short(2)),
+    ]
+}
+
+/// The EXIF fields for the kept metadata and the copyright; empty when there is neither.
+fn exif_fields(tags: &Tags, width: u32, height: u32) -> Vec<Field> {
+    let mut fields = Vec::new();
+    if let Some(copyright) = tags.copyright {
+        fields.push(field(Tag::Copyright, ascii(copyright.as_str())));
+    }
+    if let Some(metadata) = tags.kept {
+        fields.extend(kept_fields(metadata, width, height));
+    }
+    fields
+}
+
+fn kept_fields(metadata: &KeptMetadata, width: u32, height: u32) -> Vec<Field> {
     let rational = |v: f64, denom: u32| {
         Value::Rational(vec![Rational::from((
             (v * f64::from(denom)).round() as u32,
@@ -205,9 +352,9 @@ fn exif_blob(metadata: &KeptMetadata, width: u32, height: u32) -> Result<Vec<u8>
     };
     let mut fields = vec![
         field(Tag::ExifVersion, Value::Undefined(b"0230".to_vec(), 0)),
-        field(Tag::Orientation, Value::Short(vec![1])),
+        field(Tag::Orientation, short(1)),
         field(Tag::Software, ascii("Crema")),
-        field(Tag::ColorSpace, Value::Short(vec![1])),
+        field(Tag::ColorSpace, short(1)),
         field(Tag::PixelXDimension, Value::Long(vec![width])),
         field(Tag::PixelYDimension, Value::Long(vec![height])),
     ];
@@ -232,17 +379,12 @@ fn exif_blob(metadata: &KeptMetadata, width: u32, height: u32) -> Result<Vec<u8>
         }
         if let Some(iso) = exposure.iso {
             match u16::try_from(iso) {
-                Ok(short) => {
-                    fields.push(field(
-                        Tag::PhotographicSensitivity,
-                        Value::Short(vec![short]),
-                    ));
-                }
+                Ok(iso) => fields.push(field(Tag::PhotographicSensitivity, short(iso))),
                 // EXIF 2.3: the SHORT tag holds 65535 and ISOSpeed, which SensitivityType 3
                 // names, holds the real value.
                 Err(_) => fields.extend([
-                    field(Tag::PhotographicSensitivity, Value::Short(vec![u16::MAX])),
-                    field(Tag::SensitivityType, Value::Short(vec![3])),
+                    field(Tag::PhotographicSensitivity, short(u16::MAX)),
+                    field(Tag::SensitivityType, short(3)),
                     field(Tag::ISOSpeed, Value::Long(vec![iso])),
                 ]),
             }
@@ -260,8 +402,12 @@ fn exif_blob(metadata: &KeptMetadata, width: u32, height: u32) -> Result<Vec<u8>
         let text = format!("{y:04}:{mo:02}:{d:02} {h:02}:{mi:02}:{s:02}");
         fields.push(field(Tag::DateTimeOriginal, ascii(&text)));
     }
+    fields
+}
+
+fn exif_blob(fields: &[Field]) -> Result<Vec<u8>, ExportError> {
     let mut writer = exif::experimental::Writer::new();
-    for f in &fields {
+    for f in fields {
         writer.push_field(f);
     }
     let mut blob = Cursor::new(Vec::new());
@@ -269,15 +415,78 @@ fn exif_blob(metadata: &KeptMetadata, width: u32, height: u32) -> Result<Vec<u8>
     Ok(blob.into_inner())
 }
 
-fn rating_packet(rating: Rating) -> String {
-    let change = SidecarChange {
-        rating: Some(rating),
-        ..SidecarChange::default()
-    };
-    let doc = patch(MINIMAL_DOCUMENT, &change).expect("the minimal document parses");
-    format!(
-        "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n{doc}<?xpacket end=\"w\"?>"
-    )
+/// A 16-bit RGB TIFF, uncompressed in strips of about a megabyte, with the resolution, the
+/// EXIF `fields` in IFD0 and its EXIF IFD, and `packet` as the XMP tag.
+fn tiff(
+    img: &Rgb16Image,
+    dpi: Dpi,
+    fields: Vec<Field>,
+    packet: Option<&str>,
+) -> Result<Vec<u8>, ExportError> {
+    let row = img.width as usize * 6;
+    let rows_per_strip = ((1 << 20) / row.max(1)).max(1);
+    let bytes: Vec<u8> = img.samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let strips: Vec<&[u8]> = bytes.chunks((rows_per_strip * row).max(1)).collect();
+    let mut all = vec![
+        field(Tag::ImageWidth, Value::Long(vec![img.width])),
+        field(Tag::ImageLength, Value::Long(vec![img.height])),
+        field(Tag::BitsPerSample, Value::Short(vec![16; 3])),
+        field(Tag::Compression, short(1)),
+        field(Tag::PhotometricInterpretation, short(2)),
+        field(Tag::SamplesPerPixel, short(3)),
+        field(
+            Tag::RowsPerStrip,
+            Value::Long(vec![u32::try_from(rows_per_strip).unwrap_or(u32::MAX)]),
+        ),
+        field(Tag::PlanarConfiguration, short(1)),
+    ];
+    all.extend(resolution_fields(dpi));
+    all.extend(fields);
+    if let Some(packet) = packet {
+        all.push(field(TIFF_XMP, Value::Byte(packet.as_bytes().to_vec())));
+    }
+    let mut writer = exif::experimental::Writer::new();
+    for f in &all {
+        writer.push_field(f);
+    }
+    writer.set_strips(&strips, In::PRIMARY);
+    let mut encoded = Cursor::new(Vec::new());
+    writer.write(&mut encoded, true)?;
+    Ok(encoded.into_inner())
+}
+
+/// The XMP packet: the kept rating and the copyright as `dc:rights`, marked as rights-managed.
+/// `None` when there is neither.
+fn xmp_packet(tags: &Tags) -> Option<String> {
+    if tags.kept.is_none() && tags.copyright.is_none() {
+        return None;
+    }
+    let mut namespaces = String::new();
+    let mut attributes = String::new();
+    let mut properties = String::new();
+    if let Some(kept) = tags.kept {
+        namespaces.push_str("\n    xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\"");
+        attributes.push_str(&format!("\n    xmp:Rating=\"{}\"", kept.rating.stars()));
+    }
+    if let Some(copyright) = tags.copyright {
+        namespaces.push_str(
+            "\n    xmlns:dc=\"http://purl.org/dc/elements/1.1/\"\
+             \n    xmlns:xmpRights=\"http://ns.adobe.com/xap/1.0/rights/\"",
+        );
+        attributes.push_str("\n    xmpRights:Marked=\"True\"");
+        properties.push_str(&format!(
+            "\n   <dc:rights>\n    <rdf:Alt>\n     <rdf:li xml:lang=\"x-default\">{}</rdf:li>\
+             \n    </rdf:Alt>\n   </dc:rights>",
+            escape_text(copyright.as_str())
+        ));
+    }
+    Some(format!(
+        "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n\
+         <x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"Crema\">\n \
+         <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n  \
+         <rdf:Description rdf:about=\"\"{namespaces}{attributes}>{properties}\n  \
+         </rdf:Description>\n </rdf:RDF>\n</x:xmpmeta>\n<?xpacket end=\"w\"?>"
+    ))
 }
 
 /// Adds an XMP APP1 segment after the APPn segments that open `jpeg`.
@@ -287,7 +496,7 @@ fn insert_jpeg_xmp(jpeg: Vec<u8>, packet: &str) -> Vec<u8> {
         at += 2 + usize::from(u16::from_be_bytes([jpeg[at + 2], jpeg[at + 3]]));
     }
     let payload = [JPEG_XMP_SIGNATURE, packet.as_bytes()].concat();
-    let length = u16::try_from(payload.len() + 2).expect("a rating packet fits one segment");
+    let length = u16::try_from(payload.len() + 2).expect("the packet fits one segment");
     let mut out = Vec::with_capacity(jpeg.len() + payload.len() + 4);
     out.extend_from_slice(&jpeg[..at]);
     out.extend_from_slice(&[0xFF, 0xE1]);
@@ -297,14 +506,11 @@ fn insert_jpeg_xmp(jpeg: Vec<u8>, packet: &str) -> Vec<u8> {
     out
 }
 
-/// Adds an `iTXt` chunk holding the packet right after the PNG's `IHDR`.
-fn insert_png_xmp(png: Vec<u8>, packet: &str) -> Vec<u8> {
+/// Adds a chunk of `kind` holding `data` right after the PNG's `IHDR`.
+fn insert_png_chunk(png: Vec<u8>, kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
     const AFTER_IHDR: usize = 8 + 4 + 4 + 13 + 4;
-    let mut chunk = b"iTXt".to_vec();
-    chunk.extend_from_slice(PNG_XMP_KEYWORD);
-    chunk.extend_from_slice(&[0, 0, 0, 0]);
-    chunk.extend_from_slice(packet.as_bytes());
-    let length = u32::try_from(chunk.len() - 4).expect("a rating packet is small");
+    let chunk = [&kind[..], data].concat();
+    let length = u32::try_from(data.len()).expect("a metadata chunk is small");
     let mut out = Vec::with_capacity(png.len() + chunk.len() + 8);
     out.extend_from_slice(&png[..AFTER_IHDR]);
     out.extend_from_slice(&length.to_be_bytes());
@@ -358,6 +564,68 @@ mod tests {
             let err = toml::from_str::<Doc>(bad).unwrap_err();
             assert!(err.to_string().contains("1 to 100"), "{err}");
         }
+    }
+
+    #[test]
+    fn a_copyright_is_one_trimmed_line_of_bounded_length() {
+        assert_eq!(Copyright::new(" © Dan \t").unwrap().as_str(), "© Dan");
+        assert_eq!(Copyright::new(""), Err(CopyrightError::Blank));
+        assert_eq!(Copyright::new(" \t "), Err(CopyrightError::Blank));
+        assert_eq!(Copyright::new("a\nb"), Err(CopyrightError::Control));
+        assert_eq!(Copyright::new("a\0b"), Err(CopyrightError::Control));
+        let longest = "é".repeat(Copyright::MAX_BYTES / 2);
+        assert!(Copyright::new(&longest).is_ok());
+        assert_eq!(
+            Copyright::new(&format!("{longest}x")),
+            Err(CopyrightError::TooLong)
+        );
+    }
+
+    #[test]
+    fn dpi_and_copyright_round_trip_through_toml_and_reject_bad_values() {
+        #[derive(Debug, serde::Deserialize, serde::Serialize)]
+        struct Doc {
+            dpi: Dpi,
+            copyright: Copyright,
+        }
+        let doc: Doc = toml::from_str("dpi = 240\ncopyright = \"© Dan\"").unwrap();
+        assert_eq!((doc.dpi.get(), doc.copyright.as_str()), (240, "© Dan"));
+        assert_eq!(
+            toml::to_string(&doc).unwrap(),
+            "dpi = 240\ncopyright = \"© Dan\"\n"
+        );
+        for bad in [
+            "dpi = 0\ncopyright = \"x\"",
+            "dpi = 70000\ncopyright = \"x\"",
+            "dpi = 72\ncopyright = \" \"",
+        ] {
+            assert!(toml::from_str::<Doc>(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_packet_holds_only_what_is_given() {
+        let copyright = Copyright::new("A & <B>").unwrap();
+        let kept = KeptMetadata {
+            rating: Rating::new(2).unwrap(),
+            ..KeptMetadata::default()
+        };
+        assert_eq!(xmp_packet(&Tags::default()), None);
+        let rights = xmp_packet(&Tags {
+            copyright: Some(&copyright),
+            ..Tags::default()
+        })
+        .unwrap();
+        assert!(rights.contains("<rdf:li xml:lang=\"x-default\">A &amp; &lt;B&gt;</rdf:li>"));
+        assert!(rights.contains("xmpRights:Marked=\"True\""));
+        assert!(!rights.contains("xmp:Rating"));
+        let rating = xmp_packet(&Tags {
+            kept: Some(&kept),
+            ..Tags::default()
+        })
+        .unwrap();
+        assert!(rating.contains("xmp:Rating=\"2\""));
+        assert!(!rating.contains("dc:rights") && !rating.contains("xmpRights"));
     }
 
     #[test]

@@ -12,7 +12,7 @@ use std::sync::mpsc;
 use std::thread;
 
 use crema_core::{CaptureTime, EditParams, Rating};
-use crema_io::{DecodeError, ExportFormat, KeptMetadata, Rgb16Image, decode, encode};
+use crema_io::{DecodeError, ExportFormat, KeptMetadata, Rgb16Image, Tags, decode, encode};
 use crema_pipeline::{OutputSpec, orient, render16};
 
 /// Decodes `file`, turns it upright, and renders it with `edits` at full size or shrunk to
@@ -280,7 +280,11 @@ fn write(
     image: &Rgb16Image,
 ) -> Result<PathBuf, String> {
     let label = |e: &dyn fmt::Display| format!("{}: {e}", item.source.display());
-    let bytes = encode(image, settings.format, item.metadata.as_ref()).map_err(|e| label(&e))?;
+    let tags = Tags {
+        kept: item.metadata.as_ref(),
+        ..Tags::default()
+    };
+    let bytes = encode(image, settings.format, &tags).map_err(|e| label(&e))?;
     fs::create_dir_all(&settings.folder).map_err(|e| label(&e))?;
     write_new(
         &settings.folder,

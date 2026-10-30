@@ -3,7 +3,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use crema_core::EditParams;
-use crema_io::{ExportFormat, JpegQuality, export, xmp};
+use crema_io::{ExportFormat, JpegQuality, Tags, export, xmp};
 use crema_library::develop;
 
 /// Develops `file` with the edits in its asset's sidecar, the way the app's export does, and
@@ -33,7 +33,7 @@ pub fn run(file: &Path, out: &Path, long_edge: Option<NonZeroU32>) -> Result<(),
     let develop_time = t.elapsed();
 
     let t = Instant::now();
-    export(&image, format, out).map_err(|e| e.to_string())?;
+    export(&image, format, &Tags::default(), out).map_err(|e| e.to_string())?;
     let export_time = t.elapsed();
 
     let enabled = edits.enabled().iter().filter(|e| **e).count();

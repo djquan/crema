@@ -228,7 +228,7 @@ fn escape_attribute(value: &str) -> String {
     out
 }
 
-fn escape_text(value: &str) -> String {
+pub(crate) fn escape_text(value: &str) -> String {
     quick_xml::escape::partial_escape(value).into_owned()
 }
 

@@ -417,7 +417,7 @@ fn an_export_through_the_app_matches_the_cli_render_of_the_same_sidecar() {
     let cli = crema_io::encode(
         &image,
         ExportFormat::Jpeg(JpegQuality::new(90).unwrap()),
-        None,
+        &crema_io::Tags::default(),
     )
     .unwrap();
     assert!(exported == cli, "the app and the CLI write the same bytes");

@@ -3,8 +3,8 @@ mod common;
 use common::TempDir;
 use crema_core::{CameraInfo, CaptureTime, ExposureInfo, Orientation, Rating};
 use crema_io::{
-    ExportFormat, JpegQuality, KeptMetadata, Rgb16Image, embedded_xmp, encode, export, read_exif,
-    xmp,
+    Copyright, Dpi, ExportFormat, JpegQuality, KeptMetadata, Rgb16Image, Tags, embedded_xmp,
+    encode, export, read_exif, xmp,
 };
 
 /// A 7x5 gradient with distinct channels, so a swapped or transposed write shows up.
@@ -33,7 +33,7 @@ fn tiff_is_lossless_sixteen_bit() {
     let dir = TempDir::new("tiff");
     let dest = dir.path().join("out.tif");
     let img = gradient();
-    export(&img, ExportFormat::Tiff16, &dest).unwrap();
+    export(&img, ExportFormat::Tiff16, &Tags::default(), &dest).unwrap();
     let read = image::open(&dest).unwrap();
     assert!(matches!(read, image::DynamicImage::ImageRgb16(_)));
     assert_eq!(read.to_rgb16().into_raw(), img.samples());
@@ -44,7 +44,7 @@ fn png_is_exact_eight_bit() {
     let dir = TempDir::new("png");
     let dest = dir.path().join("out.png");
     let img = gradient();
-    export(&img, ExportFormat::Png, &dest).unwrap();
+    export(&img, ExportFormat::Png, &Tags::default(), &dest).unwrap();
     let read = image::open(&dest).unwrap();
     assert!(matches!(read, image::DynamicImage::ImageRgb8(_)));
     let expected: Vec<u8> = img.samples().iter().copied().map(to8).collect();
@@ -61,6 +61,7 @@ fn jpeg_quality_controls_fidelity_and_size() {
         export(
             &img,
             ExportFormat::Jpeg(JpegQuality::new(quality).unwrap()),
+            &Tags::default(),
             &dest,
         )
         .unwrap();
@@ -92,7 +93,7 @@ fn export_replaces_an_existing_file_and_leaves_no_temp_files() {
     let dir = TempDir::new("replace");
     let dest = dir.path().join("out.png");
     std::fs::write(&dest, b"old").unwrap();
-    export(&gradient(), ExportFormat::Png, &dest).unwrap();
+    export(&gradient(), ExportFormat::Png, &Tags::default(), &dest).unwrap();
     assert_eq!(image::open(&dest).unwrap().width(), 7);
     assert_eq!(dir.entries(), ["out.png"]);
 }
@@ -113,6 +114,13 @@ fn kept() -> KeptMetadata {
         }),
         captured: CaptureTime::from_civil(2026, 9, 2, 10, 15, 30),
         rating: Rating::new(4).unwrap(),
+    }
+}
+
+fn keeping(kept: &KeptMetadata) -> Tags<'_> {
+    Tags {
+        kept: Some(kept),
+        ..Tags::default()
     }
 }
 
@@ -142,8 +150,16 @@ fn a_kept_jpeg_carries_exif_and_the_rating_and_the_same_pixels() {
     let img = gradient();
     let kept_path = dir.path().join("kept.jpg");
     let stripped_path = dir.path().join("stripped.jpg");
-    std::fs::write(&kept_path, encode(&img, jpeg90(), Some(&kept())).unwrap()).unwrap();
-    std::fs::write(&stripped_path, encode(&img, jpeg90(), None).unwrap()).unwrap();
+    std::fs::write(
+        &kept_path,
+        encode(&img, jpeg90(), &keeping(&kept())).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        &stripped_path,
+        encode(&img, jpeg90(), &Tags::default()).unwrap(),
+    )
+    .unwrap();
 
     let exif = read_exif(&kept_path).unwrap();
     assert_eq!(exif.camera, kept().camera);
@@ -172,7 +188,7 @@ fn a_stripped_export_carries_no_metadata() {
     let dir = TempDir::new("stripped");
     for (name, format) in [("s.jpg", jpeg90()), ("s.png", ExportFormat::Png)] {
         let path = dir.path().join(name);
-        let bytes = encode(&gradient(), format, None).unwrap();
+        let bytes = encode(&gradient(), format, &Tags::default()).unwrap();
         if matches!(format, ExportFormat::Png) {
             assert!(png_xmp(&bytes).is_none());
         }
@@ -191,7 +207,7 @@ fn a_kept_png_carries_exif_and_the_rating_in_valid_chunks() {
     let dir = TempDir::new("kept-png");
     let path = dir.path().join("kept.png");
     let img = gradient();
-    let bytes = encode(&img, ExportFormat::Png, Some(&kept())).unwrap();
+    let bytes = encode(&img, ExportFormat::Png, &keeping(&kept())).unwrap();
     let packet = png_xmp(&bytes).expect("an iTXt XMP chunk");
     assert_eq!(xmp::parse(&packet).unwrap().rating, Rating::new(4).unwrap());
     std::fs::write(&path, &bytes).unwrap();
@@ -206,11 +222,241 @@ fn a_kept_png_carries_exif_and_the_rating_in_valid_chunks() {
     );
 }
 
+/// Runs exiftool on `path` and returns each tag's value, `-` for a missing one, unconverted.
+fn exiftool(path: &std::path::Path, tags: &[&str]) -> Vec<String> {
+    let out = std::process::Command::new("exiftool")
+        .args(["-s3", "-n", "-f"])
+        .args(tags.iter().map(|t| format!("-{t}")))
+        .arg(path)
+        .output()
+        .expect("exiftool must be installed for the interoperability tests");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+fn formats() -> [(ExportFormat, &'static str); 3] {
+    [
+        (jpeg90(), "jpg"),
+        (ExportFormat::Png, "png"),
+        (ExportFormat::Tiff16, "tif"),
+    ]
+}
+
+/// The pixels a file decodes to, as 16-bit samples, against what `img` should decode to.
+fn assert_pixels(path: &std::path::Path, format: ExportFormat, img: &Rgb16Image) {
+    let read = image::open(path).unwrap();
+    match format {
+        ExportFormat::Tiff16 => assert_eq!(read.to_rgb16().into_raw(), img.samples()),
+        ExportFormat::Png => {
+            let expected: Vec<u8> = img.samples().iter().copied().map(to8).collect();
+            assert_eq!(read.to_rgb8().into_raw(), expected);
+        }
+        ExportFormat::Jpeg(_) => assert_eq!(read.to_rgb8().dimensions(), (7, 5)),
+    }
+}
+
 #[test]
-fn a_tiff_with_kept_metadata_still_writes_its_pixels() {
+fn every_format_records_its_resolution_kept_or_stripped() {
+    let dir = TempDir::new("dpi");
     let img = gradient();
-    let bytes = encode(&img, ExportFormat::Tiff16, Some(&kept())).unwrap();
-    assert_eq!(bytes, encode(&img, ExportFormat::Tiff16, None).unwrap());
+    let metadata = kept();
+    for dpi in [72, 300, 360] {
+        let dpi = Dpi::new(dpi).unwrap();
+        let n = dpi.get().to_string();
+        let ppm = dpi.pixels_per_metre().to_string();
+        for (format, ext) in formats() {
+            for kept in [None, Some(&metadata)] {
+                let path = dir.path().join(format!("{n}-{}.{ext}", kept.is_some()));
+                let tags = Tags {
+                    dpi,
+                    kept,
+                    ..Tags::default()
+                };
+                std::fs::write(&path, encode(&img, format, &tags).unwrap()).unwrap();
+                let context = format!("{ext} at {n} dpi, kept {}", kept.is_some());
+                let (native, expected): (&[&str], Vec<&str>) = match format {
+                    ExportFormat::Jpeg(_) => (
+                        &[
+                            "JFIF:XResolution",
+                            "JFIF:YResolution",
+                            "JFIF:ResolutionUnit",
+                        ],
+                        vec![&n, &n, "1"],
+                    ),
+                    ExportFormat::Png => (
+                        &["PNG:PixelsPerUnitX", "PNG:PixelsPerUnitY", "PNG:PixelUnits"],
+                        vec![&ppm, &ppm, "1"],
+                    ),
+                    ExportFormat::Tiff16 => (
+                        &[
+                            "IFD0:XResolution",
+                            "IFD0:YResolution",
+                            "IFD0:ResolutionUnit",
+                        ],
+                        vec![&n, &n, "2"],
+                    ),
+                };
+                assert_eq!(exiftool(&path, native), expected, "{context}");
+                let exif = exiftool(
+                    &path,
+                    &[
+                        "EXIF:XResolution",
+                        "EXIF:YResolution",
+                        "EXIF:ResolutionUnit",
+                    ],
+                );
+                let expected = if kept.is_some() || format == ExportFormat::Tiff16 {
+                    vec![n.clone(), n.clone(), "2".to_string()]
+                } else {
+                    vec!["-".to_string(); 3]
+                };
+                assert_eq!(exif, expected, "EXIF resolution, {context}");
+                assert_pixels(&path, format, &img);
+            }
+        }
+    }
+}
+
+#[test]
+fn pixels_per_metre_round_to_the_nearest() {
+    let ppm: Vec<u32> = Dpi::PRESETS.iter().map(|d| d.pixels_per_metre()).collect();
+    assert_eq!(ppm, [2835, 3780, 5906, 9449, 11811, 14173]);
+    assert_eq!(Dpi::default().get(), 300);
+}
+
+#[test]
+fn a_copyright_is_written_to_exif_and_xmp_whether_or_not_metadata_is_kept() {
+    let dir = TempDir::new("copyright");
+    let img = gradient();
+    let copyright = Copyright::new("  © 2026 Dan Quan & <Friends> \"Studio\"  ").unwrap();
+    assert_eq!(copyright.as_str(), "© 2026 Dan Quan & <Friends> \"Studio\"");
+    let metadata = kept();
+    for (format, ext) in formats() {
+        for kept in [None, Some(&metadata)] {
+            let path = dir.path().join(format!("c-{}.{ext}", kept.is_some()));
+            let tags = Tags {
+                copyright: Some(&copyright),
+                kept,
+                ..Tags::default()
+            };
+            std::fs::write(&path, encode(&img, format, &tags).unwrap()).unwrap();
+            let context = format!("{ext}, kept {}", kept.is_some());
+            assert_eq!(
+                exiftool(
+                    &path,
+                    &[
+                        "EXIF:Copyright",
+                        "XMP-dc:Rights",
+                        "XMP-xmpRights:Marked",
+                        "XMP-xmp:Rating",
+                        "EXIF:Make",
+                    ]
+                ),
+                [
+                    copyright.as_str(),
+                    copyright.as_str(),
+                    "True",
+                    if kept.is_some() { "4" } else { "-" },
+                    if kept.is_some() { "SONY" } else { "-" },
+                ],
+                "{context}"
+            );
+            assert_pixels(&path, format, &img);
+        }
+    }
+}
+
+#[test]
+fn without_a_copyright_none_is_written() {
+    let dir = TempDir::new("no-copyright");
+    for (format, ext) in formats() {
+        for kept in [None, Some(&kept())] {
+            let path = dir.path().join(format!("n-{}.{ext}", kept.is_some()));
+            let tags = Tags {
+                kept,
+                ..Tags::default()
+            };
+            std::fs::write(&path, encode(&gradient(), format, &tags).unwrap()).unwrap();
+            assert_eq!(
+                exiftool(
+                    &path,
+                    &["EXIF:Copyright", "XMP-dc:Rights", "XMP-xmpRights:Marked"]
+                ),
+                ["-", "-", "-"],
+                "{ext}, kept {}",
+                kept.is_some()
+            );
+        }
+    }
+}
+
+#[test]
+fn the_copyright_packet_still_parses_for_the_rating() {
+    let dir = TempDir::new("copyright-rating");
+    let path = dir.path().join("r.jpg");
+    let copyright = Copyright::new("Dan").unwrap();
+    let metadata = kept();
+    let tags = Tags {
+        copyright: Some(&copyright),
+        ..keeping(&metadata)
+    };
+    std::fs::write(&path, encode(&gradient(), jpeg90(), &tags).unwrap()).unwrap();
+    let packet = embedded_xmp(&path).unwrap().expect("an XMP packet");
+    assert_eq!(xmp::parse(&packet).unwrap().rating, Rating::new(4).unwrap());
+}
+
+#[test]
+fn a_kept_tiff_carries_exif_and_the_rating_and_lossless_pixels() {
+    let dir = TempDir::new("kept-tiff");
+    let path = dir.path().join("kept.tif");
+    let img = gradient();
+    std::fs::write(
+        &path,
+        encode(&img, ExportFormat::Tiff16, &keeping(&kept())).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        exiftool(
+            &path,
+            &[
+                "Make",
+                "Model",
+                "LensModel",
+                "ISO",
+                "DateTimeOriginal",
+                "Rating",
+                "BitsPerSample",
+            ]
+        ),
+        [
+            "SONY",
+            "ILCE-7RM4",
+            "FE 35mm F1.4 GM",
+            "400",
+            "2026:09:02 10:15:30",
+            "4",
+            "16 16 16",
+        ]
+    );
+    assert_pixels(&path, ExportFormat::Tiff16, &img);
+}
+
+#[test]
+fn a_tiff_spanning_many_strips_reads_back_whole() {
+    let (width, height) = (300u32, 1000u32);
+    let samples = (0..width * height * 3)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 16) as u16)
+        .collect();
+    let img = Rgb16Image::new(width, height, samples).unwrap();
+    let bytes = encode(&img, ExportFormat::Tiff16, &Tags::default()).unwrap();
     let read = image::load_from_memory(&bytes).unwrap();
     assert_eq!(read.to_rgb16().into_raw(), img.samples());
 }
@@ -225,7 +471,7 @@ fn an_unrated_export_keeps_rating_zero_and_partial_exif() {
     };
     std::fs::write(
         &path,
-        encode(&gradient(), jpeg90(), Some(&metadata)).unwrap(),
+        encode(&gradient(), jpeg90(), &keeping(&metadata)).unwrap(),
     )
     .unwrap();
     let exif = read_exif(&path).unwrap();
@@ -246,7 +492,11 @@ fn an_iso_above_65535_survives_export() {
         metadata.exposure.as_mut().unwrap().iso = Some(iso);
         for (format, name) in [(jpeg90(), "out.jpg"), (ExportFormat::Png, "out.png")] {
             let path = dir.path().join(name);
-            std::fs::write(&path, encode(&gradient(), format, Some(&metadata)).unwrap()).unwrap();
+            std::fs::write(
+                &path,
+                encode(&gradient(), format, &keeping(&metadata)).unwrap(),
+            )
+            .unwrap();
             assert_eq!(
                 read_exif(&path).unwrap().exposure.unwrap().iso,
                 Some(iso),
