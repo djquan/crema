@@ -2,11 +2,14 @@ use std::cmp::Ordering;
 use std::path::Path;
 use std::time::SystemTime;
 
+use serde::{Deserialize, Serialize};
+
 use crate::{Asset, AssetId, CaptureTime, Flag, Metadata, Rating};
 
 /// The rating half of the filter menu. "Unrated or Better" is `AtLeast(Rating::UNRATED)`,
 /// which keeps everything, and "★★★★★" is `AtLeast(Rating::MAX)`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RatingFilter {
     Unrated,
     AtLeast(Rating),
@@ -27,7 +30,8 @@ impl RatingFilter {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SortKey {
     #[default]
     Name,
@@ -35,7 +39,8 @@ pub enum SortKey {
     Modified,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Direction {
     #[default]
     Ascending,
@@ -51,7 +56,8 @@ impl Direction {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Query {
     pub rating: RatingFilter,
     /// `None` keeps every flag state.
@@ -450,6 +456,40 @@ mod tests {
         };
         let ids = select(&library.assets, &library.metadata, &query);
         assert_eq!(ids, [library.assets[1].id(), library.assets[0].id()]);
+    }
+
+    #[test]
+    fn query_round_trips_through_toml() {
+        let query = Query {
+            rating: RatingFilter::AtLeast(Rating::new(3).unwrap()),
+            flag: Some(Flag::Picked),
+            name_prefix: "P90".into(),
+            sort: SortKey::Captured,
+            dir: Direction::Descending,
+        };
+        let text = toml::to_string(&query).unwrap();
+        assert_eq!(toml::from_str::<Query>(&text).unwrap(), query);
+
+        let unflagged = Query {
+            rating: RatingFilter::Unrated,
+            ..Query::default()
+        };
+        let text = toml::to_string(&unflagged).unwrap();
+        assert!(!text.contains("flag"), "{text}");
+        assert_eq!(toml::from_str::<Query>(&text).unwrap(), unflagged);
+    }
+
+    #[test]
+    fn partial_query_takes_defaults() {
+        assert_eq!(toml::from_str::<Query>("").unwrap(), Query::default());
+        let query: Query = toml::from_str("sort = \"modified\"\n").unwrap();
+        assert_eq!(
+            query,
+            Query {
+                sort: SortKey::Modified,
+                ..Query::default()
+            }
+        );
     }
 
     #[test]
