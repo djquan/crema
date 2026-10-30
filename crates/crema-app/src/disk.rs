@@ -305,10 +305,10 @@ mod tests {
         fs::copy(crate::testing::fixture("IMG_4002.JPG"), &jpeg).unwrap();
         fs::write(dir.path().join("A.xmp"), OLD_SIDECAR).unwrap();
         let asset = asset_at(&jpeg);
-        crema_io::xmp::write(
+        xmp::write(
             &asset,
-            &crema_io::xmp::SidecarChange {
-                rating: crema_core::Rating::new(2),
+            &SidecarChange {
+                rating: Rating::new(2),
                 ..Default::default()
             },
         )
@@ -318,8 +318,8 @@ mod tests {
         }
         let raw = dir.path().join("A.ORF");
         fs::copy(crate::testing::fixture("P8050110.ORF"), &raw).unwrap();
-        let sidecar = crema_io::xmp::read(&asset_at(&raw)).unwrap();
-        assert_eq!(sidecar.rating, crema_core::Rating::UNRATED);
+        let sidecar = xmp::read(&asset_at(&raw)).unwrap();
+        assert_eq!(sidecar.rating, Rating::UNRATED);
         assert_eq!(
             fs::read_dir(dir.path()).unwrap().count(),
             1,
