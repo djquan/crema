@@ -3,12 +3,12 @@ use std::path::Path;
 use std::time::Instant;
 
 use crema_core::EditParams;
-use crema_io::{ExportFormat, JpegQuality, Rgb16Image, decode, export, xmp};
-use crema_pipeline::{OutputSpec, orient, render16};
+use crema_io::{ExportFormat, JpegQuality, export, xmp};
+use crema_library::develop;
 
-/// Decodes `file`, applies the edits in its asset's sidecar, and exports to `out` in the
-/// format its extension names. The given file is rendered even when it is the JPEG half of a
-/// pair, with the pair's shared edits.
+/// Develops `file` with the edits in its asset's sidecar, the way the app's export does, and
+/// exports to `out` in the format its extension names. The given file is rendered even when
+/// it is the JPEG half of a pair, with the pair's shared edits.
 pub fn run(file: &Path, out: &Path, long_edge: Option<NonZeroU32>) -> Result<(), String> {
     let format = format_for(out)?;
     let started = Instant::now();
@@ -29,18 +29,10 @@ pub fn run(file: &Path, out: &Path, long_edge: Option<NonZeroU32>) -> Result<(),
     let read = started.elapsed();
 
     let t = Instant::now();
-    let decoded = decode(file).map_err(|e| e.to_string())?;
-    let decode_time = t.elapsed();
+    let image = develop(file, &edits, long_edge).map_err(|e| e.to_string())?;
+    let develop_time = t.elapsed();
 
     let t = Instant::now();
-    let upright = orient(&decoded.image, decoded.exif.orientation);
-    let spec = long_edge.map_or(OutputSpec::Full, |edge| OutputSpec::LongEdge(edge.get()));
-    let rendered = render16(&upright, &edits, spec);
-    let render_time = t.elapsed();
-
-    let t = Instant::now();
-    let image = Rgb16Image::new(rendered.width, rendered.height, rendered.rgb16)
-        .expect("render16 returns three samples per pixel");
     export(&image, format, out).map_err(|e| e.to_string())?;
     let export_time = t.elapsed();
 
@@ -53,10 +45,9 @@ pub fn run(file: &Path, out: &Path, long_edge: Option<NonZeroU32>) -> Result<(),
         image.height()
     );
     println!(
-        "sidecar {:.0} ms, decode {:.0} ms, render {:.0} ms, export {:.0} ms, total {:.0} ms",
+        "sidecar {:.0} ms, decode and render {:.0} ms, export {:.0} ms, total {:.0} ms",
         ms(read),
-        ms(decode_time),
-        ms(render_time),
+        ms(develop_time),
         ms(export_time),
         ms(started.elapsed())
     );
