@@ -238,6 +238,12 @@ pub enum ExportError {
         path: PathBuf,
         source: std::io::Error,
     },
+    /// A JPEG holds XMP in one APP1 segment of at most 64 KB.
+    #[error(
+        "the keywords make an XMP packet of {bytes} bytes, more than a JPEG holds; export as \
+         TIFF or PNG to keep them, or strip metadata"
+    )]
+    XmpTooLarge { bytes: usize },
 }
 
 /// What an export keeps of its source's metadata: the camera, exposure, and capture time as
@@ -294,7 +300,7 @@ pub fn encode(img: &Rgb16Image, format: ExportFormat, tags: &Tags) -> Result<Vec
         }
         encoder.write_image(&pixels, img.width, img.height, ExtendedColorType::Rgb8)?;
         if let Some(packet) = &packet {
-            encoded = insert_jpeg_xmp(encoded, packet);
+            encoded = insert_jpeg_xmp(encoded, packet)?;
         }
     } else {
         let mut encoder = PngEncoder::new(&mut encoded);
@@ -571,20 +577,22 @@ fn xmp_packet(tags: &Tags) -> Option<String> {
 }
 
 /// Adds an XMP APP1 segment after the APPn segments that open `jpeg`.
-fn insert_jpeg_xmp(jpeg: Vec<u8>, packet: &str) -> Vec<u8> {
+fn insert_jpeg_xmp(jpeg: Vec<u8>, packet: &str) -> Result<Vec<u8>, ExportError> {
     let mut at = 2;
     while jpeg.len() >= at + 4 && jpeg[at] == 0xFF && (0xE0..=0xEF).contains(&jpeg[at + 1]) {
         at += 2 + usize::from(u16::from_be_bytes([jpeg[at + 2], jpeg[at + 3]]));
     }
     let payload = [JPEG_XMP_SIGNATURE, packet.as_bytes()].concat();
-    let length = u16::try_from(payload.len() + 2).expect("the packet fits one segment");
+    let length = u16::try_from(payload.len() + 2).map_err(|_| ExportError::XmpTooLarge {
+        bytes: packet.len(),
+    })?;
     let mut out = Vec::with_capacity(jpeg.len() + payload.len() + 4);
     out.extend_from_slice(&jpeg[..at]);
     out.extend_from_slice(&[0xFF, 0xE1]);
     out.extend_from_slice(&length.to_be_bytes());
     out.extend_from_slice(&payload);
     out.extend_from_slice(&jpeg[at..]);
-    out
+    Ok(out)
 }
 
 /// Adds a chunk of `kind` holding `data` right after the PNG's `IHDR`.

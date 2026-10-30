@@ -754,3 +754,49 @@ fn an_iso_above_65535_survives_export() {
         }
     }
 }
+
+#[test]
+fn keywords_past_a_jpeg_segment_are_refused_and_other_formats_keep_them() {
+    let keywords: BTreeSet<KeywordPath> = (0..1000)
+        .map(|n| {
+            KeywordPath::parse(&format!(
+                "Places > Europe > France > Paris > Arrondissement {n}"
+            ))
+            .unwrap()
+        })
+        .collect();
+    let metadata = KeptMetadata {
+        keywords: keywords.clone(),
+        ..kept()
+    };
+    let refused = encode(&gradient(), jpeg90(), &keeping(&metadata)).unwrap_err();
+    let message = refused.to_string();
+    assert!(
+        matches!(refused, crema_io::ExportError::XmpTooLarge { bytes } if bytes > 65_502),
+        "{message}"
+    );
+    assert!(
+        message.contains("TIFF or PNG"),
+        "says what works instead: {message}"
+    );
+
+    let dir = TempDir::new("many-keywords");
+    for (format, ext) in [(ExportFormat::Png, "png"), (ExportFormat::Tiff16, "tif")] {
+        let bytes = encode(&gradient(), format, &keeping(&metadata)).unwrap();
+        let path = dir.path().join(format!("many.{ext}"));
+        std::fs::write(&path, &bytes).unwrap();
+        let packet = match format {
+            ExportFormat::Png => png_xmp(&bytes),
+            _ => embedded_xmp(&path).unwrap(),
+        }
+        .unwrap();
+        assert_eq!(xmp::parse(&packet).unwrap().keywords, keywords, "{ext}");
+    }
+
+    let fits: BTreeSet<KeywordPath> = keywords.into_iter().take(400).collect();
+    let metadata = KeptMetadata {
+        keywords: fits,
+        ..kept()
+    };
+    assert!(encode(&gradient(), jpeg90(), &keeping(&metadata)).is_ok());
+}

@@ -317,7 +317,8 @@ pub fn export_batch(
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
-            let outcome = image.and_then(|image| contained(item, || write(item, settings, &image)));
+            let outcome =
+                image.and_then(|image| contained(&item.source, || write(item, settings, &image)));
             done(index, outcome);
             finished += 1;
         }
@@ -326,7 +327,7 @@ pub fn export_batch(
 }
 
 fn render(item: &ExportItem, settings: &ExportSettings) -> Result<Rgb16Image, String> {
-    contained(item, || {
+    contained(&item.source, || {
         develop(
             &item.source,
             &item.edits,
@@ -361,9 +362,11 @@ fn write(
     .map_err(|e| format!("{}: {e}", settings.folder.display()))
 }
 
-fn contained<T>(item: &ExportItem, run: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+/// Runs one picture's develop or write, turning a panic into an error naming `source`, so
+/// one bad picture fails alone.
+pub fn contained<T>(source: &Path, run: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     panic::catch_unwind(AssertUnwindSafe(run))
-        .unwrap_or_else(|_| Err(format!("{}: the export crashed", item.source.display())))
+        .unwrap_or_else(|_| Err(format!("{}: the export crashed", source.display())))
 }
 
 #[cfg(test)]
@@ -378,6 +381,18 @@ mod tests {
             captured: CaptureTime::from_civil(2026, 9, 2, 10, 15, 30),
             rating: Rating::new(3).unwrap(),
         }
+    }
+
+    #[test]
+    fn a_panic_in_one_pictures_export_is_an_error_naming_it() {
+        let source = Path::new("/p/A.ARW");
+        let crashed: Result<(), String> = contained(source, || panic!("boom"));
+        assert_eq!(crashed, Err("/p/A.ARW: the export crashed".into()));
+        assert_eq!(contained(source, || Ok(7)), Ok(7));
+        assert_eq!(
+            contained::<()>(source, || Err("no".into())),
+            Err("no".into())
+        );
     }
 
     #[test]

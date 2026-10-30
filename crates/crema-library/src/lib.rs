@@ -14,8 +14,8 @@ pub use config::{
     UnknownSettings, WindowPlacement, default_export_folder,
 };
 pub use export::{
-    ExportItem, ExportSettings, NameFields, NamePattern, PatternError, develop, export_batch,
-    extension, write_new,
+    ExportItem, ExportSettings, NameFields, NamePattern, PatternError, contained, develop,
+    export_batch, extension, write_new,
 };
 pub use pool::{JobPanicked, PoolResults, PriorityPool, Work, thumb_workers};
 pub use scan::{

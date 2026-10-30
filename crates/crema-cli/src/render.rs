@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use crema_core::EditParams;
 use crema_io::{Copyright, Dpi, ExportFormat, JpegQuality, Tags, export, xmp};
-use crema_library::{Border, develop};
+use crema_library::{Border, contained, develop};
 
 /// How `crema render` writes its file, matching the export sheet's fields.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -38,8 +38,9 @@ pub fn run(file: &Path, out: &Path, options: &Options) -> Result<(), String> {
     let read = started.elapsed();
 
     let t = Instant::now();
-    let image =
-        develop(file, &edits, options.long_edge, options.border).map_err(|e| e.to_string())?;
+    let image = contained(file, || {
+        develop(file, &edits, options.long_edge, options.border).map_err(|e| e.to_string())
+    })?;
     let develop_time = t.elapsed();
 
     let t = Instant::now();
@@ -48,7 +49,9 @@ pub fn run(file: &Path, out: &Path, options: &Options) -> Result<(), String> {
         copyright: options.copyright.as_ref(),
         kept: None,
     };
-    export(&image, format, &tags, out).map_err(|e| e.to_string())?;
+    contained(file, || {
+        export(&image, format, &tags, out).map_err(|e| e.to_string())
+    })?;
     let export_time = t.elapsed();
 
     let enabled = edits.enabled().iter().filter(|e| **e).count();
