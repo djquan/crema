@@ -138,6 +138,16 @@ pub struct Notice {
     serial: u64,
 }
 
+/// Why the grid has nothing to show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmptyGrid {
+    /// No folder has been added.
+    FirstRun,
+    EmptyFolder,
+    /// There are pictures, and the filter or search hides them all.
+    Filtered,
+}
+
 /// A file the scan could not read in full, and what went wrong.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScanNote {
@@ -1171,6 +1181,19 @@ impl App {
 
     pub fn layout(&self) -> Layout {
         Layout::new(self.grid_size.width, self.config.thumbnail_size)
+    }
+
+    /// Why the grid is empty, once there is nothing more on the way.
+    pub fn empty_grid(&self) -> Option<EmptyGrid> {
+        if self.config.roots.is_empty() {
+            Some(EmptyGrid::FirstRun)
+        } else if self.scanning || !self.library.shown().is_empty() {
+            None
+        } else if self.library.total() == 0 {
+            Some(EmptyGrid::EmptyFolder)
+        } else {
+            Some(EmptyGrid::Filtered)
+        }
     }
 
     pub fn scan_done(&self) -> bool {

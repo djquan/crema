@@ -321,14 +321,31 @@ impl App {
         }
     }
 
-    /// The viewer, when its picture can be edited: its RAW side, of a file Crema decodes,
-    /// whose sidecar edits this version may replace.
+    /// Why the picture in `viewer` cannot be edited, or `None` when it can.
+    pub(crate) fn edit_block(&self, viewer: &Viewer) -> Option<String> {
+        if viewer.side == Side::Jpeg {
+            return Some(
+                "This is the JPEG of a RAW+JPEG pair. Edits belong to the RAW: press R.".into(),
+            );
+        }
+        if !self
+            .library
+            .asset(viewer.asset)
+            .is_some_and(super::develops)
+        {
+            return Some(super::NOT_DECODED.into());
+        }
+        if let Some(reason) = self.saves.edits_locked(viewer.asset) {
+            return Some(format!("Edits locked: {reason}"));
+        }
+        matches!(viewer.source, Source::Failed(_))
+            .then(|| "This picture could not be decoded, so it cannot be edited.".into())
+    }
+
+    /// The viewer, when its picture can be edited.
     pub(super) fn editor(&mut self) -> Option<&mut Viewer> {
-        let editable = self.viewer().is_some_and(|v| {
-            self.library.asset(v.asset).is_some_and(super::develops)
-                && self.saves.edits_locked(v.asset).is_none()
-        });
-        self.viewer_mut().filter(|v| editable && v.editable())
+        let editable = self.viewer().is_some_and(|v| self.edit_block(v).is_none());
+        self.viewer_mut().filter(|_| editable)
     }
 
     pub(super) fn open_viewer(&mut self, id: AssetId) -> Vec<Effect> {

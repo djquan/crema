@@ -85,14 +85,19 @@ impl App {
         ]
         .spacing(8)
         .align_y(Alignment::Center);
-        let metadata = segments(
-            &[
-                (MetadataPolicy::Keep, "Keep EXIF, Rating, Keywords"),
-                (MetadataPolicy::Strip, "Strip All"),
-            ],
-            form.metadata,
-            |m| edit(FormEdit::Metadata(m)),
-        );
+        let metadata = Column::new()
+            .spacing(6)
+            .push(segments(
+                &[
+                    (MetadataPolicy::Keep, "Keep EXIF, GPS, Rating, Keywords"),
+                    (MetadataPolicy::Strip, "Strip All"),
+                ],
+                form.metadata,
+                |m| edit(FormEdit::Metadata(m)),
+            ))
+            .push(muted(
+                "GPS keeps position, altitude, and time, not speed or heading.",
+            ));
         let mut border = Column::new().spacing(6).push(
             row![
                 checkbox(form.bordered)
@@ -174,14 +179,15 @@ impl App {
         );
 
         let valid = form.validate();
-        let preview = valid.as_ref().ok().and_then(|defaults| {
-            let first = sheet
-                .ids
-                .first()
-                .and_then(|&id| self.library.asset(id).zip(self.library.meta(id)));
-            let items = export::items(first.into_iter(), defaults);
-            export::preview_name(items.first(), defaults)
-        });
+        let first = sheet
+            .ids
+            .first()
+            .and_then(|&id| self.library.asset(id).zip(self.library.meta(id)));
+        let preview = valid
+            .as_ref()
+            .ok()
+            .zip(first)
+            .map(|(defaults, (asset, meta))| export::preview_name(asset, meta, count, defaults));
         let name = column![
             text_input("{name}", &form.pattern)
                 .on_input(|t| edit(FormEdit::Pattern(t)))
@@ -219,7 +225,7 @@ impl App {
             field("Border", border.into()),
             field("Resolution", dpi.into()),
             field("Color", text("sRGB").size(12).into()),
-            field("Metadata", metadata),
+            field("Metadata", metadata.into()),
             field("Copyright", copyright.into()),
             field(
                 "Folder",

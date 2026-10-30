@@ -162,3 +162,37 @@ fn the_title_names_the_file_on_screen() {
     h.send(Message::ToggleSide);
     assert_eq!(h.app.title(), "P8050110.ORF");
 }
+
+#[test]
+fn an_app_with_no_folders_says_how_to_add_one() {
+    let (app, _) = App::new(Config::default(), Vec::new(), WINDOW);
+    assert_eq!(app.empty_grid(), Some(EmptyGrid::FirstRun));
+}
+
+#[test]
+fn a_folder_with_no_pictures_says_so_once_the_scan_is_done() {
+    let dir = TempDir::new("empty-folder");
+    let (mut app, _) = App::new(Config::default(), vec![dir.path().to_path_buf()], WINDOW);
+    assert_eq!(app.empty_grid(), None, "still scanning");
+    let generation = app.scan_generation;
+    app.update(Message::ScanFinished { generation });
+    assert_eq!(app.empty_grid(), Some(EmptyGrid::EmptyFolder));
+}
+
+#[test]
+fn a_filter_that_matches_nothing_says_so_and_clearing_it_brings_the_pictures_back() {
+    let mut h = Harness::fixtures();
+    assert_eq!(h.app.empty_grid(), None);
+    h.send(Message::Search("nothing-here".into()));
+    assert_eq!(h.app.empty_grid(), Some(EmptyGrid::Filtered));
+    h.send(Message::ClearFilter);
+    assert_eq!(
+        h.app.empty_grid(),
+        None,
+        "Clear Filter clears the search too"
+    );
+    assert_eq!(h.app.config.last_query.name_prefix, "");
+    assert!(!h.app.library.shown().is_empty());
+    h.send(Message::Filter(FilterItem::Five));
+    assert_eq!(h.app.empty_grid(), Some(EmptyGrid::Filtered));
+}

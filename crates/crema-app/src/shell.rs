@@ -23,6 +23,7 @@ use iced::{Element, Point, Size, Subscription, Task, Theme, event, keyboard};
 
 use crate::app::{App, Effect, Message, Quit, Severity, ThumbImage};
 use crate::disk;
+use crate::export::failure_text;
 use crate::keymap::{self, KeySpec, Mods};
 use crate::script::{Op, Script};
 use crate::style;
@@ -472,7 +473,10 @@ impl Shell {
                 self.exports.insert(batch, cancel.clone());
                 let (tx, rx) = mpsc::unbounded();
                 thread::spawn(move || {
-                    let cancelled = export_batch(&items, &settings, &cancel, |_, result| {
+                    let cancelled = export_batch(&items, &settings, &cancel, |index, result| {
+                        let result = result.map_err(|reason| {
+                            failure_text(&items[index].source, &settings.folder, &reason)
+                        });
                         let _ = tx.unbounded_send(Message::Exported { batch, result });
                     });
                     let _ = tx.unbounded_send(Message::ExportDone { batch, cancelled });

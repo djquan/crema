@@ -219,9 +219,11 @@ impl App {
     }
 
     fn edit_panel<'a>(&'a self, viewer: &'a Viewer) -> Element<'a, Message> {
+        let blocked = self.edit_block(viewer);
+        let editable = blocked.is_none();
         let mut sections: Vec<Element<'_, Message>> = Vec::new();
         for section in Section::ALL {
-            sections.push(self.section(viewer, section));
+            sections.push(self.section(viewer, section, editable));
         }
         let accordion = scrollable(
             Column::with_children(sections)
@@ -240,24 +242,27 @@ impl App {
             Space::new().width(Fill),
             small_button(
                 "↶",
-                viewer
-                    .history()
-                    .can_undo()
-                    .then_some(Message::Action(Action::Undo)),
+                (editable && viewer.history().can_undo()).then_some(Message::Action(Action::Undo)),
             ),
             small_button(
                 "↷",
-                viewer
-                    .history()
-                    .can_redo()
-                    .then_some(Message::Action(Action::Redo)),
+                (editable && viewer.history().can_redo()).then_some(Message::Action(Action::Redo)),
             ),
-            small_button("Reset", viewer.editable().then_some(Message::ResetAll)),
+            small_button("Reset", editable.then_some(Message::ResetAll)),
         ]
         .spacing(4)
         .align_y(Alignment::Center);
+        let why: Element<'_, Message> = match blocked {
+            Some(why) => container(text(why).size(11).color(style::PICK))
+                .padding([4, 6])
+                .width(Fill)
+                .style(style::fill(style::PANEL))
+                .into(),
+            None => Space::new().height(0).into(),
+        };
         column![
             self.exposure_header(viewer),
+            why,
             self.histogram(viewer),
             accordion,
             footer,
@@ -339,10 +344,14 @@ impl App {
         .into()
     }
 
-    fn section<'a>(&'a self, viewer: &'a Viewer, section: Section) -> Element<'a, Message> {
+    fn section<'a>(
+        &'a self,
+        viewer: &'a Viewer,
+        section: Section,
+        editable: bool,
+    ) -> Element<'a, Message> {
         let edits = viewer.history().current();
         let open = viewer.expanded[section.index()];
-        let editable = viewer.editable();
         let mut enable = checkbox(section.enabled(edits)).size(13);
         if editable {
             enable = enable.on_toggle(move |_| Message::ToggleSection(section));
@@ -369,7 +378,7 @@ impl App {
         .align_y(Alignment::Center);
         let mut body: Vec<Element<'_, Message>> = vec![header.into()];
         if open {
-            body.push(self.section_body(viewer, section));
+            body.push(self.section_body(viewer, section, editable));
         }
         container(Column::with_children(body).spacing(4))
             .padding([2, 4])
@@ -377,9 +386,13 @@ impl App {
             .into()
     }
 
-    fn section_body<'a>(&'a self, viewer: &'a Viewer, section: Section) -> Element<'a, Message> {
+    fn section_body<'a>(
+        &'a self,
+        viewer: &'a Viewer,
+        section: Section,
+        editable: bool,
+    ) -> Element<'a, Message> {
         let edits = viewer.history().current();
-        let editable = viewer.editable();
         let mut parts: Vec<Element<'_, Message>> = Vec::new();
         match section {
             Section::Crop => {
@@ -551,7 +564,7 @@ fn crop_panel(session: &CropSession) -> Element<'_, Message> {
     let heading = |label: &'static str| text(label).size(11).color(style::MUTED);
     let current = Preset::of(session.geometry.aspect);
     let presets = Row::with_children(Preset::ALL.iter().map(|&preset| {
-        button(text(preset.label()).size(11))
+        button(text(preset.label(session.portrait())).size(11))
             .on_press(Message::Crop(CropEdit::Preset(preset)))
             .padding([2, 6])
             .style(style::segment(preset == current))

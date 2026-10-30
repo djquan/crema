@@ -7,8 +7,8 @@ use iced::widget::{
 use iced::{Alignment, Color, ContentFit, Element, Fill};
 
 use crate::app::{
-    App, Dialog, FILTER_BAR_H, FilterItem, Message, PasteSheet, Quit, Route, SIDEBAR_W, STATUS_H,
-    SortChoice, TOOLBAR_H, Thumb,
+    App, Dialog, EmptyGrid, FILTER_BAR_H, FilterItem, Message, PasteSheet, Quit, Route, SIDEBAR_W,
+    STATUS_H, SortChoice, TOOLBAR_H, Thumb,
 };
 use crate::grid::{self, GAP, LABEL, Layout, PADDING};
 use crate::keymap::Action;
@@ -245,6 +245,9 @@ impl App {
     /// Only the visible rows and one screen around them are built; `Space`s above and below
     /// stand in for the rest, so the scrollable still spans the whole folder.
     fn grid(&self) -> Element<'_, Message> {
+        if let Some(empty) = self.empty_grid() {
+            return empty_grid(empty);
+        }
         let layout = self.layout();
         let shown = self.library.shown();
         let count = shown.len();
@@ -693,6 +696,39 @@ fn trash_card<'a>(ids: &[AssetId]) -> Element<'a, Message> {
     .width(380)
     .style(style::dialog);
     card.into()
+}
+
+/// What the grid says when it has nothing to show, and what to do about it.
+fn empty_grid<'a>(empty: EmptyGrid) -> Element<'a, Message> {
+    let (title, hint) = match empty {
+        EmptyGrid::FirstRun => (
+            "Add a folder to get started",
+            "Type its path in the field at the bottom left, like ~/Pictures, then press Return.",
+        ),
+        EmptyGrid::EmptyFolder => (
+            "No pictures in this folder",
+            "Crema shows RAW, JPEG, PNG, TIFF, and HEIC files.",
+        ),
+        EmptyGrid::Filtered => (
+            "No pictures match",
+            "Nothing here passes the filter and the file name search.",
+        ),
+    };
+    let mut body = column![
+        text(title).size(15),
+        text(hint).size(12).color(style::MUTED),
+    ]
+    .spacing(6)
+    .align_x(Alignment::Center);
+    if empty == EmptyGrid::Filtered {
+        body = body.push(
+            button(text("Clear Filter").size(12))
+                .on_press(Message::ClearFilter)
+                .padding([4, 12])
+                .style(style::secondary),
+        );
+    }
+    center(body).style(style::fill(style::GRID_BG)).into()
 }
 
 fn divider<'a>() -> Element<'a, Message> {

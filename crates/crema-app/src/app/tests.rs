@@ -1732,7 +1732,10 @@ mod viewing {
             panic!("{:?}", h.viewer().source);
         };
         assert_eq!(reason, NOT_DECODED, "the stage says why");
-        assert!(!h.viewer().editable(), "the panel draws disabled");
+        assert!(
+            h.app.edit_block(h.viewer()).is_some(),
+            "the panel draws disabled"
+        );
         h.send(Message::SetKnob(Knob::Exposure, 1.0));
         h.key("]");
         h.key("c");

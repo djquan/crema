@@ -334,8 +334,9 @@ impl App {
                 return Some(format!("{} is unavailable", folder.display()));
             }
             Some(folder) => {
+                let wait = if failed == 1 { "waits" } else { "wait" };
                 return Some(format!(
-                    "{} is unavailable; {count} {noun} wait to be saved",
+                    "{} is unavailable; {count} {noun} {wait} to be saved",
                     folder.display()
                 ));
             }

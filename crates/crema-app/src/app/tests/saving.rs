@@ -585,3 +585,106 @@ fn a_subfolder_that_returns_is_noticed_by_the_timer_and_lands_its_changes() {
     assert_eq!(rating_on_disk(&h, A), 3);
     assert_eq!(h.app.saves.len(), 0);
 }
+
+#[test]
+fn one_change_waiting_for_a_folder_reads_right() {
+    let mut h = Harness::fixtures();
+    let root = h.dir.path().to_path_buf();
+    let away = eject(&h);
+    h.tick_root();
+    rate(&mut h, &[A], "4");
+    assert_eq!(
+        h.app.unsaved_notice().unwrap(),
+        format!(
+            "{} is unavailable; 1 change waits to be saved",
+            root.display()
+        )
+    );
+    rate(&mut h, &[B], "5");
+    assert_eq!(
+        h.app.unsaved_notice().unwrap(),
+        format!(
+            "{} is unavailable; 2 changes wait to be saved",
+            root.display()
+        )
+    );
+    fs::rename(&away, &root).unwrap();
+}
+
+#[test]
+fn pasting_onto_a_locked_picture_says_why() {
+    let mut h = scanned_with(A, NEWER_EDITS);
+    let (a, b) = (h.id(A), h.id(B));
+    let mut brighter = EditParams::default();
+    brighter.tone.enabled = true;
+    brighter.tone.params.exposure_ev = 1.0;
+    h.app.library.meta_mut(b).unwrap().edits = brighter.clone();
+    h.send(Message::CellPressed(b));
+    h.key("shift+cmd+c");
+    h.send(Message::CellPressed(a));
+    h.writes.clear();
+    h.key("shift+cmd+v");
+    assert!(h.writes.is_empty());
+    assert_ne!(h.app.library.meta(a).unwrap().edits, brighter);
+    let notice = h.app.notice.clone().expect("the refusal is explained");
+    assert_eq!(notice.severity, Severity::Warning);
+    assert!(
+        notice
+            .words
+            .starts_with("Edits not pasted onto 1 picture: ")
+            && notice.words.contains("newer Crema"),
+        "{}",
+        notice.words
+    );
+}
+
+#[test]
+fn a_paste_refused_for_two_reasons_counts_both() {
+    let mut h = scanned_with(A, NEWER_EDITS);
+    let (a, b, heic) = (h.id(A), h.id(B), h.id("IMG_3324.HEIC"));
+    h.send(Message::CellPressed(b));
+    h.key("shift+cmd+c");
+    h.send(Message::CellPressed(a));
+    h.send(Message::Modifiers(Mods::COMMAND));
+    h.send(Message::CellPressed(heic));
+    h.send(Message::Modifiers(Mods::NONE));
+    h.key("shift+cmd+v");
+    let words = h.app.notice_words().unwrap();
+    assert!(
+        words.starts_with("Edits not pasted onto 2 pictures: "),
+        "{words}"
+    );
+}
+
+#[test]
+fn the_viewer_says_why_a_locked_picture_cannot_be_edited() {
+    let mut h = scanned_with(A, NEWER_EDITS);
+    h.view(A);
+    let why = h.app.edit_block(h.viewer()).expect("edits are refused");
+    assert!(
+        why.starts_with("Edits locked: ") && why.contains("newer Crema"),
+        "{why}"
+    );
+    h.send(Message::Slide(Knob::Exposure, 1.0));
+    h.send(Message::SlideReleased);
+    assert!(h.writes.is_empty());
+}
+
+#[test]
+fn the_viewer_says_why_each_other_picture_cannot_be_edited() {
+    let mut h = Harness::fixtures();
+    h.view("IMG_3324.HEIC");
+    assert_eq!(h.app.edit_block(h.viewer()).as_deref(), Some(NOT_DECODED));
+    h.view(A);
+    assert_eq!(
+        h.app.edit_block(h.viewer()),
+        None,
+        "an ordinary picture edits"
+    );
+    h.view("P8050110.ORF");
+    assert_eq!(h.app.edit_block(h.viewer()), None, "a pair's RAW edits");
+    h.send(Message::ToggleSide);
+    h.load();
+    let why = h.app.edit_block(h.viewer()).expect("its JPEG does not");
+    assert!(why.contains("press R"), "{why}");
+}

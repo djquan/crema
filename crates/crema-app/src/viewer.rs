@@ -706,11 +706,6 @@ impl Viewer {
         }
     }
 
-    /// The picture can be edited: it is not a pair's JPEG side, and it decoded or may yet.
-    pub fn editable(&self) -> bool {
-        self.side == Side::Raw && !matches!(self.source, Source::Failed(_))
-    }
-
     /// The decoded source's size, upright.
     pub fn source_size(&self) -> Option<(u32, u32)> {
         Some(self.pyramid()?.size())

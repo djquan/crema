@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::num::NonZeroU32;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crema_core::{Asset, AssetId, AssetMeta};
 use crema_io::{Copyright, CopyrightError, Dpi, JpegQuality, KeptMetadata};
@@ -260,29 +260,18 @@ pub fn items<'a>(
     let count = assets.len();
     assets
         .enumerate()
-        .map(|(i, (asset, meta))| {
-            let file = asset.primary().path();
-            let stem = file.file_stem().unwrap_or_default().to_string_lossy();
-            let fields = NameFields {
-                stem: &stem,
-                index: i + 1,
-                count,
+        .map(|(i, (asset, meta))| ExportItem {
+            source: asset.primary().path().to_path_buf(),
+            edits: meta.edits.clone(),
+            stem: stem(asset, meta, i + 1, count, defaults),
+            metadata: (defaults.metadata == MetadataPolicy::Keep).then(|| KeptMetadata {
+                camera: meta.camera.clone(),
+                exposure: meta.exposure.clone(),
                 captured: meta.captured,
                 rating: meta.rating,
-            };
-            ExportItem {
-                source: file.to_path_buf(),
-                edits: meta.edits.clone(),
-                stem: defaults.name_pattern.expand(&fields),
-                metadata: (defaults.metadata == MetadataPolicy::Keep).then(|| KeptMetadata {
-                    camera: meta.camera.clone(),
-                    exposure: meta.exposure.clone(),
-                    captured: meta.captured,
-                    rating: meta.rating,
-                    keywords: meta.keywords.clone(),
-                    descriptive: crema_io::xmp::read_descriptive(asset),
-                }),
-            }
+                keywords: meta.keywords.clone(),
+                descriptive: crema_io::xmp::read_descriptive(asset),
+            }),
         })
         .collect()
 }
@@ -302,14 +291,134 @@ pub fn settings(defaults: &ExportDefaults) -> ExportSettings {
     }
 }
 
-/// The file name the first item would get, for the sheet to preview.
-pub fn preview_name(first: Option<&ExportItem>, defaults: &ExportDefaults) -> Option<String> {
-    first.map(|item| format!("{}.{}", item.stem, extension(defaults.format())))
+/// The name, without extension, of item `index` (from 1) of `count`.
+fn stem(
+    asset: &Asset,
+    meta: &AssetMeta,
+    index: usize,
+    count: usize,
+    defaults: &ExportDefaults,
+) -> String {
+    let stem = asset.primary().path().file_stem().unwrap_or_default();
+    defaults.name_pattern.expand(&NameFields {
+        stem: &stem.to_string_lossy(),
+        index,
+        count,
+        captured: meta.captured,
+        rating: meta.rating,
+    })
+}
+
+/// The file name the first of `count` items gets, for the sheet to preview.
+pub fn preview_name(
+    first: &Asset,
+    meta: &AssetMeta,
+    count: usize,
+    defaults: &ExportDefaults,
+) -> String {
+    let stem = stem(first, meta, 1, count, defaults);
+    format!("{stem}.{}", extension(defaults.format()))
+}
+
+/// What the sheet lists for a file that failed: its name and the reason in plain words.
+/// The batch reports failures as text, starting with the file's or the folder's path.
+pub fn failure_text(source: &Path, folder: &Path, reason: &str) -> String {
+    let name = source.file_name().unwrap_or(source.as_os_str());
+    let name = name.to_string_lossy();
+    let reason = [source, folder]
+        .iter()
+        .find_map(|path| reason.strip_prefix(&format!("{}: ", path.display())))
+        .unwrap_or(reason);
+    format!("{name}: {}", plain_words(reason))
+}
+
+fn plain_words(reason: &str) -> &str {
+    if reason.contains("No decoder found") {
+        return "Crema cannot read this file; it may be damaged";
+    }
+    let Some((words, code)) = reason.rsplit_once(" (os error ") else {
+        return reason;
+    };
+    match code.trim_end_matches(')') {
+        "2" => "the file or folder is gone",
+        "13" => "permission denied",
+        "28" => "the disk is full",
+        "30" => "the volume is read-only",
+        _ => words,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::asset_at;
+
+    #[test]
+    fn an_export_failure_names_the_file_in_plain_words() {
+        let source = Path::new("/pics/DSC00294.ARW");
+        let folder = Path::new("/exports");
+        for (reason, plain) in [
+            (
+                "/exports: No space left on device (os error 28)",
+                "DSC00294.ARW: the disk is full",
+            ),
+            (
+                "/exports: Read-only file system (os error 30)",
+                "DSC00294.ARW: the volume is read-only",
+            ),
+            (
+                "/exports: Permission denied (os error 13)",
+                "DSC00294.ARW: permission denied",
+            ),
+            (
+                "/pics/DSC00294.ARW: No such file or directory (os error 2)",
+                "DSC00294.ARW: the file or folder is gone",
+            ),
+            (
+                "/pics/DSC00294.ARW: Error: No decoder found, model '', make: '', mode: ''",
+                "DSC00294.ARW: Crema cannot read this file; it may be damaged",
+            ),
+            (
+                "/pics/DSC00294.ARW: the export crashed",
+                "DSC00294.ARW: the export crashed",
+            ),
+            (
+                "/exports: Input/output error (os error 5)",
+                "DSC00294.ARW: Input/output error",
+            ),
+            (
+                "something else: entirely",
+                "DSC00294.ARW: something else: entirely",
+            ),
+        ] {
+            assert_eq!(failure_text(source, folder, reason), plain, "{reason}");
+        }
+    }
+
+    #[test]
+    fn the_previewed_name_numbers_the_first_file_as_the_batch_will() {
+        let asset = asset_at(&crate::testing::fixture("IMG_4002.JPG"));
+        let meta = AssetMeta {
+            rating: crema_core::Rating::UNRATED,
+            flag: crema_core::Flag::None,
+            keywords: Default::default(),
+            edits: Default::default(),
+            captured: None,
+            modified: std::time::SystemTime::UNIX_EPOCH,
+            camera: None,
+            exposure: None,
+        };
+        let defaults = ExportDefaults {
+            name_pattern: NamePattern::parse("{name}-{n}").unwrap(),
+            folder: Some(PathBuf::from("/exports")),
+            ..ExportDefaults::default()
+        };
+        let items = items(vec![(&asset, &meta); 12].into_iter(), &defaults);
+        let first = format!("{}.jpg", items[0].stem);
+        assert_eq!(first, "IMG_4002-01.jpg");
+        assert_eq!(preview_name(&asset, &meta, 12, &defaults), first);
+        assert_eq!(preview_name(&asset, &meta, 1, &defaults), "IMG_4002-1.jpg");
+    }
 
     #[test]
     fn a_form_made_from_defaults_validates_back_to_them() {

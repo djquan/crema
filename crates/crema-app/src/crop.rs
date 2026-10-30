@@ -66,11 +66,13 @@ impl Preset {
         Preset::Ratio(7, 5),
     ];
 
-    pub fn label(self) -> String {
+    /// The name on its button. Ratios read the way round the crop is.
+    pub fn label(self, portrait: bool) -> String {
         match self {
             Preset::Free => "Freeform".into(),
             Preset::Original => "Original".into(),
             Preset::Ratio(1, 1) => "Square".into(),
+            Preset::Ratio(w, h) if portrait => format!("{h}:{w}"),
             Preset::Ratio(w, h) => format!("{w}:{h}"),
         }
     }
@@ -271,6 +273,12 @@ impl CropSession {
             let rect = crop::with_ratio(&self.canvas(), self.rect(), ratio);
             self.set_rect(rect);
         }
+    }
+
+    /// The crop is taller than it is wide.
+    pub fn portrait(&self) -> bool {
+        let rect = self.rect();
+        rect.height > rect.width
     }
 
     /// Turns the crop between landscape and portrait.
@@ -670,6 +678,20 @@ mod tests {
     }
 
     #[test]
+    fn a_swapped_ratio_reads_the_way_round_the_crop_is() {
+        let mut s = session(0.0);
+        s.set_preset(Preset::Ratio(3, 2));
+        assert!(!s.portrait());
+        assert_eq!(Preset::Ratio(3, 2).label(s.portrait()), "3:2");
+        s.swap();
+        assert!(s.portrait());
+        assert_eq!(Preset::Ratio(3, 2).label(s.portrait()), "2:3");
+        assert_eq!(Preset::Ratio(16, 9).label(s.portrait()), "9:16");
+        assert_eq!(Preset::Ratio(1, 1).label(true), "Square");
+        assert_eq!(Preset::Free.label(true), "Freeform");
+    }
+
+    #[test]
     fn presets_parse_and_read_back_from_either_orientation() {
         for preset in Preset::ALL {
             assert_eq!(Preset::of(preset.aspect()), preset);
@@ -684,7 +706,7 @@ mod tests {
         assert_eq!(Preset::parse("7:5"), Some(Preset::Ratio(7, 5)));
         assert_eq!(Preset::parse("free"), Some(Preset::Free));
         assert_eq!(Preset::parse("2:1"), None);
-        assert_eq!(Preset::Ratio(1, 1).label(), "Square");
+        assert_eq!(Preset::Ratio(1, 1).label(false), "Square");
         assert_eq!(Guides::Thirds.lines().len(), 2);
         assert_eq!(Guides::Grid.lines().len(), 5);
         assert!(Guides::None.lines().is_empty());
