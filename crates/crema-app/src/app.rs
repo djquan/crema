@@ -799,6 +799,11 @@ impl App {
         }
     }
 
+    /// The viewer sessions on screen, whose decodes and renders are still wanted.
+    pub fn live_sessions(&self) -> Vec<u64> {
+        self.viewer().map(|v| v.session).into_iter().collect()
+    }
+
     pub fn layout(&self) -> Layout {
         Layout::new(self.grid_size.width, self.config.thumbnail_size)
     }

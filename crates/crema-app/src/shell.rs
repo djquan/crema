@@ -247,7 +247,9 @@ impl Shell {
 
     fn dispatch(&mut self, message: Message) -> Task<Event> {
         let effects = self.app.update(message);
-        self.decoder.watch(self.app.viewer().map(|v| v.session));
+        let live = self.app.live_sessions();
+        self.decoder.watch(&live);
+        self.renderer.watch(&live);
         Task::batch(effects.into_iter().map(|e| self.run(e)))
     }
 

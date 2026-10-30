@@ -1,18 +1,19 @@
 //! The viewer's worker threads: one decodes, one renders. Each is one long-lived thread
-//! behind a one-entry mailbox, so the newest request wins and nothing queues up.
+//! behind a mailbox with one slot per session on screen, so each session's newest request
+//! wins and nothing queues up. Compare shows two sessions; neither cancels the other.
 //!
 //! A flick through ten files must not run ten decodes. The decoder takes the request that
 //! waits, and at each costly step (the decode, then the pyramid) checks that its session
-//! is still the one on screen; a request that was replaced or closed is skipped, and a
-//! decode that finished for a closed session is dropped before its pyramid is built.
+//! is still on screen; a request that was replaced or closed is skipped, and a decode that
+//! finished for a closed session is dropped before its pyramid is built. So at most one
+//! pyramid is built per session on screen, and memory holds two at most.
 //!
 //! The renderer runs whatever waits as soon as the last render is done, without a round
 //! trip through the UI thread, so drafts pipeline at the display's frame rate.
 
 use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use crema_pipeline::Pyramid;
@@ -35,7 +36,7 @@ impl Renderer {
         };
         thread::spawn(move || {
             loop {
-                let job = waiting.take();
+                let (_, job) = waiting.take();
                 // A panic must still answer, or the viewer waits on this render forever.
                 let result = panic::catch_unwind(AssertUnwindSafe(|| job.run()))
                     .map_err(|_| "the render crashed".to_string());
@@ -49,36 +50,36 @@ impl Renderer {
         renderer
     }
 
-    /// Asks for `job`, in place of any render still waiting.
+    /// Asks for `job`, in place of any render its session still has waiting.
     pub fn render(&self, job: Box<RenderJob>) {
-        self.waiting.put(job);
+        self.waiting.put(job.session, job);
+    }
+
+    /// Drops the waiting renders of sessions no longer on screen.
+    pub fn watch(&self, live: &[u64]) {
+        self.waiting.retain(live);
     }
 }
 
-struct Open {
-    session: u64,
-    path: PathBuf,
-}
-
 pub struct Decoder {
-    waiting: Arc<Mailbox<Open>>,
-    /// The session on screen, or 0 when the viewer is closed.
-    current: Arc<AtomicU64>,
+    waiting: Arc<Mailbox<PathBuf>>,
+    /// The sessions on screen.
+    live: Arc<Mutex<Vec<u64>>>,
 }
 
 impl Decoder {
     /// Starts the worker; it reports through `send`.
     pub fn new(send: impl Fn(Message) + Send + 'static) -> Decoder {
         let waiting = Arc::new(Mailbox::default());
-        let current = Arc::new(AtomicU64::new(0));
+        let live = Arc::new(Mutex::new(Vec::new()));
         let decoder = Decoder {
             waiting: Arc::clone(&waiting),
-            current: Arc::clone(&current),
+            live: Arc::clone(&live),
         };
         thread::spawn(move || {
             loop {
-                let Open { session, path } = waiting.take();
-                let live = || current.load(Ordering::Acquire) == session;
+                let (session, path) = waiting.take();
+                let live = || live.lock().unwrap().contains(&session);
                 if !live() {
                     continue;
                 }
@@ -105,15 +106,15 @@ impl Decoder {
         decoder
     }
 
-    /// Asks for `path` as `session`, which is now the one on screen.
+    /// Asks for `path` as `session`, which `watch` has put on screen.
     pub fn open(&self, session: u64, path: PathBuf) {
-        self.current.store(session, Ordering::Release);
-        self.waiting.put(Open { session, path });
+        self.waiting.put(session, path);
     }
 
-    /// Tells the worker which session is on screen now, if any.
-    pub fn watch(&self, session: Option<u64>) {
-        self.current.store(session.unwrap_or(0), Ordering::Release);
+    /// Tells the worker which sessions are on screen now, dropping the others' requests.
+    pub fn watch(&self, live: &[u64]) {
+        *self.live.lock().unwrap() = live.to_vec();
+        self.waiting.retain(live);
     }
 }
 
@@ -164,11 +165,18 @@ mod tests {
             .collect()
     }
 
+    /// Puts `session` on screen in place of the others and opens `name` for it, as the
+    /// shell does when the viewer moves to another file.
+    fn open(decoder: &Decoder, session: u64, name: &str) {
+        decoder.watch(&[session]);
+        decoder.open(session, fixture(name));
+    }
+
     #[test]
     fn a_burst_of_opens_decodes_only_the_newest() {
         let (decoder, rx) = decoder();
         for session in 1..=5 {
-            decoder.open(session, fixture(JPEG));
+            open(&decoder, session, JPEG);
         }
         let messages = until_decoded(&rx);
         assert_eq!(decoded_sessions(&messages), [5]);
@@ -196,9 +204,9 @@ mod tests {
     #[test]
     fn a_closed_session_is_never_decoded_and_the_next_open_is() {
         let (decoder, rx) = decoder();
-        decoder.open(1, fixture(ARW));
-        decoder.watch(None);
-        decoder.open(2, fixture(JPEG));
+        open(&decoder, 1, ARW);
+        decoder.watch(&[]);
+        open(&decoder, 2, JPEG);
         let messages = until_decoded(&rx);
         assert_eq!(decoded_sessions(&messages), [2]);
         assert!(
@@ -210,7 +218,7 @@ mod tests {
     #[test]
     fn a_preview_comes_before_the_decode() {
         let (decoder, rx) = decoder();
-        decoder.open(7, fixture(ARW));
+        open(&decoder, 7, ARW);
         let messages = until_decoded(&rx);
         let kinds: Vec<&str> = messages
             .iter()
@@ -224,6 +232,29 @@ mod tests {
         assert_eq!(kinds, ["preview", "info", "decoded"]);
     }
 
+    #[test]
+    fn two_sessions_on_screen_both_decode_and_a_burst_on_one_spares_the_other() {
+        let (decoder, rx) = decoder();
+        decoder.watch(&[1, 2]);
+        decoder.open(1, fixture(ARW));
+        decoder.open(2, fixture(JPEG));
+        for session in 3..=5 {
+            decoder.watch(&[1, session]);
+            decoder.open(session, fixture(JPEG));
+        }
+        let mut decoded = decoded_sessions(&until_decoded(&rx));
+        decoded.extend(decoded_sessions(&until_decoded(&rx)));
+        assert_eq!(
+            decoded,
+            [1, 5],
+            "the session that stayed and the newest of the other"
+        );
+        assert!(
+            rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "nothing comes for 3 and 4"
+        );
+    }
+
     fn renderer() -> (Renderer, mpsc::Receiver<Message>) {
         let (tx, rx) = mpsc::channel();
         let renderer = Renderer::new(move |message| {
@@ -233,6 +264,10 @@ mod tests {
     }
 
     fn job(generation: u64, size: u32) -> Box<RenderJob> {
+        job_for(1, generation, size)
+    }
+
+    fn job_for(session: u64, generation: u64, size: u32) -> Box<RenderJob> {
         let pixels = vec![[0.5; 3]; (size * size) as usize];
         let source = Arc::new(Pyramid::build(
             LinearImage::new(size, size, pixels).unwrap(),
@@ -240,7 +275,7 @@ mod tests {
         let edits = EditParams::default();
         let v = view(Zoom::Fit, (size, size), (64.0, 64.0));
         Box::new(RenderJob {
-            session: 1,
+            session,
             generation,
             plan: plan(&[(size, size)], &edits, &v, Quality::Full),
             source,
@@ -283,5 +318,48 @@ mod tests {
             "only the newest of the waiting renders ran: {seen:?}"
         );
         assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+    }
+
+    /// The renders reported until every one of `last` has been, then any that follow soon.
+    fn rendered(rx: &mpsc::Receiver<Message>, last: &[(u64, u64)]) -> Vec<(u64, u64)> {
+        let mut seen = Vec::new();
+        let mut wait = Duration::from_secs(60);
+        while let Ok(Message::Rendered {
+            session,
+            generation,
+            ..
+        }) = rx.recv_timeout(wait)
+        {
+            seen.push((session, generation));
+            if last.iter().all(|l| seen.contains(l)) {
+                wait = Duration::from_millis(300);
+            }
+        }
+        seen
+    }
+
+    #[test]
+    fn two_sessions_each_keep_their_newest_render() {
+        let (renderer, rx) = renderer();
+        renderer.render(job_for(1, 1, 2000));
+        for generation in 2..=4 {
+            renderer.render(job_for(1, generation, 4));
+            renderer.render(job_for(2, generation, 4));
+        }
+        let seen = rendered(&rx, &[(1, 4), (2, 4)]);
+        assert!(
+            seen == [(1, 1), (1, 4), (2, 4)] || seen == [(1, 4), (2, 4)],
+            "each session's newest ran, after the first if it had started: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn a_session_that_left_the_screen_loses_its_waiting_render() {
+        let (renderer, rx) = renderer();
+        renderer.render(job_for(1, 1, 2000));
+        renderer.render(job_for(2, 1, 4));
+        renderer.render(job_for(3, 1, 4));
+        renderer.watch(&[1, 3]);
+        assert_eq!(rendered(&rx, &[(3, 1)]), [(1, 1), (3, 1)]);
     }
 }
