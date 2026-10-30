@@ -7,7 +7,7 @@ use iced::widget::{
     Column, Row, Space, button, canvas, center, checkbox, column, container, image, mouse_area,
     row, scrollable, slider, stack, text, text_input,
 };
-use iced::{Alignment, Color, ContentFit, Element, Fill, Rectangle};
+use iced::{Alignment, Color, ContentFit, Element, Fill, Point, Rectangle};
 
 use crate::app::{App, CropEdit, FILM_H, Message, PANEL_W, RAIL_W, Thumb};
 use crate::canvas::{CropOverlay, CurveEditor, HistogramChart, Stage};
@@ -124,6 +124,10 @@ impl App {
                 Some(
                     canvas(CropOverlay {
                         rect: mapping.rect(session.rect()),
+                        picture: session.canvas().corners().map(|p| {
+                            let (x, y) = mapping.on_screen(p);
+                            Point::new(x, y)
+                        }),
                         guides: session.guides,
                         pressed: session.grabbed().is_some(),
                     })

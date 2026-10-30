@@ -30,8 +30,24 @@ pub struct Stage<'a> {
 /// input; presses fall through to the stage.
 pub struct CropOverlay {
     pub rect: Rectangle,
+    /// The tilted picture's corners. Past them is empty canvas, drawn in a tone of its
+    /// own so it never reads as shaded picture.
+    pub picture: [Point; 4],
     pub guides: Guides,
     pub pressed: bool,
+}
+
+/// Empty canvas around a straightened picture: lighter than any shaded picture.
+const EMPTY_CANVAS: Color = Color::from_rgb(0.2, 0.2, 0.22);
+const DOT_RADIUS: f32 = 4.5;
+
+/// Where a handle's dot is drawn: on the crop's border, moved in just far enough to draw
+/// whole when that border lies on the stage's edge, as it does at Fit.
+fn dot_center(rect: Rectangle, handle: Handle, size: Size) -> Point {
+    let (x, y) = handle_point(rect, handle);
+    let reach = DOT_RADIUS + 1.0;
+    let keep = |v: f32, len: f32| v.clamp(reach, (len - reach).max(reach));
+    Point::new(keep(x, size.width), keep(y, size.height))
 }
 
 impl CropOverlay {
@@ -47,6 +63,21 @@ impl CropOverlay {
             &shade,
             Fill {
                 style: fill::Style::Solid(Color::from_rgba(0.06, 0.06, 0.07, alpha)),
+                rule: fill::Rule::EvenOdd,
+            },
+        );
+        let empty = Path::new(|p| {
+            p.rectangle(Point::ORIGIN, size);
+            p.move_to(self.picture[0]);
+            for &corner in &self.picture[1..] {
+                p.line_to(corner);
+            }
+            p.close();
+        });
+        frame.fill(
+            &empty,
+            Fill {
+                style: fill::Style::Solid(EMPTY_CANVAS),
                 rule: fill::Rule::EvenOdd,
             },
         );
@@ -70,8 +101,7 @@ impl CropOverlay {
             Stroke::default().with_color(Color::WHITE).with_width(1.0),
         );
         for handle in Handle::ALL {
-            let (x, y) = handle_point(r, handle);
-            let dot = Path::circle(Point::new(x, y), 4.5);
+            let dot = Path::circle(dot_center(r, handle, size), DOT_RADIUS);
             frame.fill(&dot, Color::WHITE);
             frame.stroke(
                 &dot,
@@ -365,5 +395,35 @@ impl Program<Message> for CurveEditor {
             frame.fill(&Path::circle(at(point.x, point.y), 4.0), color);
         }
         vec![frame.into_geometry()]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dots_on_a_crop_filling_the_stage_draw_whole() {
+        let size = Size::new(800.0, 500.0);
+        let full = Rectangle::new(Point::ORIGIN, size);
+        for handle in Handle::ALL {
+            let c = dot_center(full, handle, size);
+            assert!(
+                c.x - DOT_RADIUS >= 0.0
+                    && c.y - DOT_RADIUS >= 0.0
+                    && c.x + DOT_RADIUS <= size.width
+                    && c.y + DOT_RADIUS <= size.height,
+                "{handle:?} at {c:?}"
+            );
+        }
+        let inside = Rectangle::new(Point::new(100.0, 80.0), Size::new(300.0, 200.0));
+        for handle in Handle::ALL {
+            let (x, y) = handle_point(inside, handle);
+            assert_eq!(
+                dot_center(inside, handle, size),
+                Point::new(x, y),
+                "{handle:?}: away from the edge a dot sits on the border"
+            );
+        }
     }
 }

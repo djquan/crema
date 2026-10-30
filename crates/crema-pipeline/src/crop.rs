@@ -192,6 +192,12 @@ impl Canvas {
         )
     }
 
+    /// The tilted picture's corners, clockwise from its top-left.
+    pub fn corners(&self) -> [(f64, f64); 4] {
+        let (hw, hh) = self.half;
+        [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)].map(|p| self.tilted(p))
+    }
+
     pub fn contains(&self, p: (f64, f64)) -> bool {
         let (u, v) = self.upright(p);
         u.abs() <= self.half.0 + self.slack && v.abs() <= self.half.1 + self.slack
@@ -396,7 +402,7 @@ fn free_corner(
 ) -> Option<Rect> {
     let (x0, x1) = canvas.across(anchor.1)?;
     let (y0, y1) = canvas.down(anchor.0)?;
-    let mut region = image_polygon(canvas);
+    let mut region = canvas.corners().to_vec();
     // Each half-plane is n · p <= d.
     for (n, d) in [
         ((1.0, 0.0), x1),
@@ -447,14 +453,6 @@ fn free_edge(
         }
     }
     canvas.fits(rect).then_some(rect)
-}
-
-fn image_polygon(canvas: &Canvas) -> Vec<(f64, f64)> {
-    let (hw, hh) = canvas.half;
-    [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)]
-        .into_iter()
-        .map(|p| canvas.tilted(p))
-        .collect()
 }
 
 /// The part of a convex polygon where `n · p <= d`.
@@ -786,7 +784,7 @@ mod tests {
             let b = c.bounds();
             assert!(!c.fits(b), "{angle}: the bounds have empty corners");
             assert!(b.width > c.full().width && b.height > c.full().height);
-            for p in image_polygon(&c) {
+            for p in c.corners() {
                 assert!(
                     p.0 >= b.x - 0.5
                         && p.0 <= b.right() + 0.5
