@@ -21,7 +21,7 @@ use iced::widget::operation::{AbsoluteOffset, focus, scroll_to};
 use iced::window::{self, Screenshot};
 use iced::{Element, Point, Size, Subscription, Task, Theme, event, keyboard};
 
-use crate::app::{App, Effect, Message, Quit, ThumbImage};
+use crate::app::{App, Effect, Message, Quit, Severity, ThumbImage};
 use crate::disk;
 use crate::keymap::{self, KeySpec, Mods};
 use crate::script::{Op, Script};
@@ -158,7 +158,9 @@ impl Shell {
         });
 
         let (mut app, effects) = App::new(config, options.open, options.window);
-        app.notice = options.notice;
+        if let Some(notice) = options.notice {
+            app.tell(Severity::Error, notice);
+        }
         let mut shell = Shell {
             app,
             pool,
@@ -411,6 +413,10 @@ impl Shell {
                     None => iced::exit(),
                 }
             }
+            Effect::ExpireNotice { serial, after } => background("the notice timer", move || {
+                thread::sleep(after);
+                Some(Event::App(Message::NoticeExpired(serial)))
+            }),
             Effect::Trash(assets) => background("moving to the Trash", move || {
                 Some(Event::App(Message::Trashed(disk::trash(assets))))
             }),

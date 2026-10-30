@@ -3,7 +3,7 @@
 
 use crema_core::AssetId;
 
-use super::{App, Effect, FILM_H, Route, STATUS_H, TOOLBAR_H};
+use super::{App, Effect, FILM_H, Route, STATUS_H, Severity, TOOLBAR_H};
 use crate::compare::{Back, Compare, Pane, pair};
 use crate::viewer::{
     Pointer, Quality, Side, Viewer, WHEEL_STEP, Zoom, ZoomTo, pan, zoom_at, zoom_to,
@@ -50,7 +50,7 @@ impl App {
         }
         let selected = self.selection.in_order(self.library.shown());
         let Some((left, right)) = pair(&selected, self.selection.focus()) else {
-            self.notice = Some("Select two or more pictures to compare".into());
+            self.tell(Severity::Info, "Select two or more pictures to compare");
             return Vec::new();
         };
         let back = if self.viewer().is_some() {
@@ -60,6 +60,7 @@ impl App {
         };
         let mut effects = self.end_drag();
         effects.extend(self.finish_crop());
+        self.keep_history();
         let kept = match std::mem::replace(&mut self.route, Route::Grid) {
             Route::Viewer(viewer) if viewer.asset == left => Some(*viewer),
             _ => None,

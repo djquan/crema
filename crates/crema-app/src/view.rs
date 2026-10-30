@@ -4,7 +4,7 @@ use iced::widget::{
     Column, Row, Space, button, center, checkbox, column, container, image, mouse_area, opaque,
     pick_list, row, scrollable, slider, stack, text, text_input, tooltip,
 };
-use iced::{Alignment, ContentFit, Element, Fill};
+use iced::{Alignment, Color, ContentFit, Element, Fill};
 
 use crate::app::{
     App, Dialog, FILTER_BAR_H, FilterItem, Message, PasteSheet, Quit, Route, SIDEBAR_W, STATUS_H,
@@ -431,12 +431,12 @@ impl App {
         let warned = activity.is_empty() && !self.scan_warnings.is_empty();
         let status = self.status();
         let room = status_side_width(self.main_width(), &status);
-        let notice = |words: String, press: Message| -> Element<'_, Message> {
+        let notice = |words: String, color: Color, press: Message| -> Element<'_, Message> {
             tooltip(
                 button(
                     text(clipped(&words, room))
                         .size(11)
-                        .color(style::REJECT)
+                        .color(color)
                         .wrapping(Wrapping::None),
                 )
                 .on_press(press)
@@ -451,8 +451,12 @@ impl App {
             .into()
         };
         let right: Element<'_, Message> = match (self.unsaved_notice(), &self.notice) {
-            (Some(unsaved), _) => notice(unsaved, Message::ShowUnsaved),
-            (None, Some(words)) => notice(words.clone(), Message::DismissNotice),
+            (Some(unsaved), _) => notice(unsaved, style::REJECT, Message::ShowUnsaved),
+            (None, Some(said)) => notice(
+                said.words.clone(),
+                style::severity(said.severity),
+                Message::DismissNotice,
+            ),
             (None, None) => Space::new().into(),
         };
         container(
@@ -713,7 +717,7 @@ fn pin_badge<'a>() -> Element<'a, Message> {
         .into()
 }
 
-fn badge<'a>(label: &str, color: iced::Color) -> Element<'a, Message> {
+fn badge<'a>(label: &str, color: Color) -> Element<'a, Message> {
     container(text(label.to_owned()).size(10).color(color))
         .padding([1, 4])
         .style(style::badge(style::BADGE))

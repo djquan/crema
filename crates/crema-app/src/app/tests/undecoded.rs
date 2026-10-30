@@ -54,7 +54,7 @@ fn paste_skips_a_heic_and_says_so() {
         .collect();
     assert_eq!(written, ["DSC00294.ARW"]);
     assert_eq!(h.meta(HEIC).edits, EditParams::default());
-    let notice = h.app.notice.clone().unwrap_or_default();
+    let notice = h.app.notice_words().unwrap_or_default().to_owned();
     assert!(
         notice.starts_with("Edits not pasted onto 1 HEIC"),
         "{notice}"
@@ -69,7 +69,7 @@ fn export_leaves_out_a_heic_before_it_starts() {
     h.send(Message::CellPressed(h.id(HEIC)));
     h.key("cmd+e");
     assert_eq!(h.app.dialog, None, "nothing to export");
-    let notice = h.app.notice.clone().unwrap_or_default();
+    let notice = h.app.notice_words().unwrap_or_default().to_owned();
     assert!(
         notice.starts_with("Nothing to export: Crema does not decode HEIC"),
         "{notice}"

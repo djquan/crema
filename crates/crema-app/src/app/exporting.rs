@@ -1,6 +1,6 @@
 //! The export sheet half of `App::update`.
 
-use super::{App, Dialog, Effect, Message, NOT_DECODED, develops};
+use super::{App, Dialog, Effect, Message, NOT_DECODED, Severity, develops};
 use crate::export::{self, ExportSheet, Phase, Progress};
 use crema_library::AfterExport;
 
@@ -32,7 +32,10 @@ impl App {
             .partition(|&id| self.library.asset(id).is_some_and(develops));
         if ids.is_empty() {
             if !skipped.is_empty() {
-                self.notice = Some(format!("Nothing to export: {NOT_DECODED}"));
+                self.tell(
+                    Severity::Warning,
+                    format!("Nothing to export: {NOT_DECODED}"),
+                );
             }
             return Vec::new();
         }

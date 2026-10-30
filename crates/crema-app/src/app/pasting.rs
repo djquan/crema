@@ -2,7 +2,7 @@
 
 use crema_core::{AssetId, EditParams};
 
-use super::{App, Dialog, Effect, NOT_DECODED, develops, thousands};
+use super::{App, Dialog, Effect, NOT_DECODED, Severity, develops, thousands};
 use crate::panel::Section;
 
 /// Edits on the clipboard, and whether they came from a RAW, whose White Balance means
@@ -157,10 +157,13 @@ impl App {
             }
         }
         if skipped > 0 {
-            self.notice = Some(format!(
-                "Edits not pasted onto {} HEIC: {NOT_DECODED}",
-                thousands(skipped)
-            ));
+            self.tell(
+                Severity::Warning,
+                format!(
+                    "Edits not pasted onto {} HEIC: {NOT_DECODED}",
+                    thousands(skipped)
+                ),
+            );
         }
         effects
     }

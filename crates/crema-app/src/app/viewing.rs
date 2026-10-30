@@ -1,17 +1,53 @@
 //! The viewer and editor half of `App::update`.
 
-use crema_core::{Asset, AssetId, CurvePoint, EditParams};
+use std::collections::VecDeque;
+
+use crema_core::{Asset, AssetId, CurvePoint, EditParams, History};
 use crema_io::xmp::SidecarChange;
 
 use super::comparing::pane_of;
 use super::cropping::{set_knob, shown_geometry};
-use super::{App, Effect, FILM_H, Message, PANEL_W, RAIL_W, Route, STATUS_H, TOOLBAR_H, Thumb};
+use super::{
+    App, Effect, FILM_H, Message, PANEL_W, RAIL_W, Route, STATUS_H, Severity, TOOLBAR_H, Thumb,
+};
 use crate::compare::Pane;
 use crate::panel::Section;
 use crate::viewer::{
     Channel, Drag, Frame, Picker, Placement, Pointer, Quality, Side, Source, Viewer, WHEEL_STEP,
     ZoomTo, pan, zoom_at, zoom_to,
 };
+
+/// Pictures whose undo history outlives the viewer leaving them.
+pub(super) const HISTORIES_KEPT: usize = 64;
+
+/// The undo histories of the pictures left most recently, newest first, for this session.
+#[derive(Debug, Default)]
+pub(super) struct Histories(pub(super) VecDeque<(AssetId, History)>);
+
+impl Histories {
+    fn keep(&mut self, id: AssetId, history: History) {
+        self.forget(&[id]);
+        self.0.push_front((id, history));
+        self.0.truncate(HISTORIES_KEPT);
+    }
+
+    /// `id`'s history, carrying on from `edits`: a change made while the picture was not
+    /// open is one more step to undo.
+    fn resume(&self, id: AssetId, edits: &EditParams) -> History {
+        match self.0.iter().find(|(kept, _)| *kept == id) {
+            Some((_, history)) => {
+                let mut history = history.clone();
+                history.push(edits.clone());
+                history
+            }
+            None => History::new(edits.clone()),
+        }
+    }
+
+    pub(super) fn forget(&mut self, ids: &[AssetId]) {
+        self.0.retain(|(id, _)| !ids.contains(id));
+    }
+}
 
 /// How close, in curve units, a press must be to grab a point.
 const CURVE_GRAB: f32 = 0.04;
@@ -83,7 +119,7 @@ impl App {
                     return Vec::new();
                 };
                 if let Err(reason) = viewer.detailed(rect, result) {
-                    self.notice = Some(reason);
+                    self.tell(Severity::Error, reason);
                 }
                 self.render(Quality::Full)
             }
@@ -106,7 +142,7 @@ impl App {
                     Ok(_) => Vec::new(),
                     Err(reason) => {
                         viewer.renders.finished(generation);
-                        self.notice = Some(reason);
+                        self.tell(Severity::Error, reason);
                         Vec::new()
                     }
                 }
@@ -322,7 +358,7 @@ impl App {
             path.clone(),
             self.next_session,
             side,
-            meta.edits.clone(),
+            self.histories.resume(id, &meta.edits),
             self.panel_layout,
         );
         if let Some(
@@ -349,8 +385,19 @@ impl App {
         if let Some(viewer) = self.viewer() {
             self.panel_layout = viewer.layout();
         }
+        self.keep_history();
         self.route = Route::Grid;
         effects
+    }
+
+    /// Keeps the viewer's undo history for coming back.
+    pub(super) fn keep_history(&mut self) {
+        if let Some(viewer) = self.viewer()
+            && (viewer.history().can_undo() || viewer.history().can_redo())
+        {
+            let (id, history) = (viewer.asset, viewer.history().clone());
+            self.histories.keep(id, history);
+        }
     }
 
     /// Records and saves a drag still in progress, as when nothing will release it. A
@@ -458,16 +505,22 @@ impl App {
         let Some(viewer) = self.editor() else {
             return Vec::new();
         };
-        if !viewer.undo() {
-            return Vec::new();
+        if viewer.undo() {
+            self.edited()
+        } else {
+            self.tell(Severity::Info, "Nothing to undo");
+            Vec::new()
         }
-        self.edited()
     }
 
     pub(super) fn redo(&mut self) -> Vec<Effect> {
-        if self.editor().is_some_and(Viewer::redo) {
+        let Some(viewer) = self.editor() else {
+            return Vec::new();
+        };
+        if viewer.redo() {
             self.edited()
         } else {
+            self.tell(Severity::Info, "Nothing to redo");
             Vec::new()
         }
     }

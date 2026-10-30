@@ -55,7 +55,7 @@ fn compare_needs_two_selected() {
     h.click(h.position(JPEG), Mods::NONE);
     h.key("k");
     assert!(h.app.compare().is_none());
-    assert!(h.app.notice.as_deref().is_some_and(|n| n.contains("two")));
+    assert!(h.app.notice_words().is_some_and(|n| n.contains("two")));
     assert!(h.opens.is_empty());
 }
 

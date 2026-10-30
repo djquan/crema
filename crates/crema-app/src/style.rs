@@ -3,6 +3,8 @@
 use iced::widget::{button, container, text_input};
 use iced::{Background, Border, Color, Theme, color};
 
+use crate::app::Severity;
+
 pub const GRID_BG: Color = color!(0x1f1f21);
 pub const CHROME: Color = color!(0x282828);
 pub const FILTER_BAR: Color = color!(0x161519);
@@ -28,6 +30,15 @@ pub const PANEL: Color = color!(0x323234);
 pub const RED: Color = color!(0xe05050);
 pub const GREEN: Color = color!(0x50c060);
 pub const BLUE: Color = color!(0x5080f0);
+
+/// The color a notice of this severity is written in.
+pub fn severity(severity: Severity) -> Color {
+    match severity {
+        Severity::Info => LABEL,
+        Severity::Warning => PICK,
+        Severity::Error => REJECT,
+    }
+}
 
 pub fn theme() -> Theme {
     Theme::custom(

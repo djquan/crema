@@ -108,6 +108,36 @@ pub enum Dialog {
     ScanWarnings,
 }
 
+/// How much a notice matters, which sets its color and how long it stays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Severity {
+    /// Something the user just did took effect.
+    Info,
+    /// Something was left undone, with nothing lost.
+    Warning,
+    /// Something failed. Stays until dismissed or replaced.
+    Error,
+}
+
+impl Severity {
+    /// How long a notice stays, unless it stays until dismissed.
+    fn lifetime(self) -> Option<std::time::Duration> {
+        match self {
+            Severity::Info => Some(std::time::Duration::from_secs(4)),
+            Severity::Warning => Some(std::time::Duration::from_secs(10)),
+            Severity::Error => None,
+        }
+    }
+}
+
+/// What the status bar says. `serial` tells it from a later notice with the same words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Notice {
+    pub words: String,
+    pub severity: Severity,
+    serial: u64,
+}
+
 /// A file the scan could not read in full, and what went wrong.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScanNote {
@@ -313,6 +343,8 @@ pub enum Message {
     AddFolder,
     ToggleSidebar,
     DismissNotice,
+    /// The notice with this serial has been up for its lifetime.
+    NoticeExpired(u64),
     ShowScanWarnings,
     ScrollHelp(f32),
     ScaleFactor(f32),
@@ -473,6 +505,11 @@ pub enum Effect {
         round: u32,
         after: std::time::Duration,
     },
+    /// Send `Message::NoticeExpired(serial)` after `after`.
+    ExpireNotice {
+        serial: u64,
+        after: std::time::Duration,
+    },
     /// Close the window and end the program.
     Exit,
     Trash(Vec<(AssetId, Asset)>),
@@ -549,7 +586,10 @@ pub struct App {
     pub(crate) folder_input: String,
     saves: Saves,
     quit: Option<Quit>,
-    pub(crate) notice: Option<String>,
+    pub(crate) notice: Option<Notice>,
+    next_notice: u64,
+    /// The newest notice whose lifetime has been asked for.
+    timed_notice: u64,
     next_ticket: u64,
     next_session: u64,
     /// The side panel as the last viewer left it.
@@ -559,6 +599,7 @@ pub struct App {
     pub(crate) clipboard: Option<Copied>,
     /// The asset whose edits changed last in the viewer, for Paste Most Recent Edit.
     last_edited: Option<AssetId>,
+    histories: viewing::Histories,
     pub(crate) keyword_clipboard: Option<BTreeSet<KeywordPath>>,
     /// What the keyword Add field holds.
     keyword_entry: String,
@@ -624,12 +665,15 @@ impl App {
             saves: Saves::default(),
             quit: None,
             notice: None,
+            next_notice: 0,
+            timed_notice: 0,
             next_ticket: 0,
             next_session: 0,
             panel_layout: PanelLayout::default(),
             scale_factor: 1.0,
             clipboard: None,
             last_edited: None,
+            histories: viewing::Histories::default(),
             keyword_clipboard: None,
             keyword_entry: String::new(),
             next_batch: 0,
@@ -642,6 +686,35 @@ impl App {
     }
 
     pub fn update(&mut self, message: Message) -> Vec<Effect> {
+        let mut effects = self.handle(message);
+        if let Some(notice) = &self.notice
+            && notice.serial != self.timed_notice
+            && let Some(after) = notice.severity.lifetime()
+        {
+            self.timed_notice = notice.serial;
+            effects.push(Effect::ExpireNotice {
+                serial: notice.serial,
+                after,
+            });
+        }
+        effects
+    }
+
+    /// Puts `words` on the status bar in place of any notice there.
+    pub fn tell(&mut self, severity: Severity, words: impl Into<String>) {
+        self.next_notice += 1;
+        self.notice = Some(Notice {
+            words: words.into(),
+            severity,
+            serial: self.next_notice,
+        });
+    }
+
+    pub fn notice_words(&self) -> Option<&str> {
+        self.notice.as_ref().map(|n| n.words.as_str())
+    }
+
+    fn handle(&mut self, message: Message) -> Vec<Effect> {
         if self.dialog.is_some() && acts_behind_a_dialog(&message) {
             return Vec::new();
         }
@@ -654,9 +727,11 @@ impl App {
                 if generation != self.scan_generation {
                     return Vec::new();
                 }
-                if arrivals.is_empty() && self.library.total() == 0 {
-                    let first = warnings.first().map(|w| w.text.clone());
-                    self.notice = first.or(self.notice.take());
+                if arrivals.is_empty()
+                    && self.library.total() == 0
+                    && let Some(first) = warnings.first()
+                {
+                    self.tell(Severity::Error, first.text.clone());
                 }
                 for arrival in &arrivals {
                     let asset = &arrival.scanned.asset;
@@ -705,7 +780,10 @@ impl App {
             }
             Message::Written(written) => self.written(written),
             Message::NotCached(reason) => {
-                self.notice = Some(format!("Thumbnails are not being cached: {reason}"));
+                self.tell(
+                    Severity::Warning,
+                    format!("Thumbnails are not being cached: {reason}"),
+                );
                 Vec::new()
             }
             Message::RetryWrites(round) => self.retry_writes(round),
@@ -753,16 +831,18 @@ impl App {
                     self.abandoned_thumbs.remove(id);
                 }
                 self.saves.forget(&gone);
+                self.histories.forget(&gone);
                 self.library.remove(&gone);
                 if let Some(first) = failures.first() {
-                    self.notice = Some(match failures.len() {
+                    let words = match failures.len() {
                         1 => format!("Not moved to the Trash: {}", first.reason),
                         n => format!(
                             "{} items not moved to the Trash: {}",
                             thousands(n),
                             first.reason
                         ),
-                    });
+                    };
+                    self.tell(Severity::Error, words);
                 }
                 match self.folder {
                     Some(index) if failures.iter().any(|f| f.partial) => self.open_folder(index),
@@ -770,7 +850,7 @@ impl App {
                 }
             }
             Message::Failed(reason) => {
-                self.notice = Some(reason);
+                self.tell(Severity::Error, reason);
                 Vec::new()
             }
             Message::Key(key, mods) => match keymap::lookup(key, mods, self.scope()) {
@@ -938,6 +1018,12 @@ impl App {
             }
             Message::DismissNotice => {
                 self.notice = None;
+                Vec::new()
+            }
+            Message::NoticeExpired(serial) => {
+                if self.notice.as_ref().is_some_and(|n| n.serial == serial) {
+                    self.notice = None;
+                }
                 Vec::new()
             }
             Message::WindowMoved(position) => {
@@ -1196,7 +1282,12 @@ impl App {
         };
         vec![Effect::CheckRoot {
             generation: self.scan_generation,
-            folder: self.saves.folder_missing.as_ref().unwrap_or(&root.path).clone(),
+            folder: self
+                .saves
+                .folder_missing
+                .as_ref()
+                .unwrap_or(&root.path)
+                .clone(),
             by,
         }]
     }
@@ -1486,7 +1577,7 @@ impl App {
             Action::NextFilter => {
                 let next = FilterItem::next_quick(&self.config.last_query);
                 (self.config.last_query.rating, self.config.last_query.flag) = next.criteria();
-                self.notice = Some(format!("Filter: {next}"));
+                self.tell(Severity::Info, format!("Filter: {next}"));
                 self.query_changed()
             }
             Action::Open => match self.selection.focus() {

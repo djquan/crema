@@ -3,6 +3,7 @@
 use crema_core::CurvePoint;
 
 use super::*;
+use crate::app::viewing::HISTORIES_KEPT;
 use crate::crop::Preset;
 use crate::panel::Knob;
 use crate::viewer::Drag;
@@ -262,4 +263,130 @@ fn the_eyedropper_samples_the_spot_clicked_while_the_original_shows() {
         expected,
         "the uncropped original is on screen, so its pixel is the one sampled"
     );
+}
+
+fn exposure(h: &Harness) -> f32 {
+    h.viewer().history().current().tone.params.exposure_ev
+}
+
+#[test]
+fn undo_still_works_after_leaving_the_picture_and_coming_back() {
+    let mut h = Harness::fixtures();
+    h.send(Message::CellPressed(h.id(JPEG)));
+    h.view(JPEG);
+    h.send(Message::SetKnob(Knob::Exposure, 0.5));
+    h.send(Message::SetKnob(Knob::Exposure, 0.7));
+    h.key("Right");
+    assert_ne!(h.viewing().as_deref(), Some(JPEG));
+    h.key("Left");
+    assert_eq!(h.viewing().as_deref(), Some(JPEG));
+    assert_eq!(exposure(&h), 0.7);
+    h.key("cmd+z");
+    assert_eq!(exposure(&h), 0.5);
+    h.flush_writes();
+    assert_eq!(
+        xmp::read(h.app.library.asset(h.id(JPEG)).unwrap())
+            .unwrap()
+            .edits
+            .unwrap()
+            .tone
+            .params
+            .exposure_ev,
+        0.5,
+        "the undo saved"
+    );
+    h.key("shift+cmd+z");
+    assert_eq!(exposure(&h), 0.7, "redo came along too");
+}
+
+#[test]
+fn undo_survives_the_grid_and_compare() {
+    let mut h = Harness::fixtures();
+    h.send(Message::CellPressed(h.id(JPEG)));
+    h.view(JPEG);
+    h.send(Message::SetKnob(Knob::Exposure, 0.5));
+    h.key("Escape");
+    assert!(h.app.viewer().is_none());
+    h.view(JPEG);
+    h.key("cmd+z");
+    assert_eq!(exposure(&h), 0.0, "through the grid");
+
+    h.key("shift+cmd+z");
+    let other = h.id("IMG_4095.DNG");
+    h.send(Message::Modifiers(Mods::COMMAND));
+    h.send(Message::CellPressed(other));
+    h.send(Message::Modifiers(Mods::NONE));
+    h.send(Message::Action(Action::ToggleCompare));
+    assert!(h.app.compare().is_some());
+    h.send(Message::Action(Action::ToggleCompare));
+    h.send(Message::Action(Action::Close));
+    h.view(JPEG);
+    assert_eq!(exposure(&h), 0.5);
+    h.key("cmd+z");
+    assert_eq!(exposure(&h), 0.0, "through compare");
+}
+
+#[test]
+fn a_change_made_elsewhere_while_away_is_one_more_step_to_undo() {
+    let mut h = Harness::fixtures();
+    h.send(Message::CellPressed(h.id(JPEG)));
+    h.view(JPEG);
+    h.send(Message::SetKnob(Knob::Exposure, 0.5));
+    h.key("Escape");
+    let id = h.id(JPEG);
+    let mut pasted = h.app.library.meta(id).unwrap().edits.clone();
+    pasted.tone.params.exposure_ev = 0.9;
+    h.app.library.meta_mut(id).unwrap().edits = pasted;
+    h.view(JPEG);
+    assert_eq!(exposure(&h), 0.9, "what the library holds is what shows");
+    h.key("cmd+z");
+    assert_eq!(exposure(&h), 0.5);
+}
+
+#[test]
+fn nothing_to_undo_says_so() {
+    let mut h = Harness::fixtures();
+    h.view(JPEG);
+    h.key("cmd+z");
+    assert_eq!(h.app.notice_words(), Some("Nothing to undo"));
+    assert_eq!(h.app.notice.as_ref().unwrap().severity, Severity::Info);
+    h.key("shift+cmd+z");
+    assert_eq!(h.app.notice_words(), Some("Nothing to redo"));
+    assert!(h.writes.is_empty());
+}
+
+#[test]
+fn only_the_last_64_pictures_keep_their_undo() {
+    let mut app = big_library(70);
+    let ids: Vec<AssetId> = app.library.shown().to_vec();
+    for &id in &ids {
+        app.update(Message::CellOpened(id));
+        app.viewer_mut().unwrap().record({
+            let mut edits = EditParams::default();
+            edits.tone.params.exposure_ev = 1.0;
+            edits
+        });
+        app.update(Message::Action(Action::Close));
+    }
+    app.update(Message::CellOpened(ids[0]));
+    assert!(
+        !app.viewer().unwrap().history().can_undo(),
+        "the oldest fell out"
+    );
+    app.update(Message::Action(Action::Close));
+    app.update(Message::CellOpened(ids[69]));
+    assert!(app.viewer().unwrap().history().can_undo());
+    assert!(app.histories.0.len() <= HISTORIES_KEPT);
+}
+
+#[test]
+fn a_trashed_picture_takes_its_undo_with_it() {
+    let mut h = Harness::fixtures();
+    h.send(Message::CellPressed(h.id(JPEG)));
+    h.view(JPEG);
+    h.send(Message::SetKnob(Knob::Exposure, 0.5));
+    h.key("Escape");
+    let id = h.id(JPEG);
+    h.send(Message::Trashed(vec![(id, Ok(()))]));
+    assert!(h.app.histories.0.is_empty());
 }

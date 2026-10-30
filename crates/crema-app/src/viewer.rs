@@ -608,7 +608,7 @@ impl Viewer {
         path: PathBuf,
         session: u64,
         side: Side,
-        edits: EditParams,
+        history: History,
         layout: PanelLayout,
     ) -> Viewer {
         Viewer {
@@ -619,7 +619,7 @@ impl Viewer {
             source: Source::Loading,
             detail: None,
             asked: None,
-            history: History::new(edits),
+            history,
             drag: None,
             frame: None,
             zoom: Zoom::Fit,

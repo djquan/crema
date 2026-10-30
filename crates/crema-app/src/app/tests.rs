@@ -46,6 +46,8 @@ struct Harness {
     exits: usize,
     /// Timed checks of the open folder, run by `tick_root`.
     root_timers: Vec<(u64, PathBuf)>,
+    /// When the notices on screen go away.
+    notice_timers: Vec<(u64, Duration)>,
 }
 
 impl Harness {
@@ -77,6 +79,7 @@ impl Harness {
             flushes: 0,
             exits: 0,
             root_timers: Vec::new(),
+            notice_timers: Vec::new(),
         };
         harness.perform(effects);
         harness
@@ -185,6 +188,7 @@ impl Harness {
                     folder,
                     by: RootCheck::Timer,
                 } => self.root_timers.push((generation, folder)),
+                Effect::ExpireNotice { serial, after } => self.notice_timers.push((serial, after)),
                 Effect::Exit => self.exits += 1,
             }
         }
@@ -916,7 +920,7 @@ fn delete_asks_first_and_trashes_the_selection_with_its_pairs() {
     assert_eq!(h.names().len(), 6);
     assert!(!h.names().contains(&"P8020007.ORF".to_string()));
     assert_eq!(
-        h.app.notice.as_deref(),
+        h.app.notice_words(),
         Some("Not moved to the Trash: P8050110.xmp is locked")
     );
     assert_eq!(h.focused().as_deref(), Some("P8050110.ORF"));
@@ -945,7 +949,7 @@ fn a_trash_that_moved_part_of_an_asset_rescans_the_folder() {
         ),
     ]));
     assert_eq!(
-        h.app.notice.as_deref(),
+        h.app.notice_words(),
         Some("2 items not moved to the Trash: P8050110.JPG: denied")
     );
     assert!(
@@ -1113,7 +1117,7 @@ fn the_quick_filter_key_goes_round_and_cmd_f_focuses_the_search() {
     ] {
         h.key("f");
         assert_eq!(item(&h), Some(want));
-        assert_eq!(h.app.notice.as_deref(), Some(words));
+        assert_eq!(h.app.notice_words(), Some(words));
     }
     h.send(Message::Filter(FilterItem::Five));
     h.key("f");
@@ -1261,7 +1265,7 @@ fn a_thumbnail_cache_failure_shows_as_a_notice() {
     let mut h = Harness::fixtures();
     h.send(Message::NotCached("No space left on device".into()));
     assert_eq!(
-        h.app.notice.as_deref(),
+        h.app.notice_words(),
         Some("Thumbnails are not being cached: No space left on device")
     );
 }
@@ -2506,6 +2510,7 @@ mod cropping;
 mod editing;
 mod exporting;
 mod keywording;
+mod notices;
 mod pasting;
 mod saving;
 mod settings;
