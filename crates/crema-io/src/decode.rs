@@ -173,8 +173,17 @@ const DECODE_BUDGET: u64 = 2 << 30;
 
 #[derive(Default)]
 struct Gate {
-    used: std::sync::Mutex<u64>,
+    queue: std::sync::Mutex<Queue>,
     freed: std::sync::Condvar,
+}
+
+/// Bytes held, and the tickets that keep waiters in order, so a large decode that must wait
+/// for room is not overtaken by a stream of small ones.
+#[derive(Default)]
+struct Queue {
+    used: u64,
+    issued: u64,
+    admitted: u64,
 }
 
 static GATE: std::sync::LazyLock<Gate> = std::sync::LazyLock::new(Gate::default);
@@ -188,19 +197,23 @@ struct Permit {
 impl Gate {
     fn admit(&'static self, cost: u64, budget: u64) -> Permit {
         let cost = cost.clamp(1, budget);
-        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
-        while *used + cost > budget {
-            used = self.freed.wait(used).unwrap_or_else(|e| e.into_inner());
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let ticket = queue.issued;
+        queue.issued += 1;
+        while queue.admitted != ticket || queue.used + cost > budget {
+            queue = self.freed.wait(queue).unwrap_or_else(|e| e.into_inner());
         }
-        *used += cost;
+        queue.admitted += 1;
+        queue.used += cost;
+        self.freed.notify_all();
         Permit { gate: self, cost }
     }
 }
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        let mut used = self.gate.used.lock().unwrap_or_else(|e| e.into_inner());
-        *used -= self.cost;
+        let mut queue = self.gate.queue.lock().unwrap_or_else(|e| e.into_inner());
+        queue.used -= self.cost;
         self.gate.freed.notify_all();
     }
 }
@@ -1344,7 +1357,42 @@ mod tests {
         let alone = LOCAL.admit(1000, 10);
         assert_eq!(alone.cost, 10, "one decode over the budget runs alone");
         drop(alone);
-        assert_eq!(*LOCAL.used.lock().unwrap(), 0);
+        assert_eq!(LOCAL.queue.lock().unwrap().used, 0);
+    }
+
+    #[test]
+    fn the_gate_admits_in_arrival_order() {
+        static LOCAL: std::sync::LazyLock<Gate> = std::sync::LazyLock::new(Gate::default);
+        let holder = LOCAL.admit(1, 10);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wait_until_queued = |waiting: u64| {
+            while LOCAL.queue.lock().unwrap().issued < waiting {
+                std::thread::yield_now();
+            }
+        };
+        let big_tx = tx.clone();
+        let big = std::thread::spawn(move || {
+            let permit = LOCAL.admit(10, 10);
+            big_tx.send("big").unwrap();
+            drop(permit);
+        });
+        wait_until_queued(2);
+        let small = std::thread::spawn(move || {
+            let permit = LOCAL.admit(1, 10);
+            tx.send("small").unwrap();
+            drop(permit);
+        });
+        wait_until_queued(3);
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "the small decode fits, and still waits behind the big one"
+        );
+        drop(holder);
+        assert_eq!(rx.recv().unwrap(), "big");
+        assert_eq!(rx.recv().unwrap(), "small");
+        big.join().unwrap();
+        small.join().unwrap();
     }
 
     /// `image` as it shows upright.
