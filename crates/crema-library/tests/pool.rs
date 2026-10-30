@@ -1,0 +1,222 @@
+mod common;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+use common::TempDir;
+use crema_core::{Asset, AssetId, EditParams, File};
+use crema_library::{PriorityPool, ThumbCache, ThumbError, ThumbSource, thumb_pool};
+
+fn id(n: usize) -> AssetId {
+    Asset::Single(File::new(PathBuf::from(format!("/p/{n}.jpg"))).unwrap()).id()
+}
+
+/// Holds every job until opened, and reports each job as it starts.
+struct Gate {
+    open: Mutex<bool>,
+    opened: Condvar,
+    started: Mutex<Sender<usize>>,
+}
+
+impl Gate {
+    fn new() -> (Arc<Gate>, Receiver<usize>) {
+        let (tx, rx) = mpsc::channel();
+        let gate = Gate {
+            open: Mutex::new(false),
+            opened: Condvar::new(),
+            started: Mutex::new(tx),
+        };
+        (Arc::new(gate), rx)
+    }
+
+    fn pass(&self, n: usize) -> usize {
+        let _ = self.started.lock().unwrap().send(n);
+        let mut open = self.open.lock().unwrap();
+        while !*open {
+            open = self.opened.wait(open).unwrap();
+        }
+        n
+    }
+
+    fn open(&self) {
+        *self.open.lock().unwrap() = true;
+        self.opened.notify_all();
+    }
+}
+
+/// A pool whose `workers` threads are each parked inside a blocker job, so everything
+/// requested afterwards waits in the queue until the gate opens.
+fn parked(workers: usize) -> (PriorityPool<usize>, Receiver<(AssetId, usize)>, Arc<Gate>) {
+    let (gate, started) = Gate::new();
+    let worker_gate = Arc::clone(&gate);
+    let (pool, results) = PriorityPool::new(workers, move |n| worker_gate.pass(n));
+    for blocker in 0..workers {
+        pool.request(id(1000 + blocker), 0, 1000 + blocker);
+    }
+    for _ in 0..workers {
+        started
+            .recv_timeout(Duration::from_secs(5))
+            .expect("blocker started");
+    }
+    assert_eq!(pool.pending(), 0);
+    (pool, results, gate)
+}
+
+fn drain(
+    pool: PriorityPool<usize>,
+    results: Receiver<(AssetId, usize)>,
+    gate: &Gate,
+) -> Vec<usize> {
+    gate.open();
+    pool.finish();
+    results
+        .iter()
+        .map(|(asset, n)| {
+            assert_eq!(asset, id(n), "result carries its asset's id");
+            n
+        })
+        .filter(|n| *n < 1000)
+        .collect()
+}
+
+#[test]
+fn without_a_viewport_jobs_run_top_down() {
+    let (pool, results, gate) = parked(1);
+    for n in [5, 2, 9, 0, 7] {
+        pool.request(id(n), n, n);
+    }
+    assert_eq!(drain(pool, results, &gate), vec![0, 2, 5, 7, 9]);
+}
+
+#[test]
+fn jobs_run_nearest_the_viewport_first_and_far_ones_are_dropped() {
+    let (pool, results, gate) = parked(1);
+    for n in 0..20 {
+        pool.request(id(n), n, n);
+    }
+    assert_eq!(pool.pending(), 20);
+    pool.reprioritize(10..12);
+    assert_eq!(
+        pool.pending(),
+        6,
+        "8..=13 is the viewport plus one screen each way"
+    );
+    assert_eq!(drain(pool, results, &gate), vec![10, 11, 9, 12, 8, 13]);
+}
+
+#[test]
+fn requests_after_a_reprioritize_are_ranked_against_the_viewport() {
+    let (pool, results, gate) = parked(1);
+    pool.reprioritize(50..60);
+    for n in [0, 55, 61, 49, 100] {
+        pool.request(id(n), n, n);
+    }
+    assert_eq!(drain(pool, results, &gate), vec![55, 49, 61, 100, 0]);
+}
+
+#[test]
+fn scrolling_back_and_forth_keeps_only_the_latest_window() {
+    let (pool, results, gate) = parked(1);
+    for n in 0..100 {
+        pool.request(id(n), n, n);
+    }
+    pool.reprioritize(0..10);
+    pool.reprioritize(40..50);
+    assert_eq!(
+        pool.pending(),
+        0,
+        "nothing requested lies near 40..50 any more"
+    );
+    for n in 40..50 {
+        pool.request(id(n), n, n);
+    }
+    assert_eq!(drain(pool, results, &gate), (40..50).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_repeated_request_replaces_the_waiting_one() {
+    let (gate, started) = Gate::new();
+    let worker_gate = Arc::clone(&gate);
+    let (pool, results) = PriorityPool::new(1, move |(n, label): (usize, &'static str)| {
+        (worker_gate.pass(n), label)
+    });
+    pool.request(id(1000), 0, (1000, "blocker"));
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    pool.request(id(3), 3, (3, "stale"));
+    pool.request(id(4), 4, (4, "four"));
+    pool.request(id(3), 1, (3, "fresh"));
+    assert_eq!(pool.pending(), 2);
+    gate.open();
+    pool.finish();
+    let got: Vec<(usize, &str)> = results.iter().map(|(_, r)| r).collect();
+    assert_eq!(got, vec![(1000, "blocker"), (3, "fresh"), (4, "four")]);
+}
+
+#[test]
+fn two_workers_run_jobs_at_the_same_time() {
+    let (pool, results, gate) = parked(2);
+    pool.request(id(1), 1, 1);
+    assert_eq!(pool.pending(), 1, "both workers are busy with blockers");
+    let finished = drain(pool, results, &gate);
+    assert_eq!(finished, vec![1]);
+}
+
+#[test]
+fn clear_and_drop_discard_jobs_that_have_not_started() {
+    let (pool, results, gate) = parked(1);
+    for n in 0..10 {
+        pool.request(id(n), n, n);
+    }
+    pool.clear();
+    assert_eq!(pool.pending(), 0);
+    pool.request(id(42), 0, 42);
+    assert_eq!(drain(pool, results, &gate), vec![42]);
+
+    let (pool, results, gate) = parked(1);
+    for n in 0..10 {
+        pool.request(id(n), n, n);
+    }
+    let dropper = std::thread::spawn(move || drop(pool));
+    std::thread::sleep(Duration::from_millis(50));
+    gate.open();
+    dropper.join().unwrap();
+    let ran: Vec<usize> = results.iter().map(|(_, n)| n).collect();
+    assert_eq!(ran, vec![1000], "only the job in flight finishes");
+}
+
+#[test]
+fn workers_stop_when_the_receiver_is_gone() {
+    let (pool, results) = PriorityPool::new(2, |n: usize| n);
+    drop(results);
+    for n in 0..10 {
+        pool.request(id(n), n, n);
+    }
+    pool.finish();
+}
+
+#[test]
+fn the_thumbnail_pool_delivers_each_asset_by_id() {
+    let files = TempDir::new("pool-files");
+    let cache_dir = TempDir::new("pool-cache");
+    let assets: Vec<Asset> = ["IMG_4002.JPG", "IMG_3324.HEIC", "P8050110.ORF"]
+        .iter()
+        .map(|name| Asset::Single(File::new(files.copy_fixture(name, name)).unwrap()))
+        .collect();
+    let (pool, results) = thumb_pool(ThumbCache::new(cache_dir.path().join("thumbs")));
+    for (index, asset) in assets.iter().enumerate() {
+        pool.request(asset.id(), index, (asset.clone(), EditParams::default()));
+    }
+    pool.finish();
+    let by_id: HashMap<AssetId, _> = results.iter().collect();
+    assert_eq!(by_id.len(), 3);
+    let source = |i: usize| by_id[&assets[i].id()].as_ref().map(|t| t.source);
+    assert_eq!(source(0).unwrap(), ThumbSource::Encoded);
+    assert!(matches!(
+        by_id[&assets[1].id()],
+        Err(ThumbError::Unsupported { .. })
+    ));
+    assert_eq!(source(2).unwrap(), ThumbSource::Develop);
+}
