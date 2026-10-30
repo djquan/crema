@@ -1,20 +1,22 @@
 //! Exporting: the full-size render the CLI and the app share, output file names, and the
 //! batch that writes them.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::num::NonZeroU32;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
 use crema_core::{CaptureTime, EditParams, LinearImage, Orientation, Rating};
 use crema_io::{
-    Copyright, DecodeError, Dpi, ExportFormat, KeptMetadata, Rgb16Image, Tags, decode, encode,
+    Copyright, DecodeError, Dpi, ExportError, ExportFormat, KeptMetadata, Rgb16Image, Tags, decode,
+    encode_to,
 };
 use crema_pipeline::{OutputSpec, orient, render16};
 
@@ -193,36 +195,50 @@ impl From<NamePattern> for String {
 /// `stem` so the file is never hidden, and a name too long for the filesystem is cut short.
 /// Temporary files an export killed mid-write left in `dir` are removed first.
 pub fn write_new(dir: &Path, stem: &str, ext: &str, bytes: &[u8]) -> io::Result<PathBuf> {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    remove_stale_temps(dir);
-    let stem = match stem.trim_start_matches('.') {
-        "" => "export",
-        stem => stem,
-    };
-    let tmp = dir.join(format!(
-        "{TEMP_PREFIX}{}.{}.tmp",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    let mut claimed = None;
-    let result = (|| {
-        let mut file = fs::File::create(&tmp)?;
-        io::Write::write_all(&mut file, bytes)?;
-        file.sync_all()?;
+    let (temp, mut file) = Temp::new(dir)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    temp.place(dir, stem, ext)
+}
+
+/// An export's bytes in a hidden file in the output folder, removed unless it is placed.
+struct Temp {
+    path: PathBuf,
+}
+
+impl Temp {
+    fn new(dir: &Path) -> io::Result<(Temp, fs::File)> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        remove_stale_temps(dir);
+        let path = dir.join(format!(
+            "{TEMP_PREFIX}{}.{}.tmp",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let file = fs::File::create(&path)?;
+        Ok((Temp { path }, file))
+    }
+
+    /// Moves the file to a name of its own, as [`write_new`] describes.
+    fn place(self, dir: &Path, stem: &str, ext: &str) -> io::Result<PathBuf> {
+        let stem = match stem.trim_start_matches('.') {
+            "" => "export",
+            stem => stem,
+        };
         let dest = claim(dir, stem, ext)?;
-        claimed = Some(dest.clone());
-        fs::rename(&tmp, &dest)?;
-        claimed = None;
+        if let Err(e) = fs::rename(&self.path, &dest) {
+            let _ = fs::remove_file(&dest);
+            return Err(e);
+        }
         fs::File::open(dir)?.sync_all()?;
         Ok(dest)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-        if let Some(dest) = claimed {
-            let _ = fs::remove_file(dest);
-        }
     }
-    result
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
 }
 
 const TEMP_PREFIX: &str = ".crema-export.";
@@ -299,11 +315,16 @@ pub struct ExportSettings {
     pub folder: PathBuf,
 }
 
-/// Exports `items` in order, calling `done` with each one's index and outcome. The next item
-/// renders while the last one encodes and writes, so at most two rendered images are held at
-/// once, and files are written in order. Stops before writing the next item once `cancel` is
-/// set, dropping a render in flight; returns whether that left any item undone. A panic
-/// fails only the item it happened in.
+/// How many images of a batch encode at once. A 61 MP JPEG encodes about three times slower
+/// than it renders, on one thread, so this many keep the renderer busy.
+const ENCODERS: usize = 3;
+
+/// Exports `items`, calling `done` in item order with each one's index and outcome. One thread
+/// renders while [`ENCODERS`] encode into temporary files, so at most `ENCODERS + 1` rendered
+/// images wait or encode at once. Files take their final names in item order, so a name two
+/// items want goes to the earlier. Stops before placing the next item once `cancel` is set,
+/// dropping whatever is in flight; returns whether that left any item undone. A panic fails
+/// only the item it happened in.
 pub fn export_batch(
     items: &[ExportItem],
     settings: &ExportSettings,
@@ -311,23 +332,55 @@ pub fn export_batch(
     mut done: impl FnMut(usize, Result<PathBuf, String>),
 ) -> bool {
     let mut finished = 0;
+    let (rendered, renders) = mpsc::sync_channel(0);
+    let renders = Mutex::new(renders);
     thread::scope(|scope| {
-        let (rendered, renders) = mpsc::sync_channel(0);
+        let (encoded, outcomes) = mpsc::channel();
         scope.spawn(move || {
-            for item in items {
-                if cancel.load(Ordering::Relaxed) || rendered.send(render(item, settings)).is_err()
+            for (index, item) in items.iter().enumerate() {
+                if cancel.load(Ordering::Relaxed)
+                    || rendered.send((index, render(item, settings))).is_err()
                 {
                     return;
                 }
             }
         });
-        for (index, (item, image)) in items.iter().zip(renders).enumerate() {
+        for _ in 0..ENCODERS {
+            let (renders, encoded) = (&renders, encoded.clone());
+            scope.spawn(move || {
+                loop {
+                    let next = renders.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    let Ok((index, image)) = next else {
+                        return;
+                    };
+                    if cancel.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let item = &items[index];
+                    let outcome: Result<Temp, String> = image.and_then(|image| {
+                        contained(&item.source, || encode_temp(item, settings, &image))
+                    });
+                    let _ = encoded.send((index, outcome));
+                }
+            });
+        }
+        drop(encoded);
+        let mut early = BTreeMap::new();
+        for (index, item) in items.iter().enumerate() {
+            let outcome = loop {
+                if let Some(outcome) = early.remove(&index) {
+                    break Some(outcome);
+                }
+                match outcomes.recv() {
+                    Ok((i, outcome)) => early.insert(i, outcome),
+                    Err(_) => break None,
+                };
+            };
+            let Some(outcome) = outcome else { break };
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
-            let outcome =
-                image.and_then(|image| contained(&item.source, || write(item, settings, &image)));
-            done(index, outcome);
+            done(index, outcome.and_then(|temp| place(item, settings, temp)));
             finished += 1;
         }
     });
@@ -346,28 +399,32 @@ fn render(item: &ExportItem, settings: &ExportSettings) -> Result<Rgb16Image, St
     })
 }
 
-/// Encodes `image` and writes it under a name of its own, returning the path written.
-fn write(
+/// Encodes `image` into a temporary file in the output folder.
+fn encode_temp(
     item: &ExportItem,
     settings: &ExportSettings,
     image: &Rgb16Image,
-) -> Result<PathBuf, String> {
-    let label = |e: &dyn fmt::Display| format!("{}: {e}", item.source.display());
+) -> Result<Temp, String> {
+    let in_folder = |e: &dyn fmt::Display| format!("{}: {e}", settings.folder.display());
     let tags = Tags {
         dpi: settings.dpi,
         copyright: settings.copyright.as_ref(),
         kept: item.metadata.as_ref(),
     };
-    let bytes = encode(image, settings.format, &tags).map_err(|e| label(&e))?;
-    fs::create_dir_all(&settings.folder)
-        .map_err(|e| format!("{}: {e}", settings.folder.display()))?;
-    write_new(
-        &settings.folder,
-        &item.stem,
-        extension(settings.format),
-        &bytes,
-    )
-    .map_err(|e| format!("{}: {e}", settings.folder.display()))
+    fs::create_dir_all(&settings.folder).map_err(|e| in_folder(&e))?;
+    let (temp, mut file) = Temp::new(&settings.folder).map_err(|e| in_folder(&e))?;
+    encode_to(&mut file, image, settings.format, &tags).map_err(|e| match e {
+        ExportError::Write(e) => in_folder(&e),
+        e => format!("{}: {e}", item.source.display()),
+    })?;
+    file.sync_all().map_err(|e| in_folder(&e))?;
+    Ok(temp)
+}
+
+/// Gives a finished `temp` its final name, returning the path.
+fn place(item: &ExportItem, settings: &ExportSettings, temp: Temp) -> Result<PathBuf, String> {
+    temp.place(&settings.folder, &item.stem, extension(settings.format))
+        .map_err(|e| format!("{}: {e}", settings.folder.display()))
 }
 
 /// Runs one picture's develop or write, turning a panic into an error naming `source`, so

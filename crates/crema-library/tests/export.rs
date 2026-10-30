@@ -1,13 +1,16 @@
 mod common;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use common::TempDir;
-use crema_core::{EditParams, Rating};
-use crema_io::{Copyright, Dpi, ExportFormat, JpegQuality, KeptMetadata, read_exif};
+use crema_core::{EditParams, KeywordPath, Rating};
+use crema_io::{Copyright, Dpi, ExportFormat, JpegQuality, KeptMetadata, Tags, encode, read_exif};
 use crema_library::{
     Border, BorderWidth, ExportItem, ExportSettings, Srgb8, add_border, develop, export_batch,
     write_new,
@@ -114,7 +117,7 @@ fn write_new_never_writes_a_hidden_file() {
 #[test]
 fn write_new_clears_temp_files_a_killed_export_left() {
     let dir = TempDir::new("write-new-stale");
-    let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
     let stale = dir.write(".crema-export.99999.0.tmp", &[0; 64]);
     fs::File::options()
         .write(true)
@@ -219,8 +222,8 @@ fn write_new_never_shows_a_partial_file_under_the_final_name() {
     let watcher = {
         let stop = std::sync::Arc::clone(&stop);
         let dest = dest.clone();
-        std::thread::spawn(move || {
-            let mut sizes = std::collections::BTreeSet::new();
+        thread::spawn(move || {
+            let mut sizes = BTreeSet::new();
             while !stop.load(Ordering::Relaxed) {
                 if let Ok(meta) = fs::metadata(&dest) {
                     sizes.insert(meta.len());
@@ -405,6 +408,247 @@ fn a_folder_that_cannot_be_made_is_reported_against_the_folder() {
         "{error}"
     );
     assert!(!error.contains("IMG_4002"), "{error}");
+}
+
+/// A tiny JPEG at `path`, which renders and encodes in a fraction of the time a full-size
+/// photo takes.
+fn tiny_jpeg(path: &std::path::Path) -> PathBuf {
+    image::RgbImage::from_pixel(32, 24, image::Rgb([90, 120, 150]))
+        .save(path)
+        .unwrap();
+    path.to_path_buf()
+}
+
+/// A tiny item starts encoding after a big one and finishes first, yet names go in item
+/// order: the big one keeps the name both want, and `done` hears of it first.
+#[test]
+fn a_batch_places_files_in_item_order_whichever_encodes_first() {
+    let dir = TempDir::new("batch-order");
+    let big = dir.copy_fixture("IMG_4002.JPG", "photos/big.JPG");
+    let tiny = tiny_jpeg(&dir.path().join("photos/tiny.jpg"));
+    let out = dir.path().join("out");
+    fs::create_dir(&out).unwrap();
+    fs::write(out.join("kept.jpg"), b"someone else's").unwrap();
+    let settings = ExportSettings {
+        format: ExportFormat::Jpeg(JpegQuality::new(90).unwrap()),
+        long_edge: None,
+        border: None,
+        dpi: Dpi::default(),
+        copyright: None,
+        folder: out.clone(),
+    };
+    let item = |source: &PathBuf, stem: &str| ExportItem {
+        source: source.clone(),
+        edits: EditParams::default(),
+        stem: stem.into(),
+        metadata: None,
+    };
+    let items = [
+        item(&big, "same"),
+        item(&tiny, "same"),
+        item(&tiny, "same"),
+        item(&tiny, "kept"),
+        item(&tiny, "same"),
+    ];
+    let mut done = Vec::new();
+    assert!(!export_batch(
+        &items,
+        &settings,
+        &AtomicBool::new(false),
+        |i, r| done.push((i, r.unwrap()))
+    ));
+    assert_eq!(
+        done,
+        [
+            (0, out.join("same.jpg")),
+            (1, out.join("same-1.jpg")),
+            (2, out.join("same-2.jpg")),
+            (3, out.join("kept-1.jpg")),
+            (4, out.join("same-3.jpg")),
+        ]
+    );
+    assert_eq!(fs::read(out.join("kept.jpg")).unwrap(), b"someone else's");
+    assert_eq!(
+        names(&out),
+        [
+            "kept-1.jpg",
+            "kept.jpg",
+            "same-1.jpg",
+            "same-2.jpg",
+            "same-3.jpg",
+            "same.jpg"
+        ],
+        "no temporary files"
+    );
+    let tags = Tags {
+        dpi: settings.dpi,
+        copyright: None,
+        kept: None,
+    };
+    for (name, source) in [
+        ("same.jpg", &big),
+        ("same-1.jpg", &tiny),
+        ("kept-1.jpg", &tiny),
+        ("same-3.jpg", &tiny),
+    ] {
+        let developed = develop(source, &EditParams::default(), None, None).unwrap();
+        assert!(
+            fs::read(out.join(name)).unwrap()
+                == encode(&developed, settings.format, &tags).unwrap(),
+            "{name} holds its own item's bytes"
+        );
+    }
+}
+
+/// Every format reaches the file byte for byte as `encode` makes it, a TIFF's streamed
+/// strips included.
+#[test]
+fn a_batch_writes_the_bytes_encode_makes_in_every_format() {
+    let dir = TempDir::new("batch-formats");
+    let source = dir.copy_fixture("IMG_4002.JPG", "IMG_4002.JPG");
+    let developed = develop(&source, &brighter(), NonZeroU32::new(900), None).unwrap();
+    let copyright = Copyright::new("© Crema").unwrap();
+    for (format, ext) in [
+        (ExportFormat::Jpeg(JpegQuality::new(80).unwrap()), "jpg"),
+        (ExportFormat::Png, "png"),
+        (ExportFormat::Tiff16, "tif"),
+    ] {
+        let out = dir.path().join(ext);
+        let settings = ExportSettings {
+            format,
+            long_edge: NonZeroU32::new(900),
+            border: None,
+            dpi: Dpi::new(240).unwrap(),
+            copyright: Some(copyright.clone()),
+            folder: out.clone(),
+        };
+        let items: Vec<ExportItem> = (0..5)
+            .map(|i| ExportItem {
+                source: source.clone(),
+                edits: brighter(),
+                stem: format!("n{i}"),
+                metadata: None,
+            })
+            .collect();
+        let mut failed = Vec::new();
+        export_batch(&items, &settings, &AtomicBool::new(false), |_, r| {
+            failed.extend(r.err())
+        });
+        assert_eq!(failed, Vec::<String>::new());
+        let tags = Tags {
+            dpi: settings.dpi,
+            copyright: Some(&copyright),
+            kept: None,
+        };
+        let expected = encode(&developed, format, &tags).unwrap();
+        assert_eq!(names(&out).len(), 5, "no temporary files");
+        for i in 0..5 {
+            assert!(
+                fs::read(out.join(format!("n{i}.{ext}"))).unwrap() == expected,
+                "n{i}.{ext}"
+            );
+        }
+    }
+}
+
+/// An image the encoder refuses fails alone, against its own source, between items that
+/// are written, and leaves no temporary file.
+#[test]
+fn an_encode_error_fails_only_its_item_and_leaves_nothing() {
+    let dir = TempDir::new("batch-encode-error");
+    let source = dir.copy_fixture("IMG_4002.JPG", "IMG_4002.JPG");
+    let out = dir.path().join("out");
+    let keywords: BTreeSet<KeywordPath> = (0..1000)
+        .map(|n| {
+            KeywordPath::parse(&format!(
+                "Places > Europe > France > Paris > Arrondissement {n}"
+            ))
+            .unwrap()
+        })
+        .collect();
+    let settings = ExportSettings {
+        format: ExportFormat::Jpeg(JpegQuality::new(80).unwrap()),
+        long_edge: NonZeroU32::new(200),
+        border: None,
+        dpi: Dpi::default(),
+        copyright: None,
+        folder: out.clone(),
+    };
+    let item = |stem: &str, metadata: Option<KeptMetadata>| ExportItem {
+        source: source.clone(),
+        edits: EditParams::default(),
+        stem: stem.into(),
+        metadata,
+    };
+    let items = [
+        item("a", None),
+        item(
+            "b",
+            Some(KeptMetadata {
+                keywords,
+                ..KeptMetadata::default()
+            }),
+        ),
+        item("c", None),
+    ];
+    let mut results = Vec::new();
+    assert!(!export_batch(
+        &items,
+        &settings,
+        &AtomicBool::new(false),
+        |i, r| results.push((i, r))
+    ));
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0], (0, Ok(out.join("a.jpg"))));
+    assert_eq!(results[2], (2, Ok(out.join("c.jpg"))));
+    let (index, error) = (&results[1].0, results[1].1.as_ref().unwrap_err());
+    assert_eq!(*index, 1);
+    assert!(
+        error.contains("IMG_4002.JPG") && error.contains("TIFF or PNG"),
+        "{error}"
+    );
+    assert_eq!(names(&out), ["a.jpg", "c.jpg"]);
+}
+
+/// A cancel in the middle of a long batch drops every temporary file in flight or waiting
+/// for its turn, and a later batch reuses the free names.
+#[test]
+fn cancelling_leaves_no_temporary_file() {
+    let dir = TempDir::new("batch-cancel-temps");
+    let source = dir.copy_fixture("IMG_4002.JPG", "IMG_4002.JPG");
+    let out = dir.path().join("out");
+    let settings = ExportSettings {
+        format: ExportFormat::Tiff16,
+        long_edge: NonZeroU32::new(400),
+        border: None,
+        dpi: Dpi::default(),
+        copyright: None,
+        folder: out.clone(),
+    };
+    let items: Vec<ExportItem> = (0..12)
+        .map(|i| ExportItem {
+            source: source.clone(),
+            edits: EditParams::default(),
+            stem: format!("n{i}"),
+            metadata: None,
+        })
+        .collect();
+    let cancel = AtomicBool::new(false);
+    let mut done = Vec::new();
+    assert!(export_batch(&items, &settings, &cancel, |i, r| {
+        assert!(r.is_ok());
+        done.push(i);
+        if i == 1 {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while names(&out).iter().filter(|n| n.starts_with('.')).count() < 5 {
+                assert!(Instant::now() < deadline, "later items encode meanwhile");
+                thread::yield_now();
+            }
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }));
+    assert_eq!(done, [0, 1]);
+    assert_eq!(names(&out), ["n0.tif", "n1.tif"]);
 }
 
 #[test]
