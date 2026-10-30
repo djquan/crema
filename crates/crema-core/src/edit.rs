@@ -98,6 +98,18 @@ pub struct CropRect {
     pub height: f32,
 }
 
+impl CropRect {
+    /// The crop, or `None` when it has no finite position or no positive size, as a
+    /// sidecar any app can write may hold. It may reach past the frame: a crop of a
+    /// straightened picture can.
+    pub fn normalized(self) -> Option<CropRect> {
+        let finite = [self.x, self.y, self.width, self.height]
+            .iter()
+            .all(|v| v.is_finite());
+        (finite && self.width > 0.0 && self.height > 0.0).then_some(self)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Aspect {
@@ -292,6 +304,38 @@ impl Default for Vignette {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_crop_without_a_finite_positive_size_is_no_crop() {
+        let past = CropRect {
+            x: -0.1,
+            y: 0.2,
+            width: 1.2,
+            height: 0.5,
+        };
+        assert_eq!(
+            past.normalized(),
+            Some(past),
+            "a crop of a straightened picture may reach past the frame"
+        );
+        for (x, y, width, height) in [
+            (0.1, 0.2, f32::NAN, 0.25),
+            (0.1, 0.2, 0.5, f32::NEG_INFINITY),
+            (f32::INFINITY, 0.2, 0.5, 0.5),
+            (0.1, f32::NAN, 0.5, 0.5),
+            (5.0, 5.0, 0.0, 0.0),
+            (0.8, 0.8, -0.6, -0.6),
+            (0.1, 0.1, 0.5, 0.0),
+        ] {
+            let crop = CropRect {
+                x,
+                y,
+                width,
+                height,
+            };
+            assert_eq!(crop.normalized(), None, "{crop:?}");
+        }
+    }
 
     fn edited() -> EditParams {
         let mut edits = EditParams {

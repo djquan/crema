@@ -4,7 +4,7 @@
 //! and all, with the crop drawn over it. Nothing reaches the history until Done, which
 //! records the whole session as one entry; Cancel leaves the history as it was.
 
-use crema_core::{Aspect, Geometry};
+use crema_core::{Aspect, CropRect, Geometry};
 use crema_pipeline::crop::{self, Canvas, Field, Handle, Rect};
 use iced::Rectangle;
 
@@ -141,7 +141,10 @@ pub struct CropSession {
 }
 
 impl CropSession {
-    pub fn new(geometry: Geometry, source: (u32, u32)) -> CropSession {
+    /// A session on `geometry`, whose stored crop is taken as it would render: one with no
+    /// size is no crop, and one that is too small or outside the picture is fitted to it.
+    pub fn new(mut geometry: Geometry, source: (u32, u32)) -> CropSession {
+        geometry.crop = geometry.crop.and_then(CropRect::normalized);
         let mut session = CropSession {
             geometry,
             source,
@@ -150,6 +153,8 @@ impl CropSession {
             grab: None,
             unturned: None,
         };
+        let canvas = session.canvas();
+        session.geometry.crop = canvas.crop(crop::refit(&canvas, session.rect()));
         session.show_numbers();
         session
     }
@@ -438,6 +443,58 @@ mod tests {
             shown.crop.is_some_and(|c| c.x < 0.0 && c.width > 1.0),
             "{shown:?}"
         );
+    }
+
+    fn stored(crop: CropRect) -> CropSession {
+        CropSession::new(
+            Geometry {
+                crop: Some(crop),
+                straighten_deg: 7.5,
+                ..Geometry::default()
+            },
+            SOURCE,
+        )
+    }
+
+    #[test]
+    fn a_stored_crop_with_no_size_opens_as_the_whole_frame() {
+        for (width, height) in [(f32::NAN, 0.25), (0.5, f32::NEG_INFINITY), (0.0, 0.0), (-0.6, -0.6)] {
+            let mut s = stored(CropRect {
+                x: 0.1,
+                y: 0.2,
+                width,
+                height,
+            });
+            near(s.rect(), s.canvas().full());
+            s.press(Grip::Move, (0.0, 0.0));
+            s.drag((5.0, 5.0));
+            s.release();
+            let crop = s.result().crop.expect("the move stores a crop");
+            assert!(
+                [crop.x, crop.y, crop.width, crop.height]
+                    .iter()
+                    .all(|v| v.is_finite()),
+                "{width} x {height}: Done would store {crop:?}"
+            );
+            assert!(s.fields.iter().all(|f| f.parse::<i64>().is_ok()), "{:?}", s.fields);
+        }
+    }
+
+    #[test]
+    fn a_stored_speck_opens_at_the_minimum_size_inside_the_picture() {
+        let mut s = stored(CropRect {
+            x: 0.999,
+            y: -0.2,
+            width: 1e-6,
+            height: 1e-6,
+        });
+        let (rect, min) = (s.rect(), s.canvas().min_side());
+        assert!(s.canvas().fits(rect), "{rect:?}");
+        assert!(rect.width >= min - 1e-3 && rect.height >= min - 1e-3, "{rect:?}");
+        s.press(Grip::Handle(Handle::BottomRight), Handle::BottomRight.point(rect));
+        s.drag((rect.right() - 40.0, rect.bottom() + 40.0));
+        s.release();
+        assert!(s.rect().height > rect.height, "its handles grow it: {:?}", s.rect());
     }
 
     #[test]

@@ -10,7 +10,7 @@
 //! own pixels: the turn is an index remap, straighten a bilinear sample of the turned
 //! image, the crop an offset.
 
-use crema_core::{Geometry, LinearImage, Orientation, Rotation};
+use crema_core::{CropRect, Geometry, LinearImage, Orientation, Rotation};
 use rayon::prelude::*;
 
 use crate::Window;
@@ -82,7 +82,7 @@ impl Shape {
             reach(frame.0, w as f64 * cos + h as f64 * sin),
             reach(frame.1, w as f64 * sin + h as f64 * cos),
         ];
-        let (origin, size) = match geometry.crop {
+        let (origin, size) = match geometry.crop.and_then(CropRect::normalized) {
             Some(rect) if frame.0 > 0 && frame.1 > 0 => {
                 let (x0, x1) = span(rect.x, rect.width, frame.0, bounds[0]);
                 let (y0, y1) = span(rect.y, rect.height, frame.1, bounds[1]);
@@ -278,8 +278,6 @@ fn span(start: f32, len: f32, size: usize, limit: (i64, i64)) -> (i64, i64) {
 
 #[cfg(test)]
 mod tests {
-    use crema_core::CropRect;
-
     use super::*;
 
     fn numbered(w: u32, h: u32) -> LinearImage {
@@ -530,7 +528,11 @@ mod tests {
                 height: -1.0,
             }),
         );
-        assert_eq!((tiny.width, tiny.height), (1, 1));
+        assert_eq!(
+            (tiny.width, tiny.height),
+            (10, 10),
+            "a crop with no size is no crop"
+        );
     }
 
     #[test]
