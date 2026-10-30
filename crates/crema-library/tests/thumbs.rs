@@ -1,0 +1,291 @@
+mod common;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use common::TempDir;
+use crema_core::{Asset, EditParams, group_into_assets};
+use crema_library::{THUMB_EDGE, ThumbCache, ThumbError, ThumbSource, Thumbnail};
+use image::RgbImage;
+
+struct Setup {
+    files: TempDir,
+    cache_dir: TempDir,
+}
+
+impl Setup {
+    fn new() -> Setup {
+        Setup {
+            files: TempDir::new("thumb-files"),
+            cache_dir: TempDir::new("thumb-cache"),
+        }
+    }
+
+    fn cache(&self) -> ThumbCache {
+        ThumbCache::new(self.cache_dir.path().join("thumbs"))
+    }
+
+    /// Copies fixtures in (as `(fixture, name)`) and groups them into one asset.
+    fn asset(&self, files: &[(&str, &str)]) -> Asset {
+        let paths: Vec<PathBuf> = files
+            .iter()
+            .map(|(fixture, name)| self.files.copy_fixture(fixture, name))
+            .collect();
+        let mut assets = group_into_assets(paths);
+        assert_eq!(assets.len(), 1, "{assets:?}");
+        assets.remove(0)
+    }
+
+    fn cached_files(&self) -> Vec<PathBuf> {
+        match fs::read_dir(self.cache_dir.path().join("thumbs")) {
+            Ok(entries) => entries.map(|e| e.unwrap().path()).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+}
+
+fn exposure(ev: f32) -> EditParams {
+    let mut edits = EditParams::default();
+    edits.tone.enabled = true;
+    edits.tone.params.exposure_ev = ev;
+    edits
+}
+
+fn mean_luma(image: &RgbImage) -> f64 {
+    let sum: f64 = image
+        .pixels()
+        .map(|p| 0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2]))
+        .sum();
+    sum / f64::from(image.width() * image.height())
+}
+
+fn make(cache: &ThumbCache, asset: &Asset, edits: &EditParams) -> Thumbnail {
+    cache
+        .thumbnail(asset, edits)
+        .unwrap_or_else(|e| panic!("{e}"))
+}
+
+#[test]
+fn raw_with_a_preview_uses_it_and_the_second_call_hits_the_cache() {
+    let setup = Setup::new();
+    let cache = setup.cache();
+    let asset = setup.asset(&[("DSC00294.ARW", "DSC00294.ARW")]);
+    let edits = EditParams::default();
+
+    let first = make(&cache, &asset, &edits);
+    assert_eq!(first.source, ThumbSource::EmbeddedPreview);
+    assert_eq!(
+        first.image.dimensions(),
+        (512, 342),
+        "1616x1080 preview fit to 512"
+    );
+
+    let stored = cache.path_for(&asset, &edits).unwrap();
+    assert_eq!(setup.cached_files(), vec![stored.clone()]);
+    assert_eq!(stored.extension().unwrap(), "jpg");
+    assert_eq!(
+        image::open(&stored).unwrap().into_rgb8().dimensions(),
+        (512, 342)
+    );
+
+    let second = make(&cache, &asset, &edits);
+    assert_eq!(second.source, ThumbSource::Cache);
+    assert_eq!(second.image.dimensions(), (512, 342));
+    assert!((mean_luma(&second.image) - mean_luma(&first.image)).abs() < 2.0);
+    assert_eq!(setup.cached_files().len(), 1);
+}
+
+#[test]
+fn the_embedded_preview_wins_over_a_paired_jpeg() {
+    let setup = Setup::new();
+    let asset = setup.asset(&[
+        ("DSC00294.ARW", "DSC00294.ARW"),
+        ("P8050110.JPG", "DSC00294.JPG"),
+    ]);
+    assert!(matches!(asset, Asset::Pair { .. }));
+    let thumb = make(&setup.cache(), &asset, &EditParams::default());
+    assert_eq!(thumb.source, ThumbSource::EmbeddedPreview);
+}
+
+#[test]
+fn raw_without_a_preview_uses_its_paired_jpeg() {
+    let setup = Setup::new();
+    let asset = setup.asset(&[
+        ("P8050110.ORF", "P8050110.ORF"),
+        ("P8050110.JPG", "P8050110.JPG"),
+    ]);
+    let thumb = make(&setup.cache(), &asset, &EditParams::default());
+    assert_eq!(thumb.source, ThumbSource::PairedJpeg);
+    assert_eq!(thumb.image.dimensions(), (512, 384));
+}
+
+#[test]
+fn a_lone_raw_without_a_preview_is_developed() {
+    let setup = Setup::new();
+    let asset = setup.asset(&[("P8050110.ORF", "P8050110.ORF")]);
+    let thumb = make(&setup.cache(), &asset, &EditParams::default());
+    assert_eq!(thumb.source, ThumbSource::Develop);
+    assert_eq!(thumb.image.dimensions(), (512, 384));
+    let luma = mean_luma(&thumb.image);
+    assert!(
+        (40.0..200.0).contains(&luma),
+        "plausible exposure, got {luma}"
+    );
+}
+
+#[test]
+fn jpegs_are_decoded_upright() {
+    let setup = Setup::new();
+    let asset = setup.asset(&[("IMG_4002.JPG", "IMG_4002.JPG")]);
+    let thumb = make(&setup.cache(), &asset, &EditParams::default());
+    assert_eq!(thumb.source, ThumbSource::Encoded);
+    assert_eq!(
+        thumb.image.dimensions(),
+        (384, 512),
+        "4032x3024 stored, EXIF Rotate90, so portrait"
+    );
+}
+
+#[test]
+fn developed_raws_are_turned_upright() {
+    let setup = Setup::new();
+    let asset = setup.asset(&[("IMG_4103.DNG", "IMG_4103.DNG")]);
+    let thumb = make(&setup.cache(), &asset, &EditParams::default());
+    assert_eq!(thumb.source, ThumbSource::Develop);
+    let (w, h) = thumb.image.dimensions();
+    assert_eq!(h, THUMB_EDGE);
+    assert!(
+        w < h,
+        "EXIF Rotate90 makes the landscape sensor image portrait: {w}x{h}"
+    );
+}
+
+#[test]
+fn heic_is_unsupported_and_caches_nothing() {
+    let setup = Setup::new();
+    let asset = setup.asset(&[("IMG_3324.HEIC", "IMG_3324.HEIC")]);
+    match setup.cache().thumbnail(&asset, &EditParams::default()) {
+        Err(ThumbError::Unsupported { path, format }) => {
+            assert_eq!(path, asset.primary().path());
+            assert_eq!(format, crema_core::Format::Heic);
+        }
+        other => panic!("expected Unsupported, got {other:?}"),
+    }
+    assert!(setup.cached_files().is_empty());
+}
+
+#[test]
+fn edits_render_through_the_pipeline_even_when_a_cheaper_source_exists() {
+    let setup = Setup::new();
+    let cache = setup.cache();
+    let asset = setup.asset(&[
+        ("P8050110.ORF", "P8050110.ORF"),
+        ("P8050110.JPG", "P8050110.JPG"),
+    ]);
+    let brighter = make(&cache, &asset, &exposure(1.0));
+    assert_eq!(brighter.source, ThumbSource::Develop);
+    assert_eq!(brighter.image.dimensions(), (512, 384));
+    let darker = make(&cache, &asset, &exposure(-1.0));
+    assert!(
+        mean_luma(&brighter.image) > mean_luma(&darker.image) + 30.0,
+        "+1 EV {} vs -1 EV {}",
+        mean_luma(&brighter.image),
+        mean_luma(&darker.image)
+    );
+    assert_eq!(setup.cached_files().len(), 2);
+    assert_eq!(
+        make(&cache, &asset, &exposure(1.0)).source,
+        ThumbSource::Cache
+    );
+}
+
+#[test]
+fn the_key_follows_files_and_effective_edits() {
+    let setup = Setup::new();
+    let cache = setup.cache();
+    let asset = setup.asset(&[
+        ("P8050110.ORF", "P8050110.ORF"),
+        ("P8050110.JPG", "P8050110.JPG"),
+    ]);
+    let key = |edits: &EditParams| cache.path_for(&asset, edits).unwrap();
+    let default = key(&EditParams::default());
+    assert_eq!(
+        default.parent(),
+        Some(setup.cache_dir.path().join("thumbs").as_path())
+    );
+    assert_eq!(key(&EditParams::default()), default, "stable");
+
+    let mut disabled = exposure(1.0);
+    disabled.tone.enabled = false;
+    assert_eq!(key(&disabled), default, "disabled modules change nothing");
+    assert_ne!(key(&exposure(1.0)), default);
+    assert_ne!(key(&exposure(1.0)), key(&exposure(0.5)));
+
+    let other_cache = ThumbCache::new(setup.cache_dir.path().join("elsewhere"));
+    assert_eq!(
+        other_cache
+            .path_for(&asset, &EditParams::default())
+            .unwrap()
+            .file_name(),
+        default.file_name(),
+        "the name does not depend on the cache location"
+    );
+
+    let jpeg = setup.files.path().join("P8050110.JPG");
+    let touch = |path: &Path, at: SystemTime| {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    };
+    touch(&jpeg, SystemTime::now() - Duration::from_secs(3600));
+    let after_jpeg_touch = key(&EditParams::default());
+    assert_ne!(
+        after_jpeg_touch, default,
+        "either file's mtime is in the key"
+    );
+
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&jpeg)
+        .unwrap()
+        .set_len(fs::metadata(&jpeg).unwrap().len() + 1)
+        .unwrap();
+    touch(&jpeg, SystemTime::now() - Duration::from_secs(3600));
+    assert_ne!(
+        key(&EditParams::default()),
+        after_jpeg_touch,
+        "size is in the key"
+    );
+}
+
+#[test]
+fn a_corrupt_cache_entry_is_replaced() {
+    let setup = Setup::new();
+    let cache = setup.cache();
+    let asset = setup.asset(&[("IMG_4002.JPG", "IMG_4002.JPG")]);
+    let path = cache.path_for(&asset, &EditParams::default()).unwrap();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, b"not a jpeg").unwrap();
+
+    let thumb = make(&cache, &asset, &EditParams::default());
+    assert_eq!(thumb.source, ThumbSource::Encoded);
+    assert_eq!(
+        image::open(&path).unwrap().into_rgb8().dimensions(),
+        (384, 512)
+    );
+}
+
+#[test]
+fn a_missing_file_is_an_io_error() {
+    let setup = Setup::new();
+    let asset = setup.asset(&[("IMG_4002.JPG", "IMG_4002.JPG")]);
+    fs::remove_file(asset.primary().path()).unwrap();
+    assert!(matches!(
+        setup.cache().thumbnail(&asset, &EditParams::default()),
+        Err(ThumbError::Io { .. })
+    ));
+}

@@ -1,7 +1,10 @@
-//! The library on disk: folder roots scanned into assets with their metadata.
+//! The library on disk: folder roots scanned into assets with their metadata, and cached
+//! thumbnails.
 
 mod scan;
+mod thumbs;
 
 pub use scan::{
     DirBatch, Listing, Problem, Root, ScanWarning, Scanned, Walk, scan, sidecar_collisions, walk,
 };
+pub use thumbs::{THUMB_EDGE, ThumbCache, ThumbError, ThumbSource, Thumbnail};

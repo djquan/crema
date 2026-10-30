@@ -12,3 +12,4 @@ pub use embedded::embedded_xmp;
 pub use exif::{ExifError, ExifSummary, read_exif};
 pub use export::{ExportError, ExportFormat, JpegQuality, Rgb16Image, export};
 pub use image::RgbImage;
+pub use xmp::write_atomically;

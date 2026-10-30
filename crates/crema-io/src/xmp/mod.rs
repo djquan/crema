@@ -291,7 +291,7 @@ fn embedded_document(asset: &Asset) -> Result<Option<String>, XmpError> {
 
 /// Writes to a temporary file beside `path`, fsyncs it, and renames it into place, so a crash
 /// leaves either the old file or the new one. An existing file's permissions carry over.
-pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let dir = match path.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir,
