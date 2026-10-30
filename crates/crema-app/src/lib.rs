@@ -1,19 +1,19 @@
-//! Crema's GUI.
+//! Crema's GUI: an Elm-style `App` (state, `Message`, `update`) and the iced `Shell` that runs
+//! its effects.
 
-#[allow(dead_code)]
 mod app;
-#[allow(dead_code)]
 mod disk;
-#[allow(dead_code)]
 mod grid;
-#[allow(dead_code)]
 mod keymap;
-#[allow(dead_code)]
 mod library;
-#[allow(dead_code)]
+mod script;
 mod selection;
+mod shell;
+mod style;
 #[cfg(test)]
-#[allow(dead_code)]
 mod testing;
-#[allow(dead_code)]
+mod view;
 mod writer;
+
+pub use script::{Script, parse as parse_script};
+pub use shell::{Options, Shell};

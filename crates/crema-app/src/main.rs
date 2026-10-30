@@ -1,1 +1,103 @@
-fn main() {}
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use crema_app::{Options, Script, Shell, parse_script};
+use crema_library::{Config, Dirs};
+use iced::Size;
+
+const USAGE: &str = "usage: crema-app [folder...]
+
+environment:
+  CREMA_CONFIG_DIR   use this config directory instead of the platform one
+  CREMA_CACHE_DIR    use this cache directory instead of the platform one
+  CREMA_WINDOW       initial window size, WIDTHxHEIGHT
+  CREMA_SCREENSHOT   play CREMA_SCRIPT, save a PNG of the window here, and exit
+  CREMA_SCRIPT       steps: wait-scan wait-thumbs wait-writes wait:MS key:[shift+|cmd+]KEY
+                     click:N scroll:Y sweep:PX focus shot:PATH dump:PATH";
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("crema-app: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<(), String> {
+    let mut open = Vec::new();
+    for arg in std::env::args_os().skip(1) {
+        if arg == "-h" || arg == "--help" {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        let path = PathBuf::from(&arg);
+        open.push(std::fs::canonicalize(&path).map_err(|e| format!("{}: {e}", path.display()))?);
+    }
+
+    let system = Dirs::system();
+    let dir = |var: &str, pick: fn(&Dirs) -> PathBuf| {
+        std::env::var_os(var)
+            .map(PathBuf::from)
+            .or_else(|| system.as_ref().map(pick))
+    };
+    let config_dir = dir("CREMA_CONFIG_DIR", |d| d.config.clone());
+    let cache_dir = dir("CREMA_CACHE_DIR", |d| d.cache.clone())
+        .ok_or("no home directory for the thumbnail cache; set CREMA_CACHE_DIR")?;
+    let config_file = config_dir.map(|d| {
+        Dirs {
+            config: d,
+            cache: cache_dir.clone(),
+        }
+        .config_file()
+    });
+    let config = match &config_file {
+        Some(path) => Config::load(path).map_err(|e| e.to_string())?,
+        None => Config::default(),
+    };
+
+    let window = match std::env::var("CREMA_WINDOW") {
+        Ok(text) => {
+            parse_size(&text).ok_or_else(|| format!("CREMA_WINDOW: {text} is not WIDTHxHEIGHT"))?
+        }
+        Err(_) => Size::new(1280.0, 860.0),
+    };
+    let script = match std::env::var_os("CREMA_SCREENSHOT") {
+        Some(path) => {
+            let steps = parse_script(&std::env::var("CREMA_SCRIPT").unwrap_or_default())?;
+            Some(Script::new(steps, PathBuf::from(path)))
+        }
+        None => None,
+    };
+
+    let options = Options {
+        open,
+        config_file,
+        thumbs: Dirs {
+            config: PathBuf::new(),
+            cache: cache_dir,
+        }
+        .thumbs(),
+        window,
+        script,
+    };
+    let options = std::cell::Cell::new(Some(options));
+    iced::application(
+        move || Shell::new(options.take().expect("iced boots once"), config.clone()),
+        Shell::update,
+        Shell::view,
+    )
+    .title(Shell::title)
+    .theme(Shell::theme)
+    .subscription(Shell::subscription)
+    .window_size(window)
+    .exit_on_close_request(false)
+    .run()
+    .map_err(|e| e.to_string())
+}
+
+fn parse_size(text: &str) -> Option<Size> {
+    let (w, h) = text.split_once('x')?;
+    Some(Size::new(w.parse().ok()?, h.parse().ok()?))
+}

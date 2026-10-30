@@ -1,0 +1,326 @@
+//! The iced program: `App` plus the threads that do its effects. `App::update` decides,
+//! `Shell::run` carries the decision out and turns results back into messages.
+
+use std::cell::Cell;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crema_core::{Asset, EditParams};
+use crema_library::{Config, PriorityPool, THUMB_WORKERS, ThumbCache};
+use iced::futures::channel::{mpsc, oneshot};
+use iced::widget::operation::{AbsoluteOffset, scroll_to};
+use iced::window::{self, Screenshot};
+use iced::{Element, Size, Subscription, Task, Theme, event, keyboard};
+
+use crate::app::{App, Effect, Message, ThumbImage};
+use crate::disk;
+use crate::keymap::{KeySpec, Mods};
+use crate::script::{Op, Script};
+use crate::style;
+use crate::view::GRID;
+use crate::writer::SidecarWriter;
+
+/// Ratings typed in quick succession on one asset become one sidecar write.
+const WRITE_DEBOUNCE: Duration = Duration::from_millis(120);
+
+pub struct Options {
+    pub open: Vec<PathBuf>,
+    pub config_file: Option<PathBuf>,
+    pub thumbs: PathBuf,
+    pub window: Size,
+    pub script: Option<Script>,
+}
+
+struct ThumbJob {
+    generation: u64,
+    asset: Asset,
+    edits: EditParams,
+}
+
+type ThumbOutcome = (u64, Result<ThumbImage, String>);
+
+pub struct Shell {
+    app: App,
+    pool: PriorityPool<ThumbJob>,
+    writer: Option<SidecarWriter>,
+    config_file: Option<PathBuf>,
+    window: Option<window::Id>,
+    script: Option<Script>,
+    view_time: Cell<Duration>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Event {
+    App(Message),
+    Opened(window::Id, Size),
+    Frame(Instant),
+    Shot(PathBuf, Screenshot),
+    ShotSaved(Result<PathBuf, String>),
+    CloseRequested(window::Id),
+}
+
+impl Shell {
+    pub fn new(options: Options, config: Config) -> (Shell, Task<Event>) {
+        let cache = ThumbCache::new(options.thumbs);
+        let (pool, results) =
+            PriorityPool::new(THUMB_WORKERS, move |job: ThumbJob| -> ThumbOutcome {
+                (
+                    job.generation,
+                    disk::thumb_image(cache.thumbnail(&job.asset, &job.edits)),
+                )
+            });
+        let (thumb_tx, thumb_rx) = mpsc::unbounded();
+        thread::spawn(move || {
+            for (id, outcome) in results {
+                let message = match outcome {
+                    Ok((generation, result)) => Message::Thumb {
+                        generation,
+                        id,
+                        result,
+                    },
+                    Err(panicked) => Message::ThumbPanicked {
+                        id,
+                        reason: panicked.to_string(),
+                    },
+                };
+                if thumb_tx.unbounded_send(message).is_err() {
+                    break;
+                }
+            }
+        });
+        let (write_tx, write_rx) = mpsc::unbounded();
+        let writer = SidecarWriter::new(WRITE_DEBOUNCE, move |written| {
+            let _ = write_tx.unbounded_send(Message::Written(written));
+        });
+
+        let (app, effects) = App::new(config, options.open, options.window);
+        let mut shell = Shell {
+            app,
+            pool,
+            writer: Some(writer),
+            config_file: options.config_file,
+            window: None,
+            script: options.script,
+            view_time: Cell::new(Duration::ZERO),
+        };
+        let mut tasks = vec![
+            Task::run(thumb_rx, Event::App),
+            Task::run(write_rx, Event::App),
+        ];
+        tasks.extend(effects.into_iter().map(|e| shell.run(e)));
+        (shell, Task::batch(tasks))
+    }
+
+    pub fn title(&self) -> String {
+        "Crema".into()
+    }
+
+    pub fn theme(&self) -> Theme {
+        style::theme()
+    }
+
+    pub fn view(&self) -> Element<'_, Event> {
+        let started = Instant::now();
+        let element = self.app.view().map(Event::App);
+        self.view_time.set(started.elapsed());
+        element
+    }
+
+    pub fn update(&mut self, event: Event) -> Task<Event> {
+        match event {
+            Event::App(message) => self.dispatch(message),
+            Event::Opened(id, size) => {
+                self.window = Some(id);
+                self.dispatch(Message::WindowResized(size))
+            }
+            Event::Frame(now) => self.tick(now),
+            Event::Shot(path, shot) => background(move || Event::ShotSaved(save_png(&path, &shot))),
+            Event::ShotSaved(result) => {
+                match result {
+                    Ok(path) => eprintln!("crema: screenshot {}", path.display()),
+                    Err(e) => eprintln!("crema: screenshot failed: {e}"),
+                }
+                if let Some(script) = &mut self.script {
+                    script.shot_saved();
+                }
+                Task::none()
+            }
+            Event::CloseRequested(id) => {
+                if let Some(writer) = self.writer.take() {
+                    writer.finish();
+                }
+                window::close(id).chain(iced::exit())
+            }
+        }
+    }
+
+    pub fn subscription(&self) -> Subscription<Event> {
+        let input = event::listen_with(|event, status, id| match event {
+            iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
+                if status == event::Status::Ignored =>
+            {
+                KeySpec::from_iced(&key)
+                    .map(|key| Event::App(Message::Key(key, Mods::from_iced(modifiers))))
+            }
+            iced::Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
+                Some(Event::App(Message::Modifiers(Mods::from_iced(modifiers))))
+            }
+            iced::Event::Window(window::Event::Opened { size, .. }) => {
+                Some(Event::Opened(id, size))
+            }
+            iced::Event::Window(window::Event::Resized(size)) => {
+                Some(Event::App(Message::WindowResized(size)))
+            }
+            iced::Event::Window(window::Event::Focused) => Some(Event::App(Message::WindowFocused)),
+            iced::Event::Window(window::Event::CloseRequested) => Some(Event::CloseRequested(id)),
+            _ => None,
+        });
+        let frames = match self.script {
+            Some(_) => window::frames().map(Event::Frame),
+            None => Subscription::none(),
+        };
+        Subscription::batch([input, frames])
+    }
+
+    fn dispatch(&mut self, message: Message) -> Task<Event> {
+        let effects = self.app.update(message);
+        Task::batch(effects.into_iter().map(|e| self.run(e)))
+    }
+
+    fn run(&mut self, effect: Effect) -> Task<Event> {
+        match effect {
+            Effect::Scan { generation, root } => {
+                let (tx, rx) = mpsc::unbounded();
+                thread::spawn(move || {
+                    crema_library::scan(&[root], |batch| {
+                        let (arrivals, warnings) = disk::arrivals(batch);
+                        let _ = tx.unbounded_send(Message::Scanned {
+                            generation,
+                            arrivals,
+                            warnings,
+                        });
+                    });
+                    let _ = tx.unbounded_send(Message::ScanFinished { generation });
+                });
+                Task::run(rx, Event::App)
+            }
+            Effect::Thumbs {
+                generation,
+                requests,
+                visible,
+            } => {
+                self.pool.reprioritize(visible);
+                for request in requests {
+                    self.pool.request(
+                        request.id,
+                        request.index,
+                        ThumbJob {
+                            generation,
+                            asset: request.asset,
+                            edits: request.edits,
+                        },
+                    );
+                }
+                Task::none()
+            }
+            Effect::CancelThumbs => {
+                self.pool.clear();
+                Task::none()
+            }
+            Effect::Write {
+                id,
+                asset,
+                change,
+                seq,
+            } => {
+                if let Some(writer) = &self.writer {
+                    writer.submit(id, asset, *change, seq);
+                }
+                Task::none()
+            }
+            Effect::Recheck {
+                generation,
+                entries,
+            } => background(move || {
+                Event::App(Message::Reread {
+                    generation,
+                    rereads: disk::recheck(entries),
+                })
+            }),
+            Effect::Trash(assets) => {
+                background(move || Event::App(Message::Trashed(disk::trash(assets))))
+            }
+            Effect::SaveConfig(config) => match self.config_file.clone() {
+                Some(path) => background(move || config.save(&path)).then(|result| match result {
+                    Ok(()) => Task::none(),
+                    Err(e) => Task::done(Event::App(Message::Failed(e.to_string()))),
+                }),
+                None => Task::none(),
+            },
+            Effect::ScrollTo(y) => scroll_to(GRID, AbsoluteOffset { x: 0.0, y }),
+        }
+    }
+
+    fn tick(&mut self, now: Instant) -> Task<Event> {
+        let Some(script) = &mut self.script else {
+            return Task::none();
+        };
+        let ops = script.tick(&self.app, now, self.view_time.get());
+        let mut tasks = Vec::new();
+        for op in ops {
+            match op {
+                Op::Dispatch(message) => tasks.push(self.dispatch(message)),
+                Op::Screenshot(path) => match self.window {
+                    Some(id) => tasks.push(
+                        window::screenshot(id).map(move |shot| Event::Shot(path.clone(), shot)),
+                    ),
+                    None => tasks.push(window::latest().then(move |id| match id {
+                        Some(id) => {
+                            let path = path.clone();
+                            window::screenshot(id).map(move |shot| Event::Shot(path.clone(), shot))
+                        }
+                        None => Task::done(Event::ShotSaved(Err("no window".into()))),
+                    })),
+                },
+                Op::Dump(path, text) => {
+                    if let Err(e) = fs::write(&path, text) {
+                        eprintln!("crema: {}: {e}", path.display());
+                    }
+                }
+                Op::Log(text) => eprintln!("crema: {text}"),
+                Op::Fail(reason) => {
+                    eprintln!("crema: script failed: {reason}");
+                    std::process::exit(1);
+                }
+                Op::Exit => {
+                    if let Some(writer) = self.writer.take() {
+                        writer.finish();
+                    }
+                    tasks.push(iced::exit());
+                }
+            }
+        }
+        Task::batch(tasks)
+    }
+}
+
+/// Runs blocking work on its own thread and delivers the result as a task.
+fn background<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Task<T> {
+    let (tx, rx) = oneshot::channel();
+    thread::spawn(move || {
+        let _ = tx.send(work());
+    });
+    Task::future(rx).then(|result| match result {
+        Ok(value) => Task::done(value),
+        Err(_) => Task::none(),
+    })
+}
+
+fn save_png(path: &Path, shot: &Screenshot) -> Result<PathBuf, String> {
+    let image = image::RgbaImage::from_raw(shot.size.width, shot.size.height, shot.rgba.to_vec())
+        .ok_or("screenshot size does not match its pixels")?;
+    image.save(path).map_err(|e| e.to_string())?;
+    Ok(path.to_path_buf())
+}
