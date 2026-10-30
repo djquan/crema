@@ -141,6 +141,23 @@ fn list(dir: &Path) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     Ok((files, subdirs))
 }
 
+/// The asset `path` belongs to, found by grouping its directory, so a RAW finds its JPEG and
+/// either half of a pair finds the pair. `None` for a file Crema does not list.
+pub fn asset_of(path: &Path) -> io::Result<Option<Asset>> {
+    let dir = fs::canonicalize(path.parent().unwrap_or(Path::new(".")))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a file path"))?;
+    let path = dir.join(name);
+    if !path.is_file() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "no such file"));
+    }
+    let (files, _) = list(&dir)?;
+    Ok(group_into_assets(files)
+        .into_iter()
+        .find(|asset| asset.files().any(|f| f.path() == path)))
+}
+
 /// Walks `roots` and hands each directory's assets to `on_batch` as it finishes, so a caller
 /// can show results before the whole library is read. Metadata within a directory is read
 /// in parallel.

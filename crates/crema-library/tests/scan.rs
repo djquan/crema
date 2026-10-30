@@ -394,3 +394,35 @@ fn collision_detection_ignores_pairs_and_distinct_stems() {
     assert_eq!(ids.len(), 3);
     assert!(matches!(assets[0], Asset::Pair { .. }));
 }
+
+#[test]
+fn asset_of_finds_the_whole_pair_from_either_file() {
+    let dir = TempDir::new("asset-of");
+    let raw = dir.write("sub/P1.ORF", b"x");
+    let jpeg = dir.write("sub/P1.JPG", b"x");
+    dir.write("sub/P2.jpg", b"x");
+    dir.write("sub/clip.MP4", b"x");
+    let pair = crema_library::asset_of(&raw).unwrap().unwrap();
+    assert!(matches!(pair, Asset::Pair { .. }));
+    assert_eq!(pair.primary().path(), raw);
+    let spelled = dir.path().join("sub/../sub/P1.JPG");
+    assert_eq!(
+        crema_library::asset_of(&spelled).unwrap(),
+        Some(pair.clone())
+    );
+    assert_eq!(
+        crema_library::asset_of(&jpeg).unwrap().unwrap().id(),
+        pair.id()
+    );
+
+    let single = crema_library::asset_of(&dir.path().join("sub/P2.jpg"))
+        .unwrap()
+        .unwrap();
+    assert!(matches!(single, Asset::Single(_)));
+    assert_eq!(
+        crema_library::asset_of(&dir.path().join("sub/clip.MP4")).unwrap(),
+        None
+    );
+    assert!(crema_library::asset_of(&dir.path().join("sub/missing.ORF")).is_err());
+    assert!(crema_library::asset_of(&dir.path().join("nowhere/P1.ORF")).is_err());
+}
