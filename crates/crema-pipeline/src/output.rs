@@ -1,0 +1,178 @@
+use std::sync::OnceLock;
+
+use crema_core::LinearImage;
+use rayon::prelude::*;
+
+use crate::color::encode;
+use crate::lut::SqrtLut;
+
+/// Counts of display-encoded 8-bit values per channel, over the rendered pixels.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Histogram {
+    pub channels: [[u32; 256]; 3],
+}
+
+impl Histogram {
+    fn empty() -> Histogram {
+        Histogram {
+            channels: [[0; 256]; 3],
+        }
+    }
+
+    fn merge(mut self, other: Histogram) -> Histogram {
+        for (a, b) in self.channels.iter_mut().zip(other.channels) {
+            a.iter_mut().zip(b).for_each(|(x, y)| *x += y);
+        }
+        self
+    }
+}
+
+/// One bit per pixel, set where any channel of the final linear value is at or above 1.0
+/// and so clips to white on output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClipMask {
+    width: u32,
+    height: u32,
+    words_per_row: usize,
+    bits: Vec<u64>,
+}
+
+impl ClipMask {
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Panics when `(x, y)` is outside the mask.
+    pub fn is_clipped(&self, x: u32, y: u32) -> bool {
+        assert!(
+            x < self.width && y < self.height,
+            "({x}, {y}) outside {}x{}",
+            self.width,
+            self.height
+        );
+        let word = self.bits[y as usize * self.words_per_row + x as usize / 64];
+        word >> (x % 64) & 1 == 1
+    }
+
+    pub fn count(&self) -> usize {
+        self.bits.iter().map(|w| w.count_ones() as usize).sum()
+    }
+}
+
+fn encode_lut() -> &'static SqrtLut<1> {
+    static LUT: OnceLock<SqrtLut<1>> = OnceLock::new();
+    LUT.get_or_init(|| SqrtLut::bake(1.0, |x| [encode(x)]))
+}
+
+/// The sRGB-encoded value in 0 to 1. Negative and NaN input give 0, and anything at or
+/// above 1 gives 1.
+#[inline]
+fn display(v: f32) -> f32 {
+    encode_lut().sample(v)[0]
+}
+
+pub struct Encoded<T> {
+    pub samples: Vec<T>,
+    pub histogram: Histogram,
+    pub clipped: ClipMask,
+}
+
+/// Encodes to `C` samples per pixel: RGB, then `alpha` when `C` is 4.
+fn finish<T: Copy + Send + Sync, const C: usize>(
+    image: &LinearImage,
+    quantize: impl Fn(f32) -> T + Sync,
+    bin: impl Fn(T) -> usize + Sync,
+    alpha: T,
+) -> Encoded<T> {
+    let (w, h) = (image.width as usize, image.height as usize);
+    let words_per_row = w.div_ceil(64);
+    let mut samples = vec![alpha; w * h * C];
+    let mut bits = vec![0u64; words_per_row * h];
+    let histogram = if w == 0 || h == 0 {
+        Histogram::empty()
+    } else {
+        samples
+            .par_chunks_mut(w * C)
+            .zip(bits.par_chunks_mut(words_per_row))
+            .zip(image.pixels.par_chunks(w))
+            .map(|((out, mask), row)| {
+                let mut hist = Histogram::empty();
+                for (x, (o, p)) in out.as_chunks_mut::<C>().0.iter_mut().zip(row).enumerate() {
+                    for c in 0..3 {
+                        let q = quantize(display(p[c]));
+                        o[c] = q;
+                        hist.channels[c][bin(q)] += 1;
+                    }
+                    let clipped = p[0] >= 1.0 || p[1] >= 1.0 || p[2] >= 1.0;
+                    mask[x / 64] |= u64::from(clipped) << (x % 64);
+                }
+                hist
+            })
+            .reduce(Histogram::empty, Histogram::merge)
+    };
+    Encoded {
+        samples,
+        histogram,
+        clipped: ClipMask {
+            width: image.width,
+            height: image.height,
+            words_per_row,
+            bits,
+        },
+    }
+}
+
+pub fn rgba8(image: &LinearImage) -> Encoded<u8> {
+    finish::<u8, 4>(image, |v| (v * 255.0 + 0.5) as u8, usize::from, u8::MAX)
+}
+
+pub fn rgb16(image: &LinearImage) -> Encoded<u16> {
+    finish::<u16, 3>(
+        image,
+        |v| (v * 65535.0 + 0.5) as u16,
+        |q| ((u32::from(q) * 255 + 32767) / 65535) as usize,
+        0,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_lut_matches_exact_transfer() {
+        for i in 0..=200_000 {
+            let x = i as f32 / 200_000.0;
+            let exact = encode(f64::from(x));
+            assert!(
+                (f64::from(display(x)) - exact).abs() < 0.2 / 65535.0,
+                "x = {x}"
+            );
+        }
+        assert_eq!(display(-1.0), 0.0);
+        assert_eq!(display(f32::NAN), 0.0);
+        assert_eq!(display(1.0), 1.0);
+        assert_eq!(display(7.0), 1.0);
+    }
+
+    #[test]
+    fn sixteen_bit_bins_agree_with_eight_bit_rounding() {
+        for v in 0..=255u32 {
+            let q16 = (v * 65535 / 255) as u16;
+            assert_eq!((u32::from(q16) * 255 + 32767) / 65535, v);
+        }
+    }
+
+    #[test]
+    fn empty_image_encodes_to_nothing() {
+        let img = LinearImage::new(0, 4, Vec::new()).unwrap();
+        let out = rgba8(&img);
+        assert!(out.samples.is_empty());
+        assert_eq!(out.clipped.count(), 0);
+        assert_eq!(out.histogram, Histogram::empty());
+    }
+}

@@ -1,0 +1,1001 @@
+mod common;
+
+use common::{Rng, exact_srgb, noise_image};
+use crema_core::{
+    BlackWhite, CropRect, Curve, CurvePoint, Curves, Detail, EditParams, Enhance, Geometry, Hsl,
+    HslBand, Levels, LinearImage, Module, Rotation, SplitToning, Tone, Vignette, WhiteBalance,
+};
+use crema_pipeline::{Kernel, OutputSpec, render, render_linear, render16};
+
+fn on<T>(params: T) -> Module<T> {
+    Module {
+        enabled: true,
+        params,
+    }
+}
+
+fn flat(width: u32, height: u32, p: [f32; 3]) -> LinearImage {
+    LinearImage::new(width, height, vec![p; (width * height) as usize]).unwrap()
+}
+
+fn row(pixels: Vec<[f32; 3]>) -> LinearImage {
+    LinearImage::new(pixels.len() as u32, 1, pixels).unwrap()
+}
+
+fn one(src: [f32; 3], edits: &EditParams) -> [f32; 3] {
+    render_linear(&row(vec![src]), edits, OutputSpec::Full).pixels[0]
+}
+
+fn luma(p: [f32; 3]) -> f32 {
+    0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]
+}
+
+fn grey_ramp(n: usize, max: f32) -> LinearImage {
+    row((0..n)
+        .map(|i| [max * i as f32 / (n - 1) as f32; 3])
+        .collect())
+}
+
+fn random_curve(rng: &mut Rng) -> Curve {
+    let n = 2 + rng.below(5) as usize;
+    let mut xs: Vec<f32> = (0..n).map(|_| rng.unit()).collect();
+    let mut ys: Vec<f32> = (0..n).map(|_| rng.unit()).collect();
+    xs.sort_by(f32::total_cmp);
+    ys.sort_by(f32::total_cmp);
+    Curve {
+        points: xs
+            .into_iter()
+            .zip(ys)
+            .map(|(x, y)| CurvePoint { x, y })
+            .collect(),
+    }
+}
+
+/// Every module enabled with arbitrary in-range or wildly out-of-range values.
+fn random_edits(rng: &mut Rng) -> EditParams {
+    let wild = |rng: &mut Rng, lo: f32, hi: f32| {
+        if rng.chance(0.05) {
+            [f32::NAN, f32::INFINITY, -1e9, 1e9][rng.below(4) as usize]
+        } else {
+            rng.range(lo, hi)
+        }
+    };
+    let rotation = [
+        Rotation::Deg0,
+        Rotation::Deg90,
+        Rotation::Deg180,
+        Rotation::Deg270,
+    ][rng.below(4) as usize];
+    let crop = rng.chance(0.5).then(|| CropRect {
+        x: wild(rng, -0.2, 1.0),
+        y: wild(rng, -0.2, 1.0),
+        width: wild(rng, 0.0, 1.2),
+        height: wild(rng, 0.0, 1.2),
+    });
+    let mut edits = EditParams {
+        geometry: on(Geometry {
+            rotation,
+            straighten_deg: if rng.chance(0.5) {
+                wild(rng, -50.0, 50.0)
+            } else {
+                0.0
+            },
+            crop,
+            ..Geometry::default()
+        }),
+        white_balance: on(WhiteBalance {
+            temperature_k: wild(rng, 1000.0, 30000.0),
+            tint: wild(rng, -1.5, 1.5),
+        }),
+        tone: on(Tone {
+            exposure_ev: wild(rng, -6.0, 6.0),
+            highlights: wild(rng, -1.2, 1.2),
+            shadows: wild(rng, -1.2, 1.2),
+            midtones: wild(rng, -1.2, 1.2),
+            recovery: wild(rng, -0.2, 1.2),
+        }),
+        enhance: on(Enhance {
+            deepen: wild(rng, -0.2, 1.2),
+            lighten: wild(rng, -0.2, 1.2),
+            contrast: wild(rng, -1.2, 1.2),
+            saturation: wild(rng, -1.2, 1.2),
+            vibrancy: wild(rng, -1.2, 1.2),
+        }),
+        detail: on(Detail {
+            clarity: wild(rng, -1.2, 1.2),
+            sharpen: wild(rng, -0.2, 1.2),
+        }),
+        levels: on(Levels {
+            black: wild(rng, -0.1, 1.0),
+            white: wild(rng, 0.0, 1.1),
+            gamma: wild(rng, 0.0, 12.0),
+        }),
+        curves: on(Curves {
+            rgb: random_curve(rng),
+            red: random_curve(rng),
+            green: random_curve(rng),
+            blue: random_curve(rng),
+        }),
+        hsl: on(Hsl {
+            bands: std::array::from_fn(|_| HslBand {
+                hue: wild(rng, -1.2, 1.2),
+                saturation: wild(rng, -1.2, 1.2),
+                luminance: wild(rng, -1.2, 1.2),
+                range: wild(rng, -0.5, 2.5),
+            }),
+        }),
+        black_white: on(BlackWhite {
+            mix: std::array::from_fn(|_| wild(rng, -1.2, 1.2)),
+        }),
+        split_toning: on(SplitToning {
+            highlight_hue: wild(rng, -400.0, 400.0),
+            highlight_saturation: wild(rng, -0.2, 1.2),
+            shadow_hue: wild(rng, -400.0, 400.0),
+            shadow_saturation: wild(rng, -0.2, 1.2),
+            balance: wild(rng, -1.2, 1.2),
+        }),
+        vignette: on(Vignette {
+            amount: wild(rng, -1.2, 1.2),
+            midpoint: wild(rng, -0.2, 1.2),
+            roundness: wild(rng, -0.2, 1.2),
+            feather: wild(rng, -0.2, 1.2),
+        }),
+    };
+    if rng.chance(0.2) {
+        edits.black_white.enabled = false;
+    }
+    edits
+}
+
+#[test]
+fn default_edits_compile_to_an_empty_kernel() {
+    assert!(Kernel::compile(&EditParams::default()).is_identity());
+}
+
+#[test]
+fn identity_reproduces_input_within_one_16_bit_code() {
+    let mut rng = Rng::new(1);
+    let src = noise_image(&mut rng, 97, 61);
+    assert_eq!(
+        render_linear(&src, &EditParams::default(), OutputSpec::Full),
+        src
+    );
+
+    let out16 = render16(&src, &EditParams::default(), OutputSpec::Full);
+    let out8 = render(&src, &EditParams::default(), OutputSpec::Full);
+    assert_eq!(
+        (out16.width, out16.height, out8.width, out8.height),
+        (97, 61, 97, 61)
+    );
+    for (i, p) in src.pixels.iter().enumerate() {
+        for (c, v) in p.iter().enumerate() {
+            let exact = exact_srgb(*v);
+            let got16 = f64::from(out16.rgb16[i * 3 + c]) / 65535.0;
+            assert!(
+                (got16 - exact).abs() <= 1.0 / 65535.0,
+                "16-bit pixel {i} channel {c}"
+            );
+            let got8 = f64::from(out8.rgba8[i * 4 + c]) / 255.0;
+            assert!(
+                (got8 - exact).abs() <= 0.5 / 255.0 + 1e-6,
+                "8-bit pixel {i} channel {c}"
+            );
+        }
+        assert_eq!(out8.rgba8[i * 4 + 3], 255);
+    }
+}
+
+/// Enabled modules at their default values, plus curves forced through the baked-table
+/// path with an extra point on the diagonal. Black & white is left out: its default is a
+/// conversion, not a no-op.
+#[test]
+fn neutral_enabled_modules_reproduce_input() {
+    let mut rng = Rng::new(2);
+    let src = noise_image(&mut rng, 64, 48);
+    let mut curves = Curves::default();
+    curves.rgb.points.insert(1, CurvePoint { x: 0.5, y: 0.5 });
+    curves
+        .green
+        .points
+        .insert(1, CurvePoint { x: 0.25, y: 0.25 });
+    let edits = EditParams {
+        geometry: on(Geometry::default()),
+        white_balance: on(WhiteBalance::default()),
+        tone: on(Tone::default()),
+        enhance: on(Enhance::default()),
+        detail: on(Detail::default()),
+        levels: on(Levels::default()),
+        curves: on(curves),
+        hsl: on(Hsl::default()),
+        split_toning: on(SplitToning::default()),
+        vignette: on(Vignette::default()),
+        ..EditParams::default()
+    };
+    let out = render16(&src, &edits, OutputSpec::Full);
+    for (i, p) in src.pixels.iter().enumerate() {
+        for (c, v) in p.iter().enumerate() {
+            let got = f64::from(out.rgb16[i * 3 + c]) / 65535.0;
+            assert!(
+                (got - exact_srgb(*v)).abs() <= 1.0 / 65535.0,
+                "pixel {i} channel {c}"
+            );
+        }
+    }
+}
+
+#[test]
+fn exposure_scales_linear_values_by_powers_of_two() {
+    let mut rng = Rng::new(3);
+    let src = noise_image(&mut rng, 31, 17);
+    for (ev, factor) in [(1.0, 2.0), (-2.0, 0.25), (3.0, 8.0)] {
+        let edits = EditParams {
+            tone: on(Tone {
+                exposure_ev: ev,
+                ..Tone::default()
+            }),
+            ..EditParams::default()
+        };
+        let out = render_linear(&src, &edits, OutputSpec::Full);
+        for (a, b) in src.pixels.iter().zip(&out.pixels) {
+            assert_eq!(b.map(|v| v / factor), *a, "{ev} EV");
+        }
+    }
+}
+
+#[test]
+fn exposure_composes_with_white_balance() {
+    let p = [0.2, 0.3, 0.4];
+    let wb = on(WhiteBalance {
+        temperature_k: 4000.0,
+        tint: 0.2,
+    });
+    let base = one(
+        p,
+        &EditParams {
+            white_balance: wb.clone(),
+            ..EditParams::default()
+        },
+    );
+    let lifted = one(
+        p,
+        &EditParams {
+            white_balance: wb,
+            tone: on(Tone {
+                exposure_ev: 1.0,
+                ..Tone::default()
+            }),
+            ..EditParams::default()
+        },
+    );
+    for c in 0..3 {
+        assert!((lifted[c] - 2.0 * base[c]).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn neutral_white_balance_is_identity_and_continuous() {
+    let mut rng = Rng::new(4);
+    let src = noise_image(&mut rng, 40, 30);
+    let neutral = EditParams {
+        white_balance: on(WhiteBalance::default()),
+        ..EditParams::default()
+    };
+    assert_eq!(render_linear(&src, &neutral, OutputSpec::Full), src);
+
+    let nudged = EditParams {
+        white_balance: on(WhiteBalance {
+            temperature_k: 6500.0,
+            tint: 1e-6,
+        }),
+        ..EditParams::default()
+    };
+    let out = render_linear(&src, &nudged, OutputSpec::Full);
+    for (a, b) in src.pixels.iter().zip(&out.pixels) {
+        for c in 0..3 {
+            assert!((a[c] - b[c]).abs() <= 1e-5 * a[c].abs().max(1.0));
+        }
+    }
+}
+
+#[test]
+fn white_balance_directions_match_the_sliders() {
+    let grey = [0.4, 0.4, 0.4];
+    let at = |temperature_k: f32, tint: f32| {
+        one(
+            grey,
+            &EditParams {
+                white_balance: on(WhiteBalance {
+                    temperature_k,
+                    tint,
+                }),
+                ..EditParams::default()
+            },
+        )
+    };
+    let cool = at(3200.0, 0.0);
+    assert!(
+        cool[2] > cool[0],
+        "a warm illuminant setting corrects toward blue: {cool:?}"
+    );
+    let warm = at(12000.0, 0.0);
+    assert!(
+        warm[0] > warm[2],
+        "a cool illuminant setting corrects toward red: {warm:?}"
+    );
+    let magenta = at(6500.0, 1.0);
+    assert!(
+        magenta[1] < magenta[0] && magenta[1] < magenta[2],
+        "positive tint adds magenta: {magenta:?}"
+    );
+    let green = at(6500.0, -1.0);
+    assert!(
+        green[1] > green[0] && green[1] > green[2],
+        "negative tint adds green: {green:?}"
+    );
+    for p in [cool, warm, magenta, green] {
+        assert!(
+            (luma(p) - 0.4).abs() < 0.08,
+            "roughly keeps brightness: {p:?}"
+        );
+    }
+}
+
+#[test]
+fn curves_and_levels_keep_tonal_order() {
+    let mut rng = Rng::new(5);
+    let ramp = grey_ramp(2048, 1.5);
+    for _ in 0..200 {
+        let edits = EditParams {
+            levels: Module {
+                enabled: rng.chance(0.5),
+                params: Levels {
+                    black: rng.range(0.0, 0.4),
+                    white: rng.range(0.6, 1.0),
+                    gamma: rng.range(0.2, 5.0),
+                },
+            },
+            curves: on(Curves {
+                rgb: random_curve(&mut rng),
+                red: random_curve(&mut rng),
+                green: random_curve(&mut rng),
+                blue: random_curve(&mut rng),
+            }),
+            ..EditParams::default()
+        };
+        let out = render_linear(&ramp, &edits, OutputSpec::Full);
+        for pair in out.pixels.windows(2) {
+            for c in 0..3 {
+                assert!(
+                    pair[1][c] >= pair[0][c] - 1e-6,
+                    "channel {c} decreased: {pair:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn tone_and_enhance_curves_keep_tonal_order() {
+    let mut rng = Rng::new(6);
+    let ramp = grey_ramp(4096, 8.0);
+    for _ in 0..200 {
+        let edits = EditParams {
+            tone: on(Tone {
+                exposure_ev: rng.range(-2.0, 2.0),
+                highlights: rng.range(-1.0, 1.0),
+                shadows: rng.range(-1.0, 1.0),
+                midtones: rng.range(-1.0, 1.0),
+                recovery: rng.range(0.0, 1.0),
+            }),
+            enhance: on(Enhance {
+                deepen: rng.range(0.0, 1.0),
+                lighten: rng.range(0.0, 1.0),
+                contrast: rng.range(-1.0, 1.0),
+                ..Enhance::default()
+            }),
+            ..EditParams::default()
+        };
+        let out = render_linear(&ramp, &edits, OutputSpec::Full);
+        for pair in out.pixels.windows(2) {
+            assert!(
+                pair[1][0] >= pair[0][0] * (1.0 - 1e-5) - 1e-7,
+                "{edits:?}\n{pair:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn levels_and_curves_move_values_the_expected_way() {
+    let mid = [0.2140, 0.2140, 0.2140];
+    let levels = |black, white, gamma| {
+        one(
+            mid,
+            &EditParams {
+                levels: on(Levels {
+                    black,
+                    white,
+                    gamma,
+                }),
+                ..EditParams::default()
+            },
+        )[0]
+    };
+    assert!(
+        (levels(0.0, 0.5, 1.0) - 1.0).abs() < 1e-3,
+        "encoded 0.5 lands on white"
+    );
+    assert!(levels(0.0, 1.0, 2.0) > mid[0]);
+    assert!(levels(0.0, 1.0, 0.5) < mid[0]);
+    assert!(levels(0.6, 1.0, 1.0) == 0.0);
+
+    let mut curves = Curves::default();
+    curves.red.points.insert(1, CurvePoint { x: 0.5, y: 0.75 });
+    let out = one(
+        mid,
+        &EditParams {
+            curves: on(curves),
+            ..EditParams::default()
+        },
+    );
+    assert!(
+        (out[0] - 0.5225).abs() < 2e-3,
+        "red follows its curve: {out:?}"
+    );
+    assert!((out[1] - mid[1]).abs() < 1e-5 && (out[2] - mid[2]).abs() < 1e-5);
+}
+
+#[test]
+fn tone_sliders_move_the_tones_they_name() {
+    let tone = |t: Tone, v: f32| {
+        one(
+            [v; 3],
+            &EditParams {
+                tone: on(t),
+                ..EditParams::default()
+            },
+        )[0]
+    };
+    let (dark, mid, bright) = (0.02, 0.18, 0.7);
+    assert!(
+        tone(
+            Tone {
+                shadows: 1.0,
+                ..Tone::default()
+            },
+            dark
+        ) > dark * 1.5
+    );
+    assert!(
+        tone(
+            Tone {
+                shadows: 1.0,
+                ..Tone::default()
+            },
+            bright
+        ) < bright * 1.05
+    );
+    assert!(
+        tone(
+            Tone {
+                highlights: -1.0,
+                ..Tone::default()
+            },
+            bright
+        ) < bright * 0.9
+    );
+    assert!(
+        tone(
+            Tone {
+                highlights: -1.0,
+                ..Tone::default()
+            },
+            0.01
+        ) > 0.01 * 0.97
+    );
+    assert!(
+        tone(
+            Tone {
+                midtones: 1.0,
+                ..Tone::default()
+            },
+            mid
+        ) > mid * 1.3
+    );
+    let recovered = |v| {
+        tone(
+            Tone {
+                recovery: 1.0,
+                ..Tone::default()
+            },
+            v,
+        )
+    };
+    assert!(recovered(2.0) < 1.0);
+    assert!((recovered(4.0) - 1.0).abs() < 1e-3);
+    assert!(
+        (recovered(0.1) - 0.1).abs() < 1e-6,
+        "below the knee recovery changes nothing"
+    );
+}
+
+#[test]
+fn enhance_sliders_move_values_the_expected_way() {
+    let enhance = |e: Enhance, p: [f32; 3]| {
+        one(
+            p,
+            &EditParams {
+                enhance: on(e),
+                ..EditParams::default()
+            },
+        )
+    };
+    let contrast = Enhance {
+        contrast: 1.0,
+        ..Enhance::default()
+    };
+    assert!(enhance(contrast, [0.05; 3])[0] < 0.05);
+    assert!(enhance(contrast, [0.6; 3])[0] > 0.6);
+    assert!(
+        enhance(
+            Enhance {
+                deepen: 1.0,
+                ..Enhance::default()
+            },
+            [0.2; 3]
+        )[0] < 0.2
+    );
+    assert!(
+        enhance(
+            Enhance {
+                lighten: 1.0,
+                ..Enhance::default()
+            },
+            [0.2; 3]
+        )[0] > 0.2
+    );
+
+    let red = [0.6, 0.1, 0.1];
+    let grey = enhance(
+        Enhance {
+            saturation: -1.0,
+            ..Enhance::default()
+        },
+        red,
+    );
+    assert!(
+        grey.iter().all(|v| (v - luma(red)).abs() < 1e-6),
+        "{grey:?}"
+    );
+    let vivid = enhance(
+        Enhance {
+            saturation: 0.5,
+            ..Enhance::default()
+        },
+        red,
+    );
+    assert!(vivid[0] > red[0] && vivid[1] < red[1]);
+    assert!((luma(vivid) - luma(red)).abs() < 1e-6);
+
+    let spread = |p: [f32; 3]| p[0] - p[2];
+    let muted = [0.3, 0.27, 0.25];
+    let boost = |p| {
+        spread(enhance(
+            Enhance {
+                vibrancy: 1.0,
+                ..Enhance::default()
+            },
+            p,
+        )) / spread(p)
+    };
+    assert!(boost(muted) > boost(red), "vibrancy favors muted colors");
+}
+
+#[test]
+fn hsl_adjusts_only_its_band() {
+    let hsl = |band: usize, b: HslBand| {
+        let mut h = Hsl::default();
+        h.bands[band] = b;
+        EditParams {
+            hsl: on(h),
+            ..EditParams::default()
+        }
+    };
+    let red = [0.5, 0.05, 0.05];
+    let blue = [0.05, 0.05, 0.5];
+
+    let hue_shift = hsl(
+        0,
+        HslBand {
+            hue: 1.0,
+            ..HslBand::default()
+        },
+    );
+    let shifted = one(red, &hue_shift);
+    assert!(
+        shifted[1] > shifted[2] + 0.01,
+        "red turns toward orange: {shifted:?}"
+    );
+    assert!(
+        (luma(shifted) - luma(red)).abs() < 1e-5,
+        "hue shift keeps luminance"
+    );
+    let untouched = one(blue, &hue_shift);
+    assert!(
+        untouched
+            .iter()
+            .zip(blue)
+            .all(|(a, b)| (a - b).abs() < 1e-6),
+        "{untouched:?}"
+    );
+
+    let desat = one(
+        red,
+        &hsl(
+            0,
+            HslBand {
+                saturation: -1.0,
+                ..HslBand::default()
+            },
+        ),
+    );
+    assert!(
+        desat.iter().all(|v| (v - luma(red)).abs() < 1e-5),
+        "{desat:?}"
+    );
+
+    let brighter = one(
+        blue,
+        &hsl(
+            5,
+            HslBand {
+                luminance: 1.0,
+                ..HslBand::default()
+            },
+        ),
+    );
+    assert!(luma(brighter) > luma(blue) * 1.5);
+    let grey = one(
+        [0.3; 3],
+        &hsl(
+            5,
+            HslBand {
+                luminance: 1.0,
+                ..HslBand::default()
+            },
+        ),
+    );
+    assert!(
+        grey.iter().all(|v| (v - 0.3).abs() < 1e-6),
+        "greys have no hue to adjust"
+    );
+}
+
+#[test]
+fn black_and_white_outputs_neutral_and_mixes_by_hue() {
+    let red = [0.5, 0.05, 0.05];
+    let bw = |mix: [f32; 8]| {
+        one(
+            red,
+            &EditParams {
+                black_white: on(BlackWhite { mix }),
+                ..EditParams::default()
+            },
+        )
+    };
+    let plain = bw([0.0; 8]);
+    assert!(plain[0] == plain[1] && plain[1] == plain[2]);
+    assert!((plain[0] - luma(red)).abs() < 1e-6);
+    let mut mix = [0.0; 8];
+    mix[0] = 1.0;
+    assert!(
+        bw(mix)[0] > plain[0] * 1.5,
+        "raising red's mix brightens red"
+    );
+    mix[0] = 0.0;
+    mix[5] = 1.0;
+    assert!(
+        (bw(mix)[0] - plain[0]).abs() < 1e-6,
+        "blue's mix leaves red alone"
+    );
+}
+
+#[test]
+fn split_toning_tints_highlights_and_shadows_separately() {
+    let split = EditParams {
+        split_toning: on(SplitToning {
+            highlight_hue: 40.0,
+            highlight_saturation: 1.0,
+            shadow_hue: 220.0,
+            shadow_saturation: 1.0,
+            balance: 0.0,
+        }),
+        ..EditParams::default()
+    };
+    let bright = one([0.8; 3], &split);
+    let dark = one([0.01; 3], &split);
+    assert!(bright[0] > bright[2], "warm highlights: {bright:?}");
+    assert!(dark[2] > dark[0], "cool shadows: {dark:?}");
+    assert!((luma(bright) - 0.8).abs() < 1e-5, "tint keeps luminance");
+    assert_eq!(one([0.0; 3], &split), [0.0; 3]);
+}
+
+#[test]
+fn disabled_modules_are_bit_identical_to_omitting_them() {
+    let mut rng = Rng::new(7);
+    let src = noise_image(&mut rng, 53, 37);
+    let spec = OutputSpec::LongEdge(40);
+    for _ in 0..12 {
+        let mut all_off = random_edits(&mut rng);
+        for flag in enabled_flags(&mut all_off) {
+            *flag = false;
+        }
+        assert_same(
+            &render(&src, &all_off, spec),
+            &render(&src, &EditParams::default(), spec),
+        );
+
+        let full = random_edits(&mut rng);
+        for module in 0..11 {
+            let mut disabled = full.clone();
+            *enabled_flags(&mut disabled)[module] = false;
+            let mut omitted = disabled.clone();
+            reset_module(&mut omitted, module);
+            assert_same(
+                &render(&src, &disabled, spec),
+                &render(&src, &omitted, spec),
+            );
+        }
+    }
+}
+
+fn enabled_flags(e: &mut EditParams) -> [&mut bool; 11] {
+    [
+        &mut e.geometry.enabled,
+        &mut e.white_balance.enabled,
+        &mut e.tone.enabled,
+        &mut e.enhance.enabled,
+        &mut e.detail.enabled,
+        &mut e.levels.enabled,
+        &mut e.curves.enabled,
+        &mut e.hsl.enabled,
+        &mut e.black_white.enabled,
+        &mut e.split_toning.enabled,
+        &mut e.vignette.enabled,
+    ]
+}
+
+fn reset_module(e: &mut EditParams, module: usize) {
+    let d = EditParams::default();
+    match module {
+        0 => e.geometry = d.geometry,
+        1 => e.white_balance = d.white_balance,
+        2 => e.tone = d.tone,
+        3 => e.enhance = d.enhance,
+        4 => e.detail = d.detail,
+        5 => e.levels = d.levels,
+        6 => e.curves = d.curves,
+        7 => e.hsl = d.hsl,
+        8 => e.black_white = d.black_white,
+        9 => e.split_toning = d.split_toning,
+        _ => e.vignette = d.vignette,
+    }
+}
+
+fn assert_same(a: &crema_pipeline::RenderOutput, b: &crema_pipeline::RenderOutput) {
+    assert_eq!((a.width, a.height), (b.width, b.height));
+    assert!(a.rgba8 == b.rgba8, "pixels differ");
+    assert_eq!(a.histogram, b.histogram);
+    assert_eq!(a.clipped, b.clipped);
+}
+
+#[test]
+fn four_quarter_turns_are_the_identity() {
+    let mut rng = Rng::new(8);
+    let src = noise_image(&mut rng, 13, 7);
+    let turn = |r| EditParams {
+        geometry: on(Geometry {
+            rotation: r,
+            ..Geometry::default()
+        }),
+        ..EditParams::default()
+    };
+    let mut img = src.clone();
+    for turns in 1..=4 {
+        img = render_linear(&img, &turn(Rotation::Deg90), OutputSpec::Full);
+        assert_eq!(img == src, turns == 4, "after {turns} turns");
+    }
+    assert_eq!(img, src);
+    let back = render_linear(
+        &render_linear(&src, &turn(Rotation::Deg270), OutputSpec::Full),
+        &turn(Rotation::Deg90),
+        OutputSpec::Full,
+    );
+    assert_eq!(back, src);
+}
+
+#[test]
+fn crop_is_relative_to_the_turned_frame() {
+    let src = flat(40, 20, [0.5; 3]);
+    let edits = EditParams {
+        geometry: on(Geometry {
+            rotation: Rotation::Deg90,
+            crop: Some(CropRect {
+                x: 0.0,
+                y: 0.5,
+                width: 0.5,
+                height: 0.5,
+            }),
+            ..Geometry::default()
+        }),
+        ..EditParams::default()
+    };
+    let out = render(&src, &edits, OutputSpec::Full);
+    assert_eq!((out.width, out.height), (10, 20));
+}
+
+#[test]
+fn output_spec_sizes() {
+    let src = flat(400, 300, [0.5; 3]);
+    let size = |spec| {
+        let o = render(&src, &EditParams::default(), spec);
+        assert_eq!(o.rgba8.len(), (o.width * o.height * 4) as usize);
+        (o.width, o.height)
+    };
+    assert_eq!(size(OutputSpec::Full), (400, 300));
+    assert_eq!(size(OutputSpec::LongEdge(200)), (200, 150));
+    assert_eq!(
+        size(OutputSpec::LongEdge(1000)),
+        (400, 300),
+        "never upscales"
+    );
+    assert_eq!(size(OutputSpec::LongEdge(1)), (1, 1));
+    assert_eq!(
+        size(OutputSpec::Exact {
+            width: 33,
+            height: 44
+        }),
+        (33, 44)
+    );
+    let small = render(&src, &EditParams::default(), OutputSpec::LongEdge(100));
+    assert!(small.rgba8.chunks(4).all(|p| p == [188, 188, 188, 255]));
+}
+
+#[test]
+fn histogram_counts_every_rendered_pixel() {
+    let mut rng = Rng::new(9);
+    for i in 0..20 {
+        let (w, h) = (1 + rng.below(80), 1 + rng.below(60));
+        let src = noise_image(&mut rng, w, h);
+        let edits = if i % 2 == 0 {
+            EditParams::default()
+        } else {
+            random_edits(&mut rng)
+        };
+        let out = render(&src, &edits, OutputSpec::Full);
+        let n = out.width * out.height;
+        let mut recount = [[0u32; 256]; 3];
+        for p in out.rgba8.chunks(4) {
+            for c in 0..3 {
+                recount[c][usize::from(p[c])] += 1;
+            }
+        }
+        assert_eq!(out.histogram.channels, recount);
+        for channel in out.histogram.channels {
+            assert_eq!(channel.iter().sum::<u32>(), n);
+        }
+        let out16 = render16(&src, &edits, OutputSpec::Full);
+        for channel in out16.histogram.channels {
+            assert_eq!(channel.iter().sum::<u32>(), n);
+        }
+    }
+}
+
+#[test]
+fn clip_mask_marks_exactly_pixels_at_or_above_white() {
+    let below = 1.0f32.next_down();
+    let above = 1.0f32.next_up();
+    let values = [0.0, 0.5, below, 1.0, above, 7.0];
+    let pixels: Vec<[f32; 3]> = (0..values.len().pow(3))
+        .map(|i| [values[i % 6], values[i / 6 % 6], values[i / 36]])
+        .collect();
+    let src = LinearImage::new(36, 6, pixels).unwrap();
+    let expect = |img: &LinearImage, mask: &crema_pipeline::ClipMask| {
+        assert_eq!((mask.width(), mask.height()), (img.width, img.height));
+        let mut count = 0;
+        for (i, p) in img.pixels.iter().enumerate() {
+            let want = p.iter().any(|v| *v >= 1.0);
+            count += usize::from(want);
+            assert_eq!(
+                mask.is_clipped(i as u32 % img.width, i as u32 / img.width),
+                want,
+                "{p:?}"
+            );
+        }
+        assert_eq!(mask.count(), count);
+    };
+    expect(
+        &src,
+        &render(&src, &EditParams::default(), OutputSpec::Full).clipped,
+    );
+    expect(
+        &src,
+        &render16(&src, &EditParams::default(), OutputSpec::Full).clipped,
+    );
+
+    let mut rng = Rng::new(10);
+    let wide = noise_image(&mut rng, 131, 9);
+    let edits = EditParams {
+        tone: on(Tone {
+            exposure_ev: 0.5,
+            ..Tone::default()
+        }),
+        vignette: on(Vignette {
+            amount: -0.5,
+            ..Vignette::default()
+        }),
+        ..EditParams::default()
+    };
+    expect(
+        &render_linear(&wide, &edits, OutputSpec::Full),
+        &render(&wide, &edits, OutputSpec::Full).clipped,
+    );
+}
+
+#[test]
+fn eight_and_sixteen_bit_renders_agree() {
+    let mut rng = Rng::new(11);
+    let src = noise_image(&mut rng, 50, 40);
+    let edits = random_edits(&mut rng);
+    let a = render(&src, &edits, OutputSpec::Full);
+    let b = render16(&src, &edits, OutputSpec::Full);
+    assert_eq!((a.width, a.height), (b.width, b.height));
+    for (p8, p16) in a.rgba8.chunks(4).zip(b.rgb16.chunks(3)) {
+        for c in 0..3 {
+            let diff = (f64::from(p8[c]) / 255.0 - f64::from(p16[c]) / 65535.0).abs();
+            assert!(diff <= 0.5 / 255.0 + 1e-5);
+        }
+    }
+}
+
+#[test]
+fn random_edits_never_panic_or_produce_non_finite_values() {
+    let mut rng = Rng::new(0xC0FFEE);
+    for _ in 0..400 {
+        let (w, h) = (1 + rng.below(48), 1 + rng.below(48));
+        let src = noise_image(&mut rng, w, h);
+        let edits = random_edits(&mut rng);
+        let spec = match rng.below(3) {
+            0 => OutputSpec::Full,
+            1 => OutputSpec::LongEdge(1 + rng.below(40)),
+            _ => OutputSpec::Exact {
+                width: 1 + rng.below(40),
+                height: 1 + rng.below(40),
+            },
+        };
+        let linear = render_linear(&src, &edits, spec);
+        assert!(linear.width >= 1 && linear.height >= 1, "{edits:?}");
+        assert_eq!(linear.pixels.len(), (linear.width * linear.height) as usize);
+        assert!(
+            linear.pixels.iter().flatten().all(|v| v.is_finite()),
+            "non-finite output for {edits:?}"
+        );
+
+        let out = render(&src, &edits, spec);
+        assert_eq!((out.width, out.height), (linear.width, linear.height));
+        assert_eq!(out.rgba8.len(), (out.width * out.height * 4) as usize);
+        assert!(out.rgba8.chunks(4).all(|p| p[3] == 255));
+        for channel in out.histogram.channels {
+            assert_eq!(channel.iter().sum::<u32>(), out.width * out.height);
+        }
+    }
+}
+
+#[test]
+fn empty_source_renders_empty_output() {
+    let src = LinearImage::new(0, 0, Vec::new()).unwrap();
+    let mut rng = Rng::new(12);
+    let out = render(&src, &random_edits(&mut rng), OutputSpec::LongEdge(10));
+    assert!(out.rgba8.is_empty());
+    assert_eq!(out.clipped.count(), 0);
+}
