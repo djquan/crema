@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -52,7 +53,11 @@ struct Shared {
     state: Mutex<State>,
     wake: Condvar,
     debounce: Duration,
+    write: WriteBatch,
 }
+
+/// Writes one folder's jobs, a result for each: `xmp::write_batch`.
+type WriteBatch = fn(&[(&Asset, &SidecarChange)]) -> Vec<Result<Sidecar, XmpError>>;
 
 #[derive(Default)]
 struct State {
@@ -77,10 +82,19 @@ impl SidecarWriter {
         debounce: Duration,
         done: impl Fn(Written) + Send + Sync + 'static,
     ) -> SidecarWriter {
+        SidecarWriter::writing_with(xmp::write_batch, debounce, done)
+    }
+
+    fn writing_with(
+        write: WriteBatch,
+        debounce: Duration,
+        done: impl Fn(Written) + Send + Sync + 'static,
+    ) -> SidecarWriter {
         let shared = Arc::new(Shared {
             state: Mutex::new(State::default()),
             wake: Condvar::new(),
             debounce,
+            write,
         });
         let done = Arc::new(done);
         let threads = (0..WORKERS)
@@ -222,16 +236,36 @@ fn run(shared: &Shared, done: &(impl Fn(Written) + ?Sized)) {
             .iter()
             .map(|(_, job)| (&job.asset, &job.change))
             .collect();
-        let results = xmp::write_batch(&batch);
+        // A panic must not leave the folder busy, which would hold its writes back for good
+        // and hang quit waiting for them.
+        let results = match panic::catch_unwind(AssertUnwindSafe(|| (shared.write)(&batch))) {
+            Ok(results) => jobs
+                .iter()
+                .zip(results)
+                .map(|((_, job), result)| outcome(job, result))
+                .collect(),
+            Err(payload) => {
+                let message = payload
+                    .downcast_ref::<&str>()
+                    .map(|s| (*s).to_owned())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_default();
+                let failure = WriteFailure {
+                    reason: format!("writing the sidecar crashed: {message}"),
+                    cause: Cause::Failed,
+                };
+                vec![Err(failure); jobs.len()]
+            }
+        };
+        lock(shared).busy.remove(&folder);
+        shared.wake.notify_all();
         for ((id, job), result) in jobs.into_iter().zip(results) {
             done(Written {
                 id,
                 seq: job.seq,
-                result: outcome(&job, result),
+                result,
             });
         }
-        lock(shared).busy.remove(&folder);
-        shared.wake.notify_all();
     }
 }
 
@@ -448,6 +482,42 @@ mod tests {
             "no sidecar for the cancelled write"
         );
         assert_eq!(xmp::read(&b).unwrap().rating, Rating::new(3).unwrap());
+    }
+
+    #[test]
+    fn a_write_that_panics_fails_its_jobs_and_frees_its_folder() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static PANICKED: AtomicBool = AtomicBool::new(false);
+        fn panics_once(batch: &[(&Asset, &SidecarChange)]) -> Vec<Result<Sidecar, XmpError>> {
+            if !PANICKED.swap(true, Ordering::SeqCst) {
+                panic!("boom");
+            }
+            xmp::write_batch(batch)
+        }
+        let dir = TempDir::new("writer-panic");
+        let a = asset_at(&dir.copy("IMG_4002.JPG"));
+        let (tx, rx) = mpsc::channel();
+        let writer =
+            SidecarWriter::writing_with(panics_once, Duration::ZERO, move |w| tx.send(w).unwrap());
+        writer.submit(a.id(), a.clone(), rate(1), 1);
+        let failed = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(
+            failed.result,
+            Err(WriteFailure {
+                reason: "writing the sidecar crashed: boom".into(),
+                cause: Cause::Failed,
+            })
+        );
+        writer.submit(a.id(), a.clone(), rate(2), 2);
+        let saved = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(saved.result.is_ok(), "the folder is free again: {saved:?}");
+        assert_eq!(xmp::read(&a).unwrap().rating, Rating::new(2).unwrap());
+        let quitting = Instant::now();
+        drop(writer);
+        assert!(
+            quitting.elapsed() < Duration::from_secs(5),
+            "quit does not hang"
+        );
     }
 
     #[test]
