@@ -75,6 +75,7 @@ impl App {
                 .text_size(12),
             text_input("2048", &form.long_edge)
                 .on_input(|t| edit(FormEdit::LongEdge(t)))
+                .on_submit(Message::Action(Action::Confirm))
                 .size(12)
                 .padding([3, 6])
                 .width(70)
@@ -120,6 +121,7 @@ impl App {
         let name = column![
             text_input("{name}", &form.pattern)
                 .on_input(|t| edit(FormEdit::Pattern(t)))
+                .on_submit(Message::Action(Action::Confirm))
                 .size(12)
                 .padding([4, 6])
                 .style(style::search),
@@ -147,6 +149,7 @@ impl App {
                 "Folder",
                 text_input("~/Pictures/Exports", &form.folder)
                     .on_input(|t| edit(FormEdit::Folder(t)))
+                    .on_submit(Message::Action(Action::Confirm))
                     .size(12)
                     .padding([4, 6])
                     .style(style::search)

@@ -14,6 +14,7 @@ use crate::grid::{self, GAP, LABEL, Layout, PADDING};
 use crate::keymap::Action;
 use crate::style;
 use crate::viewer::Side;
+use crate::widget::watch_text_focus;
 
 mod editor;
 mod sheet;
@@ -36,10 +37,11 @@ impl App {
         } else {
             main.into()
         };
-        match &self.dialog {
+        let page = match &self.dialog {
             Some(dialog) => stack![body, self.dialog(dialog)].into(),
             None => body,
-        }
+        };
+        watch_text_focus(page, Message::TextFocus).into()
     }
 
     fn sidebar(&self) -> Element<'_, Message> {

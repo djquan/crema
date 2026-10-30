@@ -692,6 +692,34 @@ fn enter_opens_the_viewer_and_arrows_walk_it() {
 }
 
 #[test]
+fn a_focused_text_field_keeps_the_keys_it_passes_on() {
+    let mut h = Harness::fixtures();
+    h.click(2, Mods::NONE);
+    h.send(Message::TextFocus(true));
+    h.key("Enter");
+    assert_eq!(h.viewing(), None, "Enter in the search field opens nothing");
+    h.key("Down");
+    h.key("PageDown");
+    assert_eq!(h.focused().as_deref(), Some(FIXTURES[2]));
+    h.key("cmd+e");
+    assert_eq!(h.app.dialog, None);
+    h.send(Message::TextFocus(false));
+    h.key("Enter");
+    assert_eq!(h.viewing().as_deref(), Some(FIXTURES[2]));
+
+    h.send(Message::SetKnob(Knob::Exposure, 1.0));
+    h.send(Message::TextFocus(true));
+    h.key("cmd+z");
+    assert_eq!(
+        h.app.viewer().unwrap().history().current().tone.params.exposure_ev,
+        1.0,
+        "Cmd+Z in the folder field undoes nothing in the viewer"
+    );
+    h.key("Enter");
+    assert_eq!(h.viewing().as_deref(), Some(FIXTURES[2]));
+}
+
+#[test]
 fn delete_asks_first_and_trashes_the_selection_with_its_pairs() {
     let mut h = Harness::fixtures();
     h.click(5, Mods::NONE);

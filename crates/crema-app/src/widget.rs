@@ -1,7 +1,8 @@
 //! A wrapper that tells `App` what iced's own widgets keep to themselves.
 
 use iced::advanced::layout::{self, Layout};
-use iced::advanced::widget::{Operation, Tree};
+use iced::advanced::widget::operation::Focusable;
+use iced::advanced::widget::{Id, Operation, Tree, tree};
 use iced::advanced::{Clipboard, Shell, Widget, mouse, overlay, renderer};
 use iced::{Element, Event, Length, Rectangle, Size, Vector};
 
@@ -10,6 +11,10 @@ enum Watch<Message> {
     /// iced's slider reports a change from the arrow keys or the wheel with `on_change`
     /// alone, never `on_release`, so such a change is followed by this message at once.
     ReleaseAfterKeys(Message),
+    /// Whether a text field inside has the keyboard focus, each time that changes. iced
+    /// passes on the keys a focused field does not use, such as Enter without `on_submit`
+    /// or the up and down arrows, as if nothing had them.
+    TextFocus(fn(bool) -> Message),
 }
 
 pub struct Watched<'a, Message, Theme, Renderer> {
@@ -28,12 +33,46 @@ pub fn release_after_keys<'a, Message, Theme, Renderer>(
     }
 }
 
+/// `content`, reporting through `on_change` when a text field in it gains or loses the
+/// keyboard focus, including by leaving the tree.
+pub fn watch_text_focus<'a, Message, Theme, Renderer>(
+    content: impl Into<Element<'a, Message, Theme, Renderer>>,
+    on_change: fn(bool) -> Message,
+) -> Watched<'a, Message, Theme, Renderer> {
+    Watched {
+        content: content.into(),
+        watch: Watch::TextFocus(on_change),
+    }
+}
+
+/// Finds whether any focusable widget has the focus.
+struct AnyFocused(bool);
+
+impl Operation for AnyFocused {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        operate(self);
+    }
+
+    fn focusable(&mut self, _id: Option<&Id>, _bounds: Rectangle, state: &mut dyn Focusable) {
+        self.0 |= state.is_focused();
+    }
+}
+
 impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer>
     for Watched<'_, Message, Theme, Renderer>
 where
     Message: Clone,
     Renderer: renderer::Renderer,
 {
+    /// The text focus last reported.
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<bool>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(false)
+    }
+
     fn children(&self) -> Vec<Tree> {
         vec![Tree::new(&self.content)]
     }
@@ -122,6 +161,25 @@ where
                     shell.publish(release.clone());
                 }
             }
+            Watch::TextFocus(on_change) => {
+                content.update(
+                    &mut tree.children[0],
+                    event,
+                    layout,
+                    cursor,
+                    renderer,
+                    clipboard,
+                    shell,
+                    viewport,
+                );
+                let mut any = AnyFocused(false);
+                content.operate(&mut tree.children[0], layout, renderer, &mut any);
+                let reported = tree.state.downcast_mut::<bool>();
+                if any.0 != *reported {
+                    *reported = any.0;
+                    shell.publish(on_change(any.0));
+                }
+            }
         }
     }
 
@@ -197,7 +255,7 @@ where
 mod tests {
     use iced::advanced::clipboard;
     use iced::keyboard::{self, Key, Location, Modifiers, key::Named};
-    use iced::widget::slider;
+    use iced::widget::{column, slider, text_input};
     use iced::{Point, Theme};
 
     use super::*;
@@ -206,6 +264,8 @@ mod tests {
     enum Msg {
         Changed(f32),
         Released,
+        Typed(String),
+        Focus(bool),
     }
 
     type Root = Element<'static, Msg, Theme, ()>;
@@ -254,6 +314,59 @@ mod tests {
             text: None,
             repeat: false,
         })
+    }
+
+    fn press(at: Point, h: &mut Harness) -> Vec<Msg> {
+        h.send(
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            at,
+        )
+    }
+
+    fn field() -> Root {
+        text_input("Search", "").on_input(Msg::Typed).width(200).into()
+    }
+
+    /// A text field over an empty strip, watched.
+    fn watched(field: Root) -> Root {
+        watch_text_focus(
+            column![field, iced::widget::Space::new().height(20)],
+            Msg::Focus,
+        )
+        .into()
+    }
+
+    const FIELD: Point = Point::new(50.0, 5.0);
+    const BELOW: Point = Point::new(50.0, 35.0);
+
+    #[test]
+    fn a_click_into_a_text_field_and_out_of_it_reports_the_focus() {
+        let mut h = Harness::new(watched(field()));
+        assert_eq!(press(BELOW, &mut h), [], "nothing focused, nothing to say");
+        assert_eq!(press(FIELD, &mut h), [Msg::Focus(true)]);
+        assert_eq!(press(FIELD, &mut h), [], "still focused");
+        assert_eq!(press(BELOW, &mut h), [Msg::Focus(false)]);
+    }
+
+    #[test]
+    fn escape_in_a_text_field_reports_the_focus_lost() {
+        let mut h = Harness::new(watched(field()));
+        press(FIELD, &mut h);
+        assert_eq!(h.send(key(Named::Enter), FIELD), [], "Enter keeps the focus");
+        assert_eq!(h.send(key(Named::Escape), FIELD), [Msg::Focus(false)]);
+    }
+
+    #[test]
+    fn a_focused_text_field_leaving_the_tree_reports_the_focus_lost() {
+        let mut h = Harness::new(watched(field()));
+        press(FIELD, &mut h);
+        let mut without: Root = watched(iced::widget::Space::new().height(20).into());
+        h.tree.diff(&without);
+        let limits = layout::Limits::new(Size::ZERO, Size::new(200.0, 40.0));
+        h.node = without.as_widget_mut().layout(&mut h.tree, &(), &limits);
+        h.root = without;
+        let moved = Event::Mouse(mouse::Event::CursorMoved { position: BELOW });
+        assert_eq!(h.send(moved, BELOW), [Msg::Focus(false)]);
     }
 
     fn released_slider() -> Harness {

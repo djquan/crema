@@ -184,6 +184,8 @@ pub enum Message {
     Failed(String),
     Key(KeySpec, Mods),
     Modifiers(Mods),
+    /// A text field gained or lost the keyboard focus. While one has it, keys are its own.
+    TextFocus(bool),
     Action(Action),
     CellPressed(AssetId),
     CellOpened(AssetId),
@@ -369,6 +371,8 @@ pub struct App {
     pub(crate) grid_size: Size,
     pub(crate) scroll_y: f32,
     modifiers: Mods,
+    /// A text field has the keyboard focus.
+    text_focus: bool,
     pub(crate) sidebar: bool,
     pub(crate) folder_input: String,
     writes: HashMap<AssetId, u64>,
@@ -431,6 +435,7 @@ impl App {
             grid_size: Size::ZERO,
             scroll_y: 0.0,
             modifiers: Mods::NONE,
+            text_focus: false,
             sidebar: true,
             folder_input: String::new(),
             writes: HashMap::new(),
@@ -549,11 +554,15 @@ impl App {
                 Vec::new()
             }
             Message::Key(key, mods) => match keymap::lookup(key, mods, self.scope()) {
-                Some(action) => self.act(action),
-                None => Vec::new(),
+                Some(action) if !self.text_focus => self.act(action),
+                _ => Vec::new(),
             },
             Message::Modifiers(mods) => {
                 self.modifiers = mods;
+                Vec::new()
+            }
+            Message::TextFocus(focused) => {
+                self.text_focus = focused;
                 Vec::new()
             }
             Message::Action(action) => self.act(action),
