@@ -184,7 +184,11 @@ mod tests {
             ("line\nbreak", '\n'),
             ("nul\0", '\0'),
         ] {
-            assert_eq!(Keyword::new(text), Err(KeywordError::Forbidden(c)), "{text:?}");
+            assert_eq!(
+                Keyword::new(text),
+                Err(KeywordError::Forbidden(c)),
+                "{text:?}"
+            );
         }
         assert_eq!(
             KeywordError::Forbidden(',').to_string(),
@@ -250,13 +254,23 @@ mod tests {
         assert!(!animals.is_within(&dog));
         assert!(!path("Dog").is_within(&dog));
         assert!(!path("Animalsx > Dog").is_within(&animals));
-        assert!(!path("animals > Dog").is_within(&animals), "levels match exactly");
+        assert!(
+            !path("animals > Dog").is_within(&animals),
+            "levels match exactly"
+        );
     }
 
     #[test]
     fn paths_order_level_by_level_ignoring_case_then_exactly() {
         let set: BTreeSet<KeywordPath> = [
-            "dog", "Cat", "Animals > Dog", "Dog", "animals", "Animals", "Animals > cat", "B",
+            "dog",
+            "Cat",
+            "Animals > Dog",
+            "Dog",
+            "animals",
+            "Animals",
+            "Animals > cat",
+            "B",
         ]
         .into_iter()
         .map(path)

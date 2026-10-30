@@ -6,6 +6,9 @@
 //!  <rdf:RDF>
 //!   <rdf:Description xmp:Rating="2" ...>    top-level description: attribute form
 //!    <xmp:Rating>2</xmp:Rating>             top-level description: element form
+//!    <dc:subject>                           a bag: its rdf:li texts are the value
+//!     <rdf:Bag><rdf:li>Dog</rdf:li></rdf:Bag>
+//!    </dc:subject>
 //!    <crs:Look><rdf:Description crs:..>     nested description: ignored
 //! ```
 
@@ -18,6 +21,8 @@ use super::XmpError;
 
 pub(super) const RDF_NS: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 pub(super) const XMP_NS: &str = "http://ns.adobe.com/xap/1.0/";
+pub(super) const DC_NS: &str = "http://purl.org/dc/elements/1.1/";
+pub(super) const LR_NS: &str = "http://ns.adobe.com/lightroom/1.0/";
 pub const CREMA_NS: &str = "https://crema.photo/ns/1.0/";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,16 +31,29 @@ pub(super) enum Prop {
     Version,
     Flag,
     Edits,
+    /// `dc:subject`, a bag of flat keywords.
+    Subject,
+    /// `lr:hierarchicalSubject`, a bag of `Parent|Child` keyword paths.
+    HierarchicalSubject,
 }
 
 impl Prop {
     /// Insertion order, which is also the order the plan's example shows.
-    pub(super) const ALL: [Prop; 4] = [Prop::Rating, Prop::Version, Prop::Flag, Prop::Edits];
+    pub(super) const ALL: [Prop; 6] = [
+        Prop::Rating,
+        Prop::Version,
+        Prop::Flag,
+        Prop::Edits,
+        Prop::Subject,
+        Prop::HierarchicalSubject,
+    ];
 
     pub(super) fn namespace(self) -> &'static str {
         match self {
             Prop::Rating => XMP_NS,
             Prop::Version | Prop::Flag | Prop::Edits => CREMA_NS,
+            Prop::Subject => DC_NS,
+            Prop::HierarchicalSubject => LR_NS,
         }
     }
 
@@ -45,14 +63,23 @@ impl Prop {
             Prop::Version => "Version",
             Prop::Flag => "Flag",
             Prop::Edits => "Edits",
+            Prop::Subject => "subject",
+            Prop::HierarchicalSubject => "hierarchicalSubject",
         }
     }
 
     pub(super) fn preferred_prefix(self) -> &'static str {
         match self.namespace() {
             XMP_NS => "xmp",
+            DC_NS => "dc",
+            LR_NS => "lr",
             _ => "crema",
         }
+    }
+
+    /// Whether the value is an `rdf:Bag` of texts, which only element form can hold.
+    pub(super) fn is_bag(self) -> bool {
+        matches!(self, Prop::Subject | Prop::HierarchicalSubject)
     }
 
     fn lookup(namespace: &str, local: &str) -> Option<Prop> {
@@ -65,23 +92,40 @@ impl Prop {
 /// Where a property's value sits and how to write a new one there.
 #[derive(Debug)]
 pub(super) enum Site {
-    /// The bytes between an attribute's quotes.
-    AttributeValue(Range<usize>),
+    /// The bytes between an attribute's quotes, and the whole attribute with the space
+    /// before it, which a bag replaces with an element.
+    Attribute {
+        value: Range<usize>,
+        whole: Range<usize>,
+    },
     /// The bytes between `<p:Name>` and `</p:Name>`.
     ElementContent(Range<usize>),
     /// A whole `<p:Name/>`, to be replaced with an element that has content.
     EmptyElement { range: Range<usize>, qname: String },
 }
 
+#[derive(Debug, PartialEq)]
+pub(super) enum Value {
+    /// Unescaped character data.
+    Text(String),
+    /// Markup where text was expected.
+    Markup,
+    /// The texts of a bag's items, in document order. Items holding markup are left out.
+    Items(Vec<String>),
+}
+
 #[derive(Debug)]
 pub(super) struct Found {
     pub prop: Prop,
-    /// The unescaped value, or `None` when the element holds markup rather than text.
-    pub value: Option<String>,
+    pub value: Value,
     pub site: Site,
+    /// A prefix bound to the RDF namespace where the property sits.
+    pub rdf_prefix: Option<String>,
 }
 
-/// The first top-level `rdf:Description`, where missing properties are inserted.
+/// The first top-level `rdf:Description`, where missing properties are inserted:
+/// attributes and namespace declarations at the end of its tag, elements as its first
+/// children.
 #[derive(Debug)]
 pub(super) struct InsertionPoint {
     /// Just past the last attribute (or the element name when there are none).
@@ -91,30 +135,49 @@ pub(super) struct InsertionPoint {
     pub separator: String,
     /// Prefix bindings in scope at the tag, innermost last.
     pub bindings: Vec<(String, String)>,
+    pub children: Children,
+    /// The whitespace that starts the tag's line.
+    pub indent: String,
+}
+
+#[derive(Debug)]
+pub(super) enum Children {
+    /// Just past the start tag's `>`.
+    After(usize),
+    /// The tag closes itself: its `/>`, which must become `>` children `</qname>`.
+    SelfClosing { close: Range<usize>, qname: String },
 }
 
 impl InsertionPoint {
-    /// A prefix an attribute can use for `namespace`. The default namespace never applies to
-    /// attributes, so an empty prefix does not count.
+    /// A prefix an attribute or a child element can use for `namespace`.
     pub(super) fn prefix_for(&self, namespace: &str) -> Option<&str> {
-        self.bindings
-            .iter()
-            .rev()
-            .find(|(prefix, uri)| {
-                !prefix.is_empty()
-                    && uri == namespace
-                    && self.binding(prefix).is_some_and(|bound| bound == namespace)
-            })
-            .map(|(prefix, _)| prefix.as_str())
+        prefix_for(&self.bindings, namespace)
     }
 
     pub(super) fn binding(&self, prefix: &str) -> Option<&str> {
-        self.bindings
-            .iter()
-            .rev()
-            .find(|(p, _)| p == prefix)
-            .map(|(_, uri)| uri.as_str())
+        lookup(&self.bindings, prefix)
     }
+}
+
+/// A prefix bound to `namespace` and not shadowed. The default namespace never applies to
+/// attributes, so an empty prefix does not count.
+fn prefix_for<'b>(bindings: &'b [(String, String)], namespace: &str) -> Option<&'b str> {
+    bindings
+        .iter()
+        .rev()
+        .find(|(prefix, uri)| {
+            !prefix.is_empty()
+                && uri == namespace
+                && lookup(bindings, prefix).is_some_and(|bound| bound == namespace)
+        })
+        .map(|(prefix, _)| prefix.as_str())
+}
+
+/// The whitespace that starts the line `at` is on.
+pub(super) fn indent_at(doc: &str, at: usize) -> &str {
+    let line_start = doc[..at].rfind('\n').map_or(0, |i| i + 1);
+    let line = &doc[line_start..at];
+    &line[..line.len() - line.trim_start().len()]
 }
 
 #[derive(Debug)]
@@ -133,6 +196,17 @@ enum Role {
         has_markup: bool,
         /// Character data so far: text and references unescaped, CDATA as is. Comments and
         /// processing instructions add nothing.
+        text: String,
+    },
+    BagProperty {
+        prop: Prop,
+        content_start: usize,
+        items: Vec<String>,
+    },
+    /// An `rdf:Bag`, `rdf:Seq`, or `rdf:Alt` holding a bag property's items.
+    Container,
+    Item {
+        has_markup: bool,
         text: String,
     },
 }
@@ -171,11 +245,10 @@ pub(super) fn scan(doc: &str) -> Result<Scan, XmpError> {
                     tag.declarations()
                         .map(|(prefix, uri)| (prefix.to_string(), uri.to_string())),
                 );
-                let parent = stack.last_mut();
                 if let Some(Frame {
-                    role: Role::Property { has_markup, .. },
+                    role: Role::Property { has_markup, .. } | Role::Item { has_markup, .. },
                     ..
-                }) = parent
+                }) = stack.last_mut()
                 {
                     *has_markup = true;
                 }
@@ -184,7 +257,7 @@ pub(super) fn scan(doc: &str) -> Result<Scan, XmpError> {
                 let role = match (parent_role, namespace, local) {
                     (_, Some(RDF_NS), "RDF") => Role::Rdf,
                     (Some(Role::Rdf), Some(RDF_NS), "Description") => {
-                        record_description(&mut scan, &tag, &bindings, doc)?;
+                        record_description(&mut scan, &tag, &bindings, doc, start..end, is_empty)?;
                         Role::TopDescription
                     }
                     (Some(Role::TopDescription), Some(ns), local) => {
@@ -192,14 +265,24 @@ pub(super) fn scan(doc: &str) -> Result<Scan, XmpError> {
                             Some(prop) if is_empty => {
                                 scan.found.push(Found {
                                     prop,
-                                    value: Some(String::new()),
+                                    value: if prop.is_bag() {
+                                        Value::Items(Vec::new())
+                                    } else {
+                                        Value::Text(String::new())
+                                    },
                                     site: Site::EmptyElement {
                                         range: start..end,
                                         qname: tag.name.to_string(),
                                     },
+                                    rdf_prefix: prefix_for(&bindings, RDF_NS).map(str::to_string),
                                 });
                                 Role::Other
                             }
+                            Some(prop) if prop.is_bag() => Role::BagProperty {
+                                prop,
+                                content_start: end,
+                                items: Vec::new(),
+                            },
                             Some(prop) => Role::Property {
                                 prop,
                                 content_start: end,
@@ -209,6 +292,13 @@ pub(super) fn scan(doc: &str) -> Result<Scan, XmpError> {
                             None => Role::Other,
                         }
                     }
+                    (Some(Role::BagProperty { .. }), Some(RDF_NS), "Bag" | "Seq" | "Alt") => {
+                        Role::Container
+                    }
+                    (Some(Role::Container), Some(RDF_NS), "li") => Role::Item {
+                        has_markup: false,
+                        text: String::new(),
+                    },
                     _ => Role::Other,
                 };
                 if is_empty {
@@ -221,24 +311,52 @@ pub(super) fn scan(doc: &str) -> Result<Scan, XmpError> {
                 let frame = stack
                     .pop()
                     .ok_or_else(|| XmpError::Xml("unbalanced end tag".into()))?;
-                bindings.truncate(bindings.len() - frame.declared);
-                if let Role::Property {
-                    prop,
-                    content_start,
-                    has_markup,
-                    text,
-                } = frame.role
-                {
-                    scan.found.push(Found {
+                match frame.role {
+                    Role::Property {
                         prop,
-                        value: (!has_markup).then_some(text),
+                        content_start,
+                        has_markup,
+                        text,
+                    } => scan.found.push(Found {
+                        prop,
+                        value: if has_markup {
+                            Value::Markup
+                        } else {
+                            Value::Text(text)
+                        },
                         site: Site::ElementContent(content_start..start),
-                    });
+                        rdf_prefix: prefix_for(&bindings, RDF_NS).map(str::to_string),
+                    }),
+                    Role::BagProperty {
+                        prop,
+                        content_start,
+                        items,
+                    } => scan.found.push(Found {
+                        prop,
+                        value: Value::Items(items),
+                        site: Site::ElementContent(content_start..start),
+                        rdf_prefix: prefix_for(&bindings, RDF_NS).map(str::to_string),
+                    }),
+                    Role::Item {
+                        has_markup: false,
+                        text,
+                    } => {
+                        if let Some(items) =
+                            stack.iter_mut().rev().find_map(|f| match &mut f.role {
+                                Role::BagProperty { items, .. } => Some(items),
+                                _ => None,
+                            })
+                        {
+                            items.push(text);
+                        }
+                    }
+                    _ => {}
                 }
+                bindings.truncate(bindings.len() - frame.declared);
             }
             Event::Text(_) | Event::GeneralRef(_) | Event::CData(_) => {
                 if let Some(Frame {
-                    role: Role::Property { text, .. },
+                    role: Role::Property { text, .. } | Role::Item { text, .. },
                     ..
                 }) = stack.last_mut()
                 {
@@ -268,6 +386,8 @@ fn record_description(
     tag: &Tag<'_>,
     bindings: &[(String, String)],
     doc: &str,
+    range: Range<usize>,
+    is_empty: bool,
 ) -> Result<(), XmpError> {
     for attr in &tag.attrs {
         let Some((prefix, local)) = attr.name.split_once(':') else {
@@ -279,14 +399,38 @@ fn record_description(
         let namespace = lookup(bindings, prefix)
             .ok_or_else(|| XmpError::Xml(format!("undeclared prefix {prefix:?}")))?;
         if let Some(prop) = Prop::lookup(namespace, local) {
+            let text = unescape(&doc[attr.value.clone()])?;
             scan.found.push(Found {
                 prop,
-                value: Some(unescape(&doc[attr.value.clone()])?),
-                site: Site::AttributeValue(attr.value.clone()),
+                value: if prop.is_bag() {
+                    Value::Items(vec![text])
+                } else {
+                    Value::Text(text)
+                },
+                site: Site::Attribute {
+                    value: attr.value.clone(),
+                    whole: attr.whole.clone(),
+                },
+                rdf_prefix: prefix_for(bindings, RDF_NS).map(str::to_string),
             });
         }
     }
     if scan.insertion.is_none() {
+        let children = if is_empty {
+            let close = range.end - 2..range.end;
+            if &doc[close.clone()] != "/>" {
+                return Err(XmpError::Xml(format!(
+                    "malformed tag at byte {}",
+                    range.start
+                )));
+            }
+            Children::SelfClosing {
+                close,
+                qname: tag.name.to_string(),
+            }
+        } else {
+            Children::After(range.end)
+        };
         scan.insertion = Some(InsertionPoint {
             at: tag.attrs.last().map_or(tag.name_end, |a| a.value.end + 1),
             separator: tag
@@ -294,6 +438,8 @@ fn record_description(
                 .last()
                 .map_or_else(|| " ".to_string(), |a| a.leading_space.to_string()),
             bindings: bindings.to_vec(),
+            children,
+            indent: indent_at(doc, range.start).to_string(),
         });
     }
     Ok(())
@@ -330,6 +476,8 @@ struct Attr<'a> {
     leading_space: &'a str,
     /// Absolute byte range of the value, between the quotes.
     value: Range<usize>,
+    /// From the start of the leading space to just past the closing quote.
+    whole: Range<usize>,
     raw_value: &'a str,
 }
 
@@ -403,6 +551,7 @@ fn lex_tag(doc: &str, range: Range<usize>) -> Result<Tag<'_>, XmpError> {
             name: &doc[attr_name_start..attr_name_end],
             leading_space: &doc[space_start..attr_name_start],
             value: value_start..value_end,
+            whole: space_start..value_end + 1,
             raw_value: &doc[value_start..value_end],
         });
         i = value_end + 1;
@@ -432,6 +581,8 @@ mod tests {
             attrs,
             vec![("x", "  ", "1"), ("y", "\n   ", "two"), ("z", " ", "")]
         );
+        let wholes: Vec<&str> = tag.attrs.iter().map(|a| &doc[a.whole.clone()]).collect();
+        assert_eq!(wholes, ["  x=\"1\"", "\n   y = 'two'", " z=\"\""]);
     }
 
     #[test]

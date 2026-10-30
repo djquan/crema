@@ -1,11 +1,12 @@
 mod common;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use common::{TempDir, raw_fixture, xmp_fixture};
-use crema_core::{Asset, EditParams, File, Flag, Rating, SidecarName};
+use crema_core::{Asset, EditParams, File, Flag, KeywordPath, Rating, SidecarName};
 use crema_io::embedded_xmp;
 use crema_io::xmp::{self, EditsError, SidecarChange};
 
@@ -54,6 +55,7 @@ fn full_change() -> SidecarChange {
         rating: Some(rating(4)),
         flag: Some(Flag::Picked),
         edits: Some(sample_edits()),
+        ..SidecarChange::default()
     }
 }
 
@@ -513,6 +515,7 @@ fn every_patched_document_is_well_formed() {
                 rating: Some(rating(1)),
                 flag: Some(Flag::Rejected),
                 edits: Some(EditParams::default()),
+                ..SidecarChange::default()
             },
         )
         .unwrap();
@@ -917,4 +920,532 @@ fn crema_properties_survive_an_exiftool_rewrite() {
     let after = fs::read_to_string(&sidecar).unwrap();
     assert_eq!(rewritten.matches("picked").count(), 1);
     assert_eq!(after, rewritten.replacen("picked", "rejected", 1));
+}
+
+fn paths(texts: &[&str]) -> BTreeSet<KeywordPath> {
+    texts
+        .iter()
+        .map(|text| KeywordPath::parse(text).unwrap())
+        .collect()
+}
+
+fn keywords(texts: &[&str]) -> SidecarChange {
+    SidecarChange {
+        keywords: Some(paths(texts)),
+        ..SidecarChange::default()
+    }
+}
+
+fn shown(sidecar: &xmp::Sidecar) -> Vec<String> {
+    sidecar.keywords.iter().map(ToString::to_string).collect()
+}
+
+/// The bags as the Adobe XMP SDK lays them out, for a property line indented by `indent`.
+fn bag(indent: &str, qname: &str, items: &[&str]) -> String {
+    let mut out = format!("\n{indent}<{qname}>\n{indent} <rdf:Bag>");
+    for item in items {
+        out.push_str(&format!("\n{indent}  <rdf:li>{item}</rdf:li>"));
+    }
+    out.push_str(&format!("\n{indent} </rdf:Bag>\n{indent}</{qname}>"));
+    out
+}
+
+/// Element form with both keyword bags as Lightroom writes them: every level of a path in
+/// `dc:subject`, and the paths in `lr:hierarchicalSubject`. Prefixes are non-canonical.
+const KEYWORDED: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about=""
+    xmlns:d="http://purl.org/dc/elements/1.1/"
+    xmlns:l="http://ns.adobe.com/lightroom/1.0/"
+    xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+   xmp:Rating="3">
+   <d:subject>
+    <rdf:Bag>
+     <rdf:li>Animals</rdf:li>
+     <rdf:li>Dog</rdf:li>
+     <rdf:li>Beach</rdf:li>
+     <rdf:li>Salt &amp; Pepper</rdf:li>
+    </rdf:Bag>
+   </d:subject>
+   <l:hierarchicalSubject>
+    <rdf:Bag>
+     <rdf:li>Animals|Dog</rdf:li>
+     <rdf:li>Beach</rdf:li>
+    </rdf:Bag>
+   </l:hierarchicalSubject>
+   <d:format>image/jpeg</d:format>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>
+"#;
+
+#[test]
+fn keywords_read_from_both_bags_through_namespace_uris() {
+    let sidecar = xmp::parse(KEYWORDED).unwrap();
+    assert_eq!(
+        shown(&sidecar),
+        ["Animals > Dog", "Beach", "Salt & Pepper"],
+        "Animals and Dog are levels of Animals|Dog; Salt & Pepper is flat"
+    );
+    assert_eq!(sidecar.rating, rating(3));
+}
+
+#[test]
+fn without_a_hierarchy_every_subject_entry_is_a_flat_keyword() {
+    let doc = KEYWORDED.replace(
+        &KEYWORDED[KEYWORDED.find("   <l:hierarchicalSubject>").unwrap()
+            ..KEYWORDED.find("   <d:format>").unwrap()],
+        "",
+    );
+    assert_eq!(
+        shown(&xmp::parse(&doc).unwrap()),
+        ["Animals", "Beach", "Dog", "Salt & Pepper"]
+    );
+}
+
+#[test]
+fn keyword_entries_that_are_not_keywords_are_skipped() {
+    let doc = KEYWORDED
+        .replace("<rdf:li>Beach</rdf:li>\n     <rdf:li>Salt", "<rdf:li>Smith, John</rdf:li>\n     <rdf:li>  </rdf:li>\n     <rdf:li><rdf:Bag/></rdf:li>\n     <rdf:li/>\n     <rdf:li>Salt")
+        .replace("<rdf:li>Beach</rdf:li>\n    </rdf:Bag>\n   </l:", "<rdf:li>A||B</rdf:li>\n     <rdf:li>Trip<!-- c -->s|<![CDATA[Rome]]></rdf:li>\n    </rdf:Bag>\n   </l:");
+    assert_eq!(
+        shown(&xmp::parse(&doc).unwrap()),
+        ["Animals > Dog", "Salt & Pepper", "Trips > Rome"]
+    );
+}
+
+#[test]
+fn a_seq_or_an_attribute_also_holds_keywords() {
+    let seq = KEYWORDED.replace("rdf:Bag>", "rdf:Seq>");
+    assert_eq!(
+        shown(&xmp::parse(&seq).unwrap()),
+        ["Animals > Dog", "Beach", "Salt & Pepper"]
+    );
+    let attribute = r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/" dc:subject="Dog"/></rdf:RDF>"#;
+    assert_eq!(shown(&xmp::parse(attribute).unwrap()), ["Dog"]);
+}
+
+#[test]
+fn empty_bags_and_elements_read_as_no_keywords() {
+    for (bag, label) in [
+        ("<d:subject><rdf:Bag/></d:subject>", "empty bag"),
+        (
+            "<d:subject>\n    <rdf:Bag>\n    </rdf:Bag>\n   </d:subject>",
+            "bag without items",
+        ),
+        ("<d:subject/>", "empty element"),
+    ] {
+        let start = KEYWORDED.find("<d:subject>").unwrap();
+        let end = KEYWORDED.find("<d:format>").unwrap();
+        let doc = format!("{}{bag}\n   {}", &KEYWORDED[..start], &KEYWORDED[end..]);
+        assert!(xmp::parse(&doc).unwrap().keywords.is_empty(), "{label}");
+        assert_well_formed(&doc);
+        let patched = xmp::patch(&doc, &keywords(&["Sunset"])).unwrap();
+        assert_well_formed(&patched);
+        assert_eq!(shown(&xmp::parse(&patched).unwrap()), ["Sunset"], "{label}");
+        assert_eq!(
+            patched.matches("subject>").count(),
+            2,
+            "{label}: one element"
+        );
+    }
+}
+
+#[test]
+fn documents_without_keywords_read_none() {
+    assert!(
+        xmp::parse(&xmp_fixture(LIGHTROOM))
+            .unwrap()
+            .keywords
+            .is_empty()
+    );
+    assert!(xmp::parse(ELEMENT_FORM).unwrap().keywords.is_empty());
+}
+
+#[test]
+fn keywords_insert_as_elements_into_lightroom_attribute_form() {
+    let original = xmp_fixture(LIGHTROOM);
+    let patched = xmp::patch(&original, &keywords(&["Animals > Dog", "Sunset"])).unwrap();
+    let anchor = r#"crs:AlreadyApplied="False""#;
+    let expected = original.replacen(
+        &format!("{anchor}>"),
+        &format!(
+            "{anchor}\n   xmlns:lr=\"http://ns.adobe.com/lightroom/1.0/\">{}{}",
+            bag("   ", "dc:subject", &["Animals", "Dog", "Sunset"]),
+            bag("   ", "lr:hierarchicalSubject", &["Animals|Dog", "Sunset"]),
+        ),
+        1,
+    );
+    assert_eq!(patched, expected, "dc: is reused, lr: is declared");
+    assert_well_formed(&patched);
+    assert_eq!(
+        shown(&xmp::parse(&patched).unwrap()),
+        ["Animals > Dog", "Sunset"]
+    );
+}
+
+#[test]
+fn flat_keywords_alone_write_no_hierarchy() {
+    let original = xmp_fixture(LIGHTROOM);
+    let patched = xmp::patch(&original, &keywords(&["Sunset", "Beach"])).unwrap();
+    let anchor = "crs:AlreadyApplied=\"False\">";
+    assert_eq!(
+        patched,
+        original.replacen(
+            anchor,
+            &format!("{anchor}{}", bag("   ", "dc:subject", &["Beach", "Sunset"])),
+            1
+        )
+    );
+    assert!(!patched.contains("lightroom"));
+}
+
+#[test]
+fn existing_bags_are_replaced_in_place() {
+    let patched = xmp::patch(KEYWORDED, &keywords(&["Animals > Cat", "Beach"])).unwrap();
+    let expected = KEYWORDED
+        .replace(
+            "     <rdf:li>Dog</rdf:li>\n     <rdf:li>Beach</rdf:li>\n     <rdf:li>Salt &amp; Pepper</rdf:li>",
+            "     <rdf:li>Cat</rdf:li>\n     <rdf:li>Beach</rdf:li>",
+        )
+        .replace("<rdf:li>Animals|Dog</rdf:li>", "<rdf:li>Animals|Cat</rdf:li>");
+    assert_eq!(patched, expected);
+    assert!(!patched.contains("xmlns:dc="), "reuses the d: prefix");
+}
+
+#[test]
+fn an_existing_hierarchy_keeps_listing_keywords_once_all_are_flat() {
+    let patched = xmp::patch(KEYWORDED, &keywords(&["Sunset"])).unwrap();
+    assert!(patched.contains("<l:hierarchicalSubject>\n    <rdf:Bag>\n     <rdf:li>Sunset</rdf:li>\n    </rdf:Bag>\n   </l:hierarchicalSubject>"), "{patched}");
+    assert_eq!(shown(&xmp::parse(&patched).unwrap()), ["Sunset"]);
+}
+
+#[test]
+fn removing_every_keyword_leaves_empty_bags() {
+    let patched = xmp::patch(KEYWORDED, &keywords(&[])).unwrap();
+    assert!(
+        patched.contains("<d:subject>\n    <rdf:Bag/>\n   </d:subject>"),
+        "{patched}"
+    );
+    assert!(
+        patched.contains("<l:hierarchicalSubject>\n    <rdf:Bag/>\n   </l:hierarchicalSubject>")
+    );
+    assert_well_formed(&patched);
+    assert!(xmp::parse(&patched).unwrap().keywords.is_empty());
+
+    let original = xmp_fixture(LIGHTROOM);
+    assert_eq!(
+        xmp::patch(&original, &keywords(&[])).unwrap(),
+        original.replacen(
+            "crs:AlreadyApplied=\"False\">",
+            "crs:AlreadyApplied=\"False\">\n   <dc:subject>\n    <rdf:Bag/>\n   </dc:subject>",
+            1
+        ),
+        "an empty set still states that there are none"
+    );
+}
+
+#[test]
+fn a_self_closing_description_opens_to_take_the_bags() {
+    let doc = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n  <rdf:Description rdf:about=\"\"/>\n </rdf:RDF>\n</x:xmpmeta>\n";
+    let patched = xmp::patch(doc, &keywords(&["Animals > Dog"])).unwrap();
+    let expected = format!(
+        "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n  <rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:lr=\"http://ns.adobe.com/lightroom/1.0/\">{}{}\n  </rdf:Description>\n </rdf:RDF>\n</x:xmpmeta>\n",
+        bag("   ", "dc:subject", &["Animals", "Dog"]),
+        bag("   ", "lr:hierarchicalSubject", &["Animals|Dog"]),
+    );
+    assert_eq!(patched, expected);
+
+    let spaced = doc.replace("\"\"/>", "\"\" />");
+    let patched = xmp::patch(&spaced, &full_change_with_keywords()).unwrap();
+    assert_well_formed(&patched);
+    let read = xmp::parse(&patched).unwrap();
+    assert_eq!((read.rating, read.flag), (rating(4), Flag::Picked));
+    assert_eq!(shown(&read), ["Animals > Dog", "Sunset"]);
+    assert!(
+        patched.contains("crema:Edits=\""),
+        "text stays in attributes"
+    );
+}
+
+fn full_change_with_keywords() -> SidecarChange {
+    SidecarChange {
+        keywords: Some(paths(&["Animals > Dog", "Sunset"])),
+        ..full_change()
+    }
+}
+
+#[test]
+fn a_subject_in_attribute_form_moves_to_an_element() {
+    let doc = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/" dc:subject="Dog" dc:format="image/jpeg"/></rdf:RDF></x:xmpmeta>"#;
+    let patched = xmp::patch(doc, &keywords(&["Dog", "Cat"])).unwrap();
+    assert_eq!(
+        patched,
+        format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/" dc:format="image/jpeg">{}
+</rdf:Description></rdf:RDF></x:xmpmeta>"#,
+            bag(" ", "dc:subject", &["Cat", "Dog"])
+        )
+    );
+    assert_well_formed(&patched);
+    assert_eq!(shown(&xmp::parse(&patched).unwrap()), ["Cat", "Dog"]);
+    assert_eq!(
+        xmp::patch(&patched, &keywords(&["Dog", "Cat"])).unwrap(),
+        patched
+    );
+}
+
+#[test]
+fn a_bag_without_an_rdf_prefix_in_scope_declares_its_own() {
+    let doc = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <RDF xmlns="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <Description xmlns:rdf="urn:not-rdf" rdf:about=""/>
+ </RDF>
+</x:xmpmeta>
+"#;
+    let patched = xmp::patch(doc, &keywords(&["Dog"])).unwrap();
+    assert!(
+        patched.contains("<rdf:Bag xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">"),
+        "{patched}"
+    );
+    assert!(patched.contains("</Description>"), "{patched}");
+    assert_well_formed(&patched);
+    assert_eq!(shown(&xmp::parse(&patched).unwrap()), ["Dog"]);
+}
+
+#[test]
+fn keyword_text_is_escaped() {
+    let change = SidecarChange {
+        keywords: Some([KeywordPath::from_lightroom("R&D|<Lab>").unwrap()].into()),
+        ..SidecarChange::default()
+    };
+    let patched = xmp::patch(&xmp_fixture(LIGHTROOM), &change).unwrap();
+    assert!(
+        patched.contains("<rdf:li>R&amp;D|&lt;Lab&gt;</rdf:li>"),
+        "{patched}"
+    );
+    assert_well_formed(&patched);
+    assert_eq!(shown(&xmp::parse(&patched).unwrap()), ["R&D > <Lab>"]);
+}
+
+#[test]
+fn patching_keywords_is_idempotent_and_leaves_other_properties_alone() {
+    for original in [
+        xmp_fixture(LIGHTROOM),
+        ELEMENT_FORM.to_string(),
+        KEYWORDED.to_string(),
+        format!("\u{FEFF}{ELEMENT_FORM}"),
+        String::from(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about=""/></rdf:RDF></x:xmpmeta>"#,
+        ),
+    ] {
+        let before = xmp::parse(&original).unwrap();
+        let change = keywords(&["Places > Italy > Rome", "Sunset"]);
+        let once = xmp::patch(&original, &change).unwrap();
+        assert_eq!(xmp::patch(&once, &change).unwrap(), once);
+        let after = xmp::parse(&once).unwrap();
+        assert_eq!(shown(&after), ["Places > Italy > Rome", "Sunset"]);
+        assert_eq!((after.rating, after.flag), (before.rating, before.flag));
+        let after_keywords = shown(&after);
+        assert_eq!(after.edits.unwrap(), before.edits.unwrap());
+        assert!(!once.contains("crema:Version") || original.contains("Version"));
+        let rated = xmp::patch(
+            &once,
+            &SidecarChange {
+                rating: Some(rating(2)),
+                ..SidecarChange::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(shown(&xmp::parse(&rated).unwrap()), after_keywords);
+    }
+}
+
+#[test]
+fn a_bom_document_takes_keywords_without_shifting() {
+    for original in [xmp_fixture(LIGHTROOM), KEYWORDED.to_string()] {
+        let plain = xmp::patch(&original, &keywords(&["Animals > Dog"])).unwrap();
+        let bom = xmp::patch(
+            &format!("\u{FEFF}{original}"),
+            &keywords(&["Animals > Dog"]),
+        )
+        .unwrap();
+        assert_eq!(bom, format!("\u{FEFF}{plain}"));
+        assert_eq!(shown(&xmp::parse(&bom).unwrap()), ["Animals > Dog"]);
+    }
+}
+
+#[test]
+fn every_document_shape_takes_keywords_and_stays_well_formed() {
+    let mut originals = vec![
+        xmp_fixture(LIGHTROOM),
+        ELEMENT_FORM.to_string(),
+        DEFAULT_NAMESPACE.to_string(),
+        KEYWORDED.to_string(),
+        format!("\u{FEFF}{KEYWORDED}"),
+        r#"<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><rdf:Description rdf:about='' xmlns:xmp='http://ns.adobe.com/xap/1.0/' xmp:Rating='1'/></rdf:RDF></x:xmpmeta>"#.to_string(),
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:dc="urn:not-dc" xmlns:lr="urn:not-lr"/></rdf:RDF></x:xmpmeta>"#.to_string(),
+    ];
+    for name in ["P8050110.xmp", "DSC00294.xmp"] {
+        originals.push(fs::read_to_string(raw_fixture(name)).unwrap());
+    }
+    for name in ["IMG_4002.JPG", "DSC00294.ARW", "IMG_4095.DNG"] {
+        originals.push(embedded_xmp(&raw_fixture(name)).unwrap().unwrap());
+    }
+    for original in &originals {
+        let once = xmp::patch(original, &full_change_with_keywords()).unwrap();
+        assert_well_formed(&once);
+        let read = xmp::parse(&once).unwrap();
+        assert_eq!(shown(&read), ["Animals > Dog", "Sunset"]);
+        assert_eq!((read.rating, read.flag), (rating(4), Flag::Picked));
+        assert_eq!(
+            once,
+            xmp::patch(&once, &full_change_with_keywords()).unwrap()
+        );
+        for set in [&["Beach"][..], &[][..], &["A > B > C", "A > D"][..]] {
+            let again = xmp::patch(&once, &keywords(set)).unwrap();
+            assert_well_formed(&again);
+            assert_eq!(xmp::parse(&again).unwrap().keywords, paths(set), "{set:?}");
+        }
+    }
+}
+
+/// `doc` with its `dc:subject` and `lr:hierarchicalSubject` elements cut out.
+fn without_bags(doc: &str) -> String {
+    let mut out = doc.to_string();
+    for qname in ["dc:subject", "lr:hierarchicalSubject"] {
+        let start = out.find(&format!("<{qname}>")).unwrap();
+        let close = format!("</{qname}>");
+        let end = out.find(&close).unwrap() + close.len();
+        out.replace_range(start..end, "");
+    }
+    out
+}
+
+/// `(dc:subject, lr:hierarchicalSubject)` as exiftool reads them, one string per item.
+fn exiftool_keywords(file: &Path) -> (Vec<String>, Vec<String>) {
+    let output = Command::new("exiftool")
+        .args([
+            "-s3",
+            "-f",
+            "-sep",
+            "##",
+            "-XMP-dc:Subject",
+            "-XMP-lr:HierarchicalSubject",
+        ])
+        .arg(file)
+        .output()
+        .expect("exiftool must be installed for the interoperability test");
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    let mut lines = text.lines().map(|line| {
+        if line == "-" {
+            Vec::new()
+        } else {
+            line.split("##").map(str::to_string).collect()
+        }
+    });
+    (lines.next().unwrap(), lines.next().unwrap())
+}
+
+#[test]
+fn exiftool_reads_back_the_keywords_crema_writes() {
+    let dir = TempDir::new("exiftool-keywords");
+    let asset = single(dir.path().join("lr.ARW"));
+    fs::write(asset.sidecar_path(), xmp_fixture(LIGHTROOM)).unwrap();
+    xmp::write(
+        &asset,
+        &keywords(&["Animals > Dog", "Places > Italy > Rome", "Sunset"]),
+    )
+    .unwrap();
+    assert_eq!(
+        exiftool_keywords(&asset.sidecar_path()),
+        (
+            vec![
+                "Animals".into(),
+                "Dog".into(),
+                "Places".into(),
+                "Italy".into(),
+                "Rome".into(),
+                "Sunset".into()
+            ],
+            vec![
+                "Animals|Dog".into(),
+                "Places|Italy|Rome".into(),
+                "Sunset".into()
+            ],
+        )
+    );
+
+    let fresh = single(dir.path().join("fresh.png"));
+    xmp::write(&fresh, &keywords(&["Salt & Pepper"])).unwrap();
+    assert_eq!(
+        exiftool_keywords(&fresh.sidecar_path()),
+        (vec!["Salt & Pepper".into()], Vec::new())
+    );
+}
+
+#[test]
+fn keywords_exiftool_writes_read_and_patch_in_place() {
+    let dir = TempDir::new("exiftool-written");
+    let asset = single(dir.path().join("lr.ARW"));
+    fs::write(asset.sidecar_path(), xmp_fixture(LIGHTROOM)).unwrap();
+    xmp::write(&asset, &full_change()).unwrap();
+    exiftool(
+        &[
+            "-overwrite_original",
+            "-XMP-dc:Subject=Animals",
+            "-XMP-dc:Subject=Dog",
+            "-XMP-dc:Subject=Loose",
+            "-XMP-lr:HierarchicalSubject=Animals|Dog",
+        ],
+        &asset.sidecar_path(),
+    );
+    let rewritten = fs::read_to_string(asset.sidecar_path()).unwrap();
+    assert_well_formed(&rewritten);
+    let read = xmp::read(&asset).unwrap();
+    assert_eq!(shown(&read), ["Animals > Dog", "Loose"]);
+    assert_eq!(read.flag, Flag::Picked, "crema: survives exiftool");
+
+    xmp::write(&asset, &keywords(&["Animals > Cat", "Loose"])).unwrap();
+    let after = fs::read_to_string(asset.sidecar_path()).unwrap();
+    assert_well_formed(&after);
+    assert_eq!(
+        without_bags(&after),
+        without_bags(&rewritten),
+        "only the bags changed"
+    );
+    assert_eq!(
+        exiftool_keywords(&asset.sidecar_path()),
+        (
+            vec!["Animals".into(), "Cat".into(), "Loose".into()],
+            vec!["Animals|Cat".into(), "Loose".into()],
+        )
+    );
+    let read = xmp::read(&asset).unwrap();
+    assert_eq!(shown(&read), ["Animals > Cat", "Loose"]);
+    assert_eq!((read.rating, read.flag), (rating(4), Flag::Picked));
+    xmp::write(&asset, &keywords(&["Animals > Cat", "Loose"])).unwrap();
+    assert_eq!(
+        fs::read_to_string(asset.sidecar_path()).unwrap(),
+        after,
+        "idempotent"
+    );
+}
+
+#[test]
+fn keywords_read_from_the_embedded_packet_without_a_sidecar() {
+    let dir = TempDir::new("embedded-keywords");
+    let jpeg = dir.copy_raw_fixture("IMG_4002.JPG");
+    exiftool(
+        &[
+            "-overwrite_original",
+            "-XMP-dc:Subject=Embedded",
+            "-XMP-lr:HierarchicalSubject=Trips|Embedded",
+        ],
+        &jpeg,
+    );
+    let asset = single(jpeg);
+    assert!(!asset.sidecar_path().exists());
+    assert_eq!(shown(&xmp::read(&asset).unwrap()), ["Trips > Embedded"]);
 }

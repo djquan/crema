@@ -4,16 +4,17 @@
 mod edits;
 mod scan;
 
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crema_core::{Asset, EditParams, Flag, Rating};
+use crema_core::{Asset, EditParams, Flag, Keyword, KeywordPath, Rating};
 
 pub use edits::{EditsError, decode_edits, encode_edits};
 pub use scan::CREMA_NS;
-use scan::{Found, Prop, Site};
+use scan::{Children, InsertionPoint, Prop, RDF_NS, Site, Value, indent_at};
 
 use crate::embedded::embedded_xmp;
 
@@ -38,6 +39,8 @@ pub enum XmpError {
 pub struct Sidecar {
     pub rating: Rating,
     pub flag: Flag,
+    /// From `lr:hierarchicalSubject` and `dc:subject`. See [`keywords`].
+    pub keywords: BTreeSet<KeywordPath>,
     /// `Err` when `crema:Edits` is present but unreadable; callers use default edits then.
     pub edits: Result<EditParams, EditsError>,
 }
@@ -47,6 +50,7 @@ impl Default for Sidecar {
         Sidecar {
             rating: Rating::UNRATED,
             flag: Flag::None,
+            keywords: BTreeSet::new(),
             edits: Ok(EditParams::default()),
         }
     }
@@ -57,6 +61,8 @@ impl Default for Sidecar {
 pub struct SidecarChange {
     pub rating: Option<Rating>,
     pub flag: Option<Flag>,
+    /// The whole set, replacing the one stored.
+    pub keywords: Option<BTreeSet<KeywordPath>>,
     pub edits: Option<EditParams>,
 }
 
@@ -71,23 +77,68 @@ pub(crate) const MINIMAL_DOCUMENT: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"
 
 pub fn parse(doc: &str) -> Result<Sidecar, XmpError> {
     let scan = scan::scan(doc)?;
-    let value = |prop: Prop| {
-        scan.found
-            .iter()
-            .find(|f| f.prop == prop)
-            .map(|f| f.value.as_deref())
+    let value = |prop: Prop| scan.found.iter().find(|f| f.prop == prop).map(|f| &f.value);
+    let text = |prop: Prop| match value(prop) {
+        Some(Value::Text(text)) => Some(text.as_str()),
+        _ => None,
+    };
+    let items = |prop: Prop| match value(prop) {
+        Some(Value::Items(items)) => items.as_slice(),
+        _ => &[],
     };
     Ok(Sidecar {
-        rating: value(Prop::Rating)
-            .flatten()
-            .map_or(Rating::UNRATED, parse_rating),
-        flag: value(Prop::Flag).flatten().map_or(Flag::None, parse_flag),
+        rating: text(Prop::Rating).map_or(Rating::UNRATED, parse_rating),
+        flag: text(Prop::Flag).map_or(Flag::None, parse_flag),
+        keywords: keywords(items(Prop::Subject), items(Prop::HierarchicalSubject)),
         edits: match value(Prop::Edits) {
             None => Ok(EditParams::default()),
-            Some(None) => Err(EditsError::NotText),
-            Some(Some(text)) => decode_edits(text),
+            Some(Value::Text(text)) => decode_edits(text),
+            Some(Value::Markup | Value::Items(_)) => Err(EditsError::NotText),
         },
     })
+}
+
+/// Every path of `lr:hierarchicalSubject`, plus each `dc:subject` entry that is not a level
+/// of one of them. Lightroom lists every level of a path in `dc:subject` as well, so `Dog`
+/// beside `Animals|Dog` is the same keyword, while a `dc:subject` entry another app added on
+/// its own is a flat keyword. Entries that are not valid keywords are skipped.
+fn keywords(subject: &[String], hierarchical: &[String]) -> BTreeSet<KeywordPath> {
+    let mut paths: BTreeSet<KeywordPath> = hierarchical
+        .iter()
+        .filter_map(|text| KeywordPath::from_lightroom(text).ok())
+        .collect();
+    let levels: HashSet<String> = paths
+        .iter()
+        .flat_map(|path| path.levels().iter().map(|k| k.as_str().to_string()))
+        .collect();
+    paths.extend(
+        subject
+            .iter()
+            .filter_map(|text| Keyword::new(text).ok())
+            .filter(|keyword| !levels.contains(keyword.as_str()))
+            .map(KeywordPath::flat),
+    );
+    paths
+}
+
+/// What `dc:subject` and `lr:hierarchicalSubject` hold for `keywords`. `dc:subject` lists
+/// every level once, as Lightroom does, so apps that read only flat keywords find
+/// `Animals` and `Dog` in `Animals > Dog`. `lr:hierarchicalSubject` is written when a
+/// keyword is hierarchical or the document already has one, and then lists every keyword.
+fn keyword_bags(
+    keywords: &BTreeSet<KeywordPath>,
+    has_hierarchical: bool,
+) -> (Vec<String>, Option<Vec<String>>) {
+    let mut seen = HashSet::new();
+    let subject = keywords
+        .iter()
+        .flat_map(|path| path.levels())
+        .filter(|level| seen.insert(level.as_str()))
+        .map(|level| level.as_str().to_string())
+        .collect();
+    let hierarchical = (has_hierarchical || keywords.iter().any(KeywordPath::is_hierarchical))
+        .then(|| keywords.iter().map(KeywordPath::lightroom).collect());
+    (subject, hierarchical)
 }
 
 /// XMP stores Rating as a real; -1 is Adobe's "rejected", which Crema keeps in `crema:Flag`
@@ -117,50 +168,93 @@ fn flag_value(flag: Flag) -> &'static str {
     }
 }
 
+enum NewValue {
+    Text(String),
+    Items(Vec<String>),
+}
+
 /// Applies `change` to `doc`, replacing each targeted property wherever it already is
-/// (attribute or element form) and inserting missing ones as attributes on the first
-/// top-level `rdf:Description`. Every other byte is copied through.
+/// (attribute or element form) and inserting missing ones on the first top-level
+/// `rdf:Description`: text as attributes, bags as its first child elements. A bag found in
+/// attribute form, which cannot hold one, moves to element form. Every other byte is copied
+/// through.
 pub fn patch(doc: &str, change: &SidecarChange) -> Result<String, XmpError> {
+    let scan = scan::scan(doc)?;
     let edits = change.edits.as_ref().map(encode_edits).transpose()?;
     let touches_crema = change.flag.is_some() || edits.is_some();
-    let new_value = |prop: Prop| -> Option<String> {
+    let has_hierarchical = scan
+        .found
+        .iter()
+        .any(|f| f.prop == Prop::HierarchicalSubject);
+    let (subject, hierarchical) = match &change.keywords {
+        Some(keywords) => {
+            let (subject, hierarchical) = keyword_bags(keywords, has_hierarchical);
+            (Some(subject), hierarchical)
+        }
+        None => (None, None),
+    };
+    let new_value = |prop: Prop| -> Option<NewValue> {
         match prop {
-            Prop::Rating => change.rating.map(|r| r.stars().to_string()),
-            Prop::Version => touches_crema.then(|| CREMA_VERSION.to_string()),
-            Prop::Flag => change.flag.map(|f| flag_value(f).to_string()),
-            Prop::Edits => edits.clone(),
+            Prop::Rating => change.rating.map(|r| NewValue::Text(r.stars().to_string())),
+            Prop::Version => touches_crema.then(|| NewValue::Text(CREMA_VERSION.to_string())),
+            Prop::Flag => change
+                .flag
+                .map(|f| NewValue::Text(flag_value(f).to_string())),
+            Prop::Edits => edits.clone().map(NewValue::Text),
+            Prop::Subject => subject.clone().map(NewValue::Items),
+            Prop::HierarchicalSubject => hierarchical.clone().map(NewValue::Items),
         }
     };
 
-    let scan = scan::scan(doc)?;
     let mut splices: Vec<(std::ops::Range<usize>, String)> = Vec::new();
-    let mut missing: Vec<(Prop, String)> = Vec::new();
+    let mut missing: Vec<(Prop, NewValue)> = Vec::new();
     for prop in Prop::ALL {
         let Some(value) = new_value(prop) else {
             continue;
         };
-        let mut sites = scan.found.iter().filter(|f| f.prop == prop).peekable();
-        if sites.peek().is_none() {
-            missing.push((prop, value));
-            continue;
-        }
-        for Found { site, .. } in sites {
-            splices.push(match site {
-                Site::AttributeValue(range) => (range.clone(), escape_attribute(&value)),
-                Site::ElementContent(range) => (range.clone(), escape_text(&value)),
-                Site::EmptyElement { range, qname } => (
+        let mut placed = false;
+        for found in scan.found.iter().filter(|f| f.prop == prop) {
+            let rdf = found.rdf_prefix.as_deref();
+            let (range, replacement) = match (&found.site, &value) {
+                (Site::Attribute { value: range, .. }, NewValue::Text(text)) => {
+                    (range.clone(), escape_attribute(text))
+                }
+                (Site::Attribute { whole, .. }, NewValue::Items(_)) => {
+                    splices.push((whole.clone(), String::new()));
+                    continue;
+                }
+                (Site::ElementContent(range), NewValue::Text(text)) => {
+                    (range.clone(), escape_text(text))
+                }
+                (Site::ElementContent(range), NewValue::Items(items)) => (
                     range.clone(),
-                    format!("<{qname}>{}</{qname}>", escape_text(&value)),
+                    bag_content(items, indent_at(doc, range.start), rdf),
                 ),
-            });
+                (Site::EmptyElement { range, qname }, value) => {
+                    let content = match value {
+                        NewValue::Text(text) => escape_text(text),
+                        NewValue::Items(items) => {
+                            bag_content(items, indent_at(doc, range.start), rdf)
+                        }
+                    };
+                    (range.clone(), format!("<{qname}>{content}</{qname}>"))
+                }
+            };
+            splices.push((range, replacement));
+            placed = true;
+        }
+        if !placed {
+            missing.push((prop, value));
         }
     }
 
     if !missing.is_empty() {
         let point = scan.insertion.as_ref().ok_or(XmpError::NoDescription)?;
         let mut declarations = String::new();
-        let mut properties = String::new();
+        let mut attributes = String::new();
+        let mut elements = String::new();
         let mut declared: Vec<(String, &str)> = Vec::new();
+        let child_indent = format!("{} ", point.indent);
         for (prop, value) in &missing {
             let namespace = prop.namespace();
             let bound = point.prefix_for(namespace).map(str::to_string).or_else(|| {
@@ -178,15 +272,23 @@ pub fn patch(doc: &str, change: &SidecarChange) -> Result<String, XmpError> {
                 declared.push((prefix.clone(), namespace));
                 prefix
             });
-            properties.push_str(&format!(
-                "{}{prefix}:{}=\"{}\"",
-                point.separator,
-                prop.local_name(),
-                escape_attribute(value)
-            ));
+            let name = format!("{prefix}:{}", prop.local_name());
+            match value {
+                NewValue::Text(text) => attributes.push_str(&format!(
+                    "{}{name}=\"{}\"",
+                    point.separator,
+                    escape_attribute(text)
+                )),
+                NewValue::Items(items) => elements.push_str(&format!(
+                    "\n{child_indent}<{name}>{}</{name}>",
+                    bag_content(items, &child_indent, point.prefix_for(RDF_NS))
+                )),
+            }
         }
-        let inserted = declarations + &properties;
-        splices.push((point.at..point.at, inserted));
+        splices.push((point.at..point.at, declarations + &attributes));
+        if !elements.is_empty() {
+            splices.push(insert_children(point, elements));
+        }
     }
 
     splices.sort_by_key(|(range, _)| (range.start, range.end));
@@ -201,7 +303,39 @@ pub fn patch(doc: &str, change: &SidecarChange) -> Result<String, XmpError> {
     Ok(out)
 }
 
-fn free_prefix(point: &scan::InsertionPoint, preferred: &str) -> String {
+/// Where `elements` go to become the first children of the insertion point's description.
+fn insert_children(point: &InsertionPoint, elements: String) -> (std::ops::Range<usize>, String) {
+    match &point.children {
+        Children::After(at) => (*at..*at, elements),
+        Children::SelfClosing { close, qname } => (
+            close.clone(),
+            format!(">{elements}\n{}</{qname}>", point.indent),
+        ),
+    }
+}
+
+/// The content of a bag property on a line indented by `indent`, in the Adobe XMP SDK's
+/// layout. Without an `rdf` prefix in scope the bag declares its own.
+fn bag_content(items: &[String], indent: &str, rdf: Option<&str>) -> String {
+    let (rdf, declaration) = match rdf {
+        Some(prefix) => (prefix, String::new()),
+        None => ("rdf", format!(" xmlns:rdf=\"{RDF_NS}\"")),
+    };
+    if items.is_empty() {
+        return format!("\n{indent} <{rdf}:Bag{declaration}/>\n{indent}");
+    }
+    let mut out = format!("\n{indent} <{rdf}:Bag{declaration}>");
+    for item in items {
+        out.push_str(&format!(
+            "\n{indent}  <{rdf}:li>{}</{rdf}:li>",
+            escape_text(item)
+        ));
+    }
+    out.push_str(&format!("\n{indent} </{rdf}:Bag>\n{indent}"));
+    out
+}
+
+fn free_prefix(point: &InsertionPoint, preferred: &str) -> String {
     std::iter::once(preferred.to_string())
         .chain((2..).map(|n| format!("{preferred}{n}")))
         .find(|candidate| point.binding(candidate).is_none())

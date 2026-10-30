@@ -1,13 +1,20 @@
 mod common;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use common::TempDir;
-use crema_core::{Asset, AssetId, CaptureTime, EditParams, Flag, Rating};
+use crema_core::{Asset, AssetId, CaptureTime, EditParams, Flag, KeywordPath, Rating};
 use crema_io::xmp::{self, SidecarChange};
 use crema_library::{DirBatch, Problem, Root, Scanned, scan, walk};
+
+fn keywords(texts: &[&str]) -> BTreeSet<KeywordPath> {
+    texts
+        .iter()
+        .map(|text| KeywordPath::parse(text).unwrap())
+        .collect()
+}
 
 fn root(path: &Path, subfolders: bool) -> Root {
     Root {
@@ -164,7 +171,7 @@ fn an_unreadable_subfolder_is_reported_in_its_own_batch() {
 }
 
 #[test]
-fn reads_sidecar_rating_flag_and_edits_with_exif_per_asset() {
+fn reads_sidecar_rating_flag_keywords_and_edits_with_exif_per_asset() {
     let dir = TempDir::new("meta");
     dir.copy_fixture("P8050110.ORF", "P8050110.ORF");
     dir.copy_fixture("P8050110.JPG", "P8050110.JPG");
@@ -185,6 +192,7 @@ fn reads_sidecar_rating_flag_and_edits_with_exif_per_asset() {
         &SidecarChange {
             rating: Rating::new(4),
             flag: Some(Flag::Picked),
+            keywords: Some(keywords(&["Animals > Dog", "Sunset"])),
             edits: Some(edits.clone()),
         },
     )
@@ -202,6 +210,7 @@ fn reads_sidecar_rating_flag_and_edits_with_exif_per_asset() {
     assert_eq!(orf.asset, pair);
     assert_eq!(orf.meta.rating, Rating::new(4).unwrap());
     assert_eq!(orf.meta.flag, Flag::Picked);
+    assert_eq!(orf.meta.keywords, keywords(&["Animals > Dog", "Sunset"]));
     assert_eq!(orf.meta.edits, edits);
     assert_eq!(
         orf.meta.captured,
@@ -221,6 +230,7 @@ fn reads_sidecar_rating_flag_and_edits_with_exif_per_asset() {
     let phone = assets["IMG_4002.JPG"];
     assert_eq!(phone.meta.rating, Rating::UNRATED);
     assert_eq!(phone.meta.flag, Flag::None);
+    assert!(phone.meta.keywords.is_empty());
     assert_eq!(phone.meta.edits, EditParams::default());
     assert_eq!(
         phone.meta.captured,
@@ -291,7 +301,7 @@ fn falls_back_to_the_embedded_packet_without_a_sidecar() {
             image::ImageFormat::Jpeg,
         )
         .unwrap();
-    let packet = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="3"/></rdf:RDF></x:xmpmeta>"#;
+    let packet = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="3" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:subject><rdf:Bag><rdf:li>Embedded</rdf:li></rdf:Bag></dc:subject></rdf:Description></rdf:RDF></x:xmpmeta>"#;
     let payload = [&b"http://ns.adobe.com/xap/1.0/\0"[..], packet].concat();
     let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1];
     jpeg.extend_from_slice(&u16::try_from(payload.len() + 2).unwrap().to_be_bytes());
@@ -301,10 +311,9 @@ fn falls_back_to_the_embedded_packet_without_a_sidecar() {
 
     let batches = scan_all(&[root(dir.path(), false)]);
     assert!(batches[0].warnings.is_empty(), "{:?}", batches[0].warnings);
-    assert_eq!(
-        by_name(&batches)["tagged.jpg"].meta.rating,
-        Rating::new(3).unwrap()
-    );
+    let tagged = &by_name(&batches)["tagged.jpg"].meta;
+    assert_eq!(tagged.rating, Rating::new(3).unwrap());
+    assert_eq!(tagged.keywords, keywords(&["Embedded"]));
     assert!(
         !dir.path().join("tagged.xmp").exists(),
         "scanning writes nothing"

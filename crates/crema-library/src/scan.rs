@@ -197,7 +197,7 @@ fn scan_dir(listing: Listing, on_batch: &mut impl FnMut(DirBatch)) {
     }
 }
 
-/// Rating, flag, and edits from the sidecar (or the embedded packet), capture date and camera
+/// Rating, flag, keywords, and edits from the sidecar (or the embedded packet), capture date and camera
 /// from EXIF. Unreadable parts fall back to defaults with a warning; an asset whose primary
 /// file cannot be stat'ed is dropped, since it vanished after the listing.
 fn read_asset(asset: Asset) -> (Option<Scanned>, Vec<ScanWarning>) {
@@ -239,7 +239,7 @@ fn read_asset(asset: Asset) -> (Option<Scanned>, Vec<ScanWarning>) {
     let meta = AssetMeta {
         rating: sidecar.rating,
         flag: sidecar.flag,
-        keywords: Default::default(),
+        keywords: sidecar.keywords,
         edits,
         captured: exif.captured,
         modified,

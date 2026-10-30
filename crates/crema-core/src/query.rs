@@ -99,9 +99,10 @@ pub fn select(assets: &[Asset], metadata: &Metadata, query: &Query) -> Vec<Asset
                     .to_lowercase()
                     .starts_with(&prefix)
             });
-            let tagged = query.keywords.iter().all(|wanted| {
-                meta.is_some_and(|m| m.keywords.iter().any(|k| k.is_within(wanted)))
-            });
+            let tagged = query
+                .keywords
+                .iter()
+                .all(|wanted| meta.is_some_and(|m| m.keywords.iter().any(|k| k.is_within(wanted))));
             let keep = query.rating.matches(rating)
                 && query.flag.is_none_or(|wanted| wanted == flag)
                 && named
@@ -526,7 +527,12 @@ mod tests {
             ("c.jpg", 4, Flag::Picked, &["Animals"][..]),
             ("d.jpg", 5, Flag::None, &["Dog", "Beach"][..]),
             ("e.jpg", 0, Flag::None, &[][..]),
-            ("IMG_1.jpg", 4, Flag::Picked, &["Animals > Dog > Puppy", "Beach"][..]),
+            (
+                "IMG_1.jpg",
+                4,
+                Flag::Picked,
+                &["Animals > Dog > Puppy", "Beach"][..],
+            ),
         ] {
             let mut meta = meta(stars, flag);
             meta.keywords = keywords.iter().copied().map(path).collect();
@@ -578,10 +584,7 @@ mod tests {
             library.names(&with_keywords(&["Animals > Dog", "Beach"])),
             ["a.jpg", "IMG_1.jpg"]
         );
-        assert_eq!(
-            library.names(&with_keywords(&["Dog", "Beach"])),
-            ["d.jpg"]
-        );
+        assert_eq!(library.names(&with_keywords(&["Dog", "Beach"])), ["d.jpg"]);
         assert!(
             library
                 .names(&with_keywords(&["Animals > Cat", "Animals > Dog"]))
@@ -631,8 +634,16 @@ mod tests {
     fn no_keyword_filter_keeps_assets_without_keywords_or_metadata() {
         let library = keyworded_library();
         assert_eq!(library.names(&Query::default()).len(), 7);
-        assert!(!library.names(&with_keywords(&["Beach"])).contains(&"n.jpg".to_string()));
-        assert!(!library.names(&with_keywords(&["Beach"])).contains(&"e.jpg".to_string()));
+        assert!(
+            !library
+                .names(&with_keywords(&["Beach"]))
+                .contains(&"n.jpg".to_string())
+        );
+        assert!(
+            !library
+                .names(&with_keywords(&["Beach"]))
+                .contains(&"e.jpg".to_string())
+        );
     }
 
     #[test]

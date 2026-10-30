@@ -68,6 +68,7 @@ impl SidecarWriter {
                 job.change = SidecarChange {
                     rating: change.rating.or(job.change.rating),
                     flag: change.flag.or(job.change.flag),
+                    keywords: change.keywords.or(job.change.keywords.take()),
                     edits: change.edits.or(job.change.edits.take()),
                 };
                 job.asset = asset;
@@ -224,6 +225,33 @@ mod tests {
             Flag::Picked,
             "the flag from the middle request survives"
         );
+    }
+
+    #[test]
+    fn the_newest_keyword_set_wins_and_other_properties_survive() {
+        let dir = TempDir::new("writer-keywords");
+        let asset = asset_at(&dir.copy("IMG_4002.JPG"));
+        let keywords = |names: &[&str]| SidecarChange {
+            keywords: Some(
+                names
+                    .iter()
+                    .map(|n| crema_core::KeywordPath::parse(n).unwrap())
+                    .collect(),
+            ),
+            ..SidecarChange::default()
+        };
+        let (tx, rx) = mpsc::channel();
+        let writer = SidecarWriter::new(Duration::from_secs(60), move |w| tx.send(w).unwrap());
+        writer.submit(asset.id(), asset.clone(), keywords(&["Beach", "Dog"]), 1);
+        writer.submit(asset.id(), asset.clone(), rate(3), 2);
+        writer.submit(asset.id(), asset.clone(), keywords(&["Animals > Dog"]), 3);
+        writer.finish();
+
+        assert_eq!(rx.into_iter().count(), 1, "one write");
+        let sidecar = xmp::read(&asset).unwrap();
+        assert_eq!(sidecar.rating, Rating::new(3).unwrap());
+        let read: Vec<String> = sidecar.keywords.iter().map(ToString::to_string).collect();
+        assert_eq!(read, ["Animals > Dog"]);
     }
 
     #[test]
