@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crema_core::{Asset, AssetId};
 use crema_io::xmp::{self, Sidecar, SidecarChange, XmpError};
+use crema_library::panic_message;
 
 /// Folders written at once. A folder whose lock another process holds, or whose disk
 /// stalls, holds up only its own writes while the others carry on.
@@ -245,13 +246,11 @@ fn run(shared: &Shared, done: &(impl Fn(Written) + ?Sized)) {
                 .map(|((_, job), result)| outcome(job, result))
                 .collect(),
             Err(payload) => {
-                let message = payload
-                    .downcast_ref::<&str>()
-                    .map(|s| (*s).to_owned())
-                    .or_else(|| payload.downcast_ref::<String>().cloned())
-                    .unwrap_or_default();
                 let failure = WriteFailure {
-                    reason: format!("writing the sidecar crashed: {message}"),
+                    reason: format!(
+                        "writing the sidecar crashed: {}",
+                        panic_message(payload.as_ref())
+                    ),
                     cause: Cause::Failed,
                 };
                 vec![Err(failure); jobs.len()]

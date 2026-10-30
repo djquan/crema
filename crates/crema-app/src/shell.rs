@@ -4,6 +4,7 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,7 +14,7 @@ use std::time::{Duration, Instant};
 use crema_core::{Asset, AssetId, EditParams};
 use crema_library::{
     Config, JobPanicked, PriorityPool, ThumbCache, ThumbError, Thumbnail, Work, export_batch,
-    thumb_workers,
+    panic_message, thumb_workers,
 };
 use iced::futures::channel::{mpsc, oneshot};
 use iced::widget::operation::{AbsoluteOffset, focus, scroll_to};
@@ -213,7 +214,9 @@ impl Shell {
                 ])
             }
             Event::Frame(now) => self.tick(now),
-            Event::Shot(path, shot) => background(move || Event::ShotSaved(save_png(&path, &shot))),
+            Event::Shot(path, shot) => background("saving the screenshot", move || {
+                Some(Event::ShotSaved(save_png(&path, &shot)))
+            }),
             Event::ShotSaved(result) => {
                 match result {
                     Ok(path) => eprintln!("crema: screenshot {}", path.display()),
@@ -310,14 +313,22 @@ impl Shell {
             Effect::Scan { generation, root } => {
                 let (tx, rx) = mpsc::unbounded();
                 thread::spawn(move || {
-                    crema_library::scan(&[root], |batch| {
-                        let (arrivals, warnings) = disk::arrivals(batch);
-                        let _ = tx.unbounded_send(Message::Scanned {
-                            generation,
-                            arrivals,
-                            warnings,
-                        });
-                    });
+                    let scanned = panic::catch_unwind(AssertUnwindSafe(|| {
+                        crema_library::scan(&[root], |batch| {
+                            let (arrivals, warnings) = disk::arrivals(batch);
+                            let _ = tx.unbounded_send(Message::Scanned {
+                                generation,
+                                arrivals,
+                                warnings,
+                            });
+                        })
+                    }));
+                    if let Err(payload) = scanned {
+                        let message = panic_message(payload.as_ref());
+                        let _ = tx.unbounded_send(Message::Failed(format!(
+                            "the folder scan crashed: {message}"
+                        )));
+                    }
                     let _ = tx.unbounded_send(Message::ScanFinished { generation });
                 });
                 Task::run(rx, Event::App)
@@ -355,11 +366,11 @@ impl Shell {
             Effect::Recheck {
                 generation,
                 entries,
-            } => background(move || {
-                Event::App(Message::Reread {
+            } => background("rereading sidecars", move || {
+                Some(Event::App(Message::Reread {
                     generation,
                     rereads: disk::recheck(entries),
-                })
+                }))
             }),
             Effect::DropWrites(ids) => {
                 if let Some(writer) = &self.writer {
@@ -377,17 +388,17 @@ impl Shell {
                 generation,
                 root,
                 by,
-            } => background(move || {
+            } => background("checking the folder", move || {
                 thread::sleep(by.delay());
-                Event::App(Message::RootChecked {
+                Some(Event::App(Message::RootChecked {
                     generation,
                     present: root.is_dir(),
                     by,
-                })
+                }))
             }),
-            Effect::RetryWrites { round, after } => background(move || {
+            Effect::RetryWrites { round, after } => background("the retry timer", move || {
                 thread::sleep(after);
-                Event::App(Message::RetryWrites(round))
+                Some(Event::App(Message::RetryWrites(round)))
             }),
             Effect::Exit => {
                 if let Some(writer) = self.writer.take() {
@@ -399,13 +410,13 @@ impl Shell {
                     None => iced::exit(),
                 }
             }
-            Effect::Trash(assets) => {
-                background(move || Event::App(Message::Trashed(disk::trash(assets))))
-            }
+            Effect::Trash(assets) => background("moving to the Trash", move || {
+                Some(Event::App(Message::Trashed(disk::trash(assets))))
+            }),
             Effect::SaveConfig(config) => match self.config_file.clone() {
-                Some(path) => background(move || config.save(&path)).then(|result| match result {
-                    Ok(()) => Task::none(),
-                    Err(e) => Task::done(Event::App(Message::Failed(e.to_string()))),
+                Some(path) => background("saving settings", move || {
+                    let failed = config.save(&path).err();
+                    failed.map(|e| Event::App(Message::Failed(format!("Settings not saved: {e}"))))
                 }),
                 None => Task::none(),
             },
@@ -430,11 +441,11 @@ impl Shell {
                 source,
                 edits,
                 point,
-            } => background(move || {
-                Event::App(Message::Sampled {
+            } => background("sampling white balance", move || {
+                Some(Event::App(Message::Sampled {
                     session,
                     white_balance: disk::sample_white(&source, &edits, point),
-                })
+                }))
             }),
             Effect::Export {
                 batch,
@@ -458,12 +469,11 @@ impl Shell {
                 }
                 Task::none()
             }
-            Effect::Reveal(paths) => {
-                background(move || disk::reveal(&paths)).then(|result| match result {
-                    Ok(()) => Task::none(),
-                    Err(e) => Task::done(Event::App(Message::Failed(e))),
-                })
-            }
+            Effect::Reveal(paths) => background("revealing the export", move || {
+                disk::reveal(&paths)
+                    .err()
+                    .map(|e| Event::App(Message::Failed(e)))
+            }),
             Effect::Focus(id) => focus(id),
         }
     }
@@ -532,14 +542,29 @@ impl Shell {
 }
 
 /// Runs blocking work on its own thread and delivers the result as a task.
-fn background<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Task<T> {
+/// Runs `work` on a thread of its own and delivers what it returns. A panic arrives as a
+/// notice that `what` failed, so a message the app waits for is never silently lost.
+fn background(
+    what: &'static str,
+    work: impl FnOnce() -> Option<Event> + Send + 'static,
+) -> Task<Event> {
     let (tx, rx) = oneshot::channel();
     thread::spawn(move || {
-        let _ = tx.send(work());
+        let _ = tx.send(contained(what, work));
     });
     Task::future(rx).then(|result| match result {
-        Ok(value) => Task::done(value),
-        Err(_) => Task::none(),
+        Ok(Some(event)) => Task::done(event),
+        Ok(None) | Err(_) => Task::none(),
+    })
+}
+
+/// `work`'s result, or a notice that `what` crashed when it panics.
+fn contained(what: &str, work: impl FnOnce() -> Option<Event>) -> Option<Event> {
+    panic::catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|payload| {
+        let message = panic_message(payload.as_ref());
+        Some(Event::App(Message::Failed(format!(
+            "{what} crashed: {message}"
+        ))))
     })
 }
 
@@ -586,6 +611,20 @@ mod tests {
             matches!(second.as_slice(), [Message::Thumb { result: Ok(_), .. }]),
             "said once: {second:?}"
         );
+    }
+
+    #[test]
+    fn background_work_that_panics_arrives_as_a_notice() {
+        let crashed = contained("rereading sidecars", || panic!("boom"));
+        let Some(Event::App(Message::Failed(notice))) = crashed else {
+            panic!("{crashed:?}");
+        };
+        assert_eq!(notice, "rereading sidecars crashed: boom");
+        let done = contained("the retry timer", || {
+            Some(Event::App(Message::RetryWrites(3)))
+        });
+        assert!(matches!(done, Some(Event::App(Message::RetryWrites(3)))));
+        assert!(contained("saving settings", || None).is_none());
     }
 
     #[test]

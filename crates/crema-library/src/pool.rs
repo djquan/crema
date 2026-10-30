@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::fmt;
@@ -319,11 +320,7 @@ fn run<J, W: Work<J>>(shared: &Shared<J>, work: &W, tx: &Sender<Delivery<J, W::O
             }
             Err(payload) => Err(JobPanicked {
                 job,
-                message: payload
-                    .downcast_ref::<&str>()
-                    .map(|s| (*s).to_string())
-                    .or_else(|| payload.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "no message".to_string()),
+                message: panic_message(payload.as_ref()),
             }),
         };
         if run == Run::Heavy {
@@ -334,6 +331,15 @@ fn run<J, W: Work<J>>(shared: &Shared<J>, work: &W, tx: &Sender<Delivery<J, W::O
             return;
         }
     }
+}
+
+/// What a caught panic said: its `&str` or `String` payload.
+pub fn panic_message(payload: &(dyn Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "no message".to_string())
 }
 
 /// Workers for the thumbnail pool: half the cores, at least two. Most jobs read an embedded
