@@ -257,3 +257,49 @@ fn trashing_an_unsaved_asset_forgets_its_changes() {
     assert!(h.app.saves().is_empty());
     assert_eq!(h.app.unsaved_notice(), None);
 }
+
+#[test]
+fn after_a_write_the_grid_shows_what_another_app_merged_in() {
+    let mut h = Harness::fixtures();
+    rate(&mut h, &[A], "2");
+    let asset = h.app.library.asset(h.id(A)).unwrap().clone();
+    xmp::write(
+        &asset,
+        &SidecarChange {
+            flag: Some(Flag::Rejected),
+            keywords: xmp::KeywordChange {
+                add: [KeywordPath::parse("Cat").unwrap()].into(),
+                remove: Default::default(),
+            },
+            ..SidecarChange::default()
+        },
+    )
+    .unwrap();
+    h.flush_writes();
+    let meta = h.meta(A);
+    assert_eq!(meta.rating.stars(), 2, "ours");
+    assert_eq!(meta.flag, Flag::Rejected, "theirs, shown without a rescan");
+    let keywords: Vec<String> = meta.keywords.iter().map(ToString::to_string).collect();
+    assert_eq!(keywords, ["Cat"]);
+}
+
+#[test]
+fn a_write_result_does_not_undo_a_newer_change_still_pending() {
+    let mut h = Harness::fixtures();
+    rate(&mut h, &[A], "2");
+    let first = std::mem::take(&mut h.writes);
+    h.key("4");
+    let Effect::Write { id, seq, .. } = first[0] else {
+        panic!("a write");
+    };
+    let stale = xmp::Sidecar {
+        rating: Rating::new(2).unwrap(),
+        ..xmp::Sidecar::default()
+    };
+    h.send(Message::Written(Written {
+        id,
+        seq,
+        result: Ok((Box::new(stale), None)),
+    }));
+    assert_eq!(h.meta(A).rating.stars(), 4, "the pending 4 stays on screen");
+}

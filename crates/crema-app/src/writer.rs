@@ -6,7 +6,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use crema_core::{Asset, AssetId};
-use crema_io::xmp::{self, Sidecar, SidecarChange};
+use crema_io::xmp::{self, Sidecar, SidecarChange, XmpError};
 
 /// Folders written at once. A folder whose lock another process holds, or whose disk
 /// stalls, holds up only its own writes while the others carry on.
@@ -208,11 +208,14 @@ fn run(shared: &Shared, done: &(impl Fn(Written) + ?Sized)) {
                 }
             }
         };
-        for (id, job) in jobs {
+        let batch: Vec<(&Asset, &SidecarChange)> =
+            jobs.iter().map(|(_, job)| (&job.asset, &job.change)).collect();
+        let results = xmp::write_batch(&batch);
+        for ((id, job), result) in jobs.into_iter().zip(results) {
             done(Written {
                 id,
                 seq: job.seq,
-                result: write(&job),
+                result: outcome(&job, result),
             });
         }
         lock(shared).busy.remove(&folder);
@@ -220,8 +223,11 @@ fn run(shared: &Shared, done: &(impl Fn(Written) + ?Sized)) {
     }
 }
 
-fn write(job: &Job) -> Result<(Box<Sidecar>, Option<SystemTime>), WriteFailure> {
-    match xmp::write(&job.asset, &job.change) {
+fn outcome(
+    job: &Job,
+    result: Result<Sidecar, XmpError>,
+) -> Result<(Box<Sidecar>, Option<SystemTime>), WriteFailure> {
+    match result {
         Ok(sidecar) => {
             let mtime = fs::metadata(job.asset.sidecar_path())
                 .and_then(|m| m.modified())
@@ -237,11 +243,18 @@ fn write(job: &Job) -> Result<(Box<Sidecar>, Option<SystemTime>), WriteFailure> 
 
 /// Why a write failed, without the sidecar's path: the file it was for is shown beside it,
 /// and failures with one cause read alike.
-fn reason(error: &xmp::XmpError) -> String {
-    match error {
-        xmp::XmpError::Io { source, .. } => source.to_string(),
-        other => other.to_string(),
-    }
+fn reason(error: &XmpError) -> String {
+    let text = error.to_string();
+    let path = match error {
+        XmpError::Io { path, .. }
+        | XmpError::NotUtf8(path)
+        | XmpError::Empty(path)
+        | XmpError::UnknownFormat(path) => path,
+        _ => return text,
+    };
+    text.strip_prefix(&format!("{}: ", path.display()))
+        .unwrap_or(&text)
+        .to_owned()
 }
 
 #[cfg(test)]

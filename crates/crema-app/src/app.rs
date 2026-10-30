@@ -188,7 +188,8 @@ pub struct Reread {
     pub rating: Rating,
     pub flag: Flag,
     pub keywords: BTreeSet<KeywordPath>,
-    pub edits: EditParams,
+    /// `None` when the sidecar's edits cannot be read: what is shown stays.
+    pub edits: Option<EditParams>,
 }
 
 #[derive(Clone, Debug)]
@@ -611,32 +612,7 @@ impl App {
                 if generation != self.scan_generation {
                     return Vec::new();
                 }
-                let mut changed = false;
-                let mut redo = Vec::new();
-                let mut effects = Vec::new();
-                for reread in rereads {
-                    if self.saves.contains(reread.id) {
-                        continue;
-                    }
-                    if let Some(meta) = self.library.meta_mut(reread.id) {
-                        meta.rating = reread.rating;
-                        meta.flag = reread.flag;
-                        meta.keywords = reread.keywords;
-                        if meta.edits != reread.edits {
-                            meta.edits = reread.edits.clone();
-                            redo.push(reread.id);
-                            effects.extend(self.adopt_edits(reread.id, reread.edits));
-                        }
-                        changed = true;
-                    }
-                    self.library
-                        .set_sidecar_mtime(reread.id, reread.sidecar_mtime);
-                }
-                effects.extend(self.forget_thumbs(&redo));
-                if changed {
-                    effects.extend(self.requery());
-                }
-                effects
+                self.adopt(rereads)
             }
             Message::Trashed(results) => {
                 let mut gone = Vec::new();
@@ -884,6 +860,40 @@ impl App {
             | Message::Pointer(_)
             | Message::Before(_)) => self.update_viewer(message),
         }
+    }
+
+    /// Shows what sidecars hold now, as read after another app may have changed them or
+    /// as a write left them, except for assets with changes still unsaved.
+    pub(crate) fn adopt(&mut self, rereads: Vec<Reread>) -> Vec<Effect> {
+        let mut changed = false;
+        let mut redo = Vec::new();
+        let mut effects = Vec::new();
+        for reread in rereads {
+            if self.saves.contains(reread.id) {
+                continue;
+            }
+            if let Some(meta) = self.library.meta_mut(reread.id) {
+                let before = (meta.rating, meta.flag, meta.keywords.clone());
+                meta.rating = reread.rating;
+                meta.flag = reread.flag;
+                meta.keywords = reread.keywords;
+                changed |= before != (meta.rating, meta.flag, meta.keywords.clone());
+                if let Some(edits) = reread.edits
+                    && meta.edits != edits
+                {
+                    meta.edits = edits.clone();
+                    redo.push(reread.id);
+                    effects.extend(self.adopt_edits(reread.id, edits));
+                }
+            }
+            self.library
+                .set_sidecar_mtime(reread.id, reread.sidecar_mtime);
+        }
+        effects.extend(self.forget_thumbs(&redo));
+        if changed {
+            effects.extend(self.requery());
+        }
+        effects
     }
 
     pub fn scope(&self) -> Scope {

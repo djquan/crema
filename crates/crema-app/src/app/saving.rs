@@ -8,7 +8,7 @@ use std::time::Duration;
 use crema_core::{Asset, AssetId};
 use crema_io::xmp::SidecarChange;
 
-use super::{App, Dialog, Effect};
+use super::{App, Dialog, Effect, Reread};
 use crate::writer::Written;
 
 /// The longest wait between retries of failed writes.
@@ -202,23 +202,34 @@ impl App {
         self.saves.change(id, asset, change).into_iter().collect()
     }
 
+    /// A write's outcome. Once an asset has nothing left unsaved, the grid shows what its
+    /// sidecar holds after the write, which merged in whatever another app changed.
     pub(super) fn written(&mut self, written: Written) -> Vec<Effect> {
+        let mut effects = Vec::new();
         if self.saves.landed(&written)
-            && let Ok((_, mtime)) = written.result
+            && let Ok((sidecar, mtime)) = written.result
         {
-            self.library.set_sidecar_mtime(written.id, mtime);
+            let sidecar = *sidecar;
+            effects = self.adopt(vec![Reread {
+                id: written.id,
+                sidecar_mtime: mtime,
+                rating: sidecar.rating,
+                flag: sidecar.flag,
+                keywords: sidecar.keywords,
+                edits: sidecar.edits.ok(),
+            }]);
         }
         let settled = self.saves.unsaved.values().all(|u| u.failure.is_some());
         match self.quit {
-            Some(Quit::Saving) if self.saves.is_empty() => vec![Effect::Exit],
+            Some(Quit::Saving) if self.saves.is_empty() => effects.push(Effect::Exit),
             Some(Quit::Saving) if settled => {
                 self.quit = Some(Quit::Asking);
                 self.dialog = Some(Dialog::Unsaved);
-                Vec::new()
             }
-            Some(_) => Vec::new(),
-            None => self.saves.arm().into_iter().collect(),
+            Some(_) => {}
+            None => effects.extend(self.saves.arm()),
         }
+        effects
     }
 
     /// The retry timer for `round` went off.
