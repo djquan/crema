@@ -128,7 +128,7 @@ fn a_success_for_an_older_request_leaves_the_newer_one_unsaved() {
     h.send(Message::Written(Written {
         id,
         seq,
-        result: Ok(None),
+        result: Ok((Box::default(), None)),
     }));
     assert!(h.app.saves().contains(id), "the 3-star write is still on its way");
     h.flush_writes();

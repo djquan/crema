@@ -204,7 +204,7 @@ impl App {
 
     pub(super) fn written(&mut self, written: Written) -> Vec<Effect> {
         if self.saves.landed(&written)
-            && let Ok(mtime) = written.result
+            && let Ok((_, mtime)) = written.result
         {
             self.library.set_sidecar_mtime(written.id, mtime);
         }

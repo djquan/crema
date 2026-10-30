@@ -918,7 +918,7 @@ fn a_batch_writes_each_job_like_a_lone_write_and_fails_jobs_on_their_own() {
     let lone: Vec<Result<(), String>> = assets
         .iter()
         .zip(&changes)
-        .map(|(asset, change)| xmp::write(asset, change).map_err(|e| e.to_string()))
+        .map(|(asset, change)| xmp::write(asset, change).map(drop).map_err(|e| e.to_string()))
         .collect();
     let assets = setup(&batched);
     let jobs: Vec<(&Asset, &SidecarChange)> = assets.iter().zip(&changes).collect();
@@ -1188,6 +1188,32 @@ fn a_version_this_build_cannot_parse_is_kept_and_locks_edits() {
     assert!(patched.contains("<c:Flag>picked</c:Flag>"), "{patched}");
     let refused = xmp::patch(&doc, &full_change()).unwrap_err();
     assert!(matches!(refused, XmpError::NewerEdits(ref v) if v == "2.1-beta"), "{refused}");
+}
+
+/// A write returns what the sidecar holds afterwards, so a rating another app set since the
+/// last read reaches the caller along with the change it just made.
+#[test]
+fn a_write_returns_the_merged_sidecar() {
+    let dir = TempDir::new("write-returns");
+    let asset = single(dir.copy_raw_fixture("IMG_4002.JPG"));
+    xmp::write(&asset, &add(&["Dog"])).unwrap();
+    exiftool(
+        &["-overwrite_original", "-XMP-xmp:Rating=5", "-XMP-dc:Subject+=Cat"],
+        &asset.sidecar_path(),
+    );
+    let after = xmp::write(
+        &asset,
+        &SidecarChange {
+            flag: Some(Flag::Picked),
+            ..SidecarChange::default()
+        },
+    )
+    .unwrap();
+    assert_eq!((after.rating, after.flag), (rating(5), Flag::Picked));
+    assert_eq!(shown(&after), ["Cat", "Dog"]);
+    assert_eq!(after, xmp::read(&asset).unwrap());
+    let unchanged = xmp::write(&asset, &SidecarChange::default()).unwrap();
+    assert_eq!(unchanged, after, "a write that changes nothing still reports the truth");
 }
 
 #[test]

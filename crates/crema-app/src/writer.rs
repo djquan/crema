@@ -6,7 +6,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use crema_core::{Asset, AssetId};
-use crema_io::xmp::{self, SidecarChange};
+use crema_io::xmp::{self, Sidecar, SidecarChange};
 
 /// Folders written at once. A folder whose lock another process holds, or whose disk
 /// stalls, holds up only its own writes while the others carry on.
@@ -17,8 +17,9 @@ const WORKERS: usize = 4;
 pub struct Written {
     pub id: AssetId,
     pub seq: u64,
-    /// The sidecar's mtime after the write.
-    pub result: Result<Option<SystemTime>, WriteFailure>,
+    /// What the sidecar holds after the write, merged with what other apps wrote, and its
+    /// mtime.
+    pub result: Result<(Box<Sidecar>, Option<SystemTime>), WriteFailure>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -219,11 +220,14 @@ fn run(shared: &Shared, done: &(impl Fn(Written) + ?Sized)) {
     }
 }
 
-fn write(job: &Job) -> Result<Option<SystemTime>, WriteFailure> {
+fn write(job: &Job) -> Result<(Box<Sidecar>, Option<SystemTime>), WriteFailure> {
     match xmp::write(&job.asset, &job.change) {
-        Ok(()) => Ok(fs::metadata(job.asset.sidecar_path())
-            .and_then(|m| m.modified())
-            .ok()),
+        Ok(sidecar) => {
+            let mtime = fs::metadata(job.asset.sidecar_path())
+                .and_then(|m| m.modified())
+                .ok();
+            Ok((Box::new(sidecar), mtime))
+        }
         Err(e) => Err(WriteFailure {
             reason: reason(&e),
             folder_missing: !job.folder.is_dir(),
@@ -276,7 +280,8 @@ mod tests {
         assert_eq!(written.len(), 1, "{written:?}");
         assert_eq!(written[0].id, asset.id());
         assert_eq!(written[0].seq, 3);
-        let mtime = written[0].result.clone().unwrap();
+        let (sidecar, mtime) = written[0].result.clone().unwrap();
+        assert_eq!(sidecar.rating, Rating::new(4).unwrap(), "the result is what landed");
         assert_eq!(
             mtime,
             Some(

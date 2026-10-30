@@ -566,10 +566,10 @@ pub fn read(asset: &Asset) -> Result<Sidecar, XmpError> {
 }
 
 /// Patches the asset's current document (see [`read`]) into its sidecar: a one-job
-/// [`write_batch`].
-pub fn write(asset: &Asset, change: &SidecarChange) -> Result<(), XmpError> {
-    write_batch(&[(asset, change)]).pop().expect("one job")?;
-    Ok(())
+/// [`write_batch`]. Returns what the sidecar holds afterwards, which includes whatever
+/// other apps wrote since the asset was last read.
+pub fn write(asset: &Asset, change: &SidecarChange) -> Result<Sidecar, XmpError> {
+    write_batch(&[(asset, change)]).pop().expect("one job")
 }
 
 /// How long a writer waits for another process to finish with a directory before giving up.
