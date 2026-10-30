@@ -24,7 +24,9 @@ pub fn run(dir: &Path, cache: Option<&Path>) -> Result<(), String> {
         path: dir.to_path_buf(),
         subfolders: true,
     }];
+    let mut first_batch = None;
     scan(&roots, |batch| {
+        first_batch.get_or_insert_with(|| started.elapsed());
         for warning in &batch.warnings {
             *warnings.entry(problem_label(&warning.problem)).or_default() += 1;
         }
@@ -66,8 +68,9 @@ pub fn run(dir: &Path, cache: Option<&Path>) -> Result<(), String> {
 
     println!("{} -> {}", dir.display(), thumbs.display());
     println!(
-        "{total} assets ({edited} edited), scan {:.2} s, thumbnails {:.2} s on {THUMB_WORKERS} workers ({:.1} ms each), wall {:.2} s",
+        "{total} assets ({edited} edited), scan {:.2} s (first batch {:.2} s), thumbnails {:.2} s on {THUMB_WORKERS} workers ({:.1} ms each), wall {:.2} s",
         scanned.as_secs_f64(),
+        first_batch.unwrap_or_default().as_secs_f64(),
         made.as_secs_f64(),
         made.as_secs_f64() * 1000.0 / total.max(1) as f64,
         wall.as_secs_f64(),
