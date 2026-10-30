@@ -291,3 +291,62 @@ fn invalid_rate_and_flag_arguments_write_nothing() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("not an image Crema reads"));
     assert_eq!(dir.entries(), vec!["IMG_4002.JPG", "clip.MP4"]);
 }
+
+/// `(source, count)` for each source line of `crema thumbs` output.
+fn source_counts(out: &str) -> Vec<(String, usize)> {
+    out.lines()
+        .filter(|l| l.ends_with(" ms each"))
+        .map(|l| {
+            let mut words = l.split_whitespace();
+            let source = words.next().unwrap().to_string();
+            (source, words.next().unwrap().parse().unwrap())
+        })
+        .collect()
+}
+
+#[test]
+fn thumbs_fills_a_cold_cache_then_reads_it_back() {
+    let photos = TempDir::new("thumbs-photos");
+    let cache = TempDir::new("thumbs-cache");
+    for name in [
+        "DSC00294.ARW",
+        "P8050110.ORF",
+        "P8050110.JPG",
+        "IMG_4002.JPG",
+        "IMG_3324.HEIC",
+        "P8020007.ORF",
+    ] {
+        photos.copy(name);
+    }
+
+    let cold = ok(&["thumbs", s(photos.path()), "--cache", s(cache.path())]);
+    assert!(cold.contains("5 assets (0 edited)"), "{cold}");
+    assert_eq!(
+        source_counts(&cold),
+        vec![
+            ("EmbeddedPreview".to_string(), 1),
+            ("PairedJpeg".to_string(), 1),
+            ("Encoded".to_string(), 1),
+            ("Develop".to_string(), 1),
+        ],
+        "{cold}"
+    );
+    assert!(cold.contains("failures 1\n"), "{cold}");
+    assert!(
+        cold.lines()
+            .any(|l| l.split_whitespace().eq(["unsupported", "1"])),
+        "{cold}"
+    );
+    assert_eq!(
+        fs::read_dir(cache.path().join("thumbs")).unwrap().count(),
+        4
+    );
+
+    let warm = ok(&["thumbs", s(photos.path()), "--cache", s(cache.path())]);
+    assert_eq!(
+        source_counts(&warm),
+        vec![("Cache".to_string(), 4)],
+        "{warm}"
+    );
+    assert_eq!(photos.entries().len(), 6, "the photo folder is only read");
+}

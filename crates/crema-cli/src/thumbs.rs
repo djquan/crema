@@ -1,0 +1,117 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use crema_library::{
+    Dirs, PriorityPool, Problem, Root, THUMB_WORKERS, ThumbCache, ThumbError, ThumbSource, scan,
+};
+
+/// Scans `dir` with its subfolders and makes every thumbnail on `THUMB_WORKERS` pool workers,
+/// as the grid would on a cold cache, timing each job. `cache` is the cache base (thumbnails go in
+/// `cache/thumbs`); the platform cache directory is the default.
+pub fn run(dir: &Path, cache: Option<&Path>) -> Result<(), String> {
+    let thumbs = match cache {
+        Some(base) => base.join("thumbs"),
+        None => Dirs::system()
+            .ok_or("no home directory to put the cache in; pass --cache")?
+            .thumbs(),
+    };
+    let started = Instant::now();
+
+    let mut jobs = Vec::new();
+    let mut warnings: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let roots = [Root {
+        path: dir.to_path_buf(),
+        subfolders: true,
+    }];
+    scan(&roots, |batch| {
+        for warning in &batch.warnings {
+            *warnings.entry(problem_label(&warning.problem)).or_default() += 1;
+        }
+        jobs.extend(batch.assets.into_iter().map(|s| (s.asset, s.meta.edits)));
+    });
+    let scanned = started.elapsed();
+
+    let edited = jobs.iter().filter(|(_, edits)| edits.any_enabled()).count();
+    let cache = ThumbCache::new(thumbs.clone());
+    let (pool, results) = PriorityPool::new(THUMB_WORKERS, move |(asset, edits)| {
+        let started = Instant::now();
+        let result = cache.thumbnail(&asset, &edits);
+        (result, started.elapsed())
+    });
+    for (index, (asset, edits)) in jobs.into_iter().enumerate() {
+        pool.request(asset.id(), index, (asset, edits));
+    }
+    pool.finish();
+
+    let mut sources: BTreeMap<ThumbSource, (usize, Duration)> = BTreeMap::new();
+    let mut failures: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
+    let mut total = 0;
+    for (_, (result, took)) in results {
+        total += 1;
+        match result {
+            Ok(thumb) => {
+                let (count, time) = sources.entry(thumb.source).or_default();
+                *count += 1;
+                *time += took;
+            }
+            Err(e) => failures
+                .entry(failure_label(&e))
+                .or_default()
+                .push(e.to_string()),
+        }
+    }
+    let wall = started.elapsed();
+    let made = wall - scanned;
+
+    println!("{} -> {}", dir.display(), thumbs.display());
+    println!(
+        "{total} assets ({edited} edited), scan {:.2} s, thumbnails {:.2} s on {THUMB_WORKERS} workers ({:.1} ms each), wall {:.2} s",
+        scanned.as_secs_f64(),
+        made.as_secs_f64(),
+        made.as_secs_f64() * 1000.0 / total.max(1) as f64,
+        wall.as_secs_f64(),
+    );
+    for (source, (count, time)) in &sources {
+        println!(
+            "  {:<18}{count:>6}  {:>7.1} ms each",
+            format!("{source:?}"),
+            time.as_secs_f64() * 1000.0 / *count as f64
+        );
+    }
+    let failed: usize = failures.values().map(Vec::len).sum();
+    println!("failures {failed}");
+    for (reason, messages) in &failures {
+        println!("  {reason:<18}{:>6}", messages.len());
+        for message in messages.iter().take(3) {
+            println!("    {message}");
+        }
+    }
+    if !warnings.is_empty() {
+        println!("scan warnings");
+        for (label, count) in &warnings {
+            println!("  {label:<18}{count:>6}");
+        }
+    }
+    Ok(())
+}
+
+fn failure_label(error: &ThumbError) -> &'static str {
+    match error {
+        ThumbError::Unsupported { .. } => "unsupported",
+        ThumbError::Decode(_) => "decode",
+        ThumbError::Image { .. } => "image",
+        ThumbError::Io { .. } => "io",
+    }
+}
+
+fn problem_label(problem: &Problem) -> &'static str {
+    match problem {
+        Problem::Unlistable(_) => "unlistable dir",
+        Problem::Unstattable(_) => "vanished file",
+        Problem::SidecarCollision(_) => "shared sidecar",
+        Problem::Sidecar(_) => "bad sidecar",
+        Problem::Edits(_) => "bad edits",
+        Problem::Exif(_) => "bad exif",
+    }
+}

@@ -1,6 +1,7 @@
 mod render;
 mod scan;
 mod tag;
+mod thumbs;
 
 use std::num::NonZeroU32;
 use std::path::PathBuf;
@@ -12,7 +13,8 @@ const USAGE: &str = "usage:
   crema scan <dir>
   crema render <file> --out <x.jpg|x.png|x.tif> [--long-edge N]
   crema rate <file> <0-5>
-  crema flag <file> <picked|rejected|none>";
+  crema flag <file> <picked|rejected|none>
+  crema thumbs <dir> [--cache <dir>]";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
@@ -24,6 +26,10 @@ enum Command {
     },
     Rate(PathBuf, Rating),
     Flag(PathBuf, Flag),
+    Thumbs {
+        dir: PathBuf,
+        cache: Option<PathBuf>,
+    },
 }
 
 fn parse(args: &[String]) -> Result<Command, String> {
@@ -67,6 +73,14 @@ fn parse(args: &[String]) -> Result<Command, String> {
             };
             Ok(Command::Flag(file.into(), flag))
         }
+        ["thumbs", dir] => Ok(Command::Thumbs {
+            dir: dir.into(),
+            cache: None,
+        }),
+        ["thumbs", dir, "--cache", cache] => Ok(Command::Thumbs {
+            dir: dir.into(),
+            cache: Some(cache.into()),
+        }),
         _ => Err("unknown command".into()),
     }
 }
@@ -103,6 +117,7 @@ fn main() -> ExitCode {
                 ..Default::default()
             },
         ),
+        Command::Thumbs { dir, cache } => thumbs::run(&dir, cache.as_deref()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -158,6 +173,20 @@ mod tests {
                 Ok(Command::Flag("a.ORF".into(), flag))
             );
         }
+        assert_eq!(
+            parse(&args("thumbs /p --cache /tmp/c")),
+            Ok(Command::Thumbs {
+                dir: "/p".into(),
+                cache: Some("/tmp/c".into()),
+            })
+        );
+        assert_eq!(
+            parse(&args("thumbs /p")),
+            Ok(Command::Thumbs {
+                dir: "/p".into(),
+                cache: None,
+            })
+        );
     }
 
     #[test]
@@ -174,6 +203,8 @@ mod tests {
             "rate a.ORF -1",
             "rate a.ORF",
             "flag a.ORF maybe",
+            "thumbs /p --cache",
+            "thumbs /p --cash /c",
             "export a.ORF",
         ] {
             assert!(parse(&args(line)).is_err(), "{line:?}");
