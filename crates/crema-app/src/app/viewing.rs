@@ -573,10 +573,9 @@ impl App {
         let index = match nearest_point(points, at) {
             Some(index) => index,
             None => {
-                let index = points
-                    .iter()
-                    .position(|p| p.x > at[0])
-                    .unwrap_or(points.len());
+                let Some(index) = insertion(points, at[0]) else {
+                    return Vec::new();
+                };
                 points.insert(index, CurvePoint { x: at[0], y: at[1] });
                 index
             }
@@ -649,8 +648,19 @@ fn nearest_point(points: &[CurvePoint], at: [f32; 2]) -> Option<usize> {
         .map(|(i, _)| i)
 }
 
-/// Moves point `index` to `at`, kept between its neighbors on x. The end points keep their
-/// x at 0 and 1.
+/// Where a new point at `x` goes: between the two points around it, never outside the end
+/// points. `None` when those two are too close for one more point a gap from each.
+fn insertion(points: &[CurvePoint], x: f32) -> Option<usize> {
+    let index = points
+        .iter()
+        .position(|p| p.x > x)
+        .unwrap_or(points.len())
+        .clamp(1, points.len() - 1);
+    (points[index].x - points[index - 1].x >= 2.0 * CURVE_GAP).then_some(index)
+}
+
+/// Moves point `index` to `at`, kept a gap inside its neighbors on x. The end points keep
+/// their x at 0 and 1.
 fn place(points: &mut [CurvePoint], index: usize, at: [f32; 2]) {
     let last = points.len() - 1;
     let x = if index == 0 {
@@ -658,10 +668,9 @@ fn place(points: &mut [CurvePoint], index: usize, at: [f32; 2]) {
     } else if index == last {
         1.0
     } else {
-        at[0].clamp(
-            points[index - 1].x + CURVE_GAP,
-            points[index + 1].x - CURVE_GAP,
-        )
+        let lo = points[index - 1].x + CURVE_GAP;
+        let hi = points[index + 1].x - CURVE_GAP;
+        at[0].min(hi).max(lo)
     };
     points[index] = CurvePoint {
         x,
@@ -687,6 +696,33 @@ mod tests {
         assert_eq!(points[0], CurvePoint { x: 0.0, y: 0.0 });
         place(&mut points, 2, [0.2, 0.9]);
         assert_eq!(points[2], CurvePoint { x: 1.0, y: 0.9 });
+    }
+
+    #[test]
+    fn placing_between_neighbors_closer_than_two_gaps_stays_finite() {
+        let mut points = identity();
+        points.insert(1, CurvePoint { x: 0.5, y: 0.5 });
+        points.insert(2, CurvePoint { x: 0.505, y: 0.5 });
+        points.insert(3, CurvePoint { x: 0.51, y: 0.5 });
+        for x in [0.0, 0.505, 1.0, f32::NAN] {
+            place(&mut points, 2, [x, 0.4]);
+            assert!(points[2].x.is_finite(), "{x}: {points:?}");
+            assert!(points[2].x >= points[1].x, "{x}: {points:?}");
+        }
+    }
+
+    #[test]
+    fn a_new_point_goes_between_the_end_points_and_only_where_it_fits() {
+        let mut points = identity();
+        assert_eq!(insertion(&points, 0.5), Some(1));
+        assert_eq!(insertion(&points, 1.0), Some(1), "not after the end point");
+        assert_eq!(insertion(&points, -0.3), Some(1), "not before the start point");
+        points.insert(1, CurvePoint { x: 0.5, y: 0.5 });
+        points.insert(2, CurvePoint { x: 0.53, y: 0.5 });
+        assert_eq!(insertion(&points, 0.51), Some(2));
+        points[2].x = 0.515;
+        assert_eq!(insertion(&points, 0.51), None, "two gaps do not fit");
+        assert_eq!(insertion(&points, 0.7), Some(3));
     }
 
     #[test]
