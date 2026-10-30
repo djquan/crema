@@ -2,7 +2,9 @@
 # Milestone 5's sidecar check, driven through the real app on a copy of fixtures/raw:
 # rate, flag, and reject three files, confirm their sidecars differ from the originals only
 # in xmp:Rating and crema: properties, then rewrite one with exiftool and confirm the app
-# reads its flag and new rating, both on window focus and on a fresh scan.
+# reads its flag and new rating, both on window focus and on a fresh scan. Last, add keywords
+# through the app, confirm the sidecars differ only in dc:subject, lr:hierarchicalSubject,
+# and their namespace declarations, and that exiftool reads back the same keywords.
 #
 # usage: scripts/sidecar-check.sh [screenshot-dir]
 set -euo pipefail
@@ -72,4 +74,38 @@ crema "$shots/sidecar-check-rescan.png" "wait-scan dump:$work/rescanned.txt"
 expect_line "$work/rescanned.txt" "P8050110.ORF 2 Picked"
 expect_line "$work/rescanned.txt" "IMG_4002.JPG 0 Rejected"
 echo "exiftool rewrite: the app reads rating 2 and the flag, on focus and on a fresh scan"
+
+# Keywords: DSC00294 and IMG_3324 get Animals > Dog and Sunset, the P8050110 pair Places > Italy.
+cp "$photos/DSC00294.xmp" "$photos/P8050110.xmp" "$work/before/"
+crema "$shots/sidecar-check-keywords.png" \
+    "wait-scan click:0 key:shift+Right keyword:Animals_>_Dog keyword:Sunset click:6 keyword:Places|Italy wait-writes open:0 wait-render panel:keywords"
+crema "$shots/sidecar-check-keywords-rescan.png" "wait-scan dump:$work/keyworded.txt"
+expect_line "$work/keyworded.txt" "DSC00294.ARW 3 None Animals|Dog,Sunset"
+expect_line "$work/keyworded.txt" "IMG_3324.HEIC 0 None Animals|Dog,Sunset"
+expect_line "$work/keyworded.txt" "P8050110.ORF 2 Picked Places|Italy"
+
+unbag() {
+    perl -0pe 's/\n\s*<(dc:subject|lr:hierarchicalSubject)>.*?<\/\1>//gs; s/\s+xmlns:(?:lr|dc)="[^"]*"//g' "$1"
+}
+for sidecar in DSC00294.xmp P8050110.xmp; do
+    before="$work/before/$sidecar" after="$photos/$sidecar"
+    cmp -s "$before" "$after" && fail "$sidecar did not change"
+    echo "--- $sidecar"
+    diff "$before" "$after" | grep -E "^[<>]" || true
+    diff <(unbag "$before") <(unbag "$after") >/dev/null ||
+        fail "$sidecar changed beyond dc:subject, lr:hierarchicalSubject, and their namespaces"
+    xmllint --noout "$after" || fail "$sidecar is not well-formed"
+done
+originals | cmp -s - "$work/originals.sha" || fail "an original file changed"
+
+readback() { exiftool -s3 -f -sep "##" -XMP-dc:Subject -XMP-lr:HierarchicalSubject "$photos/$1" | paste -sd ' ' -; }
+expect_readback() {
+    got=$(readback "$1")
+    [ "$got" = "$2" ] || fail "exiftool reads $1 as '$got', not '$2'"
+    echo "exiftool $1: $got"
+}
+expect_readback DSC00294.xmp "Animals##Dog##Sunset Animals|Dog##Sunset"
+expect_readback IMG_3324.xmp "Animals##Dog##Sunset Animals|Dog##Sunset"
+expect_readback P8050110.xmp "Places##Italy Places|Italy"
+echo "keywords: only the keyword bags and their namespaces changed; exiftool reads them back"
 echo "sidecar-check: OK"
