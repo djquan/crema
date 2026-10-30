@@ -87,7 +87,7 @@ impl App {
         .align_y(Alignment::Center);
         let metadata = segments(
             &[
-                (MetadataPolicy::Keep, "Keep EXIF and Rating"),
+                (MetadataPolicy::Keep, "Keep EXIF, Rating, Keywords"),
                 (MetadataPolicy::Strip, "Strip All"),
             ],
             form.metadata,
