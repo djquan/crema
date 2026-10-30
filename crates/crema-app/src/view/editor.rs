@@ -1,6 +1,6 @@
 //! The one-up viewer: left rail, image stage, edit, info, or keywords panel, and filmstrip.
 
-use crema_core::{Asset, Flag};
+use crema_core::{Asset, Flag, Format};
 use crema_pipeline::{BAND_CENTERS, curve_values};
 use iced::widget::text::Wrapping;
 use iced::widget::{
@@ -263,11 +263,10 @@ impl App {
     }
 
     fn exposure_header(&self, viewer: &Viewer) -> Element<'_, Message> {
-        let asset = self.library.asset(viewer.asset);
-        let raw = asset.is_some_and(|a| a.primary().format().is_raw()) && viewer.side == Side::Raw;
+        let format = self.library.asset(viewer.asset).map(|a| a.primary().format());
         let mut parts: Vec<Element<'_, Message>> = vec![
             container(
-                text(if raw { "RAW" } else { "JPEG" })
+                text(badge(format, viewer.side))
                     .size(10)
                     .color(style::BADGE_TEXT),
             )
@@ -640,6 +639,17 @@ fn crop_panel(session: &CropSession) -> Element<'_, Message> {
     column![scrollable(body).height(Fill), finish].into()
 }
 
+/// What kind of file the viewer shows: a pair's JPEG side is a JPEG whatever its RAW is.
+fn badge(format: Option<Format>, side: Side) -> &'static str {
+    match (format, side) {
+        (_, Side::Jpeg) | (Some(Format::Jpeg) | None, Side::Raw) => "JPEG",
+        (Some(Format::Raw(_)), Side::Raw) => "RAW",
+        (Some(Format::Png), Side::Raw) => "PNG",
+        (Some(Format::Tiff), Side::Raw) => "TIFF",
+        (Some(Format::Heic), Side::Raw) => "HEIC",
+    }
+}
+
 /// Label, stepper, value, then the slider.
 fn knob_row<'a>(knob: Knob, value: f32, editable: bool) -> Element<'a, Message> {
     let spec = knob.spec();
@@ -717,4 +727,22 @@ fn hue_color(hue: f32) -> Color {
         _ => (1.0, 0.0, x),
     };
     Color::from_rgb(0.15 + 0.75 * r, 0.15 + 0.75 * g, 0.15 + 0.75 * b)
+}
+
+#[cfg(test)]
+mod tests {
+    use crema_core::RawKind;
+
+    use super::*;
+
+    #[test]
+    fn the_badge_names_the_file_on_screen() {
+        let raw = Some(Format::Raw(RawKind::Arw));
+        assert_eq!(badge(raw, Side::Raw), "RAW");
+        assert_eq!(badge(raw, Side::Jpeg), "JPEG", "a pair's JPEG side");
+        assert_eq!(badge(Some(Format::Heic), Side::Raw), "HEIC");
+        assert_eq!(badge(Some(Format::Png), Side::Raw), "PNG");
+        assert_eq!(badge(Some(Format::Tiff), Side::Raw), "TIFF");
+        assert_eq!(badge(Some(Format::Jpeg), Side::Raw), "JPEG");
+    }
 }
