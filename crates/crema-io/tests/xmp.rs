@@ -239,6 +239,44 @@ fn malformed_xml_is_an_error() {
 }
 
 #[test]
+fn a_document_opening_with_a_byte_order_mark_reads_and_patches() {
+    for original in [xmp_fixture(LIGHTROOM), ELEMENT_FORM.to_string()] {
+        let plain = xmp::patch(&original, &full_change()).unwrap();
+        let bom = format!("\u{FEFF}{original}");
+        let patched = xmp::patch(&bom, &full_change()).unwrap();
+        assert_eq!(
+            patched,
+            format!("\u{FEFF}{plain}"),
+            "the BOM stays and nothing shifts"
+        );
+        let read = xmp::parse(&patched).unwrap();
+        assert_eq!((read.rating, read.flag), (rating(4), Flag::Picked));
+        assert_eq!(read.edits.unwrap(), sample_edits());
+    }
+    let rated = format!("\u{FEFF}{ELEMENT_FORM}");
+    assert_eq!(xmp::parse(&rated).unwrap().rating, rating(2));
+}
+
+#[test]
+fn a_sidecar_opening_with_a_byte_order_mark_takes_a_write() {
+    let dir = TempDir::new("bom");
+    let asset = single(dir.path().join("B.ORF"));
+    fs::write(asset.sidecar_path(), format!("\u{FEFF}{ELEMENT_FORM}")).unwrap();
+    assert_eq!(xmp::read(&asset).unwrap().rating, rating(2));
+    xmp::write(
+        &asset,
+        &SidecarChange {
+            rating: Some(rating(5)),
+            ..SidecarChange::default()
+        },
+    )
+    .unwrap();
+    let after = fs::read_to_string(asset.sidecar_path()).unwrap();
+    assert!(after.starts_with('\u{FEFF}'));
+    assert_eq!(xmp::read(&asset).unwrap().rating, rating(5));
+}
+
+#[test]
 fn patching_lightroom_only_inserts_attributes_on_the_first_description() {
     let original = xmp_fixture(LIGHTROOM);
     let patched = xmp::patch(&original, &full_change()).unwrap();

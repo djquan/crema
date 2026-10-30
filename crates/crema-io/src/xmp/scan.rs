@@ -136,7 +136,11 @@ struct Frame {
 }
 
 pub(super) fn scan(doc: &str) -> Result<Scan, XmpError> {
-    let mut reader = Reader::from_str(doc);
+    // quick-xml skips a byte order mark and counts positions from after it, so the reader
+    // gets the document without one and every position is shifted back by its length.
+    let body = doc.strip_prefix('\u{FEFF}').unwrap_or(doc);
+    let base = doc.len() - body.len();
+    let mut reader = Reader::from_str(body);
     let mut stack: Vec<Frame> = Vec::new();
     let mut bindings: Vec<(String, String)> =
         vec![("xml".into(), "http://www.w3.org/XML/1998/namespace".into())];
@@ -146,11 +150,11 @@ pub(super) fn scan(doc: &str) -> Result<Scan, XmpError> {
     };
 
     loop {
-        let start = position(&reader);
+        let start = base + position(&reader);
         let event = reader
             .read_event()
             .map_err(|e| XmpError::Xml(e.to_string()))?;
-        let end = position(&reader);
+        let end = base + position(&reader);
         match event {
             Event::Start(_) | Event::Empty(_) => {
                 let is_empty = matches!(event, Event::Empty(_));
