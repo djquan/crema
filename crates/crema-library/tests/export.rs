@@ -330,6 +330,7 @@ fn kept_metadata_border_resolution_and_copyright_reach_the_file() {
             exposure: summary.exposure.clone(),
             captured: summary.captured,
             rating: Rating::new(5).unwrap(),
+            ..KeptMetadata::default()
         }),
     }];
     let mut written = None;

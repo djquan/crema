@@ -279,6 +279,7 @@ pub fn items<'a>(
                     exposure: meta.exposure.clone(),
                     captured: meta.captured,
                     rating: meta.rating,
+                    keywords: meta.keywords.clone(),
                 }),
             }
         })

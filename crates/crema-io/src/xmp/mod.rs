@@ -219,7 +219,7 @@ fn unread_items(scan: &scan::Scan, prop: Prop) -> Vec<String> {
 /// every level once, as Lightroom does, so apps that read only flat keywords find
 /// `Animals` and `Dog` in `Animals > Dog`. `lr:hierarchicalSubject` is written when a
 /// keyword is hierarchical or the document already has one, and then lists every keyword.
-fn keyword_bags(
+pub(crate) fn keyword_bags(
     keywords: &BTreeSet<KeywordPath>,
     has_hierarchical: bool,
 ) -> (Vec<String>, Option<Vec<String>>) {

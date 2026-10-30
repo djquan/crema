@@ -1,7 +1,9 @@
 //! The export sheet and the help overlay, driven through `update` with real batches.
 
+use std::collections::BTreeSet;
 use std::num::NonZeroU32;
 
+use crema_core::KeywordPath;
 use crema_io::{Copyright, Dpi, ExportFormat, JpegQuality, KeptMetadata, Tags};
 use crema_library::{
     AfterExport, Border, BorderWidth, ExportKind, MetadataPolicy, NamePattern, PatternError, Srgb8,
@@ -213,6 +215,13 @@ fn starting_saves_the_defaults_and_names_each_item_by_the_pattern() {
         .edits
         .tone
         .enabled = true;
+    let keywords: BTreeSet<KeywordPath> =
+        [KeywordPath::parse("Animals > Duckling").unwrap()].into();
+    h.app
+        .library
+        .meta_mut(h.id("DSC00294.ARW"))
+        .unwrap()
+        .keywords = keywords.clone();
     open_over(&mut h, &[0, 2, 6], &out);
     edit(&mut h, FormEdit::Pattern("{rating}_{name}_{n}".into()));
     edit(&mut h, FormEdit::Resize(true));
@@ -278,6 +287,7 @@ fn starting_saves_the_defaults_and_names_each_item_by_the_pattern() {
             exposure: meta.exposure.clone(),
             captured: meta.captured,
             rating: Rating::new(4).unwrap(),
+            keywords,
         })
     );
 

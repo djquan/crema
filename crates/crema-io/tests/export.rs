@@ -1,7 +1,9 @@
 mod common;
 
+use std::collections::BTreeSet;
+
 use common::TempDir;
-use crema_core::{CameraInfo, CaptureTime, ExposureInfo, Orientation, Rating};
+use crema_core::{CameraInfo, CaptureTime, ExposureInfo, KeywordPath, Orientation, Rating};
 use crema_io::{
     Copyright, Dpi, ExportFormat, JpegQuality, KeptMetadata, Rgb16Image, Tags, embedded_xmp,
     encode, export, read_exif, xmp,
@@ -114,6 +116,7 @@ fn kept() -> KeptMetadata {
         }),
         captured: CaptureTime::from_civil(2026, 9, 2, 10, 15, 30).and_then(|t| t.at_offset(-570)),
         rating: Rating::new(4).unwrap(),
+        keywords: BTreeSet::new(),
     }
 }
 
@@ -387,6 +390,70 @@ fn every_format_embeds_the_srgb_profile_kept_or_stripped() {
         profiles.windows(2).all(|w| w[0] == w[1]),
         "one profile everywhere"
     );
+}
+
+#[test]
+fn kept_keywords_reach_every_format_as_lightroom_writes_them() {
+    let dir = TempDir::new("keywords");
+    let keywords: BTreeSet<KeywordPath> = ["Animals > Birds > Duckling", "Hawaii", "Fish & <Chips"]
+        .into_iter()
+        .map(|k| KeywordPath::parse(k).unwrap())
+        .collect();
+    let metadata = KeptMetadata {
+        keywords: keywords.clone(),
+        ..kept()
+    };
+    let copyright = Copyright::new("© Crema").unwrap();
+    for (format, ext) in formats() {
+        let path = dir.path().join(format!("k.{ext}"));
+        let tags = Tags {
+            copyright: Some(&copyright),
+            ..keeping(&metadata)
+        };
+        let bytes = encode(&gradient(), format, &tags).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let packet = match format {
+            ExportFormat::Png => png_xmp(&bytes),
+            _ => embedded_xmp(&path).unwrap(),
+        }
+        .unwrap();
+        let sidecar = xmp::parse(&packet).unwrap();
+        assert_eq!(sidecar.keywords, keywords, "{ext}");
+        assert_eq!(sidecar.rating, Rating::new(4).unwrap(), "{ext}");
+        let out = std::process::Command::new("exiftool")
+            .args([
+                "-s3",
+                "-sep",
+                ", ",
+                "-XMP-dc:Subject",
+                "-XMP-lr:HierarchicalSubject",
+            ])
+            .args(["-XMP-dc:Rights"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            "Animals, Birds, Duckling, Fish & <Chips, Hawaii\n\
+             Animals|Birds|Duckling, Fish & <Chips, Hawaii\n\
+             © Crema\n",
+            "{ext}"
+        );
+    }
+    let flat = KeptMetadata {
+        keywords: [KeywordPath::parse("Hawaii").unwrap()].into(),
+        ..kept()
+    };
+    let packet =
+        png_xmp(&encode(&gradient(), ExportFormat::Png, &keeping(&flat)).unwrap()).unwrap();
+    assert!(packet.contains("<dc:subject>"));
+    assert!(
+        !packet.contains("hierarchicalSubject"),
+        "flat keywords need no hierarchy, as in a sidecar"
+    );
+    let none =
+        png_xmp(&encode(&gradient(), ExportFormat::Png, &keeping(&kept())).unwrap()).unwrap();
+    assert!(!none.contains("dc:subject") && !none.contains("hierarchicalSubject"));
 }
 
 #[test]

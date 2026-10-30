@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fmt;
 use std::io::Cursor;
 use std::num::NonZeroU16;
@@ -7,12 +8,12 @@ use image::codecs::jpeg::{JpegEncoder, PixelDensity};
 use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageEncoder};
 
-use crema_core::{CameraInfo, CaptureTime, ExposureInfo, Rating};
+use crema_core::{CameraInfo, CaptureTime, ExposureInfo, KeywordPath, Rating};
 use exif::{Context, Field, In, Rational, SRational, Tag, Value};
 
 use crate::embedded::JPEG_XMP_SIGNATURE;
 use crate::icc::SRGB;
-use crate::xmp::{escape_text, write_atomically};
+use crate::xmp::{escape_text, keyword_bags, write_atomically};
 
 /// The `iTXt` keyword, compression flag and method, and empty language and translated
 /// keyword that mark a PNG's XMP packet.
@@ -225,14 +226,15 @@ pub enum ExportError {
 }
 
 /// What an export keeps of its source's metadata: the camera, exposure, and capture time as
-/// EXIF, and the rating as an XMP packet. Orientation is not kept, because the pixels are
-/// already upright.
+/// EXIF, and the rating and keywords as an XMP packet. Orientation is not kept, because the
+/// pixels are already upright.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct KeptMetadata {
     pub camera: Option<CameraInfo>,
     pub exposure: Option<ExposureInfo>,
     pub captured: Option<CaptureTime>,
     pub rating: Rating,
+    pub keywords: BTreeSet<KeywordPath>,
 }
 
 /// Everything an export says about itself besides its pixels. The resolution is always
@@ -472,8 +474,8 @@ fn tiff(
     Ok(encoded.into_inner())
 }
 
-/// The XMP packet: the kept rating and the copyright as `dc:rights`, marked as rights-managed.
-/// `None` when there is neither.
+/// The XMP packet: the kept rating and keywords, written as a sidecar holds them, and the
+/// copyright as `dc:rights`, marked as rights-managed. `None` when there is neither.
 fn xmp_packet(tags: &Tags) -> Option<String> {
     if tags.kept.is_none() && tags.copyright.is_none() {
         return None;
@@ -481,15 +483,31 @@ fn xmp_packet(tags: &Tags) -> Option<String> {
     let mut namespaces = String::new();
     let mut attributes = String::new();
     let mut properties = String::new();
+    let bag = |property: &str, items: &[String]| {
+        let items: String = items
+            .iter()
+            .map(|item| format!("\n     <rdf:li>{}</rdf:li>", escape_text(item)))
+            .collect();
+        format!("\n   <{property}>\n    <rdf:Bag>{items}\n    </rdf:Bag>\n   </{property}>")
+    };
+    let keywords = tags.kept.is_some_and(|kept| !kept.keywords.is_empty());
+    if keywords || tags.copyright.is_some() {
+        namespaces.push_str("\n    xmlns:dc=\"http://purl.org/dc/elements/1.1/\"");
+    }
     if let Some(kept) = tags.kept {
         namespaces.push_str("\n    xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\"");
         attributes.push_str(&format!("\n    xmp:Rating=\"{}\"", kept.rating.stars()));
+        let (subject, hierarchical) = keyword_bags(&kept.keywords, false);
+        if !subject.is_empty() {
+            properties.push_str(&bag("dc:subject", &subject));
+        }
+        if let Some(paths) = hierarchical {
+            namespaces.push_str("\n    xmlns:lr=\"http://ns.adobe.com/lightroom/1.0/\"");
+            properties.push_str(&bag("lr:hierarchicalSubject", &paths));
+        }
     }
     if let Some(copyright) = tags.copyright {
-        namespaces.push_str(
-            "\n    xmlns:dc=\"http://purl.org/dc/elements/1.1/\"\
-             \n    xmlns:xmpRights=\"http://ns.adobe.com/xap/1.0/rights/\"",
-        );
+        namespaces.push_str("\n    xmlns:xmpRights=\"http://ns.adobe.com/xap/1.0/rights/\"");
         attributes.push_str("\n    xmpRights:Marked=\"True\"");
         properties.push_str(&format!(
             "\n   <dc:rights>\n    <rdf:Alt>\n     <rdf:li xml:lang=\"x-default\">{}</rdf:li>\
