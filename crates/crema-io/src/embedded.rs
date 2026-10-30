@@ -31,9 +31,7 @@ pub fn embedded_xmp(path: &Path) -> Result<Option<String>, XmpError> {
         Format::Png | Format::Heic => None,
     };
     packet
-        .map(|bytes| {
-            String::from_utf8(bytes).map_err(|_| XmpError::NotUtf8(path.to_path_buf()))
-        })
+        .map(|bytes| String::from_utf8(bytes).map_err(|_| XmpError::NotUtf8(path.to_path_buf())))
         .transpose()
 }
 
@@ -149,7 +147,10 @@ mod tests {
         let mut jpeg = vec![0xFF, 0xD8];
         jpeg.extend(segment(0xE0, b"JFIF\0stuff"));
         jpeg.extend(segment(0xE1, b"Exif\0\0not xmp"));
-        jpeg.extend(segment(0xE1, &[JPEG_XMP_SIGNATURE, b"<x:xmpmeta/>"].concat()));
+        jpeg.extend(segment(
+            0xE1,
+            &[JPEG_XMP_SIGNATURE, b"<x:xmpmeta/>"].concat(),
+        ));
         jpeg.extend([0xFF, 0xDA]);
         assert_eq!(
             jpeg_xmp(&mut Cursor::new(jpeg)).unwrap().as_deref(),
@@ -168,12 +169,27 @@ mod tests {
 
     #[test]
     fn non_jpeg_bytes_have_no_packet() {
-        assert_eq!(jpeg_xmp(&mut Cursor::new(b"GIF89a....".to_vec())).unwrap(), None);
+        assert_eq!(
+            jpeg_xmp(&mut Cursor::new(b"GIF89a....".to_vec())).unwrap(),
+            None
+        );
     }
 
     fn tiff_with_tag(little: bool, field_type: u16, packet: &[u8]) -> Vec<u8> {
-        let u16b = |v: u16| if little { v.to_le_bytes() } else { v.to_be_bytes() };
-        let u32b = |v: u32| if little { v.to_le_bytes() } else { v.to_be_bytes() };
+        let u16b = |v: u16| {
+            if little {
+                v.to_le_bytes()
+            } else {
+                v.to_be_bytes()
+            }
+        };
+        let u32b = |v: u32| {
+            if little {
+                v.to_le_bytes()
+            } else {
+                v.to_be_bytes()
+            }
+        };
         let mut out = Vec::new();
         out.extend_from_slice(if little { b"II" } else { b"MM" });
         out.extend(u16b(42));

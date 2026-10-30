@@ -163,15 +163,12 @@ pub fn patch(doc: &str, change: &SidecarChange) -> Result<String, XmpError> {
         let mut declared: Vec<(String, &str)> = Vec::new();
         for (prop, value) in &missing {
             let namespace = prop.namespace();
-            let bound = point
-                .prefix_for(namespace)
-                .map(str::to_string)
-                .or_else(|| {
-                    declared
-                        .iter()
-                        .find(|(_, ns)| *ns == namespace)
-                        .map(|(prefix, _)| prefix.clone())
-                });
+            let bound = point.prefix_for(namespace).map(str::to_string).or_else(|| {
+                declared
+                    .iter()
+                    .find(|(_, ns)| *ns == namespace)
+                    .map(|(prefix, _)| prefix.clone())
+            });
             let prefix = bound.unwrap_or_else(|| {
                 let prefix = free_prefix(point, prop.preferred_prefix());
                 declarations.push_str(&format!(

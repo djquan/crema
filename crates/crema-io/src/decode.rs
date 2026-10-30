@@ -3,9 +3,9 @@ use std::path::{Path, PathBuf};
 use crema_core::{Format, LinearImage};
 use image::{DynamicImage, ImageReader, RgbImage};
 use rawler::decoders::{Decoder, RawDecodeParams, WellKnownIFD};
-use rawler::tags::DngTag;
 use rawler::imgop::develop::{Intermediate, ProcessingStep, RawDevelop};
 use rawler::rawsource::RawSource;
+use rawler::tags::DngTag;
 
 use crate::exif::{self, ExifSummary};
 
@@ -128,11 +128,9 @@ fn decode_raw(path: &Path) -> Result<Decoded, DecodeError> {
         .develop_intermediate(&raw)
         .map_err(|e| raw_error(path, e))?;
     let mut image = match developed {
-        Intermediate::ThreeColor(rgb) => LinearImage::new(
-            dim_u32(rgb.width),
-            dim_u32(rgb.height),
-            rgb.into_inner(),
-        ),
+        Intermediate::ThreeColor(rgb) => {
+            LinearImage::new(dim_u32(rgb.width), dim_u32(rgb.height), rgb.into_inner())
+        }
         Intermediate::Monochrome(gray) => LinearImage::new(
             dim_u32(gray.width),
             dim_u32(gray.height),
@@ -143,7 +141,10 @@ fn decode_raw(path: &Path) -> Result<Decoded, DecodeError> {
     .ok_or_else(|| DecodeError::NotRgb(path.to_path_buf()))?;
     let gain = baseline_exposure_ev(decoder.as_ref()).exp2();
     if gain != 1.0 {
-        image.pixels.iter_mut().for_each(|p| *p = p.map(|v| v * gain));
+        image
+            .pixels
+            .iter_mut()
+            .for_each(|p| *p = p.map(|v| v * gain));
     }
     Ok(Decoded {
         exif: ExifSummary {
@@ -297,7 +298,9 @@ mod tests {
 
     #[test]
     fn eight_bit_white_and_black_become_one_and_zero() {
-        let img = DynamicImage::ImageRgb8(RgbImage::from_raw(2, 1, vec![0, 0, 0, 255, 255, 255]).unwrap());
+        let img = DynamicImage::ImageRgb8(
+            RgbImage::from_raw(2, 1, vec![0, 0, 0, 255, 255, 255]).unwrap(),
+        );
         let linear = srgb_to_linear_image(img);
         assert_eq!(linear.pixels, vec![[0.0; 3], [1.0; 3]]);
     }

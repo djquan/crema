@@ -6,9 +6,9 @@ use crema_core::{CameraInfo, CaptureTime, ExposureInfo, Format, Orientation, Raw
 use exif::{In, Tag, Value};
 use rawler::RawImage;
 use rawler::decoders::{Decoder, RawDecodeParams, WellKnownIFD};
-use rawler::tags::{DngTag, TiffCommonTag};
 use rawler::formats::tiff::{Rational, SRational};
 use rawler::rawsource::RawSource;
+use rawler::tags::{DngTag, TiffCommonTag};
 
 use crate::decode::{DecodeError, classify, open_raw, raw_error};
 
@@ -108,7 +108,9 @@ fn dng_frame(decoder: &dyn Decoder) -> rawler::Result<Frame> {
         .zip(entry(&raw, TiffCommonTag::ImageLength as u16))
         .map(|(w, h)| (w.force_usize(0), h.force_usize(0)));
     let orientation = entry(&root, TiffCommonTag::Orientation as u16)
-        .map_or(Orientation::Normal, |o| Orientation::from_exif(u32::from(o.force_u16(0))));
+        .map_or(Orientation::Normal, |o| {
+            Orientation::from_exif(u32::from(o.force_u16(0)))
+        });
     Ok(Frame {
         dimensions: crop.or(active).or(full).unwrap_or_default(),
         orientation,
@@ -152,9 +154,9 @@ pub(crate) fn from_raw(
             u32::try_from(dimensions.0).unwrap_or(u32::MAX),
             u32::try_from(dimensions.1).unwrap_or(u32::MAX),
         )),
-        orientation: exif.orientation.map_or(frame.orientation, |o| {
-            Orientation::from_exif(u32::from(o))
-        }),
+        orientation: exif
+            .orientation
+            .map_or(frame.orientation, |o| Orientation::from_exif(u32::from(o))),
     })
 }
 
@@ -193,7 +195,8 @@ fn from_kamadak(exif: &exif::Exif) -> ExifSummary {
             .as_deref()
             .and_then(parse_exif_datetime),
         dimensions,
-        orientation: uint(Tag::Orientation).map_or_else(Orientation::default, Orientation::from_exif),
+        orientation: uint(Tag::Orientation)
+            .map_or_else(Orientation::default, Orientation::from_exif),
     }
 }
 

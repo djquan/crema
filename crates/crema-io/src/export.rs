@@ -102,7 +102,12 @@ pub fn export(img: &Rgb16Image, format: ExportFormat, dest: &Path) -> Result<(),
     let mut encoded = Vec::new();
     match format {
         ExportFormat::Jpeg(quality) => JpegEncoder::new_with_quality(&mut encoded, quality.get())
-            .write_image(&img.to_rgb8(), img.width, img.height, ExtendedColorType::Rgb8)?,
+            .write_image(
+            &img.to_rgb8(),
+            img.width,
+            img.height,
+            ExtendedColorType::Rgb8,
+        )?,
         ExportFormat::Png => PngEncoder::new(&mut encoded).write_image(
             &img.to_rgb8(),
             img.width,

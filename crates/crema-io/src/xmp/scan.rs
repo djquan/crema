@@ -138,7 +138,8 @@ struct Frame {
 pub(super) fn scan(doc: &str) -> Result<Scan, XmpError> {
     let mut reader = Reader::from_str(doc);
     let mut stack: Vec<Frame> = Vec::new();
-    let mut bindings: Vec<(String, String)> = vec![("xml".into(), "http://www.w3.org/XML/1998/namespace".into())];
+    let mut bindings: Vec<(String, String)> =
+        vec![("xml".into(), "http://www.w3.org/XML/1998/namespace".into())];
     let mut scan = Scan {
         found: Vec::new(),
         insertion: None,
@@ -146,7 +147,9 @@ pub(super) fn scan(doc: &str) -> Result<Scan, XmpError> {
 
     loop {
         let start = position(&reader);
-        let event = reader.read_event().map_err(|e| XmpError::Xml(e.to_string()))?;
+        let event = reader
+            .read_event()
+            .map_err(|e| XmpError::Xml(e.to_string()))?;
         let end = position(&reader);
         match event {
             Event::Start(_) | Event::Empty(_) => {
@@ -173,25 +176,27 @@ pub(super) fn scan(doc: &str) -> Result<Scan, XmpError> {
                         record_description(&mut scan, &tag, &bindings, doc)?;
                         Role::TopDescription
                     }
-                    (Some(Role::TopDescription), Some(ns), local) => match Prop::lookup(ns, local) {
-                        Some(prop) if is_empty => {
-                            scan.found.push(Found {
+                    (Some(Role::TopDescription), Some(ns), local) => {
+                        match Prop::lookup(ns, local) {
+                            Some(prop) if is_empty => {
+                                scan.found.push(Found {
+                                    prop,
+                                    value: Some(String::new()),
+                                    site: Site::EmptyElement {
+                                        range: start..end,
+                                        qname: tag.name.to_string(),
+                                    },
+                                });
+                                Role::Other
+                            }
+                            Some(prop) => Role::Property {
                                 prop,
-                                value: Some(String::new()),
-                                site: Site::EmptyElement {
-                                    range: start..end,
-                                    qname: tag.name.to_string(),
-                                },
-                            });
-                            Role::Other
+                                content_start: end,
+                                has_markup: false,
+                            },
+                            None => Role::Other,
                         }
-                        Some(prop) => Role::Property {
-                            prop,
-                            content_start: end,
-                            has_markup: false,
-                        },
-                        None => Role::Other,
-                    },
+                    }
                     _ => Role::Other,
                 };
                 if is_empty {
