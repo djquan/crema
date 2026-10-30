@@ -37,10 +37,12 @@ pub use comparing::{CAPTION_H, COMPARE_BAR_H, PANE_GAP};
 mod cropping;
 mod exporting;
 mod keywording;
+mod pasting;
 mod saving;
 mod viewing;
 
 pub use keywording::{KEYWORD_FIELD, KeywordEdit, KeywordSheet};
+pub use pasting::{Copied, PasteSheet};
 pub use saving::{Quit, Saves};
 
 pub const SIDEBAR_W: f32 = 200.0;
@@ -96,6 +98,8 @@ pub enum Dialog {
     Trash(Vec<AssetId>),
     Export(Box<ExportSheet>),
     Keywords(Box<KeywordSheet>),
+    /// Paste Special: pick the sections to paste.
+    PasteSpecial(Box<PasteSheet>),
     /// The keyboard help overlay.
     Help,
     /// The changes that could not be saved, with Retry; when quitting, also Quit Anyway.
@@ -246,6 +250,8 @@ pub enum Message {
     ClearFilter,
     Search(String),
     Keyword(KeywordEdit),
+    /// Checks or unchecks a section in Paste Special.
+    PasteSection(Section),
     ThumbSize(u32),
     SelectFolder(usize),
     ToggleSubfolders(usize),
@@ -467,7 +473,9 @@ pub struct App {
     panel_layout: PanelLayout,
     /// Physical pixels per logical pixel.
     pub(crate) scale_factor: f32,
-    pub(crate) clipboard: Option<EditParams>,
+    pub(crate) clipboard: Option<Copied>,
+    /// The asset whose edits changed last in the viewer, for Paste Most Recent Edit.
+    last_edited: Option<AssetId>,
     pub(crate) keyword_clipboard: Option<BTreeSet<KeywordPath>>,
     /// What the keyword Add field holds.
     keyword_entry: String,
@@ -534,6 +542,7 @@ impl App {
             panel_layout: PanelLayout::default(),
             scale_factor: 1.0,
             clipboard: None,
+            last_edited: None,
             keyword_clipboard: None,
             keyword_entry: String::new(),
             next_batch: 0,
@@ -723,6 +732,10 @@ impl App {
             }
             Message::ClearFilter => self.clear_filter(),
             Message::Keyword(edit) => self.update_keywords(edit),
+            Message::PasteSection(section) => {
+                self.toggle_paste_section(section);
+                Vec::new()
+            }
             Message::Search(prefix) => {
                 self.config.last_query.name_prefix = prefix;
                 self.query_changed()
@@ -1258,6 +1271,7 @@ impl App {
                 }
                 Some(Dialog::Export(sheet)) => self.confirm_export(sheet),
                 Some(Dialog::Keywords(sheet)) => self.close_keyword_sheet(*sheet, true),
+                Some(Dialog::PasteSpecial(sheet)) => self.confirm_paste_special(*sheet),
                 Some(Dialog::Unsaved) => self.retry_now(),
                 Some(Dialog::Help) | None => Vec::new(),
             },
@@ -1265,7 +1279,9 @@ impl App {
                 Some(Dialog::Export(sheet)) => self.cancel_export(sheet),
                 Some(Dialog::Keywords(sheet)) => self.close_keyword_sheet(*sheet, false),
                 Some(Dialog::Unsaved) => self.stay(),
-                Some(Dialog::Trash(_) | Dialog::Help) | None => Vec::new(),
+                Some(Dialog::Trash(_) | Dialog::PasteSpecial(_) | Dialog::Help) | None => {
+                    Vec::new()
+                }
             },
             Action::Export => self.open_export(),
             Action::FocusKeywords => self.focus_keywords(),
@@ -1297,6 +1313,8 @@ impl App {
                 Vec::new()
             }
             Action::PasteEdits => self.paste_edits(),
+            Action::PasteSpecial => self.open_paste_special(),
+            Action::PasteRecent => self.paste_recent(),
             Action::ShowOriginal => self.update_viewer(Message::Before(true)),
             Action::Zoom(to) if self.compare().is_some() => self.compare_zoom(to),
             Action::Zoom(to) => self.update_viewer(Message::Zoom(to)),

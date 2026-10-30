@@ -2107,6 +2107,7 @@ mod cropping;
 mod editing;
 mod exporting;
 mod keywording;
+mod pasting;
 mod saving;
 mod settings;
 mod undecoded;

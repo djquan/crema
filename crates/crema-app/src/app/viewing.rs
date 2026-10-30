@@ -384,12 +384,13 @@ impl App {
             return effects;
         };
         let (id, edits) = (viewer.asset, viewer.history().current().clone());
+        self.last_edited = Some(id);
         effects.extend(self.save_edits(id, edits));
         effects
     }
 
     /// Stores `edits` for `id`, queues the sidecar write, and asks for a new thumbnail.
-    fn save_edits(&mut self, id: AssetId, edits: EditParams) -> Vec<Effect> {
+    pub(super) fn save_edits(&mut self, id: AssetId, edits: EditParams) -> Vec<Effect> {
         if self.saves.edits_locked(id).is_some() {
             return Vec::new();
         }
@@ -444,59 +445,6 @@ impl App {
         } else {
             Vec::new()
         }
-    }
-
-    /// The viewer's edits, or the focused asset's in the grid.
-    pub(super) fn copy_edits(&mut self) {
-        let edits = match self.viewer() {
-            Some(viewer) => Some(viewer.history().current().clone()),
-            None => self
-                .selection
-                .focus()
-                .and_then(|id| self.library.meta(id))
-                .map(|m| m.edits.clone()),
-        };
-        if edits.is_some() {
-            self.clipboard = edits;
-        }
-    }
-
-    /// Pastes onto every selected asset. Crop and rotation belong to each picture, so the
-    /// target keeps its own.
-    pub(super) fn paste_edits(&mut self) -> Vec<Effect> {
-        let Some(copied) = self.clipboard.clone() else {
-            return Vec::new();
-        };
-        let mut effects = Vec::new();
-        let mut skipped = 0;
-        for id in self.selection.in_order(self.library.shown()) {
-            if !self.library.asset(id).is_some_and(super::develops) {
-                skipped += 1;
-                continue;
-            }
-            let Some(meta) = self.library.meta(id) else {
-                continue;
-            };
-            let edits = EditParams {
-                geometry: meta.edits.geometry.clone(),
-                ..copied.clone()
-            };
-            match self.editor().filter(|v| v.asset == id) {
-                Some(viewer) => {
-                    viewer.record(edits);
-                    effects.extend(self.edited());
-                }
-                None => effects.extend(self.save_edits(id, edits)),
-            }
-        }
-        if skipped > 0 {
-            self.notice = Some(format!(
-                "Edits not pasted onto {} HEIC: {}",
-                super::thousands(skipped),
-                super::NOT_DECODED
-            ));
-        }
-        effects
     }
 
     /// Samples the picture on screen, under the geometry it shows: the original's while

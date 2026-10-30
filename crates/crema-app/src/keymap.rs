@@ -125,6 +125,11 @@ impl Mods {
         alt: true,
         ..Mods::NONE
     };
+    pub const ALT_SHIFT_COMMAND: Mods = Mods {
+        shift: true,
+        command: true,
+        alt: true,
+    };
 
     pub fn from_iced(modifiers: Modifiers) -> Mods {
         Mods {
@@ -189,6 +194,10 @@ pub enum Action {
     Redo,
     CopyEdits,
     PasteEdits,
+    /// Opens Paste Special to pick which sections of the copied edits to paste.
+    PasteSpecial,
+    /// Pastes the edits of the picture edited last, without copying first.
+    PasteRecent,
     /// Shows the unedited picture while the key is held.
     ShowOriginal,
     Zoom(ZoomTo),
@@ -254,6 +263,8 @@ impl Action {
             Action::Redo => "Redo".into(),
             Action::CopyEdits => "Copy edits".into(),
             Action::PasteEdits => "Paste edits".into(),
+            Action::PasteSpecial => "Paste some sections of the edits".into(),
+            Action::PasteRecent => "Paste the most recent edit".into(),
             Action::ShowOriginal => "Show original while held".into(),
             Action::Zoom(ZoomTo::Fit) => "Zoom to fit".into(),
             Action::Zoom(ZoomTo::In) => "Zoom in".into(),
@@ -371,6 +382,8 @@ pub const KEYMAP: &[Binding] = {
         bind(ch('z'), M::SHIFT_COMMAND, Viewer, Redo),
         bind(ch('c'), M::SHIFT_COMMAND, Browse, CopyEdits),
         bind(ch('v'), M::SHIFT_COMMAND, Browse, PasteEdits),
+        bind(ch('v'), M::ALT_SHIFT_COMMAND, Browse, PasteSpecial),
+        bind(ch('r'), M::SHIFT_COMMAND, Browse, PasteRecent),
         bind(ch('\\'), M::NONE, Viewer, ShowOriginal),
         bind(ch('0'), M::COMMAND, Viewer, Zoom(ZoomTo::Fit)),
         bind(ch('1'), M::COMMAND, Viewer, Zoom(ZoomTo::Scale(1.0))),

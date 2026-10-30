@@ -7,9 +7,10 @@ use iced::widget::{
 use iced::{Alignment, ContentFit, Element, Fill};
 
 use crate::app::{
-    App, Dialog, FILTER_BAR_H, FilterItem, Message, Quit, Route, SIDEBAR_W, STATUS_H,
-    SortChoice, TOOLBAR_H, Thumb,
+    App, Dialog, FILTER_BAR_H, FilterItem, Message, PasteSheet, Quit, Route, SIDEBAR_W,
+    STATUS_H, SortChoice, TOOLBAR_H, Thumb,
 };
+use crate::panel::Section;
 use crate::grid::{self, GAP, LABEL, Layout, PADDING};
 use crate::keymap::Action;
 use crate::style;
@@ -334,6 +335,9 @@ impl App {
         if self.pinned() == Some(id) {
             left.push(pin_badge());
         }
+        if meta.is_some_and(|m| m.edits.enabled().contains(&true)) {
+            left.push(badge("✎", style::BADGE_TEXT));
+        }
         match meta.map(|m| m.flag) {
             Some(Flag::Picked) => left.push(badge("⚑", style::PICK)),
             Some(Flag::Rejected) => left.push(badge("✕", style::REJECT)),
@@ -468,6 +472,7 @@ impl App {
             Dialog::Trash(ids) => trash_card(ids),
             Dialog::Export(sheet) => self.export_card(sheet),
             Dialog::Keywords(sheet) => self.keyword_card(sheet),
+            Dialog::PasteSpecial(sheet) => self.paste_card(sheet),
             Dialog::Help => self.help_card(),
             Dialog::Unsaved => self.unsaved_card(),
         };
@@ -481,6 +486,48 @@ impl App {
 }
 
 impl App {
+    /// Paste Special: a checkbox per section of the copied edits.
+    fn paste_card<'a>(&'a self, sheet: &'a PasteSheet) -> Element<'a, Message> {
+        let count = self.selection.len();
+        let noun = if count == 1 { "Photo" } else { "Photos" };
+        let boxes = Section::ALL.map(|section| {
+            checkbox(sheet.sections[section as usize])
+                .label(section.title())
+                .on_toggle(move |_| Message::PasteSection(section))
+                .size(13)
+                .text_size(12)
+                .into()
+        });
+        let note: Element<'a, Message> = match sheet.note {
+            Some(note) => text(note).size(11).color(style::MUTED).into(),
+            None => Space::new().height(0).into(),
+        };
+        container(
+            column![
+                text(format!("Paste Edits onto {} {noun}", crate::app::thousands(count))).size(15),
+                Column::with_children(boxes).spacing(6),
+                note,
+                row![
+                    Space::new().width(Fill),
+                    button(text("Cancel").size(13))
+                        .on_press(Message::Action(Action::Cancel))
+                        .padding([5, 14])
+                        .style(style::secondary),
+                    button(text("Paste").size(13))
+                        .on_press(Message::Action(Action::Confirm))
+                        .padding([5, 14])
+                        .style(style::secondary),
+                ]
+                .spacing(8),
+            ]
+            .spacing(12),
+        )
+        .padding(20)
+        .width(360)
+        .style(style::dialog)
+        .into()
+    }
+
     /// While quitting: what is still being written.
     fn saving_card(&self) -> Element<'_, Message> {
         let card = container(

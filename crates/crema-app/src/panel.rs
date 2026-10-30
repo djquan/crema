@@ -132,6 +132,23 @@ impl Section {
         section_module!(self, e, m => m.enabled, &)
     }
 
+    /// Puts `from`'s module for this section, settings and checkbox, into `to`.
+    pub fn copy(self, from: &EditParams, to: &mut EditParams) {
+        match self {
+            Section::Crop => to.geometry = from.geometry.clone(),
+            Section::WhiteBalance => to.white_balance = from.white_balance.clone(),
+            Section::Tone => to.tone = from.tone.clone(),
+            Section::Enhance => to.enhance = from.enhance.clone(),
+            Section::Detail => to.detail = from.detail.clone(),
+            Section::Levels => to.levels = from.levels.clone(),
+            Section::Curves => to.curves = from.curves.clone(),
+            Section::Hsl => to.hsl = from.hsl.clone(),
+            Section::BlackWhite => to.black_white = from.black_white.clone(),
+            Section::SplitToning => to.split_toning = from.split_toning.clone(),
+            Section::Vignette => to.vignette = from.vignette.clone(),
+        }
+    }
+
     pub fn set_enabled(self, e: &mut EditParams, on: bool) {
         section_module!(self, e, m => m.enabled = on, &mut);
     }

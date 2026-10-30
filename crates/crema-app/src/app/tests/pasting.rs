@@ -1,0 +1,120 @@
+//! Paste Special and Paste Most Recent Edit through `update`.
+
+use super::*;
+
+const RAW: &str = "DSC00294.ARW";
+const JPEG: &str = "IMG_4002.JPG";
+const DNG: &str = "IMG_4095.DNG";
+
+fn select(h: &mut Harness, names: &[&str]) {
+    h.send(Message::CellPressed(h.id(names[0])));
+    for name in &names[1..] {
+        h.send(Message::Modifiers(Mods::COMMAND));
+        h.send(Message::CellPressed(h.id(name)));
+        h.send(Message::Modifiers(Mods::NONE));
+    }
+}
+
+/// Edits `name` in the viewer: a warm White Balance and +1 exposure, then back to the grid.
+fn edit_warm(h: &mut Harness, name: &str) {
+    h.view(name);
+    h.send(Message::SetKnob(Knob::Temperature, 3000.0));
+    h.send(Message::SetKnob(Knob::Exposure, 1.0));
+    h.key("Escape");
+}
+
+#[test]
+fn paste_special_leaves_white_balance_out_from_a_raw_onto_a_jpeg() {
+    let mut h = Harness::fixtures();
+    edit_warm(&mut h, RAW);
+    h.key("shift+cmd+c");
+    let copied = h.meta(RAW).edits.clone();
+    assert!(copied.white_balance.enabled && copied.tone.enabled);
+    let before = h.meta(JPEG).edits.clone();
+    h.writes.clear();
+
+    select(&mut h, &[JPEG, DNG]);
+    h.key("alt+shift+cmd+v");
+    let sheet = h.app.paste_sheet().expect("Paste Special opens");
+    assert!(!sheet.sections[Section::WhiteBalance as usize], "unchecked for a JPEG target");
+    assert!(!sheet.sections[Section::Crop as usize], "crop stays each picture's");
+    assert!(sheet.sections[Section::Tone as usize]);
+    assert!(sheet.note.is_some_and(|n| n.contains("RAW")));
+    h.key("Enter");
+    assert_eq!(h.app.dialog, None);
+
+    for name in [JPEG, DNG] {
+        let edits = &h.meta(name).edits;
+        assert_eq!(edits.tone, copied.tone, "{name} gets the tone");
+        assert_eq!(edits.white_balance, before.white_balance, "{name} keeps its own WB");
+    }
+    let written: Vec<String> = h
+        .writes
+        .iter()
+        .map(|w| match w {
+            Effect::Write { id, .. } => name(&h.app, *id),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(written.len(), 2, "{written:?}");
+}
+
+#[test]
+fn paste_special_pastes_what_is_checked_and_cancel_pastes_nothing() {
+    let mut h = Harness::fixtures();
+    edit_warm(&mut h, RAW);
+    h.key("shift+cmd+c");
+    let copied = h.meta(RAW).edits.clone();
+    h.writes.clear();
+    select(&mut h, &[JPEG]);
+
+    h.key("alt+shift+cmd+v");
+    h.key("Escape");
+    assert_eq!(h.app.dialog, None);
+    assert!(h.writes.is_empty(), "Cancel pastes nothing");
+
+    h.key("alt+shift+cmd+v");
+    h.send(Message::PasteSection(Section::WhiteBalance));
+    h.send(Message::PasteSection(Section::Tone));
+    h.key("Enter");
+    let edits = &h.meta(JPEG).edits;
+    assert_eq!(edits.white_balance, copied.white_balance, "checked by hand");
+    assert_eq!(edits.tone, EditParams::default().tone, "unchecked by hand");
+}
+
+#[test]
+fn paste_special_checks_white_balance_between_pictures_of_one_kind() {
+    let mut h = Harness::fixtures();
+    edit_warm(&mut h, RAW);
+    h.key("shift+cmd+c");
+    select(&mut h, &[DNG]);
+    h.key("alt+shift+cmd+v");
+    let sheet = h.app.paste_sheet().unwrap();
+    assert!(sheet.sections[Section::WhiteBalance as usize]);
+    assert_eq!(sheet.note, None);
+}
+
+#[test]
+fn paste_most_recent_edit_needs_no_copy() {
+    let mut h = Harness::fixtures();
+    h.key("shift+cmd+r");
+    assert!(h.writes.is_empty(), "nothing edited yet");
+    edit_warm(&mut h, RAW);
+    h.flush_writes();
+    let source = h.meta(RAW).edits.clone();
+    select(&mut h, &[RAW, JPEG, DNG]);
+    h.key("shift+cmd+r");
+    let written: Vec<String> = h
+        .writes
+        .iter()
+        .map(|w| match w {
+            Effect::Write { id, .. } => name(&h.app, *id),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(written, [JPEG, DNG], "the source is not written again");
+    for name in [JPEG, DNG] {
+        assert_eq!(h.meta(name).edits.tone, source.tone, "{name}");
+        assert_eq!(h.meta(name).edits.white_balance, source.white_balance, "{name}");
+    }
+}
