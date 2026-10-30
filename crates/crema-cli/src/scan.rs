@@ -3,9 +3,12 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crema_core::{Asset, File, Format, SidecarName, group_into_assets};
 use crema_library::{Root, walk};
+
+use crate::thumbs::problem_label;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct FormatRow {
@@ -14,8 +17,9 @@ struct FormatRow {
     with_embedded_xmp: usize,
 }
 
-/// What `crema scan` found under one root. Read-only: nothing is decoded or written. Hidden
-/// files are skipped, as the library skips them.
+/// What `crema scan` found under one root, and how long the library's own scan of it took.
+/// Read-only: nothing is decoded or written. Hidden files are skipped, as the library skips
+/// them.
 #[derive(Debug)]
 pub struct Report {
     root: PathBuf,
@@ -27,6 +31,16 @@ pub struct Report {
     orphan_sidecars: usize,
     full_name_sidecars: usize,
     unreadable: Vec<String>,
+    library: LibraryScan,
+}
+
+/// `crema_library::scan` over the root: what the grid would load, and when.
+#[derive(Debug, Default)]
+struct LibraryScan {
+    assets: usize,
+    took: Duration,
+    first_batch: Duration,
+    warnings: BTreeMap<&'static str, usize>,
 }
 
 pub fn scan(root: &Path) -> io::Result<Report> {
@@ -41,6 +55,7 @@ pub fn scan(root: &Path) -> io::Result<Report> {
         orphan_sidecars: 0,
         full_name_sidecars: 0,
         unreadable: Vec::new(),
+        library: LibraryScan::default(),
     };
     let roots = [Root {
         path: root,
@@ -52,7 +67,27 @@ pub fn scan(root: &Path) -> io::Result<Report> {
             Err(warning) => report.unreadable.push(warning.to_string()),
         }
     }
+    report.library = library_scan(&roots);
     Ok(report)
+}
+
+fn library_scan(roots: &[Root]) -> LibraryScan {
+    let started = Instant::now();
+    let mut scan = LibraryScan::default();
+    let mut first_batch = None;
+    crema_library::scan(roots, |batch| {
+        first_batch.get_or_insert_with(|| started.elapsed());
+        scan.assets += batch.assets.len();
+        for warning in &batch.warnings {
+            *scan
+                .warnings
+                .entry(problem_label(&warning.problem))
+                .or_default() += 1;
+        }
+    });
+    scan.took = started.elapsed();
+    scan.first_batch = first_batch.unwrap_or_default();
+    scan
 }
 
 impl Report {
@@ -148,6 +183,17 @@ impl fmt::Display for Report {
             "assets sharing a stem, so named NAME.EXT.xmp: {}",
             self.full_name_sidecars
         )?;
+        let library = &self.library;
+        writeln!(
+            f,
+            "library scan: {} assets in {:.2} s (first batch {:.2} s)",
+            library.assets,
+            library.took.as_secs_f64(),
+            library.first_batch.as_secs_f64()
+        )?;
+        for (label, count) in &library.warnings {
+            writeln!(f, "  {label:<18}{count:>6}")?;
+        }
         if !self.unreadable.is_empty() {
             writeln!(f, "unreadable: {}", self.unreadable.len())?;
             for reason in &self.unreadable {
@@ -240,6 +286,15 @@ mod tests {
         assert_eq!(report.assets_with_sidecar, 3);
         assert_eq!(report.orphan_sidecars, 1);
         assert!(report.unreadable.is_empty(), "{:?}", report.unreadable);
+        assert_eq!(
+            report.library.assets, 7,
+            "the library lists what the inventory counts"
+        );
+        assert_eq!(
+            report.library.warnings,
+            BTreeMap::from([("bad exif", 7), ("bad sidecar", 3)]),
+            "every image and each of the three asset sidecars is a stub"
+        );
 
         let text = report.to_string();
         assert!(
@@ -251,6 +306,8 @@ mod tests {
             text.contains("assets sharing a stem, so named NAME.EXT.xmp: 2"),
             "{text}"
         );
+        assert!(text.contains("library scan: 7 assets in "), "{text}");
+        assert!(text.contains("  bad exif               7\n"), "{text}");
     }
 
     #[test]

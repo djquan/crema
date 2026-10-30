@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crema_core::{Asset, AssetMeta, EditParams, group_into_assets};
 use crema_io::xmp::{self, EditsError, XmpError};
-use crema_io::{ExifError, read_exif};
+use crema_io::{ExifError, read_shot_info};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -228,7 +228,7 @@ fn read_asset(asset: Asset) -> (Option<Scanned>, Vec<ScanWarning>) {
         });
         EditParams::default()
     });
-    let exif = read_exif(primary).unwrap_or_else(|e| {
+    let exif = read_shot_info(primary).unwrap_or_else(|e| {
         warnings.push(ScanWarning {
             path: primary.to_path_buf(),
             problem: Problem::Exif(e),

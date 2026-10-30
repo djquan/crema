@@ -54,7 +54,12 @@ fn jpeg_quality_controls_fidelity_and_size() {
     let mut sizes = Vec::new();
     for quality in [10, 95] {
         let dest = dir.path().join(format!("q{quality}.jpg"));
-        export(&img, ExportFormat::Jpeg(JpegQuality::new(quality).unwrap()), &dest).unwrap();
+        export(
+            &img,
+            ExportFormat::Jpeg(JpegQuality::new(quality).unwrap()),
+            &dest,
+        )
+        .unwrap();
         let read = image::open(&dest).unwrap().to_rgb8();
         assert_eq!(read.dimensions(), (7, 5));
         let expected: Vec<u8> = img.samples().iter().copied().map(to8).collect();
@@ -70,7 +75,12 @@ fn jpeg_quality_controls_fidelity_and_size() {
         }
         sizes.push(std::fs::metadata(&dest).unwrap().len());
     }
-    assert!(sizes[0] < sizes[1], "q10 {} bytes, q95 {} bytes", sizes[0], sizes[1]);
+    assert!(
+        sizes[0] < sizes[1],
+        "q10 {} bytes, q95 {} bytes",
+        sizes[0],
+        sizes[1]
+    );
 }
 
 #[test]

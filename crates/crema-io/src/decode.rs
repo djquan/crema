@@ -82,12 +82,12 @@ pub struct Preview {
 /// rawler maps and prefetches the whole file to open it, ten times the cost of the preview
 /// for a 60 to 135 MB ARW. Most RAWs keep the preview and EXIF in their first megabytes, so
 /// those bytes are tried alone first; anything they cannot answer falls back to the file.
-const PREVIEW_HEAD: u64 = 4 << 20;
+pub(crate) const HEAD: u64 = 4 << 20;
 
 /// The RAW's embedded preview, when rawler can find one. ORF has none. Non-RAW formats
 /// return `None`: decoding them is already cheap, or (HEIC) not possible.
 pub fn embedded_preview(path: &Path) -> Result<Option<Preview>, DecodeError> {
-    embedded_preview_with_head(path, PREVIEW_HEAD)
+    embedded_preview_with_head(path, HEAD)
 }
 
 fn embedded_preview_with_head(path: &Path, head: u64) -> Result<Option<Preview>, DecodeError> {
@@ -116,13 +116,7 @@ fn embedded_preview_with_head(path: &Path, head: u64) -> Result<Option<Preview>,
 
 /// `None` unless the first `len` bytes hold both the preview and an EXIF orientation.
 fn preview_from_head(path: &Path, len: u64) -> Option<Preview> {
-    let mut head = Vec::new();
-    fs::File::open(path)
-        .ok()?
-        .take(len)
-        .read_to_end(&mut head)
-        .ok()?;
-    let source = RawSource::new_from_shared_vec(Arc::new(head)).with_path(path);
+    let source = head_source(path, len)?;
     let decoder = rawler::get_decoder(&source).ok()?;
     let params = RawDecodeParams::default();
     let image = decoder.preview_image(&source, &params).ok()??;
@@ -135,6 +129,17 @@ fn preview_from_head(path: &Path, len: u64) -> Option<Preview> {
         image: image.to_rgb8(),
         orientation: Orientation::from_exif(u32::from(orientation)),
     })
+}
+
+/// The first `len` bytes of `path` as a rawler source.
+pub(crate) fn head_source(path: &Path, len: u64) -> Option<RawSource> {
+    let mut head = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take(len)
+        .read_to_end(&mut head)
+        .ok()?;
+    Some(RawSource::new_from_shared_vec(Arc::new(head)).with_path(path))
 }
 
 pub(crate) fn classify(path: &Path) -> Result<Format, DecodeError> {
@@ -387,7 +392,7 @@ mod tests {
     fn an_arw_preview_comes_from_the_head_alone() {
         let arw = fixture("DSC00294.ARW");
         let whole = embedded_preview_with_head(&arw, 0).unwrap().unwrap();
-        let head = preview_from_head(&arw, PREVIEW_HEAD).expect("found in the first 4 MB");
+        let head = preview_from_head(&arw, HEAD).expect("found in the first 4 MB");
         assert_eq!(head, whole);
         assert_eq!(embedded_preview(&arw).unwrap(), Some(whole));
     }
@@ -431,7 +436,7 @@ mod tests {
                 continue;
             }
             let whole = embedded_preview_with_head(&path, 0);
-            let head = preview_from_head(&path, PREVIEW_HEAD);
+            let head = preview_from_head(&path, HEAD);
             if let Some(head) = head {
                 from_head += 1;
                 let whole = whole.unwrap().unwrap();
@@ -440,7 +445,7 @@ mod tests {
             }
             checked += 1;
         }
-        println!("{checked} RAWs, {from_head} previews found in the first {PREVIEW_HEAD} bytes");
+        println!("{checked} RAWs, {from_head} previews found in the first {HEAD} bytes");
     }
 
     #[test]

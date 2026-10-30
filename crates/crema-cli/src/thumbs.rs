@@ -108,7 +108,7 @@ fn failure_label(error: &ThumbError) -> &'static str {
     }
 }
 
-fn problem_label(problem: &Problem) -> &'static str {
+pub(crate) fn problem_label(problem: &Problem) -> &'static str {
     match problem {
         Problem::Unlistable(_) => "unlistable dir",
         Problem::Unstattable(_) => "vanished file",

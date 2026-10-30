@@ -1,16 +1,18 @@
 use std::fs;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crema_core::{CameraInfo, CaptureTime, ExposureInfo, Format, Orientation, RawKind};
 use exif::{In, Tag, Value};
 use rawler::RawImage;
-use rawler::decoders::{Decoder, RawDecodeParams, WellKnownIFD};
+use rawler::decoders::{Decoder, RawDecodeParams, RawMetadata, WellKnownIFD};
 use rawler::formats::tiff::{Rational, SRational};
 use rawler::rawsource::RawSource;
 use rawler::tags::{DngTag, TiffCommonTag};
 
-use crate::decode::{DecodeError, classify, open_raw, raw_error};
+use crate::decode::{DecodeError, HEAD, classify, head_source, open_raw, raw_error};
+use crate::skeleton::tiff_skeleton;
 
 /// The info-panel facts about a file. Every field is optional because cameras and editors
 /// omit them freely.
@@ -22,6 +24,27 @@ pub struct ExifSummary {
     /// Width and height of the image as decoded, before orientation is applied.
     pub dimensions: Option<(u32, u32)>,
     pub orientation: Orientation,
+}
+
+/// What the library lists an asset by: an `ExifSummary` without the dimensions, which for a
+/// RAW need its frame and so the whole file.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ShotInfo {
+    pub camera: Option<CameraInfo>,
+    pub exposure: Option<ExposureInfo>,
+    pub captured: Option<CaptureTime>,
+    pub orientation: Orientation,
+}
+
+impl From<ExifSummary> for ShotInfo {
+    fn from(summary: ExifSummary) -> ShotInfo {
+        ShotInfo {
+            camera: summary.camera,
+            exposure: summary.exposure,
+            captured: summary.captured,
+            orientation: summary.orientation,
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -40,16 +63,7 @@ pub fn read_exif(path: &Path) -> Result<ExifSummary, ExifError> {
         let decoder = rawler::get_decoder(&source).map_err(|e| raw_error(path, e))?;
         return Ok(read_raw(path, decoder.as_ref(), &source).map_err(|e| raw_error(path, e))?);
     }
-    let exif_error = |source| ExifError::Exif {
-        path: path.to_path_buf(),
-        source,
-    };
-    let file = fs::File::open(path).map_err(|e| exif_error(exif::Error::Io(e)))?;
-    let summary = match exif::Reader::new().read_from_container(&mut BufReader::new(file)) {
-        Ok(exif) => from_kamadak(&exif),
-        Err(exif::Error::NotFound(_)) => ExifSummary::default(),
-        Err(e) => return Err(exif_error(e)),
-    };
+    let summary = read_container(path)?;
     Ok(ExifSummary {
         dimensions: summary
             .dimensions
@@ -58,18 +72,97 @@ pub fn read_exif(path: &Path) -> Result<ExifSummary, ExifError> {
     })
 }
 
+/// `read_exif` minus the dimensions, for listing a library. A RAW is read from a partial
+/// copy of the file where one is known to hold all its metadata, else opened whole, which
+/// costs as much as reading it.
+pub fn read_shot_info(path: &Path) -> Result<ShotInfo, ExifError> {
+    match classify(path)? {
+        Format::Raw(kind) => {
+            let partial = partial_source(path, kind).and_then(|s| shot_from_source(path, &s));
+            Ok(partial.map_or_else(|| whole_shot_info(path), Ok)?)
+        }
+        _ => Ok(read_container(path)?.into()),
+    }
+}
+
+/// Everything rawler reads for a RAW's metadata, without the rest of the file. rawler reads a
+/// truncated file without complaint and drops what lies past its end, so a format is listed
+/// here only when a whole library agreed with the full read (the ignored test below): ARW and
+/// ORF keep their metadata in the first `HEAD` bytes, and a DNG's lies in its TIFF structure,
+/// at the tail on an iPhone and past 4 MB on a Leica.
+fn partial_source(path: &Path, kind: RawKind) -> Option<RawSource> {
+    match kind {
+        RawKind::Arw | RawKind::Orf => head_source(path, HEAD),
+        RawKind::Dng => {
+            let skeleton = tiff_skeleton(path).ok()??;
+            Some(RawSource::new_from_shared_vec(Arc::new(skeleton)).with_path(path))
+        }
+        _ => None,
+    }
+}
+
+fn shot_from_source(path: &Path, source: &RawSource) -> Option<ShotInfo> {
+    let decoder = rawler::get_decoder(source).ok()?;
+    shot_from_raw(path, decoder.as_ref(), source).ok()?
+}
+
+fn whole_shot_info(path: &Path) -> Result<ShotInfo, DecodeError> {
+    let source = open_raw(path)?;
+    let decoder = rawler::get_decoder(&source).map_err(|e| raw_error(path, e))?;
+    let decoder = decoder.as_ref();
+    match shot_from_raw(path, decoder, &source).map_err(|e| raw_error(path, e))? {
+        Some(info) => Ok(info),
+        None => Ok(read_raw(path, decoder, &source)
+            .map_err(|e| raw_error(path, e))?
+            .into()),
+    }
+}
+
+/// `None` when only the developed frame knows the orientation: a RAW other than DNG whose
+/// EXIF leaves it out.
+fn shot_from_raw(
+    path: &Path,
+    decoder: &dyn Decoder,
+    source: &RawSource,
+) -> rawler::Result<Option<ShotInfo>> {
+    let metadata = decoder.raw_metadata(source, &RawDecodeParams::default())?;
+    let orientation = match metadata.exif.orientation {
+        Some(o) => Orientation::from_exif(u32::from(o)),
+        None if is_dng(path) => dng_orientation(decoder)?,
+        None => return Ok(None),
+    };
+    Ok(Some(shot(&metadata, orientation)))
+}
+
+/// kamadak-exif's reading of a JPEG, PNG, TIFF, or HEIC. No EXIF at all is an empty summary.
+fn read_container(path: &Path) -> Result<ExifSummary, ExifError> {
+    let exif_error = |source| ExifError::Exif {
+        path: path.to_path_buf(),
+        source,
+    };
+    let file = fs::File::open(path).map_err(|e| exif_error(exif::Error::Io(e)))?;
+    match exif::Reader::new().read_from_container(&mut BufReader::new(file)) {
+        Ok(exif) => Ok(from_kamadak(&exif)),
+        Err(exif::Error::NotFound(_)) => Ok(ExifSummary::default()),
+        Err(e) => Err(exif_error(e)),
+    }
+}
+
+fn is_dng(path: &Path) -> bool {
+    path.extension().and_then(Format::from_extension) == Some(Format::Raw(RawKind::Dng))
+}
+
 /// The summary of an opened RAW without developing it.
 pub(crate) fn read_raw(
     path: &Path,
     decoder: &dyn Decoder,
     source: &RawSource,
 ) -> rawler::Result<ExifSummary> {
-    let frame =
-        if path.extension().and_then(Format::from_extension) == Some(Format::Raw(RawKind::Dng)) {
-            dng_frame(decoder)?
-        } else {
-            Frame::of(&decoder.raw_image(source, &RawDecodeParams::default(), true)?)
-        };
+    let frame = if is_dng(path) {
+        dng_frame(decoder)?
+    } else {
+        Frame::of(&decoder.raw_image(source, &RawDecodeParams::default(), true)?)
+    };
     from_raw(decoder, source, frame)
 }
 
@@ -95,7 +188,6 @@ impl Frame {
 /// else ActiveArea, else the raw IFD's size, and the root IFD's Orientation.
 fn dng_frame(decoder: &dyn Decoder) -> rawler::Result<Frame> {
     let raw = decoder.ifd(WellKnownIFD::Raw)?;
-    let root = decoder.ifd(WellKnownIFD::Root)?;
     let entry = |ifd: &Option<std::rc::Rc<rawler::formats::tiff::IFD>>, tag: u16| {
         ifd.as_ref().and_then(|ifd| ifd.get_entry(tag).cloned())
     };
@@ -114,14 +206,19 @@ fn dng_frame(decoder: &dyn Decoder) -> rawler::Result<Frame> {
     let full = entry(&raw, TiffCommonTag::ImageWidth as u16)
         .zip(entry(&raw, TiffCommonTag::ImageLength as u16))
         .map(|(w, h)| (w.force_usize(0), h.force_usize(0)));
-    let orientation = entry(&root, TiffCommonTag::Orientation as u16)
-        .map_or(Orientation::Normal, |o| {
-            Orientation::from_exif(u32::from(o.force_u16(0)))
-        });
     Ok(Frame {
         dimensions: crop.or(active).or(full).unwrap_or_default(),
-        orientation,
+        orientation: dng_orientation(decoder)?,
     })
+}
+
+fn dng_orientation(decoder: &dyn Decoder) -> rawler::Result<Orientation> {
+    let root = decoder.ifd(WellKnownIFD::Root)?;
+    Ok(root
+        .and_then(|ifd| ifd.get_entry(TiffCommonTag::Orientation as u16).cloned())
+        .map_or(Orientation::Normal, |o| {
+            Orientation::from_exif(u32::from(o.force_u16(0)))
+        }))
 }
 
 pub(crate) fn from_raw(
@@ -130,41 +227,51 @@ pub(crate) fn from_raw(
     frame: Frame,
 ) -> rawler::Result<ExifSummary> {
     let metadata = decoder.raw_metadata(source, &RawDecodeParams::default())?;
+    let orientation = metadata
+        .exif
+        .orientation
+        .map_or(frame.orientation, |o| Orientation::from_exif(u32::from(o)));
+    let shot = shot(&metadata, orientation);
+    let (width, height) = frame.dimensions;
+    Ok(ExifSummary {
+        camera: shot.camera,
+        exposure: shot.exposure,
+        captured: shot.captured,
+        dimensions: Some((
+            u32::try_from(width).unwrap_or(u32::MAX),
+            u32::try_from(height).unwrap_or(u32::MAX),
+        )),
+        orientation: shot.orientation,
+    })
+}
+
+fn shot(metadata: &RawMetadata, orientation: Orientation) -> ShotInfo {
     let exif = &metadata.exif;
     let lens = exif
         .lens_model
         .clone()
         .filter(|l| !l.trim().is_empty())
         .or_else(|| metadata.lens.as_ref().map(|l| l.lens_model.clone()));
-    let camera = camera(metadata.make.clone(), metadata.model.clone(), lens);
-    let exposure = exposure(ExposureInfo {
-        exposure_time_s: exif.exposure_time.and_then(ratio),
-        f_number: exif.fnumber.and_then(ratio).map(|v| v as f32),
-        iso: exif
-            .iso_speed_ratings
-            .map(u32::from)
-            .or(exif.iso_speed)
-            .or(exif.recommended_exposure_index),
-        exposure_bias_ev: exif.exposure_bias.and_then(signed_ratio).map(|v| v as f32),
-        focal_length_mm: exif.focal_length.and_then(ratio).map(|v| v as f32),
-    });
-    let dimensions = frame.dimensions;
-    Ok(ExifSummary {
-        camera,
-        exposure,
+    ShotInfo {
+        camera: camera(metadata.make.clone(), metadata.model.clone(), lens),
+        exposure: exposure(ExposureInfo {
+            exposure_time_s: exif.exposure_time.and_then(ratio),
+            f_number: exif.fnumber.and_then(ratio).map(|v| v as f32),
+            iso: exif
+                .iso_speed_ratings
+                .map(u32::from)
+                .or(exif.iso_speed)
+                .or(exif.recommended_exposure_index),
+            exposure_bias_ev: exif.exposure_bias.and_then(signed_ratio).map(|v| v as f32),
+            focal_length_mm: exif.focal_length.and_then(ratio).map(|v| v as f32),
+        }),
         captured: exif
             .date_time_original
             .as_deref()
             .or(exif.create_date.as_deref())
             .and_then(parse_exif_datetime),
-        dimensions: Some((
-            u32::try_from(dimensions.0).unwrap_or(u32::MAX),
-            u32::try_from(dimensions.1).unwrap_or(u32::MAX),
-        )),
-        orientation: exif
-            .orientation
-            .map_or(frame.orientation, |o| Orientation::from_exif(u32::from(o))),
-    })
+        orientation,
+    }
 }
 
 fn from_kamadak(exif: &exif::Exif) -> ExifSummary {
@@ -269,6 +376,122 @@ pub(crate) fn parse_exif_datetime(text: &str) -> Option<CaptureTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixture(name: &str) -> PathBuf {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/raw")
+            .join(name);
+        assert!(
+            path.is_file(),
+            "missing {}: run scripts/fetch-fixtures.sh",
+            path.display()
+        );
+        path
+    }
+
+    const RAWS: [&str; 5] = [
+        "DSC00294.ARW",
+        "IMG_4095.DNG",
+        "IMG_4103.DNG",
+        "P8020007.ORF",
+        "P8050110.ORF",
+    ];
+
+    fn kind(path: &Path) -> RawKind {
+        match classify(path).unwrap() {
+            Format::Raw(kind) => kind,
+            format => panic!("{format:?}"),
+        }
+    }
+
+    #[test]
+    fn every_fixture_raw_is_read_from_its_partial_copy_alone() {
+        for name in RAWS {
+            let path = fixture(name);
+            let source = partial_source(&path, kind(&path)).expect(name);
+            let full = ShotInfo::from(read_exif(&path).unwrap());
+            assert!(full.captured.is_some() && full.camera.is_some(), "{name}");
+            assert_eq!(shot_from_source(&path, &source), Some(full), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_whole_file_read_agrees_with_the_full_read() {
+        for name in RAWS {
+            let path = fixture(name);
+            let full = ShotInfo::from(read_exif(&path).unwrap());
+            assert_eq!(whole_shot_info(&path).unwrap(), full, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_dng_skeleton_holds_only_bytes_of_the_file_and_few_of_them() {
+        for name in ["IMG_4095.DNG", "IMG_4103.DNG"] {
+            let path = fixture(name);
+            let skeleton = tiff_skeleton(&path).unwrap().unwrap();
+            let whole = fs::read(&path).unwrap();
+            assert_eq!(skeleton.len(), whole.len(), "{name}");
+            let read = skeleton.iter().filter(|&&b| b != 0).count();
+            assert!(
+                read < whole.len() / 20,
+                "{name}: {read} of {} bytes",
+                whole.len()
+            );
+            assert!(
+                skeleton.iter().zip(&whole).all(|(s, w)| *s == 0 || s == w),
+                "{name}: every byte read is the file's"
+            );
+        }
+    }
+
+    #[test]
+    fn a_truncated_head_is_not_enough() {
+        for name in RAWS {
+            let path = fixture(name);
+            let source = head_source(&path, 16).unwrap();
+            assert_eq!(shot_from_source(&path, &source), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn formats_without_a_partial_reader_are_read_whole() {
+        let path = fixture("P8050110.ORF");
+        assert!(partial_source(&path, RawKind::Cr3).is_none());
+        assert!(
+            tiff_skeleton(&path).unwrap().is_none(),
+            "ORF's header is not TIFF's"
+        );
+    }
+
+    /// Read-only. Run with `CREMA_LIBRARY=~/Pictures/Photos cargo test --release -p crema-io
+    /// -- --ignored shot_info` to check every image in a folder.
+    #[test]
+    #[ignore]
+    fn shot_info_matches_the_full_read_across_a_library() {
+        let dir = std::env::var_os("CREMA_LIBRARY").expect("set CREMA_LIBRARY");
+        let (mut checked, mut raws, mut partial) = (0, 0, 0);
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let Ok(format) = classify(&path) else {
+                continue;
+            };
+            let full = read_exif(&path).map(ShotInfo::from);
+            let light = read_shot_info(&path);
+            match (&full, &light) {
+                (Ok(full), Ok(light)) => assert_eq!(light, full, "{}", path.display()),
+                (Err(_), Err(_)) => {}
+                _ => panic!("{}: {full:?} vs {light:?}", path.display()),
+            }
+            if let Format::Raw(kind) = format {
+                raws += 1;
+                let source = partial_source(&path, kind);
+                partial +=
+                    usize::from(source.is_some_and(|s| shot_from_source(&path, &s).is_some()));
+            }
+            checked += 1;
+        }
+        println!("{checked} images agree; {partial} of {raws} RAWs read from a partial copy");
+    }
 
     #[test]
     fn parses_exif_datetimes() {

@@ -4,7 +4,10 @@ use std::path::Path;
 
 use common::raw_fixture;
 use crema_core::{CameraInfo, CaptureTime, Format, LinearImage, Orientation};
-use crema_io::{DecodeError, decode, decode_scaled, embedded_preview, embedded_xmp, read_exif, xmp};
+use crema_io::{
+    DecodeError, ShotInfo, decode, decode_scaled, embedded_preview, embedded_xmp, read_exif,
+    read_shot_info, xmp,
+};
 
 fn mean(image: &LinearImage) -> [f64; 3] {
     let n = image.pixels.len() as f64;
@@ -18,7 +21,11 @@ fn assert_sane(image: &LinearImage, name: &str) {
         "{name}"
     );
     assert!(
-        image.pixels.iter().flatten().all(|v| v.is_finite() && *v >= 0.0),
+        image
+            .pixels
+            .iter()
+            .flatten()
+            .all(|v| v.is_finite() && *v >= 0.0),
         "{name}: every sample is finite and non-negative"
     );
     let [r, g, b] = mean(image);
@@ -31,12 +38,14 @@ fn assert_sane(image: &LinearImage, name: &str) {
 }
 
 fn captured(text: &str) -> Option<CaptureTime> {
-    let n: Vec<u32> = text
-        .split([':', ' '])
-        .map(|s| s.parse().unwrap())
-        .collect();
+    let n: Vec<u32> = text.split([':', ' ']).map(|s| s.parse().unwrap()).collect();
     CaptureTime::from_civil(
-        n[0] as i32, n[1] as u8, n[2] as u8, n[3] as u8, n[4] as u8, n[5] as u8,
+        n[0] as i32,
+        n[1] as u8,
+        n[2] as u8,
+        n[3] as u8,
+        n[4] as u8,
+        n[5] as u8,
     )
 }
 
@@ -66,7 +75,11 @@ fn jpegs_decode_with_their_orientation() {
         ("IMG_4002.JPG", 4032, 3024, Orientation::Rotate90),
     ] {
         let decoded = decode(&raw_fixture(name)).unwrap();
-        assert_eq!((decoded.image.width, decoded.image.height), (width, height), "{name}");
+        assert_eq!(
+            (decoded.image.width, decoded.image.height),
+            (width, height),
+            "{name}"
+        );
         assert_eq!(decoded.exif.orientation, orientation, "{name}");
         assert_sane(&decoded.image, name);
     }
@@ -109,12 +122,20 @@ fn scaled_decode_bounds_the_long_edge_and_keeps_the_mean() {
     );
     let (a, b) = (mean(&full.image), mean(&small.image));
     for c in 0..3 {
-        assert!((a[c] - b[c]).abs() / a[c] < 0.01, "channel {c}: {} vs {}", a[c], b[c]);
+        assert!(
+            (a[c] - b[c]).abs() / a[c] < 0.01,
+            "channel {c}: {} vs {}",
+            a[c],
+            b[c]
+        );
     }
     assert_eq!(small.exif.camera, full.exif.camera);
 
     let untouched = decode_scaled(&raw_fixture("IMG_4002.JPG"), 10_000).unwrap();
-    assert_eq!((untouched.image.width, untouched.image.height), (4032, 3024));
+    assert_eq!(
+        (untouched.image.width, untouched.image.height),
+        (4032, 3024)
+    );
 }
 
 #[test]
@@ -129,7 +150,10 @@ fn raw_extensions_are_exactly_what_rawler_decodes() {
     assert_eq!(ours, rawlers);
     for ext in &rawlers {
         let format = Format::from_extension(std::ffi::OsStr::new(ext));
-        assert!(format.is_some_and(Format::is_raw), "{ext} classifies as RAW");
+        assert!(
+            format.is_some_and(Format::is_raw),
+            "{ext} classifies as RAW"
+        );
     }
 }
 
@@ -244,11 +268,25 @@ fn exif_summaries_match_exiftool() {
             "{}",
             e.name
         );
-        let exposure = summary.exposure.unwrap_or_else(|| panic!("{}: exposure", e.name));
-        assert!((exposure.exposure_time_s.unwrap() - e.exposure_s).abs() < 1e-9, "{}", e.name);
-        assert!((exposure.f_number.unwrap() - e.f_number).abs() < 0.01, "{}", e.name);
+        let exposure = summary
+            .exposure
+            .unwrap_or_else(|| panic!("{}: exposure", e.name));
+        assert!(
+            (exposure.exposure_time_s.unwrap() - e.exposure_s).abs() < 1e-9,
+            "{}",
+            e.name
+        );
+        assert!(
+            (exposure.f_number.unwrap() - e.f_number).abs() < 0.01,
+            "{}",
+            e.name
+        );
         assert_eq!(exposure.iso, Some(e.iso), "{}", e.name);
-        assert!((exposure.focal_length_mm.unwrap() - e.focal_mm).abs() < 0.02, "{}", e.name);
+        assert!(
+            (exposure.focal_length_mm.unwrap() - e.focal_mm).abs() < 0.02,
+            "{}",
+            e.name
+        );
         assert_eq!(exposure.exposure_bias_ev, Some(0.0), "{}", e.name);
         assert_eq!(summary.captured, captured(e.captured), "{}", e.name);
         assert_eq!(summary.dimensions, Some(e.dimensions), "{}", e.name);
@@ -275,6 +313,7 @@ fn a_file_with_no_exif_has_an_empty_summary() {
     assert_eq!(summary.captured, None);
     assert_eq!(summary.orientation, Orientation::Normal);
     assert_eq!(summary.dimensions, Some((7, 3)));
+    assert_eq!(read_shot_info(&png).unwrap(), ShotInfo::default());
 }
 
 #[test]
@@ -283,6 +322,7 @@ fn a_truncated_jpeg_is_still_an_error() {
     let jpeg = dir.path().join("broken.jpg");
     std::fs::write(&jpeg, [0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x40, b'E', b'x']).unwrap();
     assert!(read_exif(&jpeg).is_err());
+    assert!(read_shot_info(&jpeg).is_err());
 }
 
 #[test]
@@ -294,7 +334,11 @@ fn rotated_raws_report_their_exif_orientation() {
     ] {
         let path = raw_fixture(name);
         assert_eq!(read_exif(&path).unwrap().orientation, orientation, "{name}");
-        assert_eq!(decode(&path).unwrap().exif.orientation, orientation, "{name}");
+        assert_eq!(
+            decode(&path).unwrap().exif.orientation,
+            orientation,
+            "{name}"
+        );
     }
 }
 
@@ -308,13 +352,41 @@ fn raw_exif_without_decoding_matches_the_decode() {
         "P8050110.ORF",
     ] {
         let path = raw_fixture(name);
-        assert_eq!(read_exif(&path).unwrap(), decode(&path).unwrap().exif, "{name}");
+        assert_eq!(
+            read_exif(&path).unwrap(),
+            decode(&path).unwrap().exif,
+            "{name}"
+        );
     }
 }
 
 #[test]
+fn the_scan_read_agrees_with_the_full_read_on_every_fixture() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/raw");
+    let mut images = 0;
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(Format::from_extension).is_none() {
+            continue;
+        }
+        let full = read_exif(&path).unwrap();
+        assert!(full.captured.is_some(), "{}", path.display());
+        assert_eq!(
+            read_shot_info(&path).unwrap(),
+            ShotInfo::from(full),
+            "{}",
+            path.display()
+        );
+        images += 1;
+    }
+    assert_eq!(images, 8, "ARW, two DNGs, two ORFs, two JPEGs, HEIC");
+}
+
+#[test]
 fn embedded_previews() {
-    let arw = embedded_preview(&raw_fixture("DSC00294.ARW")).unwrap().unwrap();
+    let arw = embedded_preview(&raw_fixture("DSC00294.ARW"))
+        .unwrap()
+        .unwrap();
     assert_eq!(arw.image.dimensions(), (1616, 1080));
     assert_eq!(arw.orientation, Orientation::Normal);
     for name in [
@@ -324,7 +396,10 @@ fn embedded_previews() {
         "P8050110.JPG",
         "IMG_3324.HEIC",
     ] {
-        assert!(embedded_preview(&raw_fixture(name)).unwrap().is_none(), "{name}");
+        assert!(
+            embedded_preview(&raw_fixture(name)).unwrap().is_none(),
+            "{name}"
+        );
     }
 }
 
