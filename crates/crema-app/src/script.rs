@@ -105,6 +105,9 @@ pub enum ExportStep {
     Edit(Vec<FormEdit>),
     /// Starts the batch; fails the run if the form is invalid.
     Start,
+    /// Answers the question a quit during an export asks.
+    Keep,
+    StopAndQuit,
 }
 
 /// Text in a keyword step spells spaces as underscores.
@@ -270,6 +273,8 @@ fn export_step(word: &str, arg: &str) -> Result<ExportStep, String> {
     match arg {
         "open" => return Ok(ExportStep::Open),
         "start" => return Ok(ExportStep::Start),
+        "keep" => return Ok(ExportStep::Keep),
+        "stop-and-quit" => return Ok(ExportStep::StopAndQuit),
         _ => {}
     }
     let (field, value) = arg.split_once('=').ok_or_else(bad)?;
@@ -870,6 +875,8 @@ fn export(app: &App, step: ExportStep) -> Vec<Op> {
             }
             ops
         }
+        ExportStep::Keep => vec![Op::Dispatch(Message::KeepExporting)],
+        ExportStep::StopAndQuit => vec![Op::Dispatch(Message::StopExportAndQuit)],
         ExportStep::Edit(_) | ExportStep::Start if sheet.is_none() => {
             vec![Op::Fail("export: the sheet is not open".into())]
         }
@@ -1079,7 +1086,7 @@ mod tests {
              export:after=reveal export:after=none export:border=2.5 export:border=none \
              export:border-color=black export:border-color=white export:border-color=gray \
              export:border-color=#1a2b3c export:dpi=240 export:copyright=©Dan \
-             export:copyright= export:start wait-export",
+             export:copyright= export:start wait-export export:keep export:stop-and-quit",
         )
         .unwrap();
         let edit = |e| Step::Export(ExportStep::Edit(vec![e]));
@@ -1119,6 +1126,8 @@ mod tests {
                 edit(FormEdit::Copyright(String::new())),
                 Step::Export(ExportStep::Start),
                 Step::WaitExport,
+                Step::Export(ExportStep::Keep),
+                Step::Export(ExportStep::StopAndQuit),
             ]
         );
     }

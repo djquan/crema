@@ -9,7 +9,7 @@ use iced::widget::{
 };
 use iced::{Alignment, Element, Fill};
 
-use crate::app::{App, Message};
+use crate::app::{App, Message, Quit};
 use crate::export::{self, BorderColor, ExportSheet, FormEdit, Phase, Progress};
 use crate::keymap::{self, Action, HelpSection};
 use crate::style;
@@ -25,7 +25,11 @@ impl App {
             Phase::Running {
                 progress,
                 cancelling,
-            } => running(progress, *cancelling, noun),
+            } => match self.quit() {
+                Some(Quit::Export) => quit_question(progress),
+                Some(Quit::StoppingExport) => stopping_to_quit(progress),
+                _ => running(progress, *cancelling, noun),
+            },
             Phase::Finished {
                 progress,
                 cancelled,
@@ -373,6 +377,44 @@ fn running<'a>(progress: &Progress, cancelling: bool, noun: &str) -> Element<'a,
             failures_note(progress)
         )),
         row![Space::new().width(Fill), stop],
+    ]
+    .spacing(12)
+    .into()
+}
+
+/// A quit asked for during an export.
+fn quit_question<'a>(progress: &Progress) -> Element<'a, Message> {
+    column![
+        text("Quit while exporting?").size(15),
+        progress_bar(0.0..=progress.total.max(1) as f32, progress.done() as f32).girth(8),
+        muted(&format!(
+            "{} of {} done{}. Quitting stops the export; files already written stay.",
+            progress.done(),
+            progress.total,
+            failures_note(progress)
+        )),
+        row![
+            Space::new().width(Fill),
+            button(text("Keep Exporting").size(13))
+                .on_press(Message::KeepExporting)
+                .padding([5, 14])
+                .style(style::secondary),
+            button(text("Cancel Export and Quit").size(13))
+                .on_press(Message::StopExportAndQuit)
+                .padding([5, 14])
+                .style(style::danger),
+        ]
+        .spacing(8),
+    ]
+    .spacing(12)
+    .into()
+}
+
+fn stopping_to_quit<'a>(progress: &Progress) -> Element<'a, Message> {
+    column![
+        text("Stopping the export…").size(15),
+        progress_bar(0.0..=progress.total.max(1) as f32, progress.done() as f32).girth(8),
+        muted("Crema quits once the files in progress are cleaned up."),
     ]
     .spacing(12)
     .into()

@@ -29,6 +29,10 @@ pub struct Unsaved {
 /// The quit the user asked for, which waits for every change to save.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Quit {
+    /// An export is running: the sheet asks whether to stop it or keep going.
+    Export,
+    /// The export is stopping; the quit goes on when its files are let go.
+    StoppingExport,
     /// Writing what is left; the window closes when it is saved.
     Saving,
     /// A write failed; the Unsaved dialog asks whether to retry or quit anyway.
@@ -301,6 +305,14 @@ impl App {
         if self.quit.is_some() {
             return Vec::new();
         }
+        if !self.exporting.is_empty() {
+            self.quit = Some(if self.export_can_stop() {
+                Quit::Export
+            } else {
+                Quit::StoppingExport
+            });
+            return Vec::new();
+        }
         if self.saves.is_empty() {
             return vec![Effect::Exit];
         }
@@ -318,10 +330,11 @@ impl App {
 
     /// Quit Anyway: drops what is unsaved.
     pub(super) fn quit_anyway(&mut self) -> Vec<Effect> {
-        if self.quit.is_none() {
-            return Vec::new();
+        if matches!(self.quit, Some(Quit::Saving | Quit::Asking)) {
+            vec![Effect::Exit]
+        } else {
+            Vec::new()
         }
-        vec![Effect::Exit]
     }
 
     /// `3 changes not saved: Read-only file system (os error 30)`, or the missing folder.

@@ -408,7 +408,6 @@ impl Shell {
                 if let Some(writer) = self.writer.take() {
                     writer.abandon();
                 }
-                self.stop_exports();
                 match self.window {
                     Some(id) => window::close(id).chain(iced::exit()),
                     None => iced::exit(),
@@ -473,13 +472,17 @@ impl Shell {
                 self.exports.insert(batch, cancel.clone());
                 let (tx, rx) = mpsc::unbounded();
                 thread::spawn(move || {
-                    let cancelled = export_batch(&items, &settings, &cancel, |index, result| {
-                        let result = result.map_err(|reason| {
-                            failure_text(&items[index].source, &settings.folder, &reason)
-                        });
-                        let _ = tx.unbounded_send(Message::Exported { batch, result });
-                    });
-                    let _ = tx.unbounded_send(Message::ExportDone { batch, cancelled });
+                    let ran = panic::catch_unwind(AssertUnwindSafe(|| {
+                        export_batch(&items, &settings, &cancel, |index, result| {
+                            let result = result.map_err(|reason| {
+                                failure_text(&items[index].source, &settings.folder, &reason)
+                            });
+                            let _ = tx.unbounded_send(Message::Exported { batch, result });
+                        })
+                    }));
+                    for message in export_end(batch, ran) {
+                        let _ = tx.unbounded_send(message);
+                    }
                 });
                 Task::run(rx, Event::App)
             }
@@ -495,13 +498,6 @@ impl Shell {
                     .map(|e| Event::App(Message::Failed(e)))
             }),
             Effect::Focus(id) => focus(id),
-        }
-    }
-
-    /// Stops running exports after their current file.
-    fn stop_exports(&mut self) {
-        for cancel in self.exports.values() {
-            cancel.store(true, Ordering::Relaxed);
         }
     }
 
@@ -546,7 +542,11 @@ impl Shell {
                 }
                 Op::Exit => match self.app.quit() {
                     None => tasks.push(self.close_requested()),
-                    Some(Quit::Saving) => {}
+                    Some(Quit::Saving | Quit::StoppingExport) => {}
+                    Some(Quit::Export) => {
+                        eprintln!("crema: quit blocked: an export is running");
+                        std::process::exit(1);
+                    }
                     Some(Quit::Asking) => {
                         eprintln!(
                             "crema: quit blocked: {}",
@@ -558,6 +558,23 @@ impl Shell {
             }
         }
         Task::batch(tasks)
+    }
+}
+
+/// How a batch ends, panic or not: the sheet and a waiting quit both need its `ExportDone`.
+fn export_end(batch: u64, ran: thread::Result<bool>) -> Vec<Message> {
+    match ran {
+        Ok(cancelled) => vec![Message::ExportDone { batch, cancelled }],
+        Err(payload) => vec![
+            Message::Failed(format!(
+                "the export crashed: {}",
+                panic_message(payload.as_ref())
+            )),
+            Message::ExportDone {
+                batch,
+                cancelled: true,
+            },
+        ],
     }
 }
 
@@ -644,6 +661,29 @@ mod tests {
         });
         assert!(matches!(done, Some(Event::App(Message::RetryWrites(3)))));
         assert!(contained("saving settings", || None).is_none());
+    }
+
+    #[test]
+    fn a_batch_that_panics_still_ends() {
+        let ended = export_end(7, panic::catch_unwind(|| panic!("boom")));
+        let [
+            Message::Failed(notice),
+            Message::ExportDone {
+                batch: 7,
+                cancelled: true,
+            },
+        ] = ended.as_slice()
+        else {
+            panic!("{ended:?}");
+        };
+        assert_eq!(notice, "the export crashed: boom");
+        assert!(matches!(
+            export_end(8, Ok(false)).as_slice(),
+            [Message::ExportDone {
+                batch: 8,
+                cancelled: false
+            }]
+        ));
     }
 
     #[test]

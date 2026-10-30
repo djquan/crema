@@ -45,7 +45,9 @@ impl App {
         };
         let page = match (&self.dialog, self.quit()) {
             (Some(dialog), _) => stack![body, self.dialog(dialog)].into(),
-            (None, Some(Quit::Saving)) => stack![body, self.saving_card()].into(),
+            (None, Some(Quit::Saving | Quit::StoppingExport)) => {
+                stack![body, self.saving_card()].into()
+            }
             (None, _) => body,
         };
         watch_text_focus(page, Message::TextFocus).into()

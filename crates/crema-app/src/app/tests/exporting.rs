@@ -581,3 +581,156 @@ fn an_export_keeping_metadata_carries_what_describes_the_picture() {
     assert_eq!(found.description.as_deref(), Some("exiftool wrote this"));
     assert_eq!(found.creators, ["Dan"]);
 }
+
+/// A batch of two running, one of them finished.
+fn running_export(h: &mut Harness, out: &Path) -> u64 {
+    open_over(h, &[0, 2], out);
+    h.key("Enter");
+    let Phase::Running { progress, .. } = phase(h) else {
+        panic!("{:?}", phase(h));
+    };
+    let batch = progress.batch;
+    h.send(Message::Exported {
+        batch,
+        result: Ok(out.join("first.jpg")),
+    });
+    batch
+}
+
+fn done(h: &mut Harness, batch: u64, cancelled: bool) {
+    h.send(Message::ExportDone { batch, cancelled });
+}
+
+#[test]
+fn quitting_during_an_export_asks_and_keep_exporting_goes_on() {
+    let out = TempDir::new("quit-keep");
+    let mut h = Harness::fixtures();
+    let batch = running_export(&mut h, out.path());
+    h.send(Message::Closing);
+    assert_eq!(h.exits, 0, "the window stays open");
+    assert_eq!(h.app.quit(), Some(Quit::Export));
+    assert!(h.cancels.is_empty(), "nothing stops until the user says so");
+    assert!(h.app.export_sheet().is_some());
+
+    h.send(Message::KeepExporting);
+    assert_eq!(h.app.quit(), None);
+    assert!(h.cancels.is_empty());
+    done(&mut h, batch, false);
+    assert_eq!(h.exits, 0, "the export ends and the app stays");
+    assert!(matches!(phase(&h), Phase::Finished { .. }));
+}
+
+#[test]
+fn escape_at_the_question_keeps_exporting() {
+    let out = TempDir::new("quit-esc");
+    let mut h = Harness::fixtures();
+    running_export(&mut h, out.path());
+    h.send(Message::Closing);
+    h.key("Escape");
+    assert_eq!(h.app.quit(), None);
+    assert!(h.cancels.is_empty(), "Escape does not stop the batch");
+    assert!(matches!(
+        phase(&h),
+        Phase::Running {
+            cancelling: false,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn cancel_export_and_quit_waits_for_the_batch_to_stop() {
+    let out = TempDir::new("quit-stop");
+    let mut h = Harness::fixtures();
+    let batch = running_export(&mut h, out.path());
+    h.send(Message::Closing);
+    h.send(Message::StopExportAndQuit);
+    assert_eq!(h.cancels, [batch]);
+    assert_eq!(h.exits, 0, "encoders still hold temp files");
+    assert_eq!(h.app.quit(), Some(Quit::StoppingExport));
+    done(&mut h, batch, true);
+    assert_eq!(h.exits, 1, "the batch has let go of its temps");
+}
+
+#[test]
+fn stopping_for_quit_still_saves_changes_first() {
+    let out = TempDir::new("quit-saves");
+    let mut h = Harness::fixtures();
+    let batch = running_export(&mut h, out.path());
+    h.send(Message::Action(Action::Rate(3)));
+    assert_eq!(h.app.saves().len(), 2);
+    h.send(Message::Closing);
+    assert_eq!(h.app.quit(), Some(Quit::Export));
+    assert!(
+        h.app.export_sheet().is_some(),
+        "the sheet is not swept away"
+    );
+    h.send(Message::StopExportAndQuit);
+    done(&mut h, batch, true);
+    assert_eq!(h.exits, 0);
+    assert_eq!(h.app.quit(), Some(Quit::Saving));
+    h.flush_writes();
+    assert_eq!(h.exits, 1);
+}
+
+#[test]
+fn quitting_after_stop_was_pressed_only_waits() {
+    let out = TempDir::new("quit-stopped");
+    let mut h = Harness::fixtures();
+    let batch = running_export(&mut h, out.path());
+    h.key("Escape");
+    assert_eq!(h.cancels, [batch]);
+    h.send(Message::Closing);
+    assert_eq!(h.app.quit(), Some(Quit::StoppingExport));
+    assert_eq!(h.exits, 0);
+    done(&mut h, batch, true);
+    assert_eq!(h.exits, 1);
+}
+
+#[test]
+fn a_batch_that_finishes_under_the_question_quits_unless_something_failed() {
+    let out = TempDir::new("quit-finish");
+    let mut h = Harness::fixtures();
+    let batch = running_export(&mut h, out.path());
+    h.send(Message::Closing);
+    done(&mut h, batch, false);
+    assert_eq!(h.exits, 1, "nothing is left to ask about");
+
+    let mut h = Harness::fixtures();
+    let batch = running_export(&mut h, out.path());
+    h.send(Message::Exported {
+        batch,
+        result: Err("a.jpg: the disk is full".into()),
+    });
+    h.send(Message::Closing);
+    done(&mut h, batch, false);
+    assert_eq!(h.exits, 0, "the failure stays on screen");
+    assert_eq!(h.app.quit(), None);
+    assert!(matches!(phase(&h), Phase::Finished { .. }));
+}
+
+#[test]
+fn a_batch_cancelled_by_closing_its_folder_still_holds_the_quit_until_it_stops() {
+    let out = TempDir::new("quit-folder");
+    let mut h = Harness::fixtures();
+    let batch = running_export(&mut h, out.path());
+    h.app.dialog = None;
+    h.send(Message::RemoveFolder(0));
+    h.send(Message::Closing);
+    assert_eq!(h.exits, 0);
+    done(&mut h, batch, true);
+    assert_eq!(h.exits, 1);
+}
+
+#[test]
+fn quit_anyway_does_nothing_while_an_export_holds_the_quit() {
+    let out = TempDir::new("quit-anyway");
+    let mut h = Harness::fixtures();
+    running_export(&mut h, out.path());
+    h.send(Message::Closing);
+    h.key("cmd+d");
+    assert_eq!(h.exits, 0);
+    h.send(Message::StopExportAndQuit);
+    h.send(Message::QuitAnyway);
+    assert_eq!(h.exits, 0);
+}

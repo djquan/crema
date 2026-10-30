@@ -306,6 +306,9 @@ pub enum Message {
     /// Shows the Unsaved dialog.
     ShowUnsaved,
     QuitAnyway,
+    /// At the question a quit during an export asks.
+    KeepExporting,
+    StopExportAndQuit,
     Reread {
         generation: u64,
         rereads: Vec<Reread>,
@@ -614,6 +617,8 @@ pub struct App {
     /// What the keyword Add field holds.
     keyword_entry: String,
     next_batch: u64,
+    /// Batches started and not yet done, whose encoders hold temp files until they stop.
+    exporting: BTreeSet<u64>,
 }
 
 impl App {
@@ -687,6 +692,7 @@ impl App {
             keyword_clipboard: None,
             keyword_entry: String::new(),
             next_batch: 0,
+            exporting: BTreeSet::new(),
         };
         app.grid_size = app.grid_size_for(window);
         if let Some(index) = folder {
@@ -817,6 +823,13 @@ impl App {
                 Vec::new()
             }
             Message::QuitAnyway => self.quit_anyway(),
+            Message::KeepExporting => {
+                if self.quit == Some(Quit::Export) {
+                    self.quit = None;
+                }
+                Vec::new()
+            }
+            Message::StopExportAndQuit => self.stop_export_and_quit(),
             Message::Reread {
                 generation,
                 rereads,

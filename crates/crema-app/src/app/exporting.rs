@@ -1,6 +1,6 @@
 //! The export sheet half of `App::update`.
 
-use super::{App, Dialog, Effect, Message, NOT_DECODED, Severity, develops};
+use super::{App, Dialog, Effect, Message, NOT_DECODED, Quit, Severity, develops};
 use crate::export::{self, ExportSheet, Phase, Progress};
 use crema_library::AfterExport;
 
@@ -62,6 +62,7 @@ impl App {
                 let items = export::items(assets.into_iter(), &defaults);
                 self.next_batch += 1;
                 let batch = self.next_batch;
+                self.exporting.insert(batch);
                 sheet.phase = Phase::Running {
                     progress: Progress {
                         batch,
@@ -94,6 +95,11 @@ impl App {
     /// Escape or the Cancel button: closes the sheet, or stops a running batch after the file
     /// it is on.
     pub(super) fn cancel_export(&mut self, mut sheet: Box<ExportSheet>) -> Vec<Effect> {
+        if self.quit == Some(Quit::Export) {
+            self.quit = None;
+            self.dialog = Some(Dialog::Export(sheet));
+            return Vec::new();
+        }
         let mut effects = Vec::new();
         if let Phase::Running {
             progress,
@@ -111,6 +117,56 @@ impl App {
 
     /// The messages `App::update` routes to the export sheet.
     pub(super) fn update_export(&mut self, message: Message) -> Vec<Effect> {
+        if let Message::ExportDone { batch, .. } = message {
+            self.exporting.remove(&batch);
+        }
+        let mut effects = self.update_sheet(message);
+        effects.extend(self.continue_quit());
+        effects
+    }
+
+    /// Cancel Export and Quit: stops the batch and quits once it has.
+    pub(super) fn stop_export_and_quit(&mut self) -> Vec<Effect> {
+        if self.quit != Some(Quit::Export) {
+            return Vec::new();
+        }
+        self.quit = None;
+        let effects = match self.dialog.take() {
+            Some(Dialog::Export(sheet)) => self.cancel_export(sheet),
+            other => {
+                self.dialog = other;
+                Vec::new()
+            }
+        };
+        self.quit = Some(Quit::StoppingExport);
+        effects
+    }
+
+    /// Once no export runs, a quit waiting on one goes on. A batch that ended by itself
+    /// with failures stays on screen instead.
+    fn continue_quit(&mut self) -> Vec<Effect> {
+        if !self.exporting.is_empty() {
+            return Vec::new();
+        }
+        let failed = self.export_sheet().is_some_and(|sheet| {
+            matches!(&sheet.phase, Phase::Finished { progress, cancelled: false }
+                if !progress.failed.is_empty())
+        });
+        match self.quit {
+            Some(Quit::Export) if failed => {
+                self.quit = None;
+                Vec::new()
+            }
+            Some(Quit::Export | Quit::StoppingExport) => {
+                self.quit = None;
+                self.dialog = None;
+                self.request_quit()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn update_sheet(&mut self, message: Message) -> Vec<Effect> {
         let Some(sheet) = self.export_sheet_mut() else {
             return Vec::new();
         };
@@ -155,6 +211,19 @@ impl App {
             }
             other => unreachable!("App::update routes {other:?} elsewhere"),
         }
+    }
+
+    /// The sheet's batch is running and nobody has asked it to stop yet.
+    pub(super) fn export_can_stop(&self) -> bool {
+        self.export_sheet().is_some_and(|sheet| {
+            matches!(
+                sheet.phase,
+                Phase::Running {
+                    cancelling: false,
+                    ..
+                }
+            )
+        })
     }
 
     /// The batch a closing folder should stop, if one is running.
