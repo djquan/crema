@@ -29,7 +29,7 @@ use crema_pipeline::{
 };
 use iced::Rectangle;
 use iced::widget::canvas;
-use iced::widget::image::Handle;
+use iced::widget::image::{Allocation, Handle};
 
 use crate::crop::{CropSession, Mapping};
 use crate::panel::{Section, nearest_band};
@@ -118,6 +118,10 @@ pub enum Placement {
 pub struct Frame {
     pub generation: u64,
     pub image: Handle,
+    /// The image in the renderer's memory. The renderer uploads a large image in the
+    /// background and draws nothing for it until then; a frame goes on screen only once
+    /// it holds this, so the picture before it stays up meanwhile.
+    pub allocation: Option<Allocation>,
     pub width: u32,
     pub height: u32,
     pub placement: Placement,
@@ -384,6 +388,7 @@ impl RenderJob {
         Frame {
             generation: self.generation,
             image: Handle::from_rgba(out.width, out.height, out.rgba8),
+            allocation: None,
             width: out.width,
             height: out.height,
             placement: self.plan.placement,
@@ -409,7 +414,13 @@ impl Renders {
         job
     }
 
-    /// A render came back. Says whether to show it: it is newer than the frame on screen.
+    /// Whether a render is newer than the frame on screen.
+    pub fn newer(&self, generation: u64) -> bool {
+        generation > self.shown
+    }
+
+    /// A render is ready to go on screen. Says whether to show it: it is newer than the
+    /// frame on screen.
     pub fn finished(&mut self, generation: u64) -> bool {
         let show = generation > self.shown;
         if show {

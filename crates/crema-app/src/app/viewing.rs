@@ -33,17 +33,10 @@ impl App {
                     Vec::new()
                 }
             }
-            Message::Previewed { session, preview } => {
-                if let Some(viewer) = self.session_mut(session)
-                    && viewer
-                        .frame
-                        .as_ref()
-                        .is_none_or(|f| f.placement == Placement::Fit && f.width < preview.width)
-                {
-                    viewer.show(stand_in(preview));
-                }
-                Vec::new()
-            }
+            Message::Previewed { session, preview } => vec![Effect::Present {
+                session,
+                frame: Box::new(stand_in(preview)),
+            }],
             Message::Decoded { session, result } => {
                 let Some(viewer) = self.session_mut(session) else {
                     return Vec::new();
@@ -68,11 +61,30 @@ impl App {
                 let Some(viewer) = self.session_mut(session) else {
                     return Vec::new();
                 };
-                let show = viewer.renders.finished(generation);
                 match result {
-                    Ok(frame) if show => viewer.show(frame),
-                    Ok(_) => {}
-                    Err(reason) => self.notice = Some(reason),
+                    Ok(frame) if viewer.renders.newer(generation) => vec![Effect::Present {
+                        session,
+                        frame: Box::new(frame),
+                    }],
+                    Ok(_) => Vec::new(),
+                    Err(reason) => {
+                        viewer.renders.finished(generation);
+                        self.notice = Some(reason);
+                        Vec::new()
+                    }
+                }
+            }
+            Message::Presented { session, frame } => {
+                if let Some(viewer) = self.session_mut(session) {
+                    let show = match frame.placement {
+                        Placement::Fit => viewer.frame.as_ref().is_none_or(|f| {
+                            f.placement == Placement::Fit && f.width < frame.width
+                        }),
+                        Placement::At { .. } => viewer.renders.finished(frame.generation),
+                    };
+                    if show {
+                        viewer.show(*frame);
+                    }
                 }
                 Vec::new()
             }
@@ -629,6 +641,7 @@ fn stand_in(picture: super::ThumbImage) -> Frame {
     Frame {
         generation: 0,
         image: picture.handle,
+        allocation: None,
         width: picture.width,
         height: picture.height,
         placement: Placement::Fit,

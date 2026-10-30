@@ -273,6 +273,11 @@ pub enum Message {
         generation: u64,
         result: Result<Frame, String>,
     },
+    /// A rendered frame or preview is in the renderer's memory, ready to draw.
+    Presented {
+        session: u64,
+        frame: Box<Frame>,
+    },
     /// The White Balance an eyedropper click or Auto measured.
     Sampled {
         session: u64,
@@ -403,6 +408,11 @@ pub enum Effect {
         path: PathBuf,
     },
     Render(Box<RenderJob>),
+    /// Have the renderer take `frame`'s image into memory, then hand it back to show.
+    Present {
+        session: u64,
+        frame: Box<Frame>,
+    },
     /// Measure the White Balance that neutralizes `point` (a fraction of the frame) of the
     /// image under `edits`' geometry, or the whole image's average when `None`.
     SampleWhite {
@@ -839,6 +849,7 @@ impl App {
             | Message::Decoded { .. }
             | Message::Info { .. }
             | Message::Rendered { .. }
+            | Message::Presented { .. }
             | Message::Sampled { .. }
             | Message::Slide(..)
             | Message::SlideReleased

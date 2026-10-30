@@ -126,6 +126,9 @@ impl Harness {
                 Effect::CancelThumbs => {}
                 Effect::Open { session, path } => self.opens.push((session, path)),
                 Effect::Render(job) => self.renders.push(*job),
+                Effect::Present { session, frame } => {
+                    self.send(Message::Presented { session, frame })
+                }
                 Effect::SampleWhite {
                     session,
                     source,
@@ -1418,6 +1421,56 @@ mod viewing {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_render_goes_on_screen_only_once_the_renderer_holds_it() {
+        let mut h = Harness::fixtures();
+        h.view(JPEG);
+        let before = on_screen(&h).generation;
+        h.send(Message::Zoom(ZoomTo::Scale(1.0)));
+        let job = h.renders.pop().expect("a render for the zoom");
+        let effects = h.app.update(Message::Rendered {
+            session: job.session,
+            generation: job.generation,
+            result: Ok(job.run()),
+        });
+        assert_eq!(
+            on_screen(&h).generation,
+            before,
+            "the last picture stays up while the new one uploads"
+        );
+        assert!(!h.viewer().settled(), "nothing new is drawn yet");
+        let [Effect::Present { frame, .. }] = effects.as_slice() else {
+            panic!("{effects:?}");
+        };
+        assert_eq!(frame.generation, job.generation);
+        h.perform(effects);
+        assert_eq!(on_screen(&h).generation, job.generation);
+        assert!(h.viewer().settled());
+    }
+
+    #[test]
+    fn an_older_render_uploaded_late_never_covers_a_newer_one() {
+        let mut h = Harness::fixtures();
+        h.view(JPEG);
+        h.send(Message::Zoom(ZoomTo::Scale(1.0)));
+        h.send(Message::Zoom(ZoomTo::Fit));
+        let newer = h.renders.pop().unwrap();
+        let older = h.renders.pop().unwrap();
+        let present = |h: &mut Harness, job: &RenderJob| {
+            h.app.update(Message::Rendered {
+                session: job.session,
+                generation: job.generation,
+                result: Ok(job.run()),
+            })
+        };
+        let late = present(&mut h, &older);
+        let early = present(&mut h, &newer);
+        h.perform(early);
+        h.perform(late);
+        assert_eq!(on_screen(&h).generation, newer.generation);
+        assert!(h.viewer().settled());
     }
 
     #[test]
