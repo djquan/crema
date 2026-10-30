@@ -131,3 +131,32 @@ fn paste_most_recent_edit_needs_no_copy() {
         );
     }
 }
+
+#[test]
+fn paste_special_ticks_only_what_the_copy_has_on() {
+    let mut h = Harness::fixtures();
+    h.view(RAW);
+    h.send(Message::SetKnob(Knob::Exposure, 1.0));
+    h.key("Escape");
+    h.key("shift+cmd+c");
+    h.view(JPEG);
+    h.send(Message::SetKnob(Knob::Clarity, 0.5));
+    h.key("Escape");
+    let detail = h.meta(JPEG).edits.detail.clone();
+    assert!(detail.enabled);
+
+    select(&mut h, &[JPEG]);
+    h.key("alt+shift+cmd+v");
+    let sheet = h.app.paste_sheet().expect("Paste Special opens");
+    for section in Section::ALL {
+        assert_eq!(
+            sheet.sections[section as usize],
+            section == Section::Tone,
+            "{section:?}"
+        );
+    }
+    assert_eq!(sheet.note, None, "no White Balance to leave out");
+    h.key("Enter");
+    assert_eq!(h.meta(JPEG).edits.detail, detail, "Detail stays as it was");
+    assert!(h.meta(JPEG).edits.tone.enabled);
+}

@@ -60,8 +60,9 @@ impl App {
         }
     }
 
-    /// Opens Paste Special with every section but crop checked, and White Balance
-    /// unchecked when the copy came from a RAW and goes onto a JPEG, or the other way.
+    /// Opens Paste Special with the sections the copy has on checked, except crop, and
+    /// White Balance unchecked when the copy came from a RAW and goes onto a JPEG, or the
+    /// other way.
     pub(super) fn open_paste_special(&mut self) -> Vec<Effect> {
         let Some(copied) = &self.clipboard else {
             return Vec::new();
@@ -76,7 +77,11 @@ impl App {
                 .is_some_and(|a| a.primary().format().is_raw() != copied.raw)
         });
         let mut sections = PASTE;
-        let note = mixed.then(|| {
+        for section in Section::ALL {
+            sections[section as usize] &= section.enabled(&copied.edits);
+        }
+        let leaves_out_white_balance = mixed && sections[Section::WhiteBalance as usize];
+        let note = leaves_out_white_balance.then(|| {
             sections[Section::WhiteBalance as usize] = false;
             if copied.raw {
                 "White Balance is unchecked: it was copied from a RAW and goes onto a JPEG."
