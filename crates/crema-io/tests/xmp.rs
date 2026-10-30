@@ -200,6 +200,53 @@ fn malformed_edits_are_a_typed_error_beside_valid_properties() {
 }
 
 #[test]
+fn element_text_reads_through_cdata_comments_and_references() {
+    let doc = |content: &str| {
+        format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:crema="https://crema.photo/ns/1.0/">
+   <xmp:Rating>{content}</xmp:Rating>
+   <crema:Flag>pi<!-- c -->ck<![CDATA[ed]]></crema:Flag>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>
+"#
+        )
+    };
+    for content in [
+        "<![CDATA[3]]>",
+        "3<!-- stars -->",
+        "<!-- stars -->3",
+        "<?pi x?>3",
+        "&#51;",
+        " <![CDATA[3]]> ",
+    ] {
+        let read = xmp::parse(&doc(content)).unwrap();
+        assert_eq!(
+            (read.rating, read.flag),
+            (rating(3), Flag::Picked),
+            "{content}"
+        );
+        let patched = xmp::patch(
+            &doc(content),
+            &SidecarChange {
+                rating: Some(rating(5)),
+                ..SidecarChange::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(xmp::parse(&patched).unwrap().rating, rating(5), "{content}");
+    }
+    let nested = doc("<rdf:Alt><rdf:li>3</rdf:li></rdf:Alt>");
+    assert_eq!(
+        xmp::parse(&nested).unwrap().rating,
+        Rating::UNRATED,
+        "markup is not text"
+    );
+}
+
+#[test]
 fn odd_ratings_and_flags_read_as_defaults() {
     for (value, stars) in [
         ("3", 3),

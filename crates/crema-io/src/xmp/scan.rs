@@ -131,6 +131,9 @@ enum Role {
         prop: Prop,
         content_start: usize,
         has_markup: bool,
+        /// Character data so far: text and references unescaped, CDATA as is. Comments and
+        /// processing instructions add nothing.
+        text: String,
     },
 }
 
@@ -201,6 +204,7 @@ pub(super) fn scan(doc: &str) -> Result<Scan, XmpError> {
                                 prop,
                                 content_start: end,
                                 has_markup: false,
+                                text: String::new(),
                             },
                             None => Role::Other,
                         }
@@ -222,28 +226,27 @@ pub(super) fn scan(doc: &str) -> Result<Scan, XmpError> {
                     prop,
                     content_start,
                     has_markup,
+                    text,
                 } = frame.role
                 {
-                    let content = &doc[content_start..start];
-                    let value = if has_markup {
-                        None
-                    } else {
-                        Some(unescape(content)?)
-                    };
                     scan.found.push(Found {
                         prop,
-                        value,
+                        value: (!has_markup).then_some(text),
                         site: Site::ElementContent(content_start..start),
                     });
                 }
             }
-            Event::CData(_) => {
+            Event::Text(_) | Event::GeneralRef(_) | Event::CData(_) => {
                 if let Some(Frame {
-                    role: Role::Property { has_markup, .. },
+                    role: Role::Property { text, .. },
                     ..
                 }) = stack.last_mut()
                 {
-                    *has_markup = true;
+                    let raw = &doc[start..end];
+                    match raw.strip_prefix("<![CDATA[") {
+                        Some(cdata) => text.push_str(cdata.strip_suffix("]]>").unwrap_or(cdata)),
+                        None => text.push_str(&unescape(raw)?),
+                    }
                 }
             }
             Event::Eof => break,
