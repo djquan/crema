@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# Milestone 5's sidecar check, driven through the real app on a copy of fixtures/raw:
+# rate, flag, and reject three files, confirm their sidecars differ from the originals only
+# in xmp:Rating and crema: properties, then rewrite one with exiftool and confirm the app
+# reads its flag and new rating, both on window focus and on a fresh scan.
+#
+# usage: scripts/sidecar-check.sh [screenshot-dir]
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+command -v exiftool >/dev/null || { echo "sidecar-check: needs exiftool" >&2; exit 2; }
+cargo build --quiet --release -p crema-app --manifest-path "$root/Cargo.toml"
+app="$root/target/release/crema-app"
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/crema-sidecar-check.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+shots=${1:-$work}
+photos="$work/photos"
+mkdir -p "$photos" "$work/before" "$work/config" "$work/cache" "$shots"
+cp "$root"/fixtures/raw/* "$photos/"
+cp "$photos/DSC00294.xmp" "$photos/P8050110.xmp" "$work/before/"
+exiftool -b -XMP "$photos/IMG_4002.JPG" >"$work/before/IMG_4002.xmp"
+originals() { (cd "$photos" && shasum -a 256 $(ls | grep -v '\.xmp$')); }
+originals >"$work/originals.sha"
+
+crema() {
+    CREMA_CONFIG_DIR="$work/config" CREMA_CACHE_DIR="$work/cache" CREMA_WINDOW=1280x860 \
+        CREMA_SCREENSHOT="$1" CREMA_SCRIPT="$2" "$app" "$photos"
+}
+
+fail() { echo "sidecar-check: FAIL: $*" >&2; exit 1; }
+
+expect_line() {
+    grep -qxF "$2" "$1" || { cat "$1" >&2; fail "$1 lacks '$2'"; }
+}
+
+# Grid order: DSC00294.ARW, IMG_3324.HEIC, IMG_4002.JPG, IMG_4095.DNG, IMG_4103.DNG,
+# P8020007.ORF, P8050110.ORF (+JPG).
+crema "$shots/sidecar-check-culled.png" \
+    "wait-scan key:Home key:3 key:End key:p click:2 key:x wait-writes wait-thumbs dump:$work/culled.txt"
+expect_line "$work/culled.txt" "DSC00294.ARW 3 None"
+expect_line "$work/culled.txt" "P8050110.ORF 0 Picked"
+expect_line "$work/culled.txt" "IMG_4002.JPG 0 Rejected"
+
+strip() { perl -0pe 's/\s+(?:xmlns:crema|crema:\w+|xmp:Rating)="[^"]*"//g' "$1"; }
+for sidecar in DSC00294.xmp P8050110.xmp IMG_4002.xmp; do
+    before="$work/before/$sidecar" after="$photos/$sidecar"
+    [ -f "$after" ] || fail "$sidecar was not written"
+    cmp -s "$before" "$after" && fail "$sidecar did not change"
+    echo "--- $sidecar"
+    diff <(tr " " "\n" <"$before") <(tr " " "\n" <"$after") | grep -E "^[<>] *[^ ]" || true
+    diff <(strip "$before") <(strip "$after") >/dev/null ||
+        fail "$sidecar changed beyond xmp:Rating and crema: properties"
+done
+originals | cmp -s - "$work/originals.sha" || fail "an original file changed"
+echo "sidecars: only xmp:Rating and crema: properties changed; originals untouched"
+
+# Another tool rewrites P8050110.xmp while the app runs; focus makes the app look again.
+crema "$shots/sidecar-check-reread.png" \
+    "wait-scan dump:$work/opened.txt wait:8000 focus wait:1500 dump:$work/refocused.txt" &
+pid=$!
+for _ in $(seq 100); do [ -s "$work/opened.txt" ] && break; sleep 0.1; done
+[ -s "$work/opened.txt" ] || fail "the app never finished scanning"
+expect_line "$work/opened.txt" "P8050110.ORF 0 Picked"
+exiftool -q -overwrite_original -XMP-xmp:Rating=2 "$photos/P8050110.xmp"
+grep -q 'crema:Flag' "$photos/P8050110.xmp" || fail "exiftool dropped crema:Flag"
+wait "$pid"
+expect_line "$work/refocused.txt" "P8050110.ORF 2 Picked"
+expect_line "$work/refocused.txt" "DSC00294.ARW 3 None"
+
+crema "$shots/sidecar-check-rescan.png" "wait-scan dump:$work/rescanned.txt"
+expect_line "$work/rescanned.txt" "P8050110.ORF 2 Picked"
+expect_line "$work/rescanned.txt" "IMG_4002.JPG 0 Rejected"
+echo "exiftool rewrite: the app reads rating 2 and the flag, on focus and on a fresh scan"
+echo "sidecar-check: OK"
