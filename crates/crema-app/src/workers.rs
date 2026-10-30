@@ -118,6 +118,7 @@ impl Decoder {
     }
 }
 
+
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc;
@@ -131,22 +132,53 @@ mod tests {
 
     const ARW: &str = "DSC00294.ARW";
     const JPEG: &str = "IMG_4002.JPG";
+    const PATIENCE: Duration = Duration::from_secs(60);
 
-    fn decoder() -> (Decoder, mpsc::Receiver<Message>) {
-        let (tx, rx) = mpsc::channel();
-        let decoder = Decoder::new(move |message| {
-            let _ = tx.send(message);
-        });
-        (decoder, rx)
+    /// A worker's reports, delivered while the worker waits inside `send` for the test's
+    /// go-ahead. Between a report and the go-ahead the worker is known to be busy, so
+    /// whatever the test asks for meanwhile is waiting in its mailbox together. Dropping
+    /// `go` lets the worker run freely from then on.
+    struct Held {
+        reports: mpsc::Receiver<Message>,
+        go: Option<mpsc::Sender<()>>,
     }
 
-    /// Messages up to and including the first `Decoded`.
-    fn until_decoded(rx: &mpsc::Receiver<Message>) -> Vec<Message> {
+    impl Held {
+        fn new() -> (Held, impl Fn(Message) + Send + 'static) {
+            let (tx, reports) = mpsc::channel();
+            let (go, wait) = mpsc::channel::<()>();
+            let send = move |message| {
+                let _ = tx.send(message);
+                let _ = wait.recv();
+            };
+            (
+                Held {
+                    reports,
+                    go: Some(go),
+                },
+                send,
+            )
+        }
+
+        fn next(&self) -> Message {
+            self.reports.recv_timeout(PATIENCE).expect("a report arrives")
+        }
+
+        fn release(&mut self) {
+            self.go = None;
+        }
+    }
+
+    fn decoder() -> (Decoder, Held) {
+        let (held, send) = Held::new();
+        (Decoder::new(send), held)
+    }
+
+    /// Reports up to and including the first `Decoded`.
+    fn until_decoded(held: &Held) -> Vec<Message> {
         let mut seen = Vec::new();
         loop {
-            let message = rx
-                .recv_timeout(Duration::from_secs(60))
-                .expect("a decode arrives");
+            let message = held.next();
             let done = matches!(message, Message::Decoded { .. });
             seen.push(message);
             if done {
@@ -155,14 +187,30 @@ mod tests {
         }
     }
 
+    fn session_of(message: &Message) -> u64 {
+        match message {
+            Message::Previewed { session, .. }
+            | Message::Info { session, .. }
+            | Message::Decoded { session, .. }
+            | Message::Rendered { session, .. } => *session,
+            other => panic!("{other:?}"),
+        }
+    }
+
     fn decoded_sessions(messages: &[Message]) -> Vec<u64> {
         messages
             .iter()
-            .filter_map(|m| match m {
-                Message::Decoded { session, .. } => Some(*session),
-                _ => None,
-            })
+            .filter(|m| matches!(m, Message::Decoded { .. }))
+            .map(session_of)
             .collect()
+    }
+
+    /// Opens a fresh session and checks that its reports are the next to arrive: the
+    /// mailbox runs requests in order, so anything left over from before would come first.
+    fn no_decode_was_left_waiting(decoder: &Decoder, held: &Held) {
+        open(decoder, 99, JPEG);
+        let sessions: Vec<u64> = until_decoded(held).iter().map(session_of).collect();
+        assert!(sessions.iter().all(|&s| s == 99), "{sessions:?}");
     }
 
     /// Puts `session` on screen in place of the others and opens `name` for it, as the
@@ -174,11 +222,12 @@ mod tests {
 
     #[test]
     fn a_burst_of_opens_decodes_only_the_newest() {
-        let (decoder, rx) = decoder();
+        let (decoder, mut held) = decoder();
+        held.release();
         for session in 1..=5 {
             open(&decoder, session, JPEG);
         }
-        let messages = until_decoded(&rx);
+        let messages = until_decoded(&held);
         assert_eq!(decoded_sessions(&messages), [5]);
         let last = messages.last().unwrap();
         let Message::Decoded {
@@ -195,32 +244,28 @@ mod tests {
                 .any(|m| matches!(m, Message::Info { session: 5, .. })),
             "the newest session's info arrives before its decode"
         );
-        assert!(
-            rx.recv_timeout(Duration::from_millis(300)).is_err(),
-            "nothing more comes for the sessions that were replaced"
-        );
+        no_decode_was_left_waiting(&decoder, &held);
     }
 
     #[test]
-    fn a_closed_session_is_never_decoded_and_the_next_open_is() {
-        let (decoder, rx) = decoder();
+    fn a_session_closed_while_it_decodes_never_lands_and_the_next_open_does() {
+        let (decoder, mut held) = decoder();
         open(&decoder, 1, ARW);
+        assert!(matches!(held.next(), Message::Previewed { session: 1, .. }));
         decoder.watch(&[]);
         open(&decoder, 2, JPEG);
-        let messages = until_decoded(&rx);
-        assert_eq!(decoded_sessions(&messages), [2]);
-        assert!(
-            rx.recv_timeout(Duration::from_secs(2)).is_err(),
-            "the closed session's decode never lands"
-        );
+        held.release();
+        let messages = until_decoded(&held);
+        assert_eq!(decoded_sessions(&messages), [2], "{messages:?}");
+        no_decode_was_left_waiting(&decoder, &held);
     }
 
     #[test]
     fn a_preview_comes_before_the_decode() {
-        let (decoder, rx) = decoder();
+        let (decoder, mut held) = decoder();
+        held.release();
         open(&decoder, 7, ARW);
-        let messages = until_decoded(&rx);
-        let kinds: Vec<&str> = messages
+        let kinds: Vec<&str> = until_decoded(&held)
             .iter()
             .map(|m| match m {
                 Message::Previewed { session: 7, .. } => "preview",
@@ -234,33 +279,29 @@ mod tests {
 
     #[test]
     fn two_sessions_on_screen_both_decode_and_a_burst_on_one_spares_the_other() {
-        let (decoder, rx) = decoder();
+        let (decoder, mut held) = decoder();
         decoder.watch(&[1, 2]);
         decoder.open(1, fixture(ARW));
+        assert!(matches!(held.next(), Message::Previewed { session: 1, .. }));
         decoder.open(2, fixture(JPEG));
         for session in 3..=5 {
             decoder.watch(&[1, session]);
             decoder.open(session, fixture(JPEG));
         }
-        let mut decoded = decoded_sessions(&until_decoded(&rx));
-        decoded.extend(decoded_sessions(&until_decoded(&rx)));
+        held.release();
+        let mut decoded = decoded_sessions(&until_decoded(&held));
+        decoded.extend(decoded_sessions(&until_decoded(&held)));
         assert_eq!(
             decoded,
             [1, 5],
             "the session that stayed and the newest of the other"
         );
-        assert!(
-            rx.recv_timeout(Duration::from_millis(300)).is_err(),
-            "nothing comes for 3 and 4"
-        );
+        no_decode_was_left_waiting(&decoder, &held);
     }
 
-    fn renderer() -> (Renderer, mpsc::Receiver<Message>) {
-        let (tx, rx) = mpsc::channel();
-        let renderer = Renderer::new(move |message| {
-            let _ = tx.send(message);
-        });
-        (renderer, rx)
+    fn renderer() -> (Renderer, Held) {
+        let (held, send) = Held::new();
+        (Renderer::new(send), held)
     }
 
     fn job(generation: u64, size: u32) -> Box<RenderJob> {
@@ -285,11 +326,32 @@ mod tests {
         })
     }
 
+    /// The next `count` renders reported, as (session, generation).
+    fn rendered(held: &Held, count: usize) -> Vec<(u64, u64)> {
+        (0..count)
+            .map(|_| match held.next() {
+                Message::Rendered {
+                    session,
+                    generation,
+                    ..
+                } => (session, generation),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    /// Asks for one more render and checks it is the next reported: the mailbox runs
+    /// requests in order, so anything left over would come first.
+    fn no_render_was_left_waiting(renderer: &Renderer, held: &Held) {
+        renderer.render(job_for(99, 1, 4));
+        assert_eq!(rendered(held, 1), [(99, 1)]);
+    }
+
     #[test]
-    fn renders_run_one_after_another_and_a_burst_keeps_only_the_newest() {
-        let (renderer, rx) = renderer();
+    fn a_burst_while_the_worker_is_busy_runs_only_the_newest() {
+        let (renderer, mut held) = renderer();
         renderer.render(job(1, 4));
-        let first = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let first = held.next();
         let Message::Rendered {
             generation: 1,
             result: Ok(frame),
@@ -299,67 +361,42 @@ mod tests {
             panic!("{first:?}");
         };
         assert_eq!((frame.width, frame.height), (4, 4), "fit never enlarges");
-        // The worker is busy with a big render while the rest arrive.
-        renderer.render(job(2, 2000));
-        for generation in 3..=6 {
+        for generation in 2..=6 {
             renderer.render(job(generation, 4));
         }
-        let mut seen = Vec::new();
-        while let Ok(Message::Rendered { generation, .. }) =
-            rx.recv_timeout(Duration::from_secs(10))
-        {
-            seen.push(generation);
-            if generation == 6 {
-                break;
-            }
-        }
-        assert!(
-            seen == [2, 6] || seen == [6],
-            "only the newest of the waiting renders ran: {seen:?}"
-        );
-        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
-    }
-
-    /// The renders reported until every one of `last` has been, then any that follow soon.
-    fn rendered(rx: &mpsc::Receiver<Message>, last: &[(u64, u64)]) -> Vec<(u64, u64)> {
-        let mut seen = Vec::new();
-        let mut wait = Duration::from_secs(60);
-        while let Ok(Message::Rendered {
-            session,
-            generation,
-            ..
-        }) = rx.recv_timeout(wait)
-        {
-            seen.push((session, generation));
-            if last.iter().all(|l| seen.contains(l)) {
-                wait = Duration::from_millis(300);
-            }
-        }
-        seen
+        held.release();
+        assert_eq!(rendered(&held, 1), [(1, 6)]);
+        no_render_was_left_waiting(&renderer, &held);
     }
 
     #[test]
     fn two_sessions_each_keep_their_newest_render() {
-        let (renderer, rx) = renderer();
-        renderer.render(job_for(1, 1, 2000));
+        let (renderer, mut held) = renderer();
+        renderer.render(job_for(1, 1, 4));
+        assert_eq!(rendered(&held, 1), [(1, 1)]);
         for generation in 2..=4 {
             renderer.render(job_for(1, generation, 4));
             renderer.render(job_for(2, generation, 4));
         }
-        let seen = rendered(&rx, &[(1, 4), (2, 4)]);
-        assert!(
-            seen == [(1, 1), (1, 4), (2, 4)] || seen == [(1, 4), (2, 4)],
-            "each session's newest ran, after the first if it had started: {seen:?}"
+        held.release();
+        assert_eq!(
+            rendered(&held, 2),
+            [(1, 4), (2, 4)],
+            "each session's newest, in the order the sessions first asked"
         );
+        no_render_was_left_waiting(&renderer, &held);
     }
 
     #[test]
     fn a_session_that_left_the_screen_loses_its_waiting_render() {
-        let (renderer, rx) = renderer();
-        renderer.render(job_for(1, 1, 2000));
+        let (renderer, mut held) = renderer();
+        renderer.render(job_for(1, 1, 4));
+        assert_eq!(rendered(&held, 1), [(1, 1)]);
         renderer.render(job_for(2, 1, 4));
         renderer.render(job_for(3, 1, 4));
         renderer.watch(&[1, 3]);
-        assert_eq!(rendered(&rx, &[(3, 1)]), [(1, 1), (3, 1)]);
+        held.release();
+        assert_eq!(rendered(&held, 1), [(3, 1)]);
+        no_render_was_left_waiting(&renderer, &held);
     }
 }
