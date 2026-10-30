@@ -163,8 +163,10 @@ impl From<NamePattern> for String {
 }
 
 /// Writes `bytes` to `dir/stem.ext`, or to `stem-1.ext`, `stem-2.ext`, and so on when that
-/// name is taken. Never replaces a file, even one that appears while this runs: the bytes go
-/// to a temporary file that is then hard-linked to a name only if the name is free.
+/// name is taken. Never replaces a file, even one that appears while this runs: a name is
+/// claimed by creating it exclusively (`O_EXCL`), which every filesystem honors, then the
+/// bytes, written and synced to a temporary file, are renamed over the empty claim. The final
+/// name holds either nothing or every byte, never a prefix.
 pub fn write_new(dir: &Path, stem: &str, ext: &str, bytes: &[u8]) -> io::Result<PathBuf> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let tmp = dir.join(format!(
@@ -172,26 +174,44 @@ pub fn write_new(dir: &Path, stem: &str, ext: &str, bytes: &[u8]) -> io::Result<
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
+    let mut claimed = None;
     let result = (|| {
         let mut file = fs::File::create(&tmp)?;
         io::Write::write_all(&mut file, bytes)?;
         file.sync_all()?;
-        for n in 0u32.. {
-            let name = match n {
-                0 => format!("{stem}.{ext}"),
-                n => format!("{stem}-{n}.{ext}"),
-            };
-            let dest = dir.join(name);
-            match fs::hard_link(&tmp, &dest) {
-                Ok(()) => return Ok(dest),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e),
-            }
-        }
-        unreachable!("u32 names run out only after four billion collisions")
+        let dest = claim(dir, stem, ext)?;
+        claimed = Some(dest.clone());
+        fs::rename(&tmp, &dest)?;
+        claimed = None;
+        fs::File::open(dir)?.sync_all()?;
+        Ok(dest)
     })();
-    let _ = fs::remove_file(&tmp);
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+        if let Some(dest) = claimed {
+            let _ = fs::remove_file(dest);
+        }
+    }
     result
+}
+
+fn claim(dir: &Path, stem: &str, ext: &str) -> io::Result<PathBuf> {
+    for n in 0u32.. {
+        let dest = dir.join(match n {
+            0 => format!("{stem}.{ext}"),
+            n => format!("{stem}-{n}.{ext}"),
+        });
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest)
+        {
+            Ok(_) => return Ok(dest),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!("u32 names run out only after four billion collisions")
 }
 
 /// One file of a batch: the source to render, its edits, the output name without extension,

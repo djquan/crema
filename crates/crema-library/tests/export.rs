@@ -53,6 +53,106 @@ fn write_new_reports_a_missing_folder_and_leaves_nothing() {
     assert!(names(dir.path()).is_empty());
 }
 
+/// A 20 MB exFAT RAM disk mounted on a temp dir, ejected on drop. exFAT has no hard links,
+/// like FAT32 and most SMB shares, which is what an SD card or USB stick export lands on.
+#[cfg(target_os = "macos")]
+struct ExfatVolume {
+    device: String,
+    mount: TempDir,
+}
+
+#[cfg(target_os = "macos")]
+impl ExfatVolume {
+    fn new() -> ExfatVolume {
+        use std::process::Command;
+        let run = |cmd: &mut Command| {
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "{cmd:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let attached =
+            run(Command::new("diskutil").args(["image", "attach", "--noMount", "ram://40960"]));
+        let device = attached.split_whitespace().next().unwrap().to_string();
+        let volume = ExfatVolume {
+            device,
+            mount: TempDir::new("exfat"),
+        };
+        run(Command::new("newfs_exfat").args(["-v", "CREMATEST", &volume.device]));
+        run(Command::new("diskutil")
+            .arg("mount")
+            .arg("-mountPoint")
+            .arg(volume.mount.path())
+            .arg(&volume.device));
+        volume
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for ExfatVolume {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("diskutil")
+            .args(["eject", "force", &self.device])
+            .output();
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn write_new_works_on_a_volume_without_hard_links() {
+    let volume = ExfatVolume::new();
+    let dir = volume.mount.path();
+    let hard_link = fs::hard_link(dir.join(".fseventsd"), dir.join("probe"));
+    assert!(
+        hard_link.is_err(),
+        "the volume must lack hard links for this test to mean anything"
+    );
+    fs::write(dir.join("out.jpg"), b"first").unwrap();
+
+    let written = write_new(dir, "out", "jpg", b"second").unwrap();
+    assert_eq!(written, dir.join("out-1.jpg"));
+    assert_eq!(fs::read(&written).unwrap(), b"second");
+    assert_eq!(fs::read(dir.join("out.jpg")).unwrap(), b"first");
+    let again = write_new(dir, "out", "jpg", b"third").unwrap();
+    assert_eq!(fs::read(&again).unwrap(), b"third");
+    let mut visible = names(dir);
+    // macOS keeps extended attributes in `._` files on exFAT, for every file written.
+    visible.retain(|n| n != ".fseventsd" && !n.starts_with("._"));
+    assert_eq!(
+        visible,
+        ["out-1.jpg", "out-2.jpg", "out.jpg"],
+        "no temp files are left behind"
+    );
+}
+
+#[test]
+fn write_new_never_shows_a_partial_file_under_the_final_name() {
+    let dir = TempDir::new("write-new-atomic");
+    let bytes = vec![7u8; 8 << 20];
+    let dest = dir.path().join("big.tif");
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let watcher = {
+        let stop = std::sync::Arc::clone(&stop);
+        let dest = dest.clone();
+        std::thread::spawn(move || {
+            let mut sizes = std::collections::BTreeSet::new();
+            while !stop.load(Ordering::Relaxed) {
+                if let Ok(meta) = fs::metadata(&dest) {
+                    sizes.insert(meta.len());
+                }
+            }
+            sizes
+        })
+    };
+    write_new(dir.path(), "big", "tif", &bytes).unwrap();
+    stop.store(true, Ordering::Relaxed);
+    let sizes = watcher.join().unwrap();
+    assert!(
+        sizes.iter().all(|&s| s == 0 || s == bytes.len() as u64),
+        "the final name only ever holds nothing or every byte: {sizes:?}"
+    );
+    assert_eq!(fs::read(&dest).unwrap(), bytes);
+}
+
 #[test]
 fn a_batch_renders_each_item_with_its_edits_and_lists_failures() {
     let dir = TempDir::new("batch");
