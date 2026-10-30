@@ -9,7 +9,7 @@ use crema_core::{Asset, AssetId};
 use crema_io::xmp::SidecarChange;
 
 use super::{App, Dialog, Effect, Reread};
-use crate::writer::Written;
+use crate::writer::{Cause, Written};
 
 /// The longest wait between retries of failed writes.
 const MAX_RETRY: Duration = Duration::from_secs(60);
@@ -47,6 +47,8 @@ pub struct Saves {
     /// The last failure was a folder that no longer exists, as an ejected volume: new
     /// changes wait in memory instead of being written, until a retry finds it again.
     pub folder_missing: Option<PathBuf>,
+    /// Assets whose sidecar edits this version must not replace, with why.
+    locked: HashMap<AssetId, String>,
 }
 
 impl Saves {
@@ -60,6 +62,12 @@ impl Saves {
 
     pub fn is_empty(&self) -> bool {
         self.unsaved.is_empty()
+    }
+
+    /// Why this asset's edits cannot be changed, when its sidecar holds edits this version
+    /// cannot read or a newer version wrote.
+    pub fn edits_locked(&self, id: AssetId) -> Option<&str> {
+        self.locked.get(&id).map(String::as_str)
     }
 
     /// Why this asset's last write failed, while it stays unsaved.
@@ -132,28 +140,45 @@ impl Saves {
         effects
     }
 
-    /// Takes a write's outcome. Returns whether it saved.
-    fn landed(&mut self, written: &Written) -> bool {
-        let Some(unsaved) = self.unsaved.get_mut(&written.id) else {
-            return written.result.is_ok();
+    /// Takes a write's outcome. Returns whether it saved, and the write to send again when
+    /// the sidecar refused only the edits it carried.
+    fn landed(&mut self, written: &Written) -> (bool, Option<Effect>) {
+        let id = written.id;
+        let Some(unsaved) = self.unsaved.get_mut(&id) else {
+            return (written.result.is_ok(), None);
         };
-        match &written.result {
+        let failure = match &written.result {
             Ok(_) => {
                 if written.seq >= unsaved.seq {
-                    self.unsaved.remove(&written.id);
+                    self.unsaved.remove(&id);
                 }
                 self.round = 0;
                 self.folder_missing = None;
-                true
+                return (true, None);
             }
-            Err(failure) => {
+            Err(failure) => failure,
+        };
+        match failure.cause {
+            Cause::EditsLocked => {
+                self.locked.insert(id, failure.reason.clone());
+                unsaved.change.edits = None;
+                let rest = unsaved.change.clone();
+                if rest == SidecarChange::default() {
+                    self.unsaved.remove(&id);
+                    return (false, None);
+                }
+                let asset = unsaved.asset.clone();
+                self.unsaved.remove(&id);
+                (false, self.change(id, asset, rest))
+            }
+            Cause::FolderMissing | Cause::Failed => {
                 if written.seq >= unsaved.seq {
                     unsaved.failure = Some(failure.reason.clone());
                 }
-                if failure.folder_missing {
+                if failure.cause == Cause::FolderMissing {
                     self.folder_missing = unsaved.asset.sidecar_path().parent().map(Into::into);
                 }
-                false
+                (false, None)
             }
         }
     }
@@ -205,19 +230,20 @@ impl App {
     /// A write's outcome. Once an asset has nothing left unsaved, the grid shows what its
     /// sidecar holds after the write, which merged in whatever another app changed.
     pub(super) fn written(&mut self, written: Written) -> Vec<Effect> {
-        let mut effects = Vec::new();
-        if self.saves.landed(&written)
+        let (saved, resend) = self.saves.landed(&written);
+        let mut effects: Vec<Effect> = resend.into_iter().collect();
+        if saved
             && let Ok((sidecar, mtime)) = written.result
         {
             let sidecar = *sidecar;
-            effects = self.adopt(vec![Reread {
+            effects.extend(self.adopt(vec![Reread {
                 id: written.id,
                 sidecar_mtime: mtime,
                 rating: sidecar.rating,
                 flag: sidecar.flag,
                 keywords: sidecar.keywords,
                 edits: sidecar.edits.ok(),
-            }]);
+            }]));
         }
         let settled = self.saves.unsaved.values().all(|u| u.failure.is_some());
         match self.quit {

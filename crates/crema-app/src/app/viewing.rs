@@ -259,13 +259,14 @@ impl App {
     }
 
     /// The viewer, when what it shows can be edited.
-    /// The viewer, when its picture can be edited: its RAW side, of a file Crema decodes.
+    /// The viewer, when its picture can be edited: its RAW side, of a file Crema decodes,
+    /// whose sidecar edits this version may replace.
     pub(super) fn editor(&mut self) -> Option<&mut Viewer> {
-        let develops = self
-            .viewer()
-            .and_then(|v| self.library.asset(v.asset))
-            .is_some_and(super::develops);
-        self.viewer_mut().filter(|v| develops && v.editable())
+        let editable = self.viewer().is_some_and(|v| {
+            self.library.asset(v.asset).is_some_and(super::develops)
+                && self.saves.edits_locked(v.asset).is_none()
+        });
+        self.viewer_mut().filter(|v| editable && v.editable())
     }
 
     pub(super) fn open_viewer(&mut self, id: AssetId) -> Vec<Effect> {
@@ -389,6 +390,9 @@ impl App {
 
     /// Stores `edits` for `id`, queues the sidecar write, and asks for a new thumbnail.
     fn save_edits(&mut self, id: AssetId, edits: EditParams) -> Vec<Effect> {
+        if self.saves.edits_locked(id).is_some() {
+            return Vec::new();
+        }
         let Some(asset) = self.library.asset(id).cloned() else {
             return Vec::new();
         };

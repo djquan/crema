@@ -303,3 +303,31 @@ fn a_write_result_does_not_undo_a_newer_change_still_pending() {
     }));
     assert_eq!(h.meta(A).rating.stars(), 4, "the pending 4 stays on screen");
 }
+
+/// A sidecar a newer Crema wrote: its edits can only be read.
+const NEWER_EDITS: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:crema="https://crema.photo/ns/1.0/" xmp:Rating="1" crema:Version="2" crema:Edits="{}"/></rdf:RDF></x:xmpmeta>"#;
+
+#[test]
+fn edits_a_newer_crema_wrote_lock_while_the_rating_still_saves() {
+    let mut h = Harness::fixtures();
+    fs::write(sidecar(&h, A), NEWER_EDITS).unwrap();
+    h.view(A);
+    h.send(Message::SetKnob(Knob::Exposure, 1.0));
+    h.key("3");
+    h.flush_writes();
+    let id = h.id(A);
+    let locked = h.app.saves().edits_locked(id).map(str::to_owned);
+    assert!(
+        locked.as_deref().is_some_and(|r| r.contains("newer Crema (version 2)")),
+        "{locked:?}"
+    );
+    h.flush_writes();
+    assert!(h.app.saves().is_empty(), "{:?}", h.app.unsaved_notice());
+    let text = fs::read_to_string(sidecar(&h, A)).unwrap();
+    assert!(text.contains(r#"crema:Edits="{}""#), "the newer edits stay: {text}");
+    assert!(text.contains(r#"crema:Version="2""#), "{text}");
+    assert_eq!(rating_on_disk(&h, A), 3, "the rating rode on without the edits");
+
+    h.send(Message::SetKnob(Knob::Exposure, -1.0));
+    assert!(h.writes.is_empty(), "a locked asset takes no more edits");
+}

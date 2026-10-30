@@ -2,7 +2,7 @@ use crema_core::{Asset, AssetId, Direction, Flag};
 use iced::widget::text::Wrapping;
 use iced::widget::{
     Column, Row, Space, button, center, checkbox, column, container, image, mouse_area, opaque,
-    pick_list, row, scrollable, slider, stack, text, text_input, tooltip,
+    pick_list, row, scrollable, slider, stack, text, wordsinput, tooltip,
 };
 use iced::{Alignment, ContentFit, Element, Fill};
 
@@ -14,7 +14,7 @@ use crate::grid::{self, GAP, LABEL, Layout, PADDING};
 use crate::keymap::Action;
 use crate::style;
 use crate::viewer::Side;
-use crate::widget::watch_text_focus;
+use crate::widget::watch_wordsfocus;
 
 mod compare;
 mod editor;
@@ -45,7 +45,7 @@ impl App {
             (None, Some(Quit::Saving)) => stack![body, self.saving_card()].into(),
             (None, _) => body,
         };
-        watch_text_focus(page, Message::TextFocus).into()
+        watch_wordsfocus(page, Message::TextFocus).into()
     }
 
     fn sidebar(&self) -> Element<'_, Message> {
@@ -80,7 +80,7 @@ impl App {
                 .label("Show Subfolders")
                 .on_toggle(move |_| Message::ToggleSubfolders(index))
                 .size(12)
-                .text_size(11);
+                .wordssize(11);
             column![
                 row![entry, remove].align_y(Alignment::Center),
                 container(subfolders).padding([2, 28]),
@@ -88,7 +88,7 @@ impl App {
             .spacing(2)
             .into()
         });
-        let add = text_input("Add folder path", &self.folder_input)
+        let add = wordsinput("Add folder path", &self.folder_input)
             .on_input(Message::FolderInput)
             .on_submit(Message::AddFolder)
             .size(12)
@@ -186,7 +186,7 @@ impl App {
                     Some(SortChoice(query.sort)),
                     Message::Sort
                 )
-                .text_size(12)
+                .wordssize(12)
                 .padding([3, 8]),
                 tool(arrow, Message::ToggleDirection),
                 sizes,
@@ -218,9 +218,9 @@ impl App {
                 self.keyword_filter(),
                 pick_list(&FilterItem::ALL[..], current, Message::Filter)
                     .placeholder("Quick Filter")
-                    .text_size(12)
+                    .wordssize(12)
                     .padding([3, 8]),
-                text_input("File Name", &query.name_prefix)
+                wordsinput("File Name", &query.name_prefix)
                     .on_input(Message::Search)
                     .size(12)
                     .padding([4, 8])
@@ -339,6 +339,18 @@ impl App {
             Some(Flag::Rejected) => left.push(badge("✕", style::REJECT)),
             _ => {}
         }
+        if let Some(reason) = self.saves().edits_locked(id) {
+            left.push(
+                tooltip(
+                    badge("Edits locked", style::BADGE_TEXT),
+                    container(text(reason.to_owned()).size(11))
+                        .padding(6)
+                        .style(style::tooltip),
+                    tooltip::Position::FollowCursor,
+                )
+                .into(),
+            );
+        }
         if let Some(reason) = self.saves().failure(id) {
             left.push(
                 tooltip(
@@ -401,27 +413,28 @@ impl App {
         } else {
             String::new()
         };
+        let notice = |words: String, press: Message| -> Element<'_, Message> {
+            tooltip(
+                button(
+                    text(words.clone())
+                        .size(11)
+                        .color(style::REJECT)
+                        .wrapping(Wrapping::None),
+                )
+                .on_press(press)
+                .padding([2, 6])
+                .style(style::flat),
+                container(text(words).size(11))
+                    .padding(6)
+                    .max_width(520)
+                    .style(style::tooltip),
+                tooltip::Position::Top,
+            )
+            .into()
+        };
         let right: Element<'_, Message> = match (self.unsaved_notice(), &self.notice) {
-            (Some(unsaved), _) => button(
-                text(unsaved)
-                    .size(11)
-                    .color(style::REJECT)
-                    .wrapping(Wrapping::None),
-            )
-            .on_press(Message::ShowUnsaved)
-            .padding([2, 6])
-            .style(style::flat)
-            .into(),
-            (None, Some(notice)) => button(
-                text(notice.clone())
-                    .size(11)
-                    .color(style::REJECT)
-                    .wrapping(Wrapping::None),
-            )
-            .on_press(Message::DismissNotice)
-            .padding([2, 6])
-            .style(style::flat)
-            .into(),
+            (Some(unsaved), _) => notice(unsaved, Message::ShowUnsaved),
+            (None, Some(words)) => notice(words.clone(), Message::DismissNotice),
             (None, None) => Space::new().into(),
         };
         container(

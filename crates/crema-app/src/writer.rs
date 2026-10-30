@@ -25,8 +25,18 @@ pub struct Written {
 #[derive(Clone, Debug, PartialEq)]
 pub struct WriteFailure {
     pub reason: String,
+    pub cause: Cause,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cause {
+    /// May pass on a retry: a lock held elsewhere, a full disk, a permission fixed later.
+    Failed,
     /// The sidecar's folder is gone, as when its volume was ejected.
-    pub folder_missing: bool,
+    FolderMissing,
+    /// The sidecar's edits were written by a newer Crema or cannot be read, so this
+    /// version must not replace them. Its rating, flag, and keywords can still be written.
+    EditsLocked,
 }
 
 /// Threads that write sidecars, keyed by asset. Requests for an asset that arrive within
@@ -236,25 +246,38 @@ fn outcome(
         }
         Err(e) => Err(WriteFailure {
             reason: reason(&e),
-            folder_missing: !job.folder.is_dir(),
+            cause: match e {
+                XmpError::UnreadableEdits(_) | XmpError::NewerEdits(_) => Cause::EditsLocked,
+                _ if !job.folder.is_dir() => Cause::FolderMissing,
+                _ => Cause::Failed,
+            },
         }),
     }
 }
 
-/// Why a write failed, without the sidecar's path: the file it was for is shown beside it,
-/// and failures with one cause read alike.
+/// Why a write failed, in words for the person and without the sidecar's path: the file it
+/// was for is shown beside it, and failures with one cause read alike.
 fn reason(error: &XmpError) -> String {
-    let text = error.to_string();
-    let path = match error {
-        XmpError::Io { path, .. }
-        | XmpError::NotUtf8(path)
-        | XmpError::Empty(path)
-        | XmpError::UnknownFormat(path) => path,
-        _ => return text,
-    };
-    text.strip_prefix(&format!("{}: ", path.display()))
-        .unwrap_or(&text)
-        .to_owned()
+    use std::io::ErrorKind;
+    match error {
+        XmpError::Io { source, .. } => match source.kind() {
+            ErrorKind::PermissionDenied => {
+                "permission denied: the sidecar or its folder is read-only".into()
+            }
+            ErrorKind::ReadOnlyFilesystem => "the volume is read-only".into(),
+            ErrorKind::StorageFull => "the disk is full".into(),
+            _ => source.to_string(),
+        },
+        XmpError::NotUtf8(_) => "the sidecar is not UTF-8 text".into(),
+        XmpError::Empty(_) => {
+            "the sidecar is empty; another program may be writing it, else delete it".into()
+        }
+        XmpError::UnreadableEdits(_) | XmpError::NewerEdits(_) => {
+            let text = error.to_string();
+            text.strip_prefix("its ").map_or(text.clone(), |rest| format!("the sidecar's {rest}"))
+        }
+        other => other.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -460,7 +483,7 @@ mod tests {
         writer.submit(asset.id(), asset.clone(), rate(3), 1);
         drop(writer);
         let failure = rx.recv().unwrap().result.unwrap_err();
-        assert!(failure.folder_missing, "{failure:?}");
+        assert_eq!(failure.cause, Cause::FolderMissing, "{failure:?}");
 
         let read_only = TempDir::new("writer-dir-sidecar");
         let asset = asset_at(&read_only.copy("IMG_4002.JPG"));
@@ -470,7 +493,54 @@ mod tests {
         writer.submit(asset.id(), asset.clone(), rate(3), 1);
         drop(writer);
         let failure = rx.recv().unwrap().result.unwrap_err();
-        assert!(!failure.folder_missing, "the folder is there: {failure:?}");
+        assert_eq!(failure.cause, Cause::Failed, "the folder is there: {failure:?}");
+    }
+
+    const NEWER_EDITS: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:crema="https://crema.photo/ns/1.0/" xmp:Rating="1" crema:Version="2" crema:Edits="{}"/></rdf:RDF></x:xmpmeta>"#;
+
+    fn failure_of(asset: &Asset, change: SidecarChange) -> WriteFailure {
+        let (tx, rx) = mpsc::channel();
+        let writer = SidecarWriter::new(Duration::ZERO, move |w| tx.send(w).unwrap());
+        writer.submit(asset.id(), asset.clone(), change, 1);
+        drop(writer);
+        rx.recv().unwrap().result.unwrap_err()
+    }
+
+    #[test]
+    fn refusals_say_why_in_words() {
+        let dir = TempDir::new("writer-reasons");
+        let asset = asset_at(&dir.copy("IMG_4002.JPG"));
+        fs::write(asset.sidecar_path(), NEWER_EDITS).unwrap();
+        let edits = SidecarChange {
+            edits: Some(crema_core::EditParams::default()),
+            ..SidecarChange::default()
+        };
+        let failure = failure_of(&asset, edits);
+        assert_eq!(failure.cause, Cause::EditsLocked);
+        assert_eq!(
+            failure.reason,
+            "the sidecar's edits were written by a newer Crema (version 2) and can only be read"
+        );
+
+        fs::write(asset.sidecar_path(), "").unwrap();
+        let failure = failure_of(&asset, rate(2));
+        assert_eq!(
+            (failure.cause, failure.reason.as_str()),
+            (
+                Cause::Failed,
+                "the sidecar is empty; another program may be writing it, else delete it"
+            )
+        );
+
+        fs::write(asset.sidecar_path(), NEWER_EDITS).unwrap();
+        let mut permissions = fs::metadata(asset.sidecar_path()).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(asset.sidecar_path(), permissions).unwrap();
+        let failure = failure_of(&asset, rate(2));
+        assert_eq!(
+            failure.reason,
+            "permission denied: the sidecar or its folder is read-only"
+        );
     }
 
     #[test]
