@@ -19,13 +19,18 @@ impl BorderWidth {
             .then_some(BorderWidth(permille))
     }
 
-    /// A percent to a tenth, like `2` or `2.5`.
+    /// A percent to a tenth, written as whole digits and at most one decimal: `2`, `2.5`.
     pub fn parse_percent(text: &str) -> Option<BorderWidth> {
-        let tenths = text.trim().parse::<f64>().ok()? * 10.0;
-        let whole = (tenths - tenths.round()).abs() < 1e-9;
-        (whole && (0.0..=f64::from(u16::MAX)).contains(&tenths))
-            .then(|| BorderWidth::new(tenths.round() as u16))
-            .flatten()
+        let (whole, tenth) = match text.trim().split_once('.') {
+            Some((whole, tenth)) => (whole, tenth),
+            None => (text.trim(), "0"),
+        };
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        if !digits(whole) || !digits(tenth) || tenth.len() != 1 || whole.len() > 3 {
+            return None;
+        }
+        let permille = whole.parse::<u16>().ok()? * 10 + tenth.parse::<u16>().ok()?;
+        BorderWidth::new(permille)
     }
 
     pub fn permille(self) -> u16 {
@@ -249,7 +254,26 @@ mod tests {
                 "{text}"
             );
         }
-        for bad in ["", "0.4", "10.1", "2.55", "-1", "wide", "NaN", "inf", "1e9"] {
+        for bad in [
+            "",
+            "0.4",
+            "10.1",
+            "2.55",
+            "-1",
+            "wide",
+            "NaN",
+            "inf",
+            "1e9",
+            "1e1",
+            ".5",
+            "2.",
+            "+2",
+            "9.99999999999",
+            "2.50",
+            "0x5",
+            "2 .5",
+            "２",
+        ] {
             assert_eq!(BorderWidth::parse_percent(bad), None, "{bad:?}");
         }
         assert_eq!(width(5).to_string(), "0.5%");
