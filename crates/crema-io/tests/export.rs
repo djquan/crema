@@ -117,6 +117,7 @@ fn kept() -> KeptMetadata {
         captured: CaptureTime::from_civil(2026, 9, 2, 10, 15, 30).and_then(|t| t.at_offset(-570)),
         rating: Rating::new(4).unwrap(),
         keywords: BTreeSet::new(),
+        ..KeptMetadata::default()
     }
 }
 

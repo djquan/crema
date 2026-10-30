@@ -280,6 +280,7 @@ pub fn items<'a>(
                     captured: meta.captured,
                     rating: meta.rating,
                     keywords: meta.keywords.clone(),
+                    descriptive: crema_io::xmp::read_descriptive(asset),
                 }),
             }
         })

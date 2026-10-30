@@ -1,0 +1,207 @@
+//! The descriptive properties an export carries over from a sidecar or embedded packet:
+//! what the picture is called and shows, who made it, and who holds the rights.
+
+use quick_xml::events::{BytesStart, Event};
+use quick_xml::name::{Namespace, ResolveResult};
+use quick_xml::reader::NsReader;
+
+use super::scan::{DC_NS, RDF_NS};
+
+/// A language alternative reads as its `x-default` entry, else its first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Descriptive {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub creators: Vec<String>,
+    pub rights: Option<String>,
+}
+
+impl Descriptive {
+    pub fn is_empty(&self) -> bool {
+        *self == Descriptive::default()
+    }
+
+    fn set(&mut self, property: &str, values: Vec<(bool, String)>) {
+        let first = |values: &[(bool, String)]| {
+            values
+                .iter()
+                .find(|(default, _)| *default)
+                .or(values.first())
+                .map(|(_, value)| value.clone())
+        };
+        match property {
+            "title" => self.title = self.title.take().or(first(&values)),
+            "description" => self.description = self.description.take().or(first(&values)),
+            "rights" => self.rights = self.rights.take().or(first(&values)),
+            "creator" if self.creators.is_empty() => {
+                self.creators = values.into_iter().map(|(_, value)| value).collect();
+            }
+            _ => {}
+        }
+    }
+}
+
+const PROPERTIES: [&str; 4] = ["title", "description", "creator", "rights"];
+
+fn is_ns(resolved: &ResolveResult, namespace: &str) -> bool {
+    matches!(resolved, ResolveResult::Bound(Namespace(ns)) if *ns == namespace)
+}
+
+/// Reads the properties from `doc`, in attribute or element form. A malformed document
+/// yields what came before the fault: an export is no place to refuse a picture over a
+/// sidecar the scan has already warned about.
+pub fn descriptive(doc: &str) -> Descriptive {
+    let mut out = Descriptive::default();
+    let mut reader = NsReader::from_str(doc);
+    let mut open: Option<(String, Vec<(bool, String)>)> = None;
+    let mut item: Option<(bool, String)> = None;
+    loop {
+        let Ok((resolved, event)) = reader.read_resolved_event() else {
+            return out;
+        };
+        let (dc, rdf) = (is_ns(&resolved, DC_NS), is_ns(&resolved, RDF_NS));
+        match event {
+            Event::Eof => return out,
+            Event::Start(e) | Event::Empty(e) if open.is_none() => {
+                if rdf && e.local_name().as_ref() == "Description" {
+                    attributes(&reader, &e, &mut out);
+                }
+                let local = e.local_name();
+                if dc && PROPERTIES.contains(&local.as_ref()) {
+                    open = Some((local.as_ref().to_owned(), Vec::new()));
+                }
+            }
+            Event::Start(e) if rdf && e.local_name().as_ref() == "li" => {
+                item = Some((is_default(&e), String::new()));
+            }
+            Event::Text(text) => {
+                if let Some((_, value)) = &mut item {
+                    value.push_str(&text.into_inner());
+                }
+            }
+            Event::GeneralRef(entity) => {
+                if let Some((_, value)) = &mut item {
+                    value.push_str(&character(entity.as_ref()));
+                }
+            }
+            Event::End(e) => {
+                let local = e.local_name();
+                if rdf && local.as_ref() == "li" {
+                    if let (Some(done), Some((_, values))) = (item.take(), &mut open) {
+                        values.push(done);
+                    }
+                } else if dc
+                    && open.as_ref().is_some_and(|(p, _)| p == local.as_ref())
+                    && let Some((property, values)) = open.take()
+                {
+                    out.set(&property, values);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_default(item: &BytesStart) -> bool {
+    item.attributes()
+        .flatten()
+        .any(|a| a.key.as_ref() == "xml:lang" && a.value.as_ref() == "x-default")
+}
+
+/// A property written as an attribute of a description.
+fn attributes(reader: &NsReader<&[u8]>, description: &BytesStart, out: &mut Descriptive) {
+    for attribute in description.attributes().flatten() {
+        let (resolved, local) = reader.resolver().resolve_attribute(attribute.key);
+        if is_ns(&resolved, DC_NS)
+            && let Ok(value) = quick_xml::escape::unescape(&attribute.value)
+        {
+            out.set(local.as_ref(), vec![(true, value.into_owned())]);
+        }
+    }
+}
+
+/// The text of a predefined or numeric entity; an unknown one stays as written.
+fn character(name: &str) -> String {
+    let code = name
+        .strip_prefix("#x")
+        .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+        .or_else(|| name.strip_prefix('#').and_then(|n| n.parse().ok()));
+    if let Some(c) = code.and_then(char::from_u32) {
+        return c.to_string();
+    }
+    match name {
+        "amp" => "&".into(),
+        "lt" => "<".into(),
+        "gt" => ">".into(),
+        "quot" => "\"".into(),
+        "apos" => "'".into(),
+        other => format!("&{other};"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ELEMENTS: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/">
+   <dc:title><rdf:Alt>
+     <rdf:li xml:lang="de-DE">Titel</rdf:li>
+     <rdf:li xml:lang="x-default">Lake &amp; sky</rdf:li>
+   </rdf:Alt></dc:title>
+   <dc:description><rdf:Alt>
+     <rdf:li xml:lang="x-default">exiftool wrote this</rdf:li>
+   </rdf:Alt></dc:description>
+   <dc:creator><rdf:Seq>
+     <rdf:li>Dan</rdf:li><rdf:li>Ann</rdf:li>
+   </rdf:Seq></dc:creator>
+   <dc:rights><rdf:Alt>
+     <rdf:li xml:lang="fr">Droits</rdf:li>
+   </rdf:Alt></dc:rights>
+   <dc:subject><rdf:Bag><rdf:li>Dog</rdf:li></rdf:Bag></dc:subject>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>"#;
+
+    #[test]
+    fn elements_read_with_x_default_first() {
+        assert_eq!(
+            descriptive(ELEMENTS),
+            Descriptive {
+                title: Some("Lake & sky".into()),
+                description: Some("exiftool wrote this".into()),
+                creators: vec!["Dan".into(), "Ann".into()],
+                rights: Some("Droits".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn attributes_read_whatever_prefix_the_namespace_has() {
+        let doc = r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+          <rdf:Description xmlns:e="http://purl.org/dc/elements/1.1/"
+            e:description="Cap &amp; gown"/></rdf:RDF>"#;
+        assert_eq!(descriptive(doc).description.as_deref(), Some("Cap & gown"));
+    }
+
+    #[test]
+    fn nothing_there_reads_empty_and_a_fault_keeps_what_came_before() {
+        assert!(descriptive("<a/>").is_empty());
+        assert!(descriptive("not xml").is_empty());
+        let broken = r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+           xmlns:dc="http://purl.org/dc/elements/1.1/"><rdf:Description>
+           <dc:title><rdf:Alt><rdf:li>T</rdf:li></rdf:Alt></dc:title>
+           <dc:rights></oops>"#;
+        assert_eq!(descriptive(broken).title.as_deref(), Some("T"));
+    }
+
+    #[test]
+    fn a_namesake_in_another_namespace_is_not_read() {
+        let doc = r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+           xmlns:o="urn:other"><rdf:Description>
+           <o:title><rdf:Alt><rdf:li>No</rdf:li></rdf:Alt></o:title>
+           </rdf:Description></rdf:RDF>"#;
+        assert!(descriptive(doc).is_empty());
+    }
+}

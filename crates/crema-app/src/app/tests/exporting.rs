@@ -288,6 +288,7 @@ fn starting_saves_the_defaults_and_names_each_item_by_the_pattern() {
             captured: meta.captured,
             rating: Rating::new(4).unwrap(),
             keywords,
+            descriptive: Default::default(),
         })
     );
 
@@ -551,4 +552,32 @@ fn question_mark_toggles_the_help_and_never_covers_another_dialog() {
         matches!(h.app.dialog, Some(Dialog::Trash(_))),
         "the trash prompt stays"
     );
+}
+
+#[test]
+fn an_export_keeping_metadata_carries_what_describes_the_picture() {
+    let dir = TempDir::new("export-descriptive");
+    let jpeg = dir.copy("IMG_4002.JPG");
+    fs::write(
+        jpeg.with_file_name("IMG_4002.JPG.xmp"),
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF
+             xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+           <rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/">
+            <dc:description><rdf:Alt>
+             <rdf:li xml:lang="x-default">exiftool wrote this</rdf:li>
+            </rdf:Alt></dc:description>
+            <dc:creator><rdf:Seq><rdf:li>Dan</rdf:li></rdf:Seq></dc:creator>
+           </rdf:Description></rdf:RDF></x:xmpmeta>"#,
+    )
+    .unwrap();
+    let mut h = Harness::open(dir);
+    let out = h.dir.path().join("out");
+    open_over(&mut h, &[0], &out);
+    h.key("Enter");
+    h.run_exports();
+    let written = out.join(&names_in(&out)[0]);
+    let packet = crema_io::embedded_xmp(&written).unwrap().expect("a packet");
+    let found = xmp::descriptive(&packet);
+    assert_eq!(found.description.as_deref(), Some("exiftool wrote this"));
+    assert_eq!(found.creators, ["Dan"]);
 }

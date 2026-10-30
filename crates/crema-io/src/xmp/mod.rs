@@ -1,6 +1,7 @@
 //! Sidecar reading and patching. The writer never re-serializes a document: it splices new
 //! values into the original bytes, so properties written by other apps survive untouched.
 
+mod descriptive;
 mod edits;
 mod scan;
 
@@ -16,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use crema_core::{Asset, EditParams, Flag, Keyword, KeywordPath, Rating};
 
+pub use descriptive::{Descriptive, descriptive};
 pub use edits::{EditsError, decode_edits, encode_edits};
 use edits::{MergeError, merge_edits};
 pub use scan::CREMA_NS;
@@ -604,6 +606,14 @@ pub fn read(asset: &Asset) -> Result<Sidecar, XmpError> {
         Some(doc) => parse(&doc),
         None => Ok(Sidecar::default()),
     }
+}
+
+/// What the asset's current document (see [`read`]) says describes the picture.
+pub fn read_descriptive(asset: &Asset) -> Descriptive {
+    current_document(asset)
+        .ok()
+        .flatten()
+        .map_or_else(Descriptive::default, |doc| descriptive(&doc))
 }
 
 /// Patches the asset's current document (see [`read`]) into its sidecar: a one-job

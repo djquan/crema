@@ -15,7 +15,7 @@ use unicode_normalization::char::is_combining_mark;
 
 use crate::embedded::JPEG_XMP_SIGNATURE;
 use crate::icc::SRGB;
-use crate::xmp::{escape_text, keyword_bags, write_atomically};
+use crate::xmp::{Descriptive, escape_text, keyword_bags, write_atomically};
 
 /// The `iTXt` keyword, compression flag and method, and empty language and translated
 /// keyword that mark a PNG's XMP packet.
@@ -255,6 +255,7 @@ pub struct KeptMetadata {
     pub captured: Option<CaptureTime>,
     pub rating: Rating,
     pub keywords: BTreeSet<KeywordPath>,
+    pub descriptive: Descriptive,
 }
 
 /// Everything an export says about itself besides its pixels. The resolution is always
@@ -625,8 +626,9 @@ impl Seek for Head {
     }
 }
 
-/// The XMP packet: the kept rating and keywords, written as a sidecar holds them, and the
-/// copyright as `dc:rights`, marked as rights-managed. `None` when there is neither.
+/// The XMP packet: the kept rating, keywords, and descriptive properties, written as a
+/// sidecar holds them, and the copyright as `dc:rights`, marked as rights-managed, in place
+/// of any kept rights. `None` when there is neither.
 fn xmp_packet(tags: &Tags) -> Option<String> {
     if tags.kept.is_none() && tags.copyright.is_none() {
         return None;
@@ -641,8 +643,17 @@ fn xmp_packet(tags: &Tags) -> Option<String> {
             .collect();
         format!("\n   <{property}>\n    <rdf:Bag>{items}\n    </rdf:Bag>\n   </{property}>")
     };
-    let keywords = tags.kept.is_some_and(|kept| !kept.keywords.is_empty());
-    if keywords || tags.copyright.is_some() {
+    let alt = |property: &str, value: &str| {
+        format!(
+            "\n   <{property}>\n    <rdf:Alt>\n     <rdf:li xml:lang=\"x-default\">{}</rdf:li>\
+             \n    </rdf:Alt>\n   </{property}>",
+            escape_text(value)
+        )
+    };
+    let describes = tags
+        .kept
+        .is_some_and(|kept| !kept.keywords.is_empty() || !kept.descriptive.is_empty());
+    if describes || tags.copyright.is_some() {
         namespaces.push_str("\n    xmlns:dc=\"http://purl.org/dc/elements/1.1/\"");
     }
     if let Some(kept) = tags.kept {
@@ -656,15 +667,31 @@ fn xmp_packet(tags: &Tags) -> Option<String> {
             namespaces.push_str("\n    xmlns:lr=\"http://ns.adobe.com/lightroom/1.0/\"");
             properties.push_str(&bag("lr:hierarchicalSubject", &paths));
         }
+        let described = &kept.descriptive;
+        if let Some(title) = &described.title {
+            properties.push_str(&alt("dc:title", title));
+        }
+        if let Some(description) = &described.description {
+            properties.push_str(&alt("dc:description", description));
+        }
+        if !described.creators.is_empty() {
+            let items: String = described
+                .creators
+                .iter()
+                .map(|item| format!("\n     <rdf:li>{}</rdf:li>", escape_text(item)))
+                .collect();
+            properties.push_str(&format!(
+                "\n   <dc:creator>\n    <rdf:Seq>{items}\n    </rdf:Seq>\n   </dc:creator>"
+            ));
+        }
+        if let (Some(rights), None) = (&described.rights, tags.copyright) {
+            properties.push_str(&alt("dc:rights", rights));
+        }
     }
     if let Some(copyright) = tags.copyright {
         namespaces.push_str("\n    xmlns:xmpRights=\"http://ns.adobe.com/xap/1.0/rights/\"");
         attributes.push_str("\n    xmpRights:Marked=\"True\"");
-        properties.push_str(&format!(
-            "\n   <dc:rights>\n    <rdf:Alt>\n     <rdf:li xml:lang=\"x-default\">{}</rdf:li>\
-             \n    </rdf:Alt>\n   </dc:rights>",
-            escape_text(copyright.as_str())
-        ));
+        properties.push_str(&alt("dc:rights", copyright.as_str()));
     }
     Some(format!(
         "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n\
@@ -854,6 +881,41 @@ mod tests {
         .unwrap();
         assert!(rating.contains("xmp:Rating=\"2\""));
         assert!(!rating.contains("dc:rights") && !rating.contains("xmpRights"));
+    }
+
+    #[test]
+    fn the_packet_carries_what_describes_the_picture_and_a_new_copyright_wins() {
+        let kept = KeptMetadata {
+            descriptive: Descriptive {
+                title: Some("Lake".into()),
+                description: Some("A & B".into()),
+                creators: vec!["Dan".into(), "Ann".into()],
+                rights: Some("Old".into()),
+            },
+            ..KeptMetadata::default()
+        };
+        let packet = xmp_packet(&Tags {
+            kept: Some(&kept),
+            ..Tags::default()
+        })
+        .unwrap();
+        assert_eq!(
+            crate::xmp::descriptive(&packet),
+            kept.descriptive,
+            "{packet}"
+        );
+        let copyright = Copyright::new("New").unwrap();
+        let packet = xmp_packet(&Tags {
+            kept: Some(&kept),
+            copyright: Some(&copyright),
+            ..Tags::default()
+        })
+        .unwrap();
+        assert_eq!(
+            crate::xmp::descriptive(&packet).rights.as_deref(),
+            Some("New")
+        );
+        assert_eq!(packet.matches("dc:rights>").count(), 2, "one dc:rights");
     }
 
     /// The streamed TIFF is byte for byte what the EXIF writer makes holding every strip in
