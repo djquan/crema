@@ -13,7 +13,7 @@ pub use config::{
 };
 pub use export::{
     ExportItem, ExportSettings, NameFields, NamePattern, PatternError, develop, export_batch,
-    export_item, extension, write_new,
+    extension, write_new,
 };
 pub use pool::{JobPanicked, PoolResults, PriorityPool, thumb_workers};
 pub use scan::{

@@ -247,6 +247,34 @@ fn cancelling_stops_before_the_next_item() {
 }
 
 #[test]
+fn a_batch_cancelled_before_it_starts_writes_nothing() {
+    let dir = TempDir::new("batch-cancel-first");
+    let source = dir.copy_fixture("IMG_4002.JPG", "IMG_4002.JPG");
+    let settings = ExportSettings {
+        format: ExportFormat::Jpeg(JpegQuality::new(80).unwrap()),
+        long_edge: NonZeroU32::new(200),
+        folder: dir.path().join("out"),
+    };
+    let items: Vec<ExportItem> = (0..2)
+        .map(|i| ExportItem {
+            source: source.clone(),
+            edits: EditParams::default(),
+            stem: format!("n{i}"),
+            metadata: None,
+        })
+        .collect();
+    let mut done = Vec::new();
+    assert!(export_batch(
+        &items,
+        &settings,
+        &AtomicBool::new(true),
+        |i, _| { done.push(i) }
+    ));
+    assert!(done.is_empty());
+    assert!(!dir.path().join("out").exists());
+}
+
+#[test]
 fn kept_metadata_reaches_the_file() {
     let dir = TempDir::new("batch-meta");
     let source = dir.copy_fixture("P8050110.JPG", "P8050110.JPG");

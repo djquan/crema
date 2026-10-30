@@ -8,6 +8,8 @@ use std::num::NonZeroU32;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::thread;
 
 use crema_core::{CaptureTime, EditParams, Rating};
 use crema_io::{DecodeError, ExportFormat, KeptMetadata, Rgb16Image, decode, encode};
@@ -232,11 +234,53 @@ pub struct ExportSettings {
     pub folder: PathBuf,
 }
 
-/// Renders, encodes, and writes one item, returning the path written.
-pub fn export_item(item: &ExportItem, settings: &ExportSettings) -> Result<PathBuf, String> {
+/// Exports `items` in order, calling `done` with each one's index and outcome. The next item
+/// renders while the last one encodes and writes, so at most two rendered images are held at
+/// once, and files are written in order. Stops before writing the next item once `cancel` is
+/// set, dropping a render in flight; returns whether it was. A panic fails only the item it
+/// happened in.
+pub fn export_batch(
+    items: &[ExportItem],
+    settings: &ExportSettings,
+    cancel: &AtomicBool,
+    mut done: impl FnMut(usize, Result<PathBuf, String>),
+) -> bool {
+    thread::scope(|scope| {
+        let (rendered, renders) = mpsc::sync_channel(0);
+        scope.spawn(move || {
+            for item in items {
+                if cancel.load(Ordering::Relaxed) || rendered.send(render(item, settings)).is_err()
+                {
+                    return;
+                }
+            }
+        });
+        for (index, (item, image)) in items.iter().zip(renders).enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let outcome = image.and_then(|image| contained(item, || write(item, settings, &image)));
+            done(index, outcome);
+        }
+    });
+    cancel.load(Ordering::Relaxed)
+}
+
+fn render(item: &ExportItem, settings: &ExportSettings) -> Result<Rgb16Image, String> {
+    contained(item, || {
+        develop(&item.source, &item.edits, settings.long_edge)
+            .map_err(|e| format!("{}: {e}", item.source.display()))
+    })
+}
+
+/// Encodes `image` and writes it under a name of its own, returning the path written.
+fn write(
+    item: &ExportItem,
+    settings: &ExportSettings,
+    image: &Rgb16Image,
+) -> Result<PathBuf, String> {
     let label = |e: &dyn fmt::Display| format!("{}: {e}", item.source.display());
-    let image = develop(&item.source, &item.edits, settings.long_edge).map_err(|e| label(&e))?;
-    let bytes = encode(&image, settings.format, item.metadata.as_ref()).map_err(|e| label(&e))?;
+    let bytes = encode(image, settings.format, item.metadata.as_ref()).map_err(|e| label(&e))?;
     fs::create_dir_all(&settings.folder).map_err(|e| label(&e))?;
     write_new(
         &settings.folder,
@@ -247,24 +291,9 @@ pub fn export_item(item: &ExportItem, settings: &ExportSettings) -> Result<PathB
     .map_err(|e| format!("{}: {e}", settings.folder.display()))
 }
 
-/// Exports `items` in order, calling `done` with each one's index and outcome. Stops before
-/// the next item once `cancel` is set; returns whether it was. A panic fails only the item
-/// it happened in.
-pub fn export_batch(
-    items: &[ExportItem],
-    settings: &ExportSettings,
-    cancel: &AtomicBool,
-    mut done: impl FnMut(usize, Result<PathBuf, String>),
-) -> bool {
-    for (index, item) in items.iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            return true;
-        }
-        let outcome = panic::catch_unwind(AssertUnwindSafe(|| export_item(item, settings)))
-            .unwrap_or_else(|_| Err(format!("{}: the export crashed", item.source.display())));
-        done(index, outcome);
-    }
-    cancel.load(Ordering::Relaxed)
+fn contained<T>(item: &ExportItem, run: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    panic::catch_unwind(AssertUnwindSafe(run))
+        .unwrap_or_else(|_| Err(format!("{}: the export crashed", item.source.display())))
 }
 
 #[cfg(test)]
