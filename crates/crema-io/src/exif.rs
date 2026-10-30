@@ -3,6 +3,7 @@ use std::collections::hash_map::Entry;
 use std::fs;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crema_core::{CameraInfo, CaptureTime, ExposureInfo, Format, Orientation, RawKind};
 use exif::{In, Tag, Value};
@@ -14,7 +15,7 @@ use rawler::formats::tiff::{GenericTiffReader, Rational, SRational};
 use rawler::rawsource::RawSource;
 use rawler::tags::{DngTag, TiffCommonTag};
 
-use crate::decode::{DecodeError, HEAD, classify, contain, head_source, open_raw, raw_error};
+use crate::decode::{DecodeError, HEAD, classify, contain, open_raw, raw_error};
 
 /// The info-panel facts about a file. Every field is optional because cameras and editors
 /// omit them freely.
@@ -96,9 +97,37 @@ pub fn read_shot_info(path: &Path) -> Result<ShotInfo, ExifError> {
 /// 4 MB on a Leica.
 fn partial_shot_info(path: &Path, kind: RawKind) -> Option<ShotInfo> {
     match kind {
-        RawKind::Arw | RawKind::Orf => shot_from_source(path, &head_source(path, HEAD)?),
+        RawKind::Arw | RawKind::Orf => head_shot_info(path),
         RawKind::Dng => dng_shot_info(path, Blocks::new(fs::File::open(path).ok()?).ok()?),
         _ => None,
+    }
+}
+
+/// The first head tried for an ARW's or ORF's metadata. Every ARW in the library holds it in
+/// its first 256 KB; ORFs need up to 2 MB.
+const FIRST_HEAD: u64 = 256 << 10;
+
+/// The shot info of an ARW or ORF from its first `FIRST_HEAD` bytes, doubled up to `HEAD`
+/// until rawler can read it. Across a whole library, a head too short made rawler fail rather
+/// than leave fields out, and the first head that succeeded matched the full read.
+fn head_shot_info(path: &Path) -> Option<ShotInfo> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut head = Vec::new();
+    let mut len = FIRST_HEAD;
+    loop {
+        let wanted = len - head.len() as u64;
+        let read = (&mut file).take(wanted).read_to_end(&mut head).ok()? as u64;
+        let shared = Arc::new(head);
+        let source = RawSource::new_from_shared_vec(Arc::clone(&shared)).with_path(path);
+        if let Some(info) = shot_from_source(path, &source) {
+            return Some(info);
+        }
+        if len >= HEAD || read < wanted {
+            return None;
+        }
+        drop(source);
+        head = Arc::into_inner(shared)?;
+        len *= 2;
     }
 }
 
@@ -464,6 +493,7 @@ pub(crate) fn parse_exif_datetime(text: &str) -> Option<CaptureTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decode::head_source;
     use crate::fixture;
     use std::io::Cursor;
 
@@ -587,6 +617,21 @@ mod tests {
                 "{name}: read {} of {len} bytes",
                 file.read
             );
+        }
+    }
+
+    #[test]
+    fn a_head_grows_until_it_holds_the_metadata() {
+        for (name, fits_first) in [
+            ("DSC00294.ARW", true),
+            ("P8020007.ORF", false),
+            ("P8050110.ORF", false),
+        ] {
+            let path = fixture(name);
+            let first = shot_from_source(&path, &head_source(&path, FIRST_HEAD).unwrap());
+            assert_eq!(first.is_some(), fits_first, "{name}");
+            let full = ShotInfo::from(read_exif(&path).unwrap());
+            assert_eq!(head_shot_info(&path), Some(full), "{name}");
         }
     }
 
