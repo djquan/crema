@@ -458,7 +458,12 @@ impl App {
             Dialog::Help => self.help_card(),
             Dialog::Unsaved => self.unsaved_card(),
         };
-        opaque(center(card).style(style::backdrop))
+        // A card taller than a small window scrolls instead of running off its bottom.
+        opaque(
+            center(scrollable(card).height(iced::Shrink))
+                .padding(16)
+                .style(style::backdrop),
+        )
     }
 }
 
