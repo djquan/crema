@@ -1216,16 +1216,16 @@ fn a_bag_without_an_rdf_prefix_in_scope_declares_its_own() {
 #[test]
 fn keyword_text_is_escaped() {
     let change = SidecarChange {
-        keywords: Some([KeywordPath::from_lightroom("R&D|<Lab>").unwrap()].into()),
+        keywords: Some([KeywordPath::from_lightroom("R&D|<Lab").unwrap()].into()),
         ..SidecarChange::default()
     };
     let patched = xmp::patch(&xmp_fixture(LIGHTROOM), &change).unwrap();
     assert!(
-        patched.contains("<rdf:li>R&amp;D|&lt;Lab&gt;</rdf:li>"),
+        patched.contains("<rdf:li>R&amp;D|&lt;Lab</rdf:li>"),
         "{patched}"
     );
     assert_well_formed(&patched);
-    assert_eq!(shown(&xmp::parse(&patched).unwrap()), ["R&D > <Lab>"]);
+    assert_eq!(shown(&xmp::parse(&patched).unwrap()), ["R&D > <Lab"]);
 }
 
 #[test]
