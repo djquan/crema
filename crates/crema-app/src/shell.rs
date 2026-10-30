@@ -347,6 +347,18 @@ impl Shell {
                 }
                 Task::none()
             }
+            Effect::CheckRoot {
+                generation,
+                root,
+                by,
+            } => background(move || {
+                thread::sleep(by.delay());
+                Event::App(Message::RootChecked {
+                    generation,
+                    present: root.is_dir(),
+                    by,
+                })
+            }),
             Effect::RetryWrites { round, after } => background(move || {
                 thread::sleep(after);
                 Event::App(Message::RetryWrites(round))

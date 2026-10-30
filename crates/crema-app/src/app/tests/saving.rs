@@ -470,3 +470,54 @@ fn a_locked_sidecar_another_app_rewrites_readable_unlocks_on_focus() {
         "and lock again"
     );
 }
+
+/// Moves the folder away, as ejecting its volume would, and back.
+fn eject(h: &Harness) -> PathBuf {
+    let away = h.dir.path().with_extension("ejected");
+    fs::rename(h.dir.path(), &away).unwrap();
+    away
+}
+
+#[test]
+fn a_folder_that_vanishes_shows_unavailable_on_focus_and_recovers_on_the_timer() {
+    let mut h = Harness::fixtures();
+    rate(&mut h, &[A], "4");
+    h.flush_writes();
+    assert!(
+        !h.root_timers.is_empty(),
+        "the open folder is checked on a timer"
+    );
+    let away = eject(&h);
+
+    h.send(Message::WindowFocused);
+    let notice = h.app.unsaved_notice().unwrap_or_default();
+    assert!(
+        notice.contains("is unavailable"),
+        "known without a write: {notice:?}"
+    );
+    assert_eq!(h.meta(A).rating.stars(), 4, "nothing is read back as empty");
+
+    rate(&mut h, &[A], "2");
+    assert!(h.writes.is_empty(), "the change waits for the folder");
+    assert_eq!(h.meta(A).rating.stars(), 2);
+
+    fs::rename(&away, h.dir.path()).unwrap();
+    h.tick_root();
+    assert!(!h.root_timers.is_empty(), "the timer keeps checking");
+    h.flush_writes();
+    assert!(h.app.saves().is_empty(), "{:?}", h.app.unsaved_notice());
+    assert_eq!(h.app.unsaved_notice(), None);
+    assert_eq!(rating_on_disk(&h, A), 2, "the waiting change saved");
+}
+
+#[test]
+fn the_timer_alone_finds_a_vanished_folder() {
+    let mut h = Harness::fixtures();
+    let away = eject(&h);
+    h.tick_root();
+    let notice = h.app.unsaved_notice().unwrap_or_default();
+    assert!(notice.contains("is unavailable"), "{notice:?}");
+    fs::rename(&away, h.dir.path()).unwrap();
+    h.send(Message::WindowFocused);
+    assert_eq!(h.app.unsaved_notice(), None, "focus finds it back too");
+}

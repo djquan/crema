@@ -198,6 +198,25 @@ pub struct Reread {
     pub edits_lock: Option<EditsLock>,
 }
 
+/// What asked whether the open folder is still there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RootCheck {
+    /// The window came to the front: check now.
+    Focus,
+    /// The slow timer, which checks again each time.
+    Timer,
+}
+
+impl RootCheck {
+    /// How long to wait before checking.
+    pub fn delay(self) -> std::time::Duration {
+        match self {
+            RootCheck::Focus => std::time::Duration::ZERO,
+            RootCheck::Timer => std::time::Duration::from_secs(5),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Message {
     Scanned {
@@ -243,6 +262,12 @@ pub enum Message {
     ScrollTo(f32),
     WindowResized(Size),
     WindowFocused,
+    /// Whether the open folder is there, as a check found it.
+    RootChecked {
+        generation: u64,
+        present: bool,
+        by: RootCheck,
+    },
     /// The window lost focus, so a drag in progress can no longer be finished in it.
     WindowUnfocused,
     Sort(SortChoice),
@@ -403,6 +428,12 @@ pub enum Effect {
     DropWrites(Vec<AssetId>),
     /// Write what is waiting now instead of after the debounce, as when quitting.
     FlushWrites,
+    /// Send `Message::RootChecked` saying whether `root` is there, after `by`'s delay.
+    CheckRoot {
+        generation: u64,
+        root: PathBuf,
+        by: RootCheck,
+    },
     /// Send `Message::RetryWrites(round)` after `after`.
     RetryWrites {
         round: u32,
@@ -720,7 +751,12 @@ impl App {
                 effects.extend(self.refresh_thumbs());
                 effects
             }
-            Message::WindowFocused => self.recheck(),
+            Message::WindowFocused => self.check_root(RootCheck::Focus),
+            Message::RootChecked {
+                generation,
+                present,
+                by,
+            } => self.root_checked(generation, present, by),
             Message::WindowUnfocused => self.end_drag(),
             Message::Sort(SortChoice(key)) => {
                 self.config.last_query.sort = key;
@@ -1061,6 +1097,44 @@ impl App {
             generation: self.scan_generation,
             root: self.config.roots[index].clone(),
         });
+        effects.extend(self.check_root(RootCheck::Timer));
+        effects
+    }
+
+    /// Asks whether the open folder is still there: a volume can be ejected under it.
+    fn check_root(&self, by: RootCheck) -> Vec<Effect> {
+        let Some(root) = self.folder.and_then(|i| self.config.roots.get(i)) else {
+            return Vec::new();
+        };
+        vec![Effect::CheckRoot {
+            generation: self.scan_generation,
+            root: root.path.clone(),
+            by,
+        }]
+    }
+
+    /// A vanished folder holds writes back and shows as unavailable; once it is back the
+    /// writes go out and sidecars are read again. Its sidecars are not read while it is
+    /// gone, which would show every rating as cleared.
+    fn root_checked(&mut self, generation: u64, present: bool, by: RootCheck) -> Vec<Effect> {
+        if generation != self.scan_generation {
+            return Vec::new();
+        }
+        let Some(root) = self.folder.and_then(|i| self.config.roots.get(i)) else {
+            return Vec::new();
+        };
+        let mut effects = Vec::new();
+        if !present {
+            self.saves.folder_missing = Some(root.path.clone());
+        } else if self.saves.folder_missing.as_ref() == Some(&root.path) {
+            effects.extend(self.saves.retry());
+            effects.extend(self.recheck());
+        } else if by == RootCheck::Focus {
+            effects.extend(self.recheck());
+        }
+        if by == RootCheck::Timer {
+            effects.extend(self.check_root(RootCheck::Timer));
+        }
         effects
     }
 

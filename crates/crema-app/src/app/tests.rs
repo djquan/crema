@@ -40,6 +40,8 @@ struct Harness {
     retries: Vec<(u32, Duration)>,
     flushes: usize,
     exits: usize,
+    /// Timed checks of the open folder, run by `tick_root`.
+    root_timers: Vec<(u64, PathBuf)>,
 }
 
 impl Harness {
@@ -68,6 +70,7 @@ impl Harness {
             retries: Vec::new(),
             flushes: 0,
             exits: 0,
+            root_timers: Vec::new(),
         };
         harness.perform(effects);
         harness
@@ -148,8 +151,33 @@ impl Harness {
                 Effect::Focus(id) => self.focuses.push(id),
                 Effect::RetryWrites { round, after } => self.retries.push((round, after)),
                 Effect::FlushWrites => self.flushes += 1,
+                Effect::CheckRoot {
+                    generation,
+                    root,
+                    by: RootCheck::Focus,
+                } => self.send(Message::RootChecked {
+                    generation,
+                    present: root.is_dir(),
+                    by: RootCheck::Focus,
+                }),
+                Effect::CheckRoot {
+                    generation,
+                    root,
+                    by: RootCheck::Timer,
+                } => self.root_timers.push((generation, root)),
                 Effect::Exit => self.exits += 1,
             }
+        }
+    }
+
+    /// Fires the timed folder checks waiting now.
+    fn tick_root(&mut self) {
+        for (generation, root) in std::mem::take(&mut self.root_timers) {
+            self.send(Message::RootChecked {
+                generation,
+                present: root.is_dir(),
+                by: RootCheck::Timer,
+            });
         }
     }
 

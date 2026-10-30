@@ -131,7 +131,7 @@ impl Saves {
     }
 
     /// Writes every failed change again, with everything it holds.
-    fn retry(&mut self) -> Vec<Effect> {
+    pub(super) fn retry(&mut self) -> Vec<Effect> {
         self.folder_missing = None;
         let mut effects = Vec::new();
         for (&id, unsaved) in &mut self.unsaved {
@@ -327,16 +327,20 @@ impl App {
     /// `3 changes not saved: Read-only file system (os error 30)`, or the missing folder.
     pub fn unsaved_notice(&self) -> Option<String> {
         let failed = self.saves.failed().count();
-        if failed == 0 {
-            return None;
-        }
         let noun = if failed == 1 { "change" } else { "changes" };
         let count = super::thousands(failed);
-        if let Some(folder) = &self.saves.folder_missing {
-            return Some(format!(
-                "{} is unavailable; {count} {noun} wait to be saved",
-                folder.display()
-            ));
+        match &self.saves.folder_missing {
+            Some(folder) if failed == 0 => {
+                return Some(format!("{} is unavailable", folder.display()));
+            }
+            Some(folder) => {
+                return Some(format!(
+                    "{} is unavailable; {count} {noun} wait to be saved",
+                    folder.display()
+                ));
+            }
+            None if failed == 0 => return None,
+            None => {}
         }
         let reasons = self.saves.reasons();
         let (reason, _) = &reasons[0];
