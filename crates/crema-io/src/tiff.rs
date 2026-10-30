@@ -20,7 +20,8 @@ pub(crate) struct Tiff<R> {
 }
 
 impl<R: Read + Seek> Tiff<R> {
-    /// Reads the header. `None` when `reader` does not hold a TIFF.
+    /// Reads the header. `None` when `reader` does not hold a TIFF, or its IFD0 offset points
+    /// into the header.
     pub(crate) fn open(mut reader: R) -> io::Result<Option<Tiff<R>>> {
         let len = reader.seek(SeekFrom::End(0))?;
         if len < 8 {
@@ -44,7 +45,7 @@ impl<R: Read + Seek> Tiff<R> {
             return Ok(None);
         }
         let ifd0 = tiff.u32(&header[4..8]);
-        Ok(Some(Tiff { ifd0, ..tiff }))
+        Ok((ifd0 >= 8).then_some(Tiff { ifd0, ..tiff }))
     }
 
     pub(crate) fn ifd0(&self) -> u32 {

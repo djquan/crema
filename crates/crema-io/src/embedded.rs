@@ -87,7 +87,7 @@ fn tiff_xmp(reader: &mut (impl Read + Seek)) -> io::Result<Option<Vec<u8>>> {
     if entry.kind != 1 && entry.kind != 7 {
         return Ok(None);
     }
-    tiff.value(entry)
+    Ok(tiff.value(entry)?.filter(|packet| !packet.is_empty()))
 }
 
 #[cfg(test)]
@@ -225,6 +225,22 @@ mod tests {
             }
         }
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_empty_packet_or_an_ifd0_inside_the_header_has_none() {
+        assert_eq!(
+            tiff_xmp(&mut Cursor::new(tiff_with_tag(true, 7, b""))).unwrap(),
+            None
+        );
+        for ifd0 in 0..8u32 {
+            let mut tiff = tiff_with_tag(true, 7, b"<x:xmpmeta/>");
+            tiff[4..8].copy_from_slice(&ifd0.to_le_bytes());
+            assert!(
+                Tiff::open(Cursor::new(tiff)).unwrap().is_none(),
+                "IFD0 at {ifd0} lies in the header"
+            );
+        }
     }
 
     #[test]
