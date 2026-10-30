@@ -346,6 +346,32 @@ fn cancelling_stops_before_the_next_item() {
 }
 
 #[test]
+fn a_panic_outside_any_item_ends_the_batch_instead_of_unwinding_into_the_caller() {
+    let dir = TempDir::new("batch-panic");
+    let source = dir.copy_fixture("IMG_4002.JPG", "IMG_4002.JPG");
+    let settings = ExportSettings {
+        format: ExportFormat::Jpeg(JpegQuality::new(80).unwrap()),
+        long_edge: NonZeroU32::new(100),
+        border: None,
+        dpi: Dpi::default(),
+        copyright: None,
+        folder: dir.path().join("out"),
+    };
+    let items: Vec<ExportItem> = (0..3)
+        .map(|i| ExportItem {
+            source: source.clone(),
+            edits: EditParams::default(),
+            stem: format!("n{i}"),
+            metadata: None,
+        })
+        .collect();
+    let cancelled = export_batch(&items, &settings, &AtomicBool::new(false), |i, _| {
+        assert_ne!(i, 1, "the caller's own bug");
+    });
+    assert!(cancelled, "two items went undone");
+}
+
+#[test]
 fn a_cancel_after_the_last_write_is_not_a_cancelled_batch() {
     let dir = TempDir::new("batch-cancel-last");
     let source = dir.copy_fixture("IMG_4002.JPG", "IMG_4002.JPG");

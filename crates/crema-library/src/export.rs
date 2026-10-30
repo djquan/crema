@@ -324,7 +324,8 @@ const ENCODERS: usize = 3;
 /// images wait or encode at once. Files take their final names in item order, so a name two
 /// items want goes to the earlier. Stops before placing the next item once `cancel` is set,
 /// dropping whatever is in flight; returns whether that left any item undone. A panic fails
-/// only the item it happened in.
+/// only the item it happened in, and one outside any item ends the batch as a cancel would,
+/// so a caller waiting for the batch always hears the end of it.
 pub fn export_batch(
     items: &[ExportItem],
     settings: &ExportSettings,
@@ -332,6 +333,19 @@ pub fn export_batch(
     mut done: impl FnMut(usize, Result<PathBuf, String>),
 ) -> bool {
     let mut finished = 0;
+    let ran = panic::catch_unwind(AssertUnwindSafe(|| {
+        run_batch(items, settings, cancel, &mut done, &mut finished)
+    }));
+    ran.is_err() || finished < items.len()
+}
+
+fn run_batch(
+    items: &[ExportItem],
+    settings: &ExportSettings,
+    cancel: &AtomicBool,
+    done: &mut impl FnMut(usize, Result<PathBuf, String>),
+    finished: &mut usize,
+) {
     let (rendered, renders) = mpsc::sync_channel(0);
     let renders = Mutex::new(renders);
     thread::scope(|scope| {
@@ -380,11 +394,12 @@ pub fn export_batch(
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
-            done(index, outcome.and_then(|temp| place(item, settings, temp)));
-            finished += 1;
+            let placed =
+                outcome.and_then(|temp| contained(&item.source, || place(item, settings, temp)));
+            done(index, placed);
+            *finished += 1;
         }
     });
-    finished < items.len()
 }
 
 fn render(item: &ExportItem, settings: &ExportSettings) -> Result<Rgb16Image, String> {
