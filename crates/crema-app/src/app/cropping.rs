@@ -5,7 +5,7 @@ use crema_core::{EditParams, Geometry};
 use crema_pipeline::crop::{self, Canvas};
 
 use super::{App, CropEdit, Effect};
-use crate::crop::{CropSession, grip_at};
+use crate::crop::{CropSession, grip_at, turned};
 use crate::panel::Knob;
 use crate::viewer::{Pointer, Quality, Zoom};
 
@@ -99,18 +99,8 @@ impl App {
             viewer.crop_press = None;
             return self.render(Quality::Full);
         }
-        let source = viewer.source_size();
         self.change(|e| {
-            let before = shown_geometry(e);
-            let mut after = Geometry {
-                rotation: crop::turned(before.rotation, clockwise),
-                ..before.clone()
-            };
-            after.crop = source.and_then(|(w, h)| {
-                let rect = Canvas::new(w, h, &before).rect(before.crop);
-                Canvas::new(w, h, &after).crop(crop::turn(rect, clockwise))
-            });
-            e.geometry.params = after;
+            e.geometry.params = turned(&shown_geometry(e), clockwise);
             e.geometry.enabled = true;
         })
     }
@@ -166,7 +156,8 @@ impl App {
 
 /// Sets `knob` on `edits`. The straighten slider keeps the crop where it was on the
 /// picture, shrunk about its center only as far as the new angle needs, measured from
-/// `base`, the geometry the change started from.
+/// `base`, the geometry the change started from. That needs the decoded `source`'s size;
+/// until then the angle stays as it is.
 pub(super) fn set_knob(
     edits: &mut EditParams,
     knob: Knob,
@@ -174,15 +165,17 @@ pub(super) fn set_knob(
     base: &Geometry,
     source: Option<(u32, u32)>,
 ) {
-    knob.set(edits, value);
     if knob != Knob::Straighten {
+        knob.set(edits, value);
         return;
     }
-    if let Some((w, h)) = source {
-        let rect = Canvas::new(w, h, base).rect(base.crop);
-        let after = Canvas::new(w, h, &edits.geometry.params);
-        edits.geometry.params.crop = after.crop(crop::refit(&after, rect));
-    }
+    let Some((w, h)) = source else {
+        return;
+    };
+    knob.set(edits, value);
+    let rect = Canvas::new(w, h, base).rect(base.crop);
+    let after = Canvas::new(w, h, &edits.geometry.params);
+    edits.geometry.params.crop = after.crop(crop::refit(&after, rect));
 }
 
 /// The geometry the picture shows: none while the module is off.

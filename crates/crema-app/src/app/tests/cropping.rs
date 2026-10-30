@@ -285,6 +285,78 @@ fn a_quarter_turn_outside_the_tool_keeps_the_crop_as_one_entry() {
     assert_eq!(h.viewer().full(), Some(cropped), "each turn was one entry");
 }
 
+/// Crops `JPEG` to a tilted, off-center rectangle, closes the viewer, and opens it again
+/// without decoding. Returns the stored crop.
+fn reopened_cropped(h: &mut Harness) -> Geometry {
+    h.view(JPEG);
+    h.send(Message::SetKnob(Knob::Straighten, 6.0));
+    h.key("c");
+    let full = session(h).rect();
+    drag(
+        h,
+        Handle::TopLeft.point(full),
+        (full.x + 900.0, full.y + 400.0),
+        4,
+    );
+    h.key("Enter");
+    let stored = geometry(h);
+    assert!(stored.crop.is_some());
+    h.send(Message::Action(Action::Close));
+    h.send(Message::CellOpened(h.id(JPEG)));
+    assert!(h.viewer().source_size().is_none(), "still decoding");
+    stored
+}
+
+#[test]
+fn a_quarter_turn_before_the_decode_turns_the_crop_with_the_picture() {
+    let mut h = Harness::fixtures();
+    let stored = reopened_cropped(&mut h);
+    h.key("]");
+    let turned = geometry(&h);
+    assert_eq!(turned.rotation, Rotation::Deg90);
+    h.load();
+    h.render_all();
+    let (w, hh) = h.viewer().source_size().unwrap();
+    let canvas = |g: &Geometry| crema_pipeline::crop::Canvas::new(w, hh, g);
+    let before = canvas(&stored).rect(stored.crop);
+    let want = Rect {
+        x: -before.bottom(),
+        y: before.x,
+        width: before.height,
+        height: before.width,
+    };
+    assert!(
+        near(canvas(&turned).rect(turned.crop), want, 0.05),
+        "the same pixels, turned: {turned:?} from {stored:?}"
+    );
+    h.key("[");
+    let back = geometry(&h);
+    assert_eq!(back.rotation, Rotation::Deg0);
+    assert!(
+        near(canvas(&back).rect(back.crop), canvas(&stored).rect(stored.crop), 0.05),
+        "and back: {back:?} from {stored:?}"
+    );
+}
+
+#[test]
+fn straightening_waits_for_the_decode_and_leaves_the_crop_alone() {
+    let mut h = Harness::fixtures();
+    let stored = reopened_cropped(&mut h);
+    h.send(Message::SetKnob(Knob::Straighten, 20.0));
+    h.send(Message::Slide(Knob::Straighten, 30.0));
+    h.send(Message::SlideReleased);
+    h.send(Message::Nudge(Knob::Straighten, 1));
+    assert_eq!(geometry(&h), stored, "nothing to fit the crop to yet");
+    h.load();
+    h.render_all();
+    h.send(Message::SetKnob(Knob::Straighten, 20.0));
+    let after = geometry(&h);
+    assert_eq!(after.straighten_deg, 20.0);
+    h.key("c");
+    let s = session(&h);
+    assert!(s.canvas().fits(s.rect()), "refit once the size is known");
+}
+
 #[test]
 fn the_straighten_slider_shrinks_a_crop_in_place_and_sliding_back_restores_it() {
     let mut h = Harness::fixtures();

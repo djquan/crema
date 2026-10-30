@@ -281,10 +281,10 @@ impl CropSession {
 
     /// A quarter turn of the whole picture; the crop turns with it.
     pub fn turn(&mut self, clockwise: bool) {
-        let rect = crop::turn(self.rect(), clockwise);
-        self.geometry.rotation = crop::turned(self.geometry.rotation, clockwise);
+        self.geometry = turned(&self.geometry, clockwise);
         self.grab = None;
-        self.set_rect(rect);
+        self.unturned = None;
+        self.show_numbers();
     }
 
     pub fn type_field(&mut self, field: Field, text: String) {
@@ -307,6 +307,15 @@ impl CropSession {
     /// What Done records.
     pub fn result(&self) -> Geometry {
         self.geometry.clone()
+    }
+}
+
+/// `geometry` after a quarter turn of the whole picture, its crop turned with it.
+pub fn turned(geometry: &Geometry, clockwise: bool) -> Geometry {
+    Geometry {
+        rotation: crop::turned(geometry.rotation, clockwise),
+        crop: geometry.crop.map(|c| crop::turn(c, clockwise)),
+        ..geometry.clone()
     }
 }
 
@@ -611,7 +620,15 @@ mod tests {
         let before = s.rect();
         s.turn(true);
         assert_eq!(s.geometry.rotation, Rotation::Deg90);
-        near(s.rect(), crop::turn(before, true));
+        near(
+            s.rect(),
+            Rect {
+                x: -before.bottom(),
+                y: before.x,
+                width: before.height,
+                height: before.width,
+            },
+        );
         assert_eq!(s.fields, ["0", "200", "250", "400"].map(String::from));
         s.turn(false);
         assert_eq!(s.geometry.rotation, Rotation::Deg0);

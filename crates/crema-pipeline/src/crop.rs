@@ -576,23 +576,24 @@ pub fn swap(canvas: &Canvas, rect: Rect) -> Rect {
     refit(canvas, Rect::around(rect.center(), rect.height, rect.width))
 }
 
-/// Where `rect` lands when the whole picture takes a quarter turn. Quarter turns and the
-/// straighten angle are both turns about the center, so they commute: the crop turns
-/// with the picture and keeps covering the same pixels.
-pub fn turn(rect: Rect, clockwise: bool) -> Rect {
+/// Where a stored crop lands when the whole picture takes a quarter turn. Quarter turns
+/// and the straighten angle are both turns about the center, so they commute: the crop
+/// turns with the picture and keeps covering the same pixels. The frame a crop is a
+/// fraction of turns too, its sides swapped exactly, so this needs no picture size.
+pub fn turn(crop: CropRect, clockwise: bool) -> CropRect {
     if clockwise {
-        Rect {
-            x: -rect.bottom(),
-            y: rect.x,
-            width: rect.height,
-            height: rect.width,
+        CropRect {
+            x: 1.0 - crop.y - crop.height,
+            y: crop.x,
+            width: crop.height,
+            height: crop.width,
         }
     } else {
-        Rect {
-            x: rect.y,
-            y: -rect.right(),
-            width: rect.height,
-            height: rect.width,
+        CropRect {
+            x: crop.y,
+            y: 1.0 - crop.x - crop.width,
+            width: crop.height,
+            height: crop.width,
         }
     }
 }
@@ -1190,26 +1191,61 @@ mod tests {
         }
     }
 
+    /// A canvas rectangle turned a quarter clockwise about the center, as the picture is.
+    fn turned_clockwise(r: Rect) -> Rect {
+        Rect {
+            x: -r.bottom(),
+            y: r.x,
+            width: r.height,
+            height: r.width,
+        }
+    }
+
     #[test]
-    fn four_quarter_turns_bring_a_crop_back_and_each_keeps_it_inside() {
-        let start = Rect {
-            x: -100.0,
-            y: -50.0,
-            width: 150.0,
-            height: 90.0,
+    fn a_turned_crop_is_the_same_rectangle_turned_at_every_size_and_angle() {
+        let crop = CropRect {
+            x: 0.1,
+            y: -0.05,
+            width: 0.55,
+            height: 0.8,
         };
-        for angle in ANGLES {
-            let mut g = tilted(angle);
-            let mut r = start;
-            for _ in 0..4 {
-                g.rotation = turned(g.rotation, true);
-                r = turn(r, true);
-                let c = Canvas::new(W, H, &g);
-                assert!(c.fits(r), "{angle} {:?}: {r:?}", g.rotation);
+        for (w, h) in [(W, H), (601, 401), (1, 50), (4032, 3024), (13, 7)] {
+            for angle in ANGLES {
+                let mut g = Geometry {
+                    crop: Some(crop),
+                    ..tilted(angle)
+                };
+                for _ in 0..4 {
+                    let before = Canvas::new(w, h, &g).rect(g.crop);
+                    g.rotation = turned(g.rotation, true);
+                    g.crop = g.crop.map(|c| turn(c, true));
+                    let after = Canvas::new(w, h, &g).rect(g.crop);
+                    let want = turned_clockwise(before);
+                    let tol = 1e-5 * (w.max(h) as f64);
+                    assert!(
+                        (after.x - want.x).abs() < tol
+                            && (after.y - want.y).abs() < tol
+                            && (after.width - want.width).abs() < tol
+                            && (after.height - want.height).abs() < tol,
+                        "{w}x{h} {angle} {:?}: {after:?} is not {want:?}",
+                        g.rotation
+                    );
+                }
+                assert_eq!(g.rotation, Rotation::Deg0);
+                let undone = turn(turn(crop, true), false);
+                for back in [g.crop.unwrap(), undone] {
+                    let pairs = [
+                        (back.x, crop.x),
+                        (back.y, crop.y),
+                        (back.width, crop.width),
+                        (back.height, crop.height),
+                    ];
+                    assert!(
+                        pairs.iter().all(|(a, b)| (a - b).abs() < 1e-6),
+                        "{back:?} is not {crop:?}"
+                    );
+                }
             }
-            assert_eq!(g.rotation, Rotation::Deg0);
-            assert!(close(r.x, start.x) && close(r.y, start.y) && close(r.width, start.width));
-            assert_eq!(turn(turn(start, true), false), start);
         }
     }
 
@@ -1223,27 +1259,24 @@ mod tests {
                 .collect(),
         )
         .unwrap();
-        let start = Rect {
+        let start = Canvas::new(W, H, &Geometry::default()).crop(Rect {
             x: -100.0,
             y: -50.0,
             width: 150.0,
             height: 90.0,
-        };
+        });
         let before = Geometry::default();
         let after = Geometry {
             rotation: Rotation::Deg90,
             ..Geometry::default()
         };
-        let render = |g: &Geometry, r: Rect| {
-            let g = Geometry {
-                crop: Canvas::new(W, H, g).crop(r),
-                ..g.clone()
-            };
+        let render = |g: &Geometry, crop: Option<CropRect>| {
+            let g = Geometry { crop, ..g.clone() };
             let (w, h) = geometry::shaped_size(W, H, &g);
             geometry::window(&src, &g, Window::whole(w, h))
         };
         let a = render(&before, start);
-        let b = render(&after, turn(start, true));
+        let b = render(&after, start.map(|c| turn(c, true)));
         assert_eq!((a.width, a.height), (b.height, b.width));
         let mut corner = a.pixels.clone();
         corner.sort_by(|x, y| x[0].total_cmp(&y[0]));
