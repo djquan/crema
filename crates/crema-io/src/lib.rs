@@ -5,6 +5,7 @@ mod decode;
 mod embedded;
 mod exif;
 mod export;
+mod icc;
 mod opcode;
 mod tiff;
 pub mod xmp;

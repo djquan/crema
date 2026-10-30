@@ -325,6 +325,70 @@ fn every_format_records_its_resolution_kept_or_stripped() {
     }
 }
 
+/// The ICC profile `path` embeds, as the `image` crate's decoder reads it.
+fn icc_profile(path: &std::path::Path) -> Option<Vec<u8>> {
+    use image::ImageDecoder;
+    let reader = std::io::BufReader::new(std::fs::File::open(path).unwrap());
+    match path.extension().unwrap().to_str().unwrap() {
+        "jpg" => image::codecs::jpeg::JpegDecoder::new(reader)
+            .unwrap()
+            .icc_profile(),
+        "png" => image::codecs::png::PngDecoder::new(reader)
+            .unwrap()
+            .icc_profile(),
+        _ => image::codecs::tiff::TiffDecoder::new(reader)
+            .unwrap()
+            .icc_profile(),
+    }
+    .unwrap()
+}
+
+#[test]
+fn every_format_embeds_the_srgb_profile_kept_or_stripped() {
+    let dir = TempDir::new("icc");
+    let img = gradient();
+    let metadata = kept();
+    let copyright = Copyright::new("© Crema").unwrap();
+    let mut profiles = Vec::new();
+    for (format, ext) in formats() {
+        for (name, tags) in [
+            ("stripped", Tags::default()),
+            ("kept", keeping(&metadata)),
+            (
+                "copyright",
+                Tags {
+                    copyright: Some(&copyright),
+                    ..Tags::default()
+                },
+            ),
+        ] {
+            let path = dir.path().join(format!("{name}.{ext}"));
+            std::fs::write(&path, encode(&img, format, &tags).unwrap()).unwrap();
+            let profile = icc_profile(&path).unwrap_or_else(|| panic!("{name}.{ext}: no profile"));
+            assert_eq!(
+                exiftool(
+                    &path,
+                    &[
+                        "ICC_Profile:ProfileDescription",
+                        "ICC_Profile:ProfileClass",
+                        "ICC_Profile:ColorSpaceData",
+                        "ICC_Profile:ProfileConnectionSpace",
+                        "ICC_Profile:ProfileVersion",
+                    ]
+                ),
+                ["sRGB IEC61966-2.1", "mntr", "RGB", "XYZ", "528"],
+                "{name}.{ext}"
+            );
+            assert_pixels(&path, format, &img);
+            profiles.push(profile);
+        }
+    }
+    assert!(
+        profiles.windows(2).all(|w| w[0] == w[1]),
+        "one profile everywhere"
+    );
+}
+
 #[test]
 fn pixels_per_metre_round_to_the_nearest() {
     let ppm: Vec<u32> = Dpi::PRESETS.iter().map(|d| d.pixels_per_metre()).collect();

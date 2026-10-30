@@ -11,6 +11,7 @@ use crema_core::{CameraInfo, CaptureTime, ExposureInfo, Rating};
 use exif::{Context, Field, In, Rational, SRational, Tag, Value};
 
 use crate::embedded::JPEG_XMP_SIGNATURE;
+use crate::icc::SRGB;
 use crate::xmp::{escape_text, write_atomically};
 
 /// The `iTXt` keyword, compression flag and method, and empty language and translated
@@ -19,6 +20,9 @@ const PNG_XMP_KEYWORD: &[u8] = b"XML:com.adobe.xmp\0";
 
 /// TIFF tag 700, which holds an XMP packet as bytes.
 const TIFF_XMP: Tag = Tag(Context::Tiff, 700);
+
+/// TIFF tag 34675, InterColorProfile.
+const ICC_PROFILE: Tag = Tag(Context::Tiff, 34675);
 
 /// A rendered image, sRGB-encoded, 16 bits per channel, interleaved RGB.
 #[derive(Clone, Debug, PartialEq)]
@@ -263,6 +267,9 @@ pub fn encode(img: &Rgb16Image, format: ExportFormat, tags: &Tags) -> Result<Vec
     if let Some(quality) = quality {
         let mut encoder = JpegEncoder::new_with_quality(&mut encoded, quality.get());
         encoder.set_pixel_density(PixelDensity::dpi(tags.dpi.get()));
+        encoder
+            .set_icc_profile(SRGB.clone())
+            .expect("the JPEG encoder takes a profile");
         if let Some(exif) = exif {
             encoder
                 .set_exif_metadata(exif)
@@ -274,6 +281,9 @@ pub fn encode(img: &Rgb16Image, format: ExportFormat, tags: &Tags) -> Result<Vec
         }
     } else {
         let mut encoder = PngEncoder::new(&mut encoded);
+        encoder
+            .set_icc_profile(SRGB.clone())
+            .expect("the PNG encoder takes a profile");
         if let Some(exif) = exif {
             encoder
                 .set_exif_metadata(exif)
@@ -447,6 +457,7 @@ fn tiff(
         field(Tag::PlanarConfiguration, short(1)),
     ];
     all.extend(resolution_fields(dpi));
+    all.push(field(ICC_PROFILE, Value::Undefined(SRGB.clone(), 0)));
     all.extend(fields);
     if let Some(packet) = packet {
         all.push(field(TIFF_XMP, Value::Byte(packet.as_bytes().to_vec())));
