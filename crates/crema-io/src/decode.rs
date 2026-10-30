@@ -363,7 +363,7 @@ pub(crate) fn raw_decoder(
 /// The sub-IFD pointer tags rawler follows from each IFD of the chain: SubIFDs, the EXIF
 /// IFD, GPS, and the ICC profile.
 const SUB_IFD_TAGS: [u16; 4] = [0x014A, 0x8769, 0x8825, 0x8773];
-/// Sub-IFDs one pointer may name. Cameras write a handful; DNG previews add a few more.
+/// Sub-IFDs one LONG pointer may name. Cameras write a handful; DNG previews add a few more.
 const MAX_SUB_IFDS: u32 = 64;
 
 /// Why rawler must not parse this TIFF-shaped file, as its first parse would read it.
@@ -376,14 +376,14 @@ const MAX_SUB_IFDS: u32 = 64;
 ///
 /// ```text
 ///   IFD0 -> IFD1 -> ... -> 0          the chain: each IFD once
-///    |- SubIFDs / Exif / GPS / ICC    at most MAX_SUB_IFDS each, one level deep
+///    |- SubIFDs / Exif / GPS / ICC    at most MAX_SUB_IFDS per LONG pointer, one level deep
 ///   every entry's count x size, summed over all of them, within twice the file
 /// ```
 pub(crate) fn tiff_damage(reader: impl Read + Seek) -> Option<&'static str> {
     let mut tiff = Tiff::open_with_magics(reader, &[42, 85, 0x4f52, 0x5352]).ok()??;
-    let mut budget = tiff.len().saturating_mul(2);
-    let mut claim = |entries: &[tiff::Entry]| {
-        let claimed = entries.iter().map(rawler_value_size).sum::<u64>();
+    let file = tiff.len();
+    let mut budget = file.saturating_mul(2);
+    let mut claim = |claimed: u64| {
         budget = budget.checked_sub(claimed)?;
         Some(())
     };
@@ -397,21 +397,26 @@ pub(crate) fn tiff_damage(reader: impl Read + Seek) -> Option<&'static str> {
         if entries.is_empty() {
             return None;
         }
-        if claim(&entries).is_none() {
+        if claim(entries.iter().map(rawler_value_size).sum()).is_none() {
             return Some("its IFDs claim more data than the file holds");
         }
         for pointer in entries.iter().filter(|e| SUB_IFD_TAGS.contains(&e.tag)) {
-            if pointer.count > MAX_SUB_IFDS {
-                return Some("its IFDs point to more sub-IFDs than any camera writes");
-            }
             let offsets = match pointer.kind {
+                4 | 13 if pointer.count > MAX_SUB_IFDS => {
+                    return Some("its IFDs point to more sub-IFDs than any camera writes");
+                }
                 4 | 13 => tiff.numbers(pointer).ok()?,
+                // A byte length, as an ICC profile's is; rawler takes the value as one IFD.
                 7 => pointer.offset().into_iter().collect(),
                 _ => Vec::new(),
             };
             for offset in offsets {
                 let (sub, _) = tiff.entries(offset).ok()?;
-                if claim(&sub).is_none() {
+                let claimed = match pointer.kind {
+                    7 => bytes_kept_of_a_blob(&sub, file),
+                    _ => sub.iter().map(rawler_value_size).sum(),
+                };
+                if claim(claimed).is_none() {
                     return Some("its IFDs claim more data than the file holds");
                 }
             }
@@ -419,6 +424,27 @@ pub(crate) fn tiff_damage(reader: impl Read + Seek) -> Option<&'static str> {
         next = following.unwrap_or(0);
     }
     None
+}
+
+/// What rawler keeps of a value it reads as an IFD though it is not one, such as an ICC
+/// profile. Its "counts" are table data, so most run past the file: rawler drops each of those
+/// entries, and gives up on the IFD after five in a row.
+fn bytes_kept_of_a_blob(entries: &[tiff::Entry], file: u64) -> u64 {
+    let mut kept = 0;
+    let mut misses = 0;
+    for entry in entries {
+        let size = rawler_value_size(entry);
+        if size <= 4 || entry.value_field() + size <= file {
+            misses = 0;
+            kept += size;
+        } else {
+            misses += 1;
+            if misses == 5 {
+                break;
+            }
+        }
+    }
+    kept
 }
 
 /// The bytes rawler allocates for an entry's value: an unknown type counts one byte each.
@@ -1498,6 +1524,131 @@ mod tests {
             tiff_damage(Cursor::new(pointing(0x0100, 40_000))),
             None,
             "a long array under another tag names no IFDs"
+        );
+    }
+
+    /// A profile as an ICC writer lays one out: size, then the signature at 36, then tables.
+    fn icc_profile(len: u32) -> Vec<u8> {
+        let mut state = len | 1;
+        let mut profile: Vec<u8> = (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        profile[..4].copy_from_slice(&len.to_be_bytes());
+        profile[36..40].copy_from_slice(b"acsp");
+        profile
+    }
+
+    /// `tiff` with an InterColorProfile entry added to IFD0, as exiftool leaves one: the IFD
+    /// moves to the end of the file, the profile after it, and the header names the new IFD.
+    fn with_icc(mut tiff: Vec<u8>, profile: &[u8]) -> Vec<u8> {
+        let big = &tiff[..2] == b"MM";
+        let u16_at = |t: &[u8], at: usize| {
+            let b = [t[at], t[at + 1]];
+            if big { u16::from_be_bytes(b) } else { u16::from_le_bytes(b) }
+        };
+        let u32_at = |t: &[u8], at: usize| {
+            let b = [t[at], t[at + 1], t[at + 2], t[at + 3]];
+            if big { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) }
+        };
+        let bytes16 = |v: u16| if big { v.to_be_bytes() } else { v.to_le_bytes() };
+        let bytes32 = |v: u32| if big { v.to_be_bytes() } else { v.to_le_bytes() };
+
+        let ifd0 = u32_at(&tiff, 4) as usize;
+        let count = usize::from(u16_at(&tiff, ifd0));
+        let table = &tiff[ifd0 + 2..ifd0 + 2 + 12 * count];
+        let mut entries: Vec<[u8; 12]> = table.as_chunks::<12>().0.to_vec();
+        let next = u32_at(&tiff, ifd0 + 2 + 12 * count);
+        tiff.resize(tiff.len().next_multiple_of(2), 0);
+        let moved = tiff.len();
+        let value_at = moved + 2 + 12 * (count + 1) + 4;
+        let mut entry = [0; 12];
+        entry[..2].copy_from_slice(&bytes16(0x8773));
+        entry[2..4].copy_from_slice(&bytes16(7));
+        entry[4..8].copy_from_slice(&bytes32(profile.len() as u32));
+        entry[8..12].copy_from_slice(&bytes32(value_at as u32));
+        let place = entries.partition_point(|e| {
+            let tag = [e[0], e[1]];
+            (if big { u16::from_be_bytes(tag) } else { u16::from_le_bytes(tag) }) < 0x8773
+        });
+        entries.insert(place, entry);
+        tiff.extend(bytes16(count as u16 + 1));
+        tiff.extend(entries.as_flattened());
+        tiff.extend(bytes32(next));
+        tiff.extend(profile);
+        tiff[4..8].copy_from_slice(&bytes32(moved as u32));
+        tiff
+    }
+
+    #[test]
+    fn a_raw_with_an_embedded_icc_profile_reads() {
+        let dir = std::env::temp_dir().join(format!("crema-io-icc-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for name in RAWS {
+            for len in [3144, 0x1_0000, 557_168, 3 << 20] {
+                let path = dir.join(name);
+                let tiff = fs::read(fixture(name)).unwrap();
+                fs::write(&path, with_icc(tiff, &icc_profile(len))).unwrap();
+
+                let source = open_raw(&path).unwrap();
+                assert_eq!(tiff_damage(source.reader()), None, "{name} {len}");
+                assert!(raw_decoder(&path, &source).is_ok(), "{name} {len}");
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_pointer_of_bytes_counts_bytes_not_sub_ifds() {
+        for tag in SUB_IFD_TAGS {
+            let mut tiff = pointing(tag, 1);
+            tiff[12] = 7;
+            tiff.resize(40_000, 0);
+            tiff[14..18].copy_from_slice(&(MAX_SUB_IFDS * 500).to_le_bytes());
+            tiff[18..22].copy_from_slice(&30u32.to_le_bytes());
+            assert_eq!(tiff_damage(Cursor::new(tiff)), None, "{tag:#x}");
+        }
+    }
+
+    #[test]
+    fn a_blob_rawler_reads_as_an_ifd_is_charged_for_what_rawler_keeps() {
+        let blob = |misses: u32| {
+            let mut out = b"II".to_vec();
+            out.extend(42u16.to_le_bytes());
+            out.extend(8u32.to_le_bytes());
+            out.extend(1u16.to_le_bytes());
+            out.extend(0x8773u16.to_le_bytes());
+            out.extend(7u16.to_le_bytes());
+            out.extend(900u32.to_le_bytes());
+            out.extend(26u32.to_le_bytes());
+            out.extend(0u32.to_le_bytes());
+            out.extend((misses as u16 + 3).to_le_bytes());
+            let entry = |count: u32, at: u32| {
+                let mut e = vec![0x0F, 0x01, 1, 0];
+                e.extend(count.to_le_bytes());
+                e.extend(at.to_le_bytes());
+                e
+            };
+            for _ in 0..misses {
+                out.extend(entry(u32::MAX, 50));
+            }
+            for _ in 0..3 {
+                out.extend(entry(900, 50));
+            }
+            out.resize(1000, 0);
+            out
+        };
+        let too_much = Some("its IFDs claim more data than the file holds");
+        assert_eq!(tiff_damage(Cursor::new(blob(0))), too_much);
+        assert_eq!(tiff_damage(Cursor::new(blob(4))), too_much);
+        assert_eq!(
+            tiff_damage(Cursor::new(blob(5))),
+            None,
+            "rawler stops at five misses in a row and never reaches the rest"
         );
     }
 

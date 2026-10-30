@@ -19,6 +19,11 @@ impl Entry {
         (self.value_len > 4).then_some(self.value_at as u32)
     }
 
+    /// The entry's last four bytes read as an offset, whatever its type says they hold.
+    pub(crate) fn value_field(&self) -> u64 {
+        self.value_at
+    }
+
     /// Where the entry's value ends in the file: 0 when it sits within the entry.
     #[cfg(test)]
     pub(crate) fn end(&self) -> u64 {
