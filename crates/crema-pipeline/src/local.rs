@@ -70,14 +70,36 @@ pub fn has_effect(detail: &Detail) -> bool {
     param::signed(detail.clarity) != 0.0 || param::fraction(detail.sharpen) != 0.0
 }
 
-pub fn apply_detail(image: &mut LinearImage, detail: &Detail) {
+fn clarity_radius(frame_long_edge: u32) -> usize {
+    ((f64::from(frame_long_edge) * CLARITY_RADIUS).round() as usize).max(1)
+}
+
+/// How far detail reaches: pixels closer than this to the edge of a window cut from a
+/// larger frame come out different from the frame's own render.
+pub fn detail_margin(detail: &Detail, frame_long_edge: u32) -> u32 {
+    let clarity = if param::signed(detail.clarity) != 0.0 {
+        3 * clarity_radius(frame_long_edge)
+    } else {
+        0
+    };
+    let sharpen = if param::fraction(detail.sharpen) != 0.0 {
+        2
+    } else {
+        0
+    };
+    (clarity + sharpen) as u32
+}
+
+/// `frame_long_edge` sizes the clarity radius, so a window of a frame and the frame
+/// itself get the same blur.
+pub fn apply_detail(image: &mut LinearImage, detail: &Detail, frame_long_edge: u32) {
     let (w, h) = (image.width as usize, image.height as usize);
     if w == 0 || h == 0 {
         return;
     }
     let clarity = param::signed(detail.clarity) as f32;
     if clarity != 0.0 {
-        let r = ((w.max(h) as f64 * CLARITY_RADIUS).round() as usize).max(1);
+        let r = clarity_radius(frame_long_edge);
         let y = luma_plane(image);
         let base = blur(&y, w, h, r, 3);
         let a = clarity * CLARITY_STRENGTH;
@@ -112,10 +134,16 @@ pub fn vignette_has_effect(v: &Vignette) -> bool {
     param::signed(v.amount) != 0.0
 }
 
-/// Positive amount brightens the corners, negative darkens them, up to two stops.
-pub fn apply_vignette(image: &mut LinearImage, v: &Vignette) {
-    let (w, h) = (image.width as usize, image.height as usize);
-    if w == 0 || h == 0 {
+/// Positive amount brightens the corners, negative darkens them, up to two stops. `image`
+/// is the window of a `frame`-sized render whose top-left corner sits at `offset`.
+pub fn apply_vignette(
+    image: &mut LinearImage,
+    v: &Vignette,
+    frame: (u32, u32),
+    offset: (u32, u32),
+) {
+    let w = image.width as usize;
+    if w == 0 || image.height == 0 {
         return;
     }
     let ev = (param::signed(v.amount) * param::VIGNETTE_MAX_EV) as f32;
@@ -123,16 +151,17 @@ pub fn apply_vignette(image: &mut LinearImage, v: &Vignette) {
     let feather = param::fraction(v.feather);
     let round = param::fraction(v.roundness) as f32;
     let (edge0, edge1) = (midpoint - feather / 2.0, midpoint + feather / 2.0 + 1e-3);
-    let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
+    let (cx, cy) = (frame.0 as f32 / 2.0, frame.1 as f32 / 2.0);
     let half_diag = cx.hypot(cy);
+    let (ox, oy) = (offset.0 as usize, offset.1 as usize);
     image
         .pixels
         .par_chunks_mut(w)
         .enumerate()
         .for_each(|(y, row)| {
-            let dy = y as f32 + 0.5 - cy;
+            let dy = (y + oy) as f32 + 0.5 - cy;
             for (x, p) in row.iter_mut().enumerate() {
-                let dx = x as f32 + 0.5 - cx;
+                let dx = (x + ox) as f32 + 0.5 - cx;
                 let ellipse = (dx / cx).hypot(dy / cy) * std::f32::consts::FRAC_1_SQRT_2;
                 let circle = dx.hypot(dy) / half_diag;
                 let d = ellipse + (circle - ellipse) * round;
@@ -210,7 +239,7 @@ mod tests {
             },
         ] {
             let mut img = src.clone();
-            apply_detail(&mut img, &detail);
+            apply_detail(&mut img, &detail, 64);
             assert!(spread(&img) > spread(&src), "{detail:?}");
         }
         let mut soft = src.clone();
@@ -220,6 +249,7 @@ mod tests {
                 clarity: -1.0,
                 sharpen: 0.0,
             },
+            64,
         );
         assert!(spread(&soft) < spread(&src));
         let mut flat = LinearImage::new(9, 9, vec![[0.2; 3]; 81]).unwrap();
@@ -229,6 +259,7 @@ mod tests {
                 clarity: 1.0,
                 sharpen: 1.0,
             },
+            9,
         );
         assert!(
             flat.pixels
@@ -246,6 +277,8 @@ mod tests {
                 amount: -1.0,
                 ..Vignette::default()
             },
+            (101, 61),
+            (0, 0),
         );
         let center = img.pixels[30 * 101 + 50][0];
         let corner = img.pixels[0][0];
@@ -258,6 +291,8 @@ mod tests {
                 amount: 1.0,
                 ..Vignette::default()
             },
+            (11, 11),
+            (0, 0),
         );
         assert!(bright.pixels[0][0] > 0.5);
     }
@@ -274,6 +309,8 @@ mod tests {
                     feather: 0.2,
                     ..Vignette::default()
                 },
+                (300, 100),
+                (0, 0),
             );
             img.pixels[50 * 300 + 230][0]
         };

@@ -5,7 +5,9 @@ use crema_core::{
     BlackWhite, CropRect, Curve, CurvePoint, Curves, Detail, EditParams, Enhance, Geometry, Hsl,
     HslBand, Levels, LinearImage, Module, Rotation, SplitToning, Tone, Vignette, WhiteBalance,
 };
-use crema_pipeline::{Kernel, OutputSpec, render, render_linear, render16};
+use crema_pipeline::{
+    Kernel, OutputSpec, Window, frame_size, render, render_linear, render_window, render16,
+};
 
 fn on<T>(params: T) -> Module<T> {
     Module {
@@ -983,6 +985,11 @@ fn random_edits_never_panic_or_produce_non_finite_values() {
 
         let out = render(&src, &edits, spec);
         assert_eq!((out.width, out.height), (linear.width, linear.height));
+        assert_eq!(
+            frame_size(src.width, src.height, &edits, spec),
+            (out.width, out.height),
+            "frame_size predicts the render for {edits:?}"
+        );
         assert_eq!(out.rgba8.len(), (out.width * out.height * 4) as usize);
         assert!(out.rgba8.chunks(4).all(|p| p[3] == 255));
         for channel in out.histogram.channels {
@@ -998,4 +1005,127 @@ fn empty_source_renders_empty_output() {
     let out = render(&src, &random_edits(&mut rng), OutputSpec::LongEdge(10));
     assert!(out.rgba8.is_empty());
     assert_eq!(out.clipped.count(), 0);
+}
+
+#[test]
+fn a_window_renders_the_same_pixels_as_the_whole_frame() {
+    let mut rng = Rng::new(0x5EED);
+    for case in 0..60 {
+        let (w, h) = (40 + rng.below(160), 40 + rng.below(160));
+        let src = noise_image(&mut rng, w, h);
+        let mut edits = random_edits(&mut rng);
+        edits.detail.params.clarity = rng.range(-1.0, 1.0);
+        edits.detail.params.sharpen = rng.range(0.0, 1.0);
+        edits.vignette.params.amount = rng.range(-1.0, 1.0);
+        let (sw, sh) = frame_size(w, h, &edits, OutputSpec::Full);
+        let frame = (
+            (sw as f32 * rng.range(0.3, 2.0)).max(1.0) as u32,
+            (sh as f32 * rng.range(0.3, 2.0)).max(1.0) as u32,
+        );
+        let whole = render(
+            &src,
+            &edits,
+            OutputSpec::Exact {
+                width: frame.0,
+                height: frame.1,
+            },
+        );
+        let x = rng.below(frame.0);
+        let y = rng.below(frame.1);
+        let window = Window {
+            x,
+            y,
+            width: 1 + rng.below(frame.0 - x),
+            height: 1 + rng.below(frame.1 - y),
+        };
+        let part = render_window(&src, &edits, frame, window);
+        assert_eq!((part.width, part.height), (window.width, window.height));
+        let mut worst = 0;
+        for py in 0..window.height {
+            for px in 0..window.width {
+                let at = |img: &[u8], stride: u32, x: u32, y: u32| {
+                    let i = ((y * stride + x) * 4) as usize;
+                    [img[i], img[i + 1], img[i + 2]]
+                };
+                let got = at(&part.rgba8, window.width, px, py);
+                let want = at(&whole.rgba8, frame.0, px + window.x, py + window.y);
+                for c in 0..3 {
+                    worst = worst.max(got[c].abs_diff(want[c]));
+                }
+            }
+        }
+        assert!(
+            worst <= 1,
+            "case {case}: {frame:?} {window:?} differs by {worst} codes for {edits:?}"
+        );
+    }
+}
+
+#[test]
+fn a_window_without_neighbourhood_ops_is_exact() {
+    let mut rng = Rng::new(77);
+    let src = noise_image(&mut rng, 90, 70);
+    let mut edits = random_edits(&mut rng);
+    edits.detail.enabled = false;
+    let frame = (61, 47);
+    let whole = render(
+        &src,
+        &edits,
+        OutputSpec::Exact {
+            width: frame.0,
+            height: frame.1,
+        },
+    );
+    let window = Window {
+        x: 10,
+        y: 5,
+        width: 30,
+        height: 20,
+    };
+    let part = render_window(&src, &edits, frame, window);
+    for py in 0..window.height {
+        let start = (((py + window.y) * frame.0 + window.x) * 4) as usize;
+        let row = &whole.rgba8[start..start + (window.width * 4) as usize];
+        let ours =
+            &part.rgba8[(py * window.width * 4) as usize..((py + 1) * window.width * 4) as usize];
+        assert_eq!(ours, row, "row {py}");
+    }
+    let clipped = (0..window.height)
+        .flat_map(|y| (0..window.width).map(move |x| (x, y)))
+        .filter(|&(x, y)| part.clipped.is_clipped(x, y))
+        .count();
+    let whole_clipped = (window.y..window.y + window.height)
+        .flat_map(|y| (window.x..window.x + window.width).map(move |x| (x, y)))
+        .filter(|&(x, y)| whole.clipped.is_clipped(x, y))
+        .count();
+    assert_eq!(clipped, whole_clipped);
+}
+
+#[test]
+fn a_window_reaching_past_the_frame_is_cut_to_it() {
+    let src = flat(20, 10, [0.5; 3]);
+    let out = render_window(
+        &src,
+        &EditParams::default(),
+        (20, 10),
+        Window {
+            x: 15,
+            y: 8,
+            width: 50,
+            height: 50,
+        },
+    );
+    assert_eq!((out.width, out.height), (5, 2));
+    let out = render_window(
+        &src,
+        &EditParams::default(),
+        (20, 10),
+        Window {
+            x: 30,
+            y: 0,
+            width: 5,
+            height: 5,
+        },
+    );
+    assert_eq!((out.width, out.height), (0, 5));
 }

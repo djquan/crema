@@ -70,45 +70,158 @@ pub struct Render16Output {
     pub clipped: ClipMask,
 }
 
-/// Geometry, resize, the fused kernel, then clarity, sharpen, and vignette. Borrows the
-/// source when nothing changes it.
-fn linear<'a>(src: &'a LinearImage, edits: &EditParams, spec: OutputSpec) -> Cow<'a, LinearImage> {
+/// A rectangle of a rendered frame, in output pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Window {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Window {
+    pub fn whole(width: u32, height: u32) -> Window {
+        Window {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        }
+    }
+
+    /// The part of `self` inside a `width` by `height` frame.
+    fn clamp(self, width: u32, height: u32) -> Window {
+        let x = self.x.min(width);
+        let y = self.y.min(height);
+        Window {
+            x,
+            y,
+            width: self.width.min(width - x),
+            height: self.height.min(height - y),
+        }
+    }
+
+    fn grow(self, margin: u32, width: u32, height: u32) -> Window {
+        let x = self.x.saturating_sub(margin);
+        let y = self.y.saturating_sub(margin);
+        Window {
+            x,
+            y,
+            width: (self.x + self.width + margin).min(width) - x,
+            height: (self.y + self.height + margin).min(height) - y,
+        }
+    }
+}
+
+/// The size of the frame `render(src, edits, spec)` produces for a `width` by `height`
+/// source: the edit geometry, then `spec`.
+pub fn frame_size(width: u32, height: u32, edits: &EditParams, spec: OutputSpec) -> (u32, u32) {
+    let (w, h) = if edits.geometry.enabled {
+        geometry::shaped_size(width, height, &edits.geometry.params)
+    } else {
+        (width, height)
+    };
+    spec.size(w, h)
+}
+
+/// Geometry, resize, the fused kernel, then clarity, sharpen, and vignette, computed only for
+/// `window` of a `frame`-sized output plus the margin detail needs. Borrows the source when
+/// nothing changes it.
+fn linear<'a>(
+    src: &'a LinearImage,
+    edits: &EditParams,
+    frame: (u32, u32),
+    window: Window,
+) -> Cow<'a, LinearImage> {
     let shaped = if edits.geometry.enabled {
         geometry::apply(src, &edits.geometry.params)
     } else {
         Cow::Borrowed(src)
     };
-    let (w, h) = spec.size(shaped.width, shaped.height);
-    let mut image = if (w, h) == (shaped.width, shaped.height) {
-        shaped
-    } else {
-        Cow::Owned(resample::resize(&shaped, w, h))
-    };
-    let kernel = Kernel::compile(edits);
+    let (fw, fh) = frame;
+    let window = window.clamp(fw, fh);
     let detail = edits.detail.enabled && local::has_effect(&edits.detail.params);
     let vignette = edits.vignette.enabled && local::vignette_has_effect(&edits.vignette.params);
+    let margin = if detail {
+        local::detail_margin(&edits.detail.params, fw.max(fh))
+    } else {
+        0
+    };
+    let outer = window.grow(margin, fw, fh);
+    let mut image = if (shaped.width, shaped.height) == frame && outer == Window::whole(fw, fh) {
+        shaped
+    } else {
+        Cow::Owned(resample::resize_window(&shaped, fw, fh, outer))
+    };
+    let kernel = Kernel::compile(edits);
     if !kernel.is_identity() || detail || vignette {
         let image = image.to_mut();
         kernel.apply(image);
         if detail {
-            local::apply_detail(image, &edits.detail.params);
+            local::apply_detail(image, &edits.detail.params, fw.max(fh));
         }
-        if vignette {
-            local::apply_vignette(image, &edits.vignette.params);
-        }
+    }
+    if outer != window {
+        let inner = Window {
+            x: window.x - outer.x,
+            y: window.y - outer.y,
+            ..window
+        };
+        image = Cow::Owned(trim(&image, inner));
+    }
+    if vignette {
+        local::apply_vignette(
+            image.to_mut(),
+            &edits.vignette.params,
+            frame,
+            (window.x, window.y),
+        );
     }
     image
 }
 
+fn trim(image: &LinearImage, window: Window) -> LinearImage {
+    let w = image.width as usize;
+    let (x0, x1) = (window.x as usize, (window.x + window.width) as usize);
+    let pixels = (window.y..window.y + window.height)
+        .flat_map(|y| {
+            image.pixels[y as usize * w + x0..y as usize * w + x1]
+                .iter()
+                .copied()
+        })
+        .collect();
+    LinearImage::new(window.width, window.height, pixels).expect("sized to match")
+}
+
+fn whole<'a>(src: &'a LinearImage, edits: &EditParams, spec: OutputSpec) -> Cow<'a, LinearImage> {
+    let (w, h) = frame_size(src.width, src.height, edits, spec);
+    linear(src, edits, (w, h), Window::whole(w, h))
+}
+
 /// The edited image before display encoding, still scene-linear.
 pub fn render_linear(src: &LinearImage, edits: &EditParams, spec: OutputSpec) -> LinearImage {
-    linear(src, edits, spec).into_owned()
+    whole(src, edits, spec).into_owned()
 }
 
 /// An 8-bit display render with its histogram and highlight clip mask.
 pub fn render(src: &LinearImage, edits: &EditParams, spec: OutputSpec) -> RenderOutput {
-    let image = linear(src, edits, spec);
-    let out = output::rgba8(&image);
+    encode8(&whole(src, edits, spec))
+}
+
+/// `window` of the frame `render(src, edits, OutputSpec::Exact { width, height })` makes,
+/// where `frame` is `(width, height)`: the same pixels, computed only where asked. The
+/// histogram and clip mask cover the window.
+pub fn render_window(
+    src: &LinearImage,
+    edits: &EditParams,
+    frame: (u32, u32),
+    window: Window,
+) -> RenderOutput {
+    encode8(&linear(src, edits, frame, window))
+}
+
+fn encode8(image: &LinearImage) -> RenderOutput {
+    let out = output::rgba8(image);
     RenderOutput {
         width: image.width,
         height: image.height,
@@ -120,7 +233,7 @@ pub fn render(src: &LinearImage, edits: &EditParams, spec: OutputSpec) -> Render
 
 /// A 16-bit render for export.
 pub fn render16(src: &LinearImage, edits: &EditParams, spec: OutputSpec) -> Render16Output {
-    let image = linear(src, edits, spec);
+    let image = whole(src, edits, spec);
     let out = output::rgb16(&image);
     Render16Output {
         width: image.width,

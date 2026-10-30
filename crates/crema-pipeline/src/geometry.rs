@@ -24,6 +24,27 @@ pub fn apply<'a>(src: &'a LinearImage, geometry: &Geometry) -> Cow<'a, LinearIma
     image
 }
 
+/// The size `apply` gives a `width` by `height` source, without touching pixels.
+pub fn shaped_size(width: u32, height: u32, geometry: &Geometry) -> (u32, u32) {
+    let (mut w, mut h) = match geometry.rotation {
+        Rotation::Deg0 | Rotation::Deg180 => (width as usize, height as usize),
+        Rotation::Deg90 | Rotation::Deg270 => (height as usize, width as usize),
+    };
+    if w == 0 || h == 0 {
+        return (w as u32, h as u32);
+    }
+    let angle = param::straighten_deg(geometry.straighten_deg);
+    if angle != 0.0 {
+        (w, h) = straightened_size(w, h, angle);
+    }
+    if let Some(rect) = geometry.crop {
+        let (x0, x1) = span(rect.x, rect.width, w);
+        let (y0, y1) = span(rect.y, rect.height, h);
+        (w, h) = (x1 - x0, y1 - y0);
+    }
+    (w as u32, h as u32)
+}
+
 fn image(width: usize, height: usize, pixels: Vec<[f32; 3]>) -> LinearImage {
     LinearImage {
         width: width as u32,
@@ -80,6 +101,15 @@ pub fn orient(src: &LinearImage, orientation: Orientation) -> LinearImage {
     image(dw, dh, pixels)
 }
 
+fn straightened_size(w: usize, h: usize, degrees: f64) -> (usize, usize) {
+    let (w, h) = (w as f64, h as f64);
+    let k = inscribed_scale(w, h, degrees.to_radians());
+    (
+        ((w * k).round() as usize).max(1),
+        ((h * k).round() as usize).max(1),
+    )
+}
+
 /// Scale of the largest centered rectangle with the image's aspect that fits inside the
 /// image turned by `angle` radians.
 fn inscribed_scale(w: f64, h: f64, angle: f64) -> f64 {
@@ -107,11 +137,8 @@ fn bilinear(src: &LinearImage, x: f64, y: f64) -> [f32; 3] {
 /// with no empty corners.
 pub fn straighten(src: &LinearImage, degrees: f64) -> LinearImage {
     let (w, h) = (f64::from(src.width), f64::from(src.height));
-    let angle = degrees.to_radians();
-    let k = inscribed_scale(w, h, angle);
-    let dw = ((w * k).round() as usize).max(1);
-    let dh = ((h * k).round() as usize).max(1);
-    let (sin, cos) = angle.sin_cos();
+    let (dw, dh) = straightened_size(src.width as usize, src.height as usize, degrees);
+    let (sin, cos) = degrees.to_radians().sin_cos();
     let mut pixels = vec![[0.0; 3]; dw * dh];
     pixels.par_chunks_mut(dw).enumerate().for_each(|(y, row)| {
         let v = y as f64 + 0.5 - dh as f64 / 2.0;
