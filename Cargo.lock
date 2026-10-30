@@ -363,6 +363,10 @@ version = "0.1.0"
 dependencies = [
  "crema-core",
  "crema-io",
+ "image",
+ "rayon",
+ "serde",
+ "thiserror",
 ]
 
 [[package]]

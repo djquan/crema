@@ -1,0 +1,246 @@
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use crema_core::{Asset, AssetId, AssetMeta, EditParams, group_into_assets};
+use crema_io::xmp::{self, EditsError, XmpError};
+use crema_io::{ExifError, read_exif};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+
+/// A folder the user added to the library.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Root {
+    pub path: PathBuf,
+    /// Whether folders below `path` are listed too.
+    #[serde(default = "listed")]
+    pub subfolders: bool,
+}
+
+fn listed() -> bool {
+    true
+}
+
+/// The plain files of one directory, sorted. `dir` is canonical and every path is `dir`
+/// joined with a file name, so an asset's id does not depend on how its root was spelled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listing {
+    pub dir: PathBuf,
+    pub files: Vec<PathBuf>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Problem {
+    #[error("cannot list: {0}")]
+    Unlistable(io::Error),
+    #[error("cannot stat: {0}")]
+    Unstattable(io::Error),
+    #[error("{} assets share this sidecar", .0.len())]
+    SidecarCollision(Vec<AssetId>),
+    #[error(transparent)]
+    Sidecar(XmpError),
+    #[error(transparent)]
+    Edits(EditsError),
+    #[error(transparent)]
+    Exif(ExifError),
+}
+
+/// Something the scan could not read or will not guess about. The scan keeps going.
+#[derive(Debug, thiserror::Error)]
+#[error("{}: {problem}", path.display())]
+pub struct ScanWarning {
+    pub path: PathBuf,
+    pub problem: Problem,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Scanned {
+    pub asset: Asset,
+    pub meta: AssetMeta,
+}
+
+/// One directory's assets with their metadata, delivered as soon as the directory is read.
+#[derive(Debug)]
+pub struct DirBatch {
+    pub dir: PathBuf,
+    pub assets: Vec<Scanned>,
+    pub warnings: Vec<ScanWarning>,
+}
+
+/// Directories under `roots`, depth first in name order, each visited once even when roots
+/// overlap or symlinks loop. Entries whose name starts with a dot are skipped, which also
+/// keeps macOS `._` resource forks out of the library.
+pub fn walk(roots: &[Root]) -> Walk {
+    Walk {
+        pending: roots
+            .iter()
+            .rev()
+            .map(|root| (root.path.clone(), root.subfolders))
+            .collect(),
+        visited: HashSet::new(),
+    }
+}
+
+pub struct Walk {
+    pending: Vec<(PathBuf, bool)>,
+    visited: HashSet<PathBuf>,
+}
+
+impl Iterator for Walk {
+    type Item = Result<Listing, ScanWarning>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let (path, recurse) = self.pending.pop()?;
+            let unlistable = |e| ScanWarning {
+                path: path.clone(),
+                problem: Problem::Unlistable(e),
+            };
+            let dir = match fs::canonicalize(&path) {
+                Ok(dir) => dir,
+                Err(e) => return Some(Err(unlistable(e))),
+            };
+            if !self.visited.insert(dir.clone()) {
+                continue;
+            }
+            let (files, subdirs) = match list(&dir) {
+                Ok(entries) => entries,
+                Err(e) => return Some(Err(unlistable(e))),
+            };
+            if recurse {
+                self.pending
+                    .extend(subdirs.into_iter().rev().map(|d| (d, true)));
+            }
+            return Some(Ok(Listing { dir, files }));
+        }
+    }
+}
+
+fn list(dir: &Path) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let mut files = Vec::new();
+    let mut subdirs = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name().as_encoded_bytes().starts_with(b".") {
+            continue;
+        }
+        let path = entry.path();
+        let is_dir = match entry.file_type()? {
+            t if t.is_symlink() => path.is_dir(),
+            t => t.is_dir(),
+        };
+        if is_dir {
+            subdirs.push(path);
+        } else {
+            files.push(path);
+        }
+    }
+    files.sort();
+    subdirs.sort();
+    Ok((files, subdirs))
+}
+
+/// Walks `roots` and hands each directory's assets to `on_batch` as it finishes, so a caller
+/// can show results before the whole library is read. Metadata within a directory is read
+/// in parallel.
+pub fn scan(roots: &[Root], mut on_batch: impl FnMut(DirBatch)) {
+    for listing in walk(roots) {
+        match listing {
+            Ok(listing) => on_batch(scan_dir(listing)),
+            Err(warning) => on_batch(DirBatch {
+                dir: warning.path.clone(),
+                assets: Vec::new(),
+                warnings: vec![warning],
+            }),
+        }
+    }
+}
+
+fn scan_dir(listing: Listing) -> DirBatch {
+    let assets = group_into_assets(listing.files);
+    let mut warnings = sidecar_collisions(&assets);
+    let read: Vec<(Option<Scanned>, Vec<ScanWarning>)> =
+        assets.into_par_iter().map(read_asset).collect();
+    let mut scanned = Vec::with_capacity(read.len());
+    for (asset, asset_warnings) in read {
+        scanned.extend(asset);
+        warnings.extend(asset_warnings);
+    }
+    DirBatch {
+        dir: listing.dir,
+        assets: scanned,
+        warnings,
+    }
+}
+
+/// Assets whose files share a stem without forming a pair (`X.ORF`, `X.DNG`, and `X.jpg`, or
+/// `X.HEIC` and `X.jpg`) all map to one `X.xmp`. Each such sidecar is reported once.
+pub fn sidecar_collisions(assets: &[Asset]) -> Vec<ScanWarning> {
+    let mut by_sidecar: BTreeMap<PathBuf, Vec<AssetId>> = BTreeMap::new();
+    for asset in assets {
+        by_sidecar
+            .entry(asset.sidecar_path())
+            .or_default()
+            .push(asset.id());
+    }
+    by_sidecar
+        .into_iter()
+        .filter(|(_, ids)| ids.len() > 1)
+        .map(|(path, ids)| ScanWarning {
+            path,
+            problem: Problem::SidecarCollision(ids),
+        })
+        .collect()
+}
+
+/// Rating, flag, and edits from the sidecar (or the embedded packet), capture date and camera
+/// from EXIF. Unreadable parts fall back to defaults with a warning; an asset whose primary
+/// file cannot be stat'ed is dropped, since it vanished after the listing.
+fn read_asset(asset: Asset) -> (Option<Scanned>, Vec<ScanWarning>) {
+    let mut warnings = Vec::new();
+    let primary = asset.primary().path();
+    let modified = match fs::metadata(primary).and_then(|m| m.modified()) {
+        Ok(modified) => modified,
+        Err(e) => {
+            let warning = ScanWarning {
+                path: primary.to_path_buf(),
+                problem: Problem::Unstattable(e),
+            };
+            return (None, vec![warning]);
+        }
+    };
+
+    let sidecar = xmp::read(&asset).unwrap_or_else(|e| {
+        warnings.push(ScanWarning {
+            path: asset.sidecar_path(),
+            problem: Problem::Sidecar(e),
+        });
+        xmp::Sidecar::default()
+    });
+    let edits = sidecar.edits.unwrap_or_else(|e| {
+        warnings.push(ScanWarning {
+            path: asset.sidecar_path(),
+            problem: Problem::Edits(e),
+        });
+        EditParams::default()
+    });
+    let exif = read_exif(primary).unwrap_or_else(|e| {
+        warnings.push(ScanWarning {
+            path: primary.to_path_buf(),
+            problem: Problem::Exif(e),
+        });
+        Default::default()
+    });
+
+    let meta = AssetMeta {
+        rating: sidecar.rating,
+        flag: sidecar.flag,
+        edits,
+        captured: exif.captured,
+        modified,
+        camera: exif.camera,
+        exposure: exif.exposure,
+    };
+    (Some(Scanned { asset, meta }), warnings)
+}

@@ -8,6 +8,12 @@ publish.workspace = true
 [dependencies]
 crema-core.workspace = true
 crema-io.workspace = true
+rayon.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+image.workspace = true
 
 [lints]
 workspace = true

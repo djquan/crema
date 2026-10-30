@@ -5,6 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crema_core::{Asset, File, Format, group_into_assets};
+use crema_library::{Root, sidecar_collisions, walk};
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct FormatRow {
@@ -13,7 +14,8 @@ struct FormatRow {
     with_embedded_xmp: usize,
 }
 
-/// What `crema scan` found under one root. Read-only: nothing is decoded or written.
+/// What `crema scan` found under one root. Read-only: nothing is decoded or written. Hidden
+/// files are skipped, as the library skips them.
 #[derive(Debug)]
 pub struct Report {
     root: PathBuf,
@@ -23,54 +25,71 @@ pub struct Report {
     pairs: usize,
     assets_with_sidecar: usize,
     orphan_sidecars: usize,
+    shared_sidecars: usize,
     unreadable: Vec<String>,
 }
 
 pub fn scan(root: &Path) -> io::Result<Report> {
-    let mut paths = Vec::new();
-    walk(root, &mut paths)?;
-    paths.sort();
-
-    let assets = group_into_assets(paths.iter().cloned());
-    let sidecars: HashSet<PathBuf> = assets.iter().map(Asset::sidecar_path).collect();
+    let root = fs::canonicalize(root)?;
     let mut report = Report {
-        root: root.to_path_buf(),
+        root: root.clone(),
         formats: BTreeMap::new(),
         others: BTreeMap::new(),
-        assets: assets.len(),
-        pairs: assets
-            .iter()
-            .filter(|a| matches!(a, Asset::Pair { .. }))
-            .count(),
+        assets: 0,
+        pairs: 0,
         assets_with_sidecar: 0,
         orphan_sidecars: 0,
+        shared_sidecars: 0,
         unreadable: Vec::new(),
     };
-
-    for asset in &assets {
-        let has_sidecar = asset.sidecar_path().is_file();
-        report.assets_with_sidecar += usize::from(has_sidecar);
-        for file in asset.files() {
-            let row = report.formats.entry(label(file)).or_default();
-            row.files += 1;
-            row.with_sidecar += usize::from(has_sidecar);
-            match crema_io::embedded_xmp(file.path()) {
-                Ok(packet) => row.with_embedded_xmp += usize::from(packet.is_some()),
-                Err(e) => report.unreadable.push(e.to_string()),
-            }
+    let roots = [Root {
+        path: root,
+        subfolders: true,
+    }];
+    for listing in walk(&roots) {
+        match listing {
+            Ok(listing) => report.add(&listing.files),
+            Err(warning) => report.unreadable.push(warning.to_string()),
         }
-    }
-
-    for path in paths.iter().filter(|p| File::new(p.to_path_buf()).is_none()) {
-        let ext = path
-            .extension()
-            .map_or_else(|| "(none)".to_string(), |e| e.to_string_lossy().to_lowercase());
-        if ext == "xmp" && !sidecars.contains(path) {
-            report.orphan_sidecars += 1;
-        }
-        *report.others.entry(ext).or_default() += 1;
     }
     Ok(report)
+}
+
+impl Report {
+    fn add(&mut self, paths: &[PathBuf]) {
+        let assets = group_into_assets(paths.iter().cloned());
+        let sidecars: HashSet<PathBuf> = assets.iter().map(Asset::sidecar_path).collect();
+        self.assets += assets.len();
+        self.pairs += assets
+            .iter()
+            .filter(|a| matches!(a, Asset::Pair { .. }))
+            .count();
+        self.shared_sidecars += sidecar_collisions(&assets).len();
+
+        for asset in &assets {
+            let has_sidecar = asset.sidecar_path().is_file();
+            self.assets_with_sidecar += usize::from(has_sidecar);
+            for file in asset.files() {
+                let row = self.formats.entry(label(file)).or_default();
+                row.files += 1;
+                row.with_sidecar += usize::from(has_sidecar);
+                match crema_io::embedded_xmp(file.path()) {
+                    Ok(packet) => row.with_embedded_xmp += usize::from(packet.is_some()),
+                    Err(e) => self.unreadable.push(e.to_string()),
+                }
+            }
+        }
+
+        for path in paths.iter().filter(|p| File::new(p.to_path_buf()).is_none()) {
+            let ext = path
+                .extension()
+                .map_or_else(|| "(none)".to_string(), |e| e.to_string_lossy().to_lowercase());
+            if ext == "xmp" && !sidecars.contains(path) {
+                self.orphan_sidecars += 1;
+            }
+            *self.others.entry(ext).or_default() += 1;
+        }
+    }
 }
 
 fn label(file: &File) -> String {
@@ -86,19 +105,6 @@ fn label(file: &File) -> String {
         Format::Tiff => "TIFF".into(),
         Format::Heic => "HEIC".into(),
     }
-}
-
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if entry.file_type()?.is_dir() {
-            walk(&path, out)?;
-        } else {
-            out.push(path);
-        }
-    }
-    Ok(())
 }
 
 impl fmt::Display for Report {
@@ -126,6 +132,7 @@ impl fmt::Display for Report {
             self.assets, self.pairs, self.assets_with_sidecar
         )?;
         writeln!(f, "sidecars with no asset: {}", self.orphan_sidecars)?;
+        writeln!(f, "sidecars shared by several assets: {}", self.shared_sidecars)?;
         if !self.unreadable.is_empty() {
             writeln!(f, "unreadable: {}", self.unreadable.len())?;
             for reason in &self.unreadable {
@@ -184,6 +191,9 @@ mod tests {
             ("IMG_2.MP4", b"mp4"),
             ("IMG_2.acr", b"acr"),
             ("lonely.xmp", b"<x:xmpmeta/>"),
+            ("._P1.ORF", b"resource fork"),
+            ("Q.HEIC", b"heic"),
+            ("Q.JPG", &[0xFF, 0xD8, 0xFF, 0xDA]),
             ("sub/D.DNG", b"II*\0\x08\0\0\0\0\0\0\0\0\0"),
             ("sub/D.xmp", b"<x:xmpmeta/>"),
         ];
@@ -198,22 +208,24 @@ mod tests {
             with_embedded_xmp,
         };
         assert_eq!(report.formats["ORF"], row(2, 1, 0));
-        assert_eq!(report.formats["JPEG"], row(2, 1, 1));
-        assert_eq!(report.formats["HEIC"], row(1, 0, 0));
+        assert_eq!(report.formats["JPEG"], row(3, 1, 1));
+        assert_eq!(report.formats["HEIC"], row(2, 0, 0));
         assert_eq!(report.formats["DNG"], row(1, 1, 0));
         assert_eq!(report.formats.len(), 4);
         assert_eq!(
             report.others,
             BTreeMap::from([("acr".into(), 1), ("mp4".into(), 1), ("xmp".into(), 3)])
         );
-        assert_eq!((report.assets, report.pairs), (5, 1));
+        assert_eq!((report.assets, report.pairs), (7, 1));
+        assert_eq!(report.shared_sidecars, 1, "Q.HEIC and Q.JPG both map to Q.xmp");
         assert_eq!(report.assets_with_sidecar, 2);
         assert_eq!(report.orphan_sidecars, 1);
         assert!(report.unreadable.is_empty(), "{:?}", report.unreadable);
 
         let text = report.to_string();
-        assert!(text.contains("assets 5 (1 RAW+JPEG pairs), 2 with a STEM.xmp sidecar"), "{text}");
+        assert!(text.contains("assets 7 (1 RAW+JPEG pairs), 2 with a STEM.xmp sidecar"), "{text}");
         assert!(text.contains("sidecars with no asset: 1"), "{text}");
+        assert!(text.contains("sidecars shared by several assets: 1"), "{text}");
     }
 
     #[test]
