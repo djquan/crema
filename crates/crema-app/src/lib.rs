@@ -7,6 +7,7 @@ mod keymap;
 #[allow(dead_code)]
 mod selection;
 #[cfg(test)]
+#[allow(dead_code)]
 mod testing;
 #[allow(dead_code)]
 mod writer;
