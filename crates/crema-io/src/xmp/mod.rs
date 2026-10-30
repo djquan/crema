@@ -243,15 +243,54 @@ pub fn read(asset: &Asset) -> Result<Sidecar, XmpError> {
 
 /// Patches the asset's current document (see [`read`]) into its sidecar, starting from a
 /// minimal document when there is none. The write is atomic and skipped when the document
-/// would not change.
+/// would not change. Writers take turns on the sidecar's directory, so another process
+/// writing the same sidecar never loses this change or has its own lost. A symlinked sidecar
+/// stays a link, and the file it points to is replaced.
 pub fn write(asset: &Asset, change: &SidecarChange) -> Result<(), XmpError> {
+    let path = follow_links(&asset.sidecar_path());
+    let io_error = |source| XmpError::Io {
+        path: path.clone(),
+        source,
+    };
+    let _turn = lock_dir(parent_dir(&path)).map_err(io_error)?;
     let current = current_document(asset)?;
     let patched = patch(current.as_deref().unwrap_or(MINIMAL_DOCUMENT), change)?;
     if current.as_deref() == Some(patched.as_str()) {
         return Ok(());
     }
-    let path = asset.sidecar_path();
-    write_atomically(&path, patched.as_bytes()).map_err(|source| XmpError::Io { path, source })
+    write_atomically(&path, patched.as_bytes()).map_err(io_error)
+}
+
+/// An exclusive advisory lock on `dir`, held until the handle drops. `None` on a filesystem
+/// without locks, where writers fall back to racing as they did before.
+fn lock_dir(dir: &Path) -> io::Result<Option<fs::File>> {
+    let handle = fs::File::open(dir)?;
+    match handle.lock() {
+        Ok(()) => Ok(Some(handle)),
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// `path` with every symlink in its last component followed, so a write replaces the file a
+/// link points to instead of the link. A dangling link resolves to its missing target.
+fn follow_links(path: &Path) -> PathBuf {
+    let mut path = path.to_path_buf();
+    // MAXSYMLINKS on macOS and FreeBSD; Linux stops at 40.
+    for _ in 0..32 {
+        match fs::read_link(&path) {
+            Ok(target) => path = parent_dir(&path).join(target),
+            Err(_) => break,
+        }
+    }
+    path
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    }
 }
 
 fn current_document(asset: &Asset) -> Result<Option<String>, XmpError> {
@@ -287,13 +326,12 @@ fn embedded_document(asset: &Asset) -> Result<Option<String>, XmpError> {
 }
 
 /// Writes to a temporary file beside `path`, fsyncs it, and renames it into place, so a crash
-/// leaves either the old file or the new one. An existing file's permissions carry over.
+/// leaves either the old file or the new one. An existing file's permissions carry over. When
+/// `path` is a symlink, the link stays and the file it points to is replaced, beside itself.
 pub fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let dir = match path.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir,
-        _ => Path::new("."),
-    };
+    let path = &follow_links(path);
+    let dir = parent_dir(path);
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let tmp = dir.join(format!(
         ".{name}.{}.{}.tmp",

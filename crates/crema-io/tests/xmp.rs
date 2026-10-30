@@ -753,6 +753,113 @@ fn read_without_sidecar_or_packet_is_empty() {
     assert_eq!(sidecar.edits.unwrap(), EditParams::default());
 }
 
+/// Writers that each open their own handles, as two processes would, never lose each other's
+/// property: every round ends with all three.
+#[test]
+fn concurrent_writers_to_one_sidecar_keep_every_update() {
+    let dir = TempDir::new("race");
+    let asset = single(dir.copy_raw_fixture("P8020007.ORF"));
+    for round in 0..40u8 {
+        let _ = fs::remove_file(asset.sidecar_path());
+        let stars = rating(round % 5 + 1);
+        let mut edits = EditParams::default();
+        edits.tone.enabled = true;
+        edits.tone.params.exposure_ev = f32::from(round) / 8.0;
+        let changes = [
+            SidecarChange {
+                rating: Some(stars),
+                ..SidecarChange::default()
+            },
+            SidecarChange {
+                flag: Some(Flag::Picked),
+                ..SidecarChange::default()
+            },
+            SidecarChange {
+                edits: Some(edits.clone()),
+                ..SidecarChange::default()
+            },
+        ];
+        let barrier = std::sync::Barrier::new(changes.len());
+        std::thread::scope(|scope| {
+            for change in &changes {
+                let (asset, barrier) = (&asset, &barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    xmp::write(asset, change).unwrap();
+                });
+            }
+        });
+        let read = xmp::read(&asset).unwrap();
+        assert_eq!(
+            (read.rating, read.flag),
+            (stars, Flag::Picked),
+            "round {round}"
+        );
+        assert_eq!(read.edits.unwrap(), edits, "round {round}");
+    }
+    assert_eq!(
+        dir.entries(),
+        ["P8020007.ORF", "P8020007.xmp"],
+        "no lock or temp files"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_sidecar_is_written_through_to_its_target() {
+    use std::os::unix::fs::symlink;
+    let dir = TempDir::new("symlink");
+    fs::create_dir(dir.path().join("synced")).unwrap();
+    let target = dir.path().join("synced/real.xmp");
+    fs::write(&target, ELEMENT_FORM).unwrap();
+    symlink("synced/real.xmp", dir.path().join("hop.xmp")).unwrap();
+    let asset = single(dir.copy_raw_fixture("P8020007.ORF"));
+    symlink("hop.xmp", asset.sidecar_path()).unwrap();
+
+    xmp::write(&asset, &full_change()).unwrap();
+
+    for link in [asset.sidecar_path(), dir.path().join("hop.xmp")] {
+        let kind = fs::symlink_metadata(&link).unwrap().file_type();
+        assert!(kind.is_symlink(), "{} is still a link", link.display());
+    }
+    let written = fs::read_to_string(&target).unwrap();
+    assert!(fs::symlink_metadata(&target).unwrap().is_file());
+    assert!(
+        written.contains("<crs:Exposure2012>+0.30</crs:Exposure2012>"),
+        "{written}"
+    );
+    let read = xmp::read(&asset).unwrap();
+    assert_eq!((read.rating, read.flag), (rating(4), Flag::Picked));
+    let mut synced: Vec<String> = fs::read_dir(dir.path().join("synced"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    synced.sort();
+    assert_eq!(
+        synced,
+        ["real.xmp"],
+        "the temp file was renamed beside the target"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dangling_sidecar_link_creates_its_target() {
+    let dir = TempDir::new("dangling");
+    let asset = single(dir.copy_raw_fixture("P8020007.ORF"));
+    std::os::unix::fs::symlink("elsewhere.xmp", asset.sidecar_path()).unwrap();
+    xmp::write(&asset, &full_change()).unwrap();
+    assert!(
+        fs::symlink_metadata(asset.sidecar_path())
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    let target =
+        xmp::parse(&fs::read_to_string(dir.path().join("elsewhere.xmp")).unwrap()).unwrap();
+    assert_eq!(target.rating, rating(4));
+}
+
 #[cfg(unix)]
 #[test]
 fn write_keeps_the_sidecar_permissions() {

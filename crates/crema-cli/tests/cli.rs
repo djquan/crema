@@ -507,3 +507,32 @@ fn thumbs_fills_a_cold_cache_then_reads_it_back() {
     );
     assert_eq!(photos.entries().len(), 6, "the photo folder is only read");
 }
+
+/// Two `crema` processes tagging one asset at once both land, as the app's writer and the CLI
+/// would when run against the same folder.
+#[test]
+fn concurrent_processes_tagging_one_asset_keep_both_changes() {
+    let dir = TempDir::new("race");
+    let orf = dir.copy("P8020007.ORF");
+    let sidecar = dir.path().join("P8020007.xmp");
+    for round in 0..15 {
+        let _ = fs::remove_file(&sidecar);
+        let stars = (round % 5 + 1).to_string();
+        let spawn = |args: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_crema"))
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        let mut rate = spawn(&["rate", s(&orf), &stars]);
+        let mut flag = spawn(&["flag", s(&orf), "picked"]);
+        assert!(rate.wait().unwrap().success() && flag.wait().unwrap().success());
+        let read = xmp::read(&single(&orf)).unwrap();
+        assert_eq!(
+            (read.rating.stars().to_string(), read.flag),
+            (stars, Flag::Picked),
+            "round {round}"
+        );
+    }
+}
