@@ -1,6 +1,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::UNIX_EPOCH;
 
@@ -36,6 +37,9 @@ pub struct Thumbnail {
     /// Upright, sRGB, at most `THUMB_EDGE` on the long side.
     pub image: RgbImage,
     pub source: ThumbSource,
+    /// Why the thumbnail could not be cached, on the first such failure since the cache last
+    /// stored one; later failures carry `None` so a full disk is reported once.
+    pub not_cached: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -64,6 +68,7 @@ const DEVELOPS: usize = 2;
 pub struct ThumbCache {
     dir: PathBuf,
     develops: Arc<Gate>,
+    failing: Arc<AtomicBool>,
 }
 
 impl ThumbCache {
@@ -71,6 +76,7 @@ impl ThumbCache {
         ThumbCache {
             dir,
             develops: Arc::new(Gate::new(DEVELOPS)),
+            failing: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -80,7 +86,8 @@ impl ThumbCache {
 
     /// The cached thumbnail, or a new one made from the cheapest source and stored. An
     /// asset with every edit module off uses the embedded preview, then the paired JPEG,
-    /// then a develop; an edited asset always renders its develop through the pipeline.
+    /// then a develop; an edited asset always renders its develop through the pipeline. A
+    /// thumbnail the cache cannot store is still returned.
     pub fn thumbnail(&self, asset: &Asset, edits: &EditParams) -> Result<Thumbnail, ThumbError> {
         let primary = asset.primary();
         if primary.format() == Format::Heic {
@@ -94,10 +101,17 @@ impl ThumbCache {
             return Ok(Thumbnail {
                 image: image.into_rgb8(),
                 source: ThumbSource::Cache,
+                not_cached: None,
             });
         }
-        let thumbnail = make(asset, edits, &self.develops)?;
-        self.store(&path, &thumbnail.image)?;
+        let mut thumbnail = make(asset, edits, &self.develops)?;
+        match self.store(&path, &thumbnail.image) {
+            Ok(()) => self.failing.store(false, Ordering::Relaxed),
+            Err(e) if !self.failing.swap(true, Ordering::Relaxed) => {
+                thumbnail.not_cached = Some(e.to_string());
+            }
+            Err(_) => {}
+        }
         Ok(thumbnail)
     }
 
@@ -162,12 +176,14 @@ fn make(asset: &Asset, edits: &EditParams, develops: &Gate) -> Result<Thumbnail,
             return Ok(Thumbnail {
                 image,
                 source: ThumbSource::EmbeddedPreview,
+                not_cached: None,
             });
         }
         return match asset {
             Asset::Pair { jpeg, .. } => Ok(Thumbnail {
                 image: encoded(jpeg.path())?,
                 source: ThumbSource::PairedJpeg,
+                not_cached: None,
             }),
             Asset::Single { .. } => develops.pass(|| develop(primary, edits)),
         };
@@ -175,6 +191,7 @@ fn make(asset: &Asset, edits: &EditParams, develops: &Gate) -> Result<Thumbnail,
     Ok(Thumbnail {
         image: encoded(primary.path())?,
         source: ThumbSource::Encoded,
+        not_cached: None,
     })
 }
 
@@ -210,6 +227,7 @@ fn develop(file: &File, edits: &EditParams) -> Result<Thumbnail, ThumbError> {
     Ok(Thumbnail {
         image,
         source: ThumbSource::Develop,
+        not_cached: None,
     })
 }
 

@@ -54,6 +54,9 @@ pub fn run(dir: &Path, cache: Option<&Path>) -> Result<(), String> {
         total += 1;
         match outcome {
             Ok((Ok(thumb), took)) => {
+                if let Some(reason) = thumb.not_cached {
+                    println!("not cached: {reason}");
+                }
                 let (count, time) = sources.entry(thumb.source).or_default();
                 *count += 1;
                 *time += took;

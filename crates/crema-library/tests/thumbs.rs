@@ -317,3 +317,34 @@ fn a_missing_file_is_an_io_error() {
         Err(ThumbError::Io { .. })
     ));
 }
+
+#[test]
+fn a_cache_that_cannot_be_written_still_delivers_thumbnails_and_says_so_once() {
+    let setup = Setup::new();
+    let blocker = setup.cache_dir.path().join("thumbs");
+    fs::write(&blocker, b"a file where the cache folder should be").unwrap();
+    let cache = setup.cache();
+    let jpeg = setup.asset(&[("IMG_4002.JPG", "IMG_4002.JPG")]);
+    let edits = EditParams::default();
+
+    let first = make(&cache, &jpeg, &edits);
+    assert_eq!(first.source, ThumbSource::Encoded);
+    assert_eq!(first.image.width().max(first.image.height()), THUMB_EDGE);
+    let reason = first.not_cached.expect("the first failure is reported");
+    assert!(reason.contains(&*blocker.to_string_lossy()), "{reason}");
+    let again = make(&cache.clone(), &jpeg, &exposure(1.0));
+    assert_eq!(again.source, ThumbSource::Develop);
+    assert_eq!(again.not_cached, None, "reported once, not per thumbnail");
+
+    fs::remove_file(&blocker).unwrap();
+    let stored = make(&cache, &jpeg, &exposure(0.5));
+    assert_eq!(stored.not_cached, None);
+    assert_eq!(setup.cached_files().len(), 1);
+    fs::remove_dir_all(&blocker).unwrap();
+    fs::write(&blocker, b"blocked again").unwrap();
+    let after = make(&cache, &jpeg, &exposure(-0.5));
+    assert!(
+        after.not_cached.is_some(),
+        "a new failure after a success is news"
+    );
+}
