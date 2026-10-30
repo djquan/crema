@@ -406,9 +406,10 @@ fn an_export_through_the_app_matches_the_cli_render_of_the_same_sidecar() {
     let asset = h.app.library.asset(h.id("IMG_4002.JPG")).unwrap().clone();
     let edits = xmp::read(&asset).unwrap().edits.unwrap();
     assert!(edits.tone.enabled && edits.geometry.enabled, "{edits:?}");
-    let image = crema_library::develop(&h.path("IMG_4002.JPG"), &edits, None).unwrap();
+    let image = crema_library::develop(&h.path("IMG_4002.JPG"), &edits, None, None).unwrap();
     let upright =
-        crema_library::develop(&h.path("IMG_4002.JPG"), &EditParams::default(), None).unwrap();
+        crema_library::develop(&h.path("IMG_4002.JPG"), &EditParams::default(), None, None)
+            .unwrap();
     assert_eq!(
         (image.width(), image.height()),
         (upright.height(), upright.width()),

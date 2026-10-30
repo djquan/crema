@@ -15,21 +15,26 @@ use crema_core::{CaptureTime, EditParams, Rating};
 use crema_io::{DecodeError, ExportFormat, KeptMetadata, Rgb16Image, Tags, decode, encode};
 use crema_pipeline::{OutputSpec, orient, render16};
 
-/// Decodes `file`, turns it upright, and renders it with `edits` at full size or shrunk to
-/// `long_edge`.
+use crate::border::{Border, add_border};
+
+/// Decodes `file`, turns it upright, renders it with `edits` at full size or shrunk to
+/// `long_edge`, then frames it with `border`, whose width is a share of the rendered size.
 pub fn develop(
     file: &Path,
     edits: &EditParams,
     long_edge: Option<NonZeroU32>,
+    border: Option<Border>,
 ) -> Result<Rgb16Image, DecodeError> {
     let decoded = decode(file)?;
     let upright = orient(&decoded.image, decoded.exif.orientation);
     let spec = long_edge.map_or(OutputSpec::Full, |edge| OutputSpec::LongEdge(edge.get()));
     let rendered = render16(&upright, edits, spec);
-    Ok(
-        Rgb16Image::new(rendered.width, rendered.height, rendered.rgb16)
-            .expect("render16 returns three samples per pixel"),
-    )
+    let image = Rgb16Image::new(rendered.width, rendered.height, rendered.rgb16)
+        .expect("render16 returns three samples per pixel");
+    Ok(match border {
+        Some(border) => add_border(image, border),
+        None => image,
+    })
 }
 
 /// The extension an export in `format` gets.
@@ -268,7 +273,7 @@ pub fn export_batch(
 
 fn render(item: &ExportItem, settings: &ExportSettings) -> Result<Rgb16Image, String> {
     contained(item, || {
-        develop(&item.source, &item.edits, settings.long_edge)
+        develop(&item.source, &item.edits, settings.long_edge, None)
             .map_err(|e| format!("{}: {e}", item.source.display()))
     })
 }

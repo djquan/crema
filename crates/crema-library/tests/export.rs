@@ -8,7 +8,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use common::TempDir;
 use crema_core::{EditParams, Rating};
 use crema_io::{ExportFormat, JpegQuality, KeptMetadata, read_exif};
-use crema_library::{ExportItem, ExportSettings, develop, export_batch, write_new};
+use crema_library::{
+    Border, BorderWidth, ExportItem, ExportSettings, Srgb8, add_border, develop, export_batch,
+    write_new,
+};
 
 fn names(dir: &std::path::Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(dir)
@@ -24,6 +27,25 @@ fn brighter() -> EditParams {
     edits.tone.enabled = true;
     edits.tone.params.exposure_ev = 1.0;
     edits
+}
+
+#[test]
+fn develop_frames_the_resized_render() {
+    let dir = TempDir::new("develop-border");
+    let source = dir.copy_fixture("IMG_4002.JPG", "IMG_4002.JPG");
+    let border = Border {
+        width: BorderWidth::new(25).unwrap(),
+        color: Srgb8::BLACK,
+    };
+    let bare = develop(&source, &brighter(), NonZeroU32::new(400), None).unwrap();
+    let framed = develop(&source, &brighter(), NonZeroU32::new(400), Some(border)).unwrap();
+    assert_eq!(bare.width().max(bare.height()), 400);
+    assert_eq!(
+        (framed.width(), framed.height()),
+        (bare.width() + 20, bare.height() + 20),
+        "2.5% of the 400 pixel long edge, not of the source's"
+    );
+    assert_eq!(framed, add_border(bare, border));
 }
 
 #[test]
@@ -204,7 +226,7 @@ fn a_batch_renders_each_item_with_its_edits_and_lists_failures() {
     };
     assert!(mean(&bright) > mean(&plain) + 20.0, "+1 EV is brighter");
 
-    let expected = develop(&source, &brighter(), NonZeroU32::new(400)).unwrap();
+    let expected = develop(&source, &brighter(), NonZeroU32::new(400), None).unwrap();
     let to8: Vec<u8> = expected
         .samples()
         .iter()

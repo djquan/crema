@@ -1,12 +1,14 @@
 //! The library on disk: folder roots scanned into assets with their metadata, cached
 //! thumbnails, the config file, and exports.
 
+mod border;
 mod config;
 mod export;
 mod pool;
 mod scan;
 mod thumbs;
 
+pub use border::{Border, BorderWidth, Srgb8, add_border};
 pub use config::{
     AfterExport, Config, ConfigError, Dirs, ExportDefaults, ExportKind, MetadataPolicy,
     WindowPlacement, default_export_folder,

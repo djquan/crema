@@ -29,7 +29,7 @@ pub fn run(file: &Path, out: &Path, long_edge: Option<NonZeroU32>) -> Result<(),
     let read = started.elapsed();
 
     let t = Instant::now();
-    let image = develop(file, &edits, long_edge).map_err(|e| e.to_string())?;
+    let image = develop(file, &edits, long_edge, None).map_err(|e| e.to_string())?;
     let develop_time = t.elapsed();
 
     let t = Instant::now();

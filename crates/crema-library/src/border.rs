@@ -1,0 +1,265 @@
+//! A solid border added around an export, outside the image.
+
+use std::fmt;
+
+use crema_io::Rgb16Image;
+
+/// A border's width in tenths of a percent of the image's long edge, from 0.5% to 10%.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "u16", into = "u16")]
+pub struct BorderWidth(u16);
+
+impl BorderWidth {
+    pub const MIN: BorderWidth = BorderWidth(5);
+    pub const MAX: BorderWidth = BorderWidth(100);
+
+    pub fn new(permille: u16) -> Option<BorderWidth> {
+        (Self::MIN.0..=Self::MAX.0)
+            .contains(&permille)
+            .then_some(BorderWidth(permille))
+    }
+
+    pub fn permille(self) -> u16 {
+        self.0
+    }
+
+    /// The border's thickness on an image whose long edge is `long_edge` pixels: rounded
+    /// half up, and never less than one pixel.
+    pub fn pixels(self, long_edge: u32) -> u32 {
+        let pixels = (u64::from(long_edge) * u64::from(self.0) + 500) / 1000;
+        u32::try_from(pixels).unwrap_or(u32::MAX).max(1)
+    }
+}
+
+impl fmt::Display for BorderWidth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}%", self.0 / 10, self.0 % 10)
+    }
+}
+
+impl TryFrom<u16> for BorderWidth {
+    type Error = String;
+
+    fn try_from(permille: u16) -> Result<BorderWidth, String> {
+        BorderWidth::new(permille).ok_or_else(|| {
+            format!("a border width is 5 to 100 tenths of a percent, not {permille}")
+        })
+    }
+}
+
+impl From<BorderWidth> for u16 {
+    fn from(width: BorderWidth) -> u16 {
+        width.0
+    }
+}
+
+/// An sRGB color, eight bits a channel, written `#rrggbb`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Srgb8(pub [u8; 3]);
+
+impl Srgb8 {
+    pub const BLACK: Srgb8 = Srgb8([0, 0, 0]);
+    pub const WHITE: Srgb8 = Srgb8([255, 255, 255]);
+    pub const GRAY: Srgb8 = Srgb8([128, 128, 128]);
+
+    /// `rrggbb`, with or without a leading `#`, in either case.
+    pub fn parse(text: &str) -> Option<Srgb8> {
+        let hex = text.trim();
+        let hex = hex.strip_prefix('#').unwrap_or(hex);
+        if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let channel = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
+        Some(Srgb8([channel(0)?, channel(2)?, channel(4)?]))
+    }
+
+    /// The same color at sixteen bits, which narrows back to exactly these eight.
+    pub fn to_rgb16(self) -> [u16; 3] {
+        self.0.map(|v| u16::from(v) * 257)
+    }
+}
+
+impl fmt::Display for Srgb8 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let [r, g, b] = self.0;
+        write!(f, "#{r:02x}{g:02x}{b:02x}")
+    }
+}
+
+impl TryFrom<String> for Srgb8 {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Srgb8, String> {
+        Srgb8::parse(&text).ok_or_else(|| format!("a color is #rrggbb, not {text:?}"))
+    }
+}
+
+impl From<Srgb8> for String {
+    fn from(color: Srgb8) -> String {
+        color.to_string()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Border {
+    pub width: BorderWidth,
+    pub color: Srgb8,
+}
+
+impl Default for Border {
+    fn default() -> Border {
+        Border {
+            width: BorderWidth(20),
+            color: Srgb8::WHITE,
+        }
+    }
+}
+
+/// `image` framed by `border` on all four sides, so each dimension grows by twice the
+/// border's thickness. The thickness is a share of `image`'s own long edge.
+pub fn add_border(image: Rgb16Image, border: Border) -> Rgb16Image {
+    let (width, height) = (image.width() as usize, image.height() as usize);
+    let thickness = border.width.pixels(image.width().max(image.height())) as usize;
+    let out_width = width + 2 * thickness;
+    let out_height = height + 2 * thickness;
+    let full_row: Vec<u16> = border.color.to_rgb16().repeat(out_width);
+    let side = &full_row[..thickness * 3];
+    let mut samples = Vec::with_capacity(out_width * out_height * 3);
+    for _ in 0..thickness {
+        samples.extend_from_slice(&full_row);
+    }
+    for row in image.samples().chunks_exact((width * 3).max(1)) {
+        samples.extend_from_slice(side);
+        samples.extend_from_slice(row);
+        samples.extend_from_slice(side);
+    }
+    for _ in 0..thickness {
+        samples.extend_from_slice(&full_row);
+    }
+    let size = |n: usize| u32::try_from(n).expect("a bordered export fits u32 dimensions");
+    Rgb16Image::new(size(out_width), size(out_height), samples)
+        .expect("every row has a side, the image's row, and a side")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `width` x `height` image whose every sample is distinct and nonzero, so a shifted,
+    /// dropped, or overwritten pixel shows up.
+    fn numbered(width: u32, height: u32) -> Rgb16Image {
+        let samples = (1..=width * height * 3).map(|i| i as u16).collect();
+        Rgb16Image::new(width, height, samples).unwrap()
+    }
+
+    fn pixel(image: &Rgb16Image, x: u32, y: u32) -> [u16; 3] {
+        let at = ((y * image.width() + x) * 3) as usize;
+        image.samples()[at..at + 3].try_into().unwrap()
+    }
+
+    fn width(permille: u16) -> BorderWidth {
+        BorderWidth::new(permille).unwrap()
+    }
+
+    #[test]
+    fn the_border_grows_each_dimension_by_twice_its_thickness() {
+        for (w, h, permille, thickness) in [
+            (200, 100, 50, 10),
+            (100, 200, 50, 10),
+            (1000, 10, 5, 5),
+            (1000, 1000, 100, 100),
+            (333, 20, 15, 5),
+            (150, 150, 5, 1),
+            (50, 30, 5, 1),
+            (1, 1, 100, 1),
+        ] {
+            let border = Border {
+                width: width(permille),
+                color: Srgb8::GRAY,
+            };
+            assert_eq!(
+                border.width.pixels(w.max(h)),
+                thickness,
+                "{w}x{h} at {permille}"
+            );
+            let out = add_border(numbered(w, h), border);
+            assert_eq!(
+                (out.width(), out.height()),
+                (w + 2 * thickness, h + 2 * thickness),
+                "{w}x{h} at {permille}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_edges_are_the_color_and_the_inside_is_the_image_untouched() {
+        let (w, h) = (40, 25);
+        let image = numbered(w, h);
+        let color = Srgb8([18, 52, 86]);
+        let out = add_border(
+            image.clone(),
+            Border {
+                width: width(100),
+                color,
+            },
+        );
+        let t = 4;
+        assert_eq!((out.width(), out.height()), (w + 2 * t, h + 2 * t));
+        let fill = [18 * 257, 52 * 257, 86 * 257];
+        for y in 0..out.height() {
+            for x in 0..out.width() {
+                let inside = (t..t + w).contains(&x) && (t..t + h).contains(&y);
+                let expected = if inside {
+                    pixel(&image, x - t, y - t)
+                } else {
+                    fill
+                };
+                assert_eq!(pixel(&out, x, y), expected, "({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn widths_run_from_half_a_percent_to_ten() {
+        assert_eq!(BorderWidth::new(4), None);
+        assert_eq!(BorderWidth::new(5), Some(BorderWidth::MIN));
+        assert_eq!(BorderWidth::new(100), Some(BorderWidth::MAX));
+        assert_eq!(BorderWidth::new(101), None);
+        assert_eq!(width(5).to_string(), "0.5%");
+        assert_eq!(width(20).to_string(), "2.0%");
+        assert_eq!(width(100).to_string(), "10.0%");
+    }
+
+    #[test]
+    fn colors_parse_from_hex_and_widen_exactly() {
+        assert_eq!(Srgb8::parse("#1a2B3c"), Some(Srgb8([0x1a, 0x2b, 0x3c])));
+        assert_eq!(Srgb8::parse(" ffffff "), Some(Srgb8::WHITE));
+        for bad in [
+            "", "#", "#fff", "#12345", "#1234567", "#gg0000", "##000000", "+10000",
+        ] {
+            assert_eq!(Srgb8::parse(bad), None, "{bad:?}");
+        }
+        assert_eq!(Srgb8([0x1a, 0x2b, 0x3c]).to_string(), "#1a2b3c");
+        assert_eq!(Srgb8::GRAY.to_rgb16(), [32896; 3]);
+        assert_eq!(Srgb8::WHITE.to_rgb16(), [65535; 3]);
+    }
+
+    #[test]
+    fn a_border_round_trips_through_toml_and_rejects_bad_values() {
+        let border = Border {
+            width: width(35),
+            color: Srgb8([1, 2, 255]),
+        };
+        let text = toml::to_string(&border).unwrap();
+        assert_eq!(text, "width = 35\ncolor = \"#0102ff\"\n");
+        assert_eq!(toml::from_str::<Border>(&text).unwrap(), border);
+        for bad in [
+            "width = 4\ncolor = \"#000000\"",
+            "width = 101\ncolor = \"#000000\"",
+            "width = 20\ncolor = \"black\"",
+        ] {
+            assert!(toml::from_str::<Border>(bad).is_err(), "{bad}");
+        }
+    }
+}
