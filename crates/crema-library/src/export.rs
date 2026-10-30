@@ -285,7 +285,7 @@ fn render(item: &ExportItem, settings: &ExportSettings) -> Result<Rgb16Image, St
             settings.long_edge,
             settings.border,
         )
-        .map_err(|e| format!("{}: {e}", item.source.display()))
+        .map_err(|e| e.to_string())
     })
 }
 
