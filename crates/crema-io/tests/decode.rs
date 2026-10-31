@@ -6,7 +6,7 @@ use std::path::Path;
 use common::{TempDir, crashing_arw, raw_fixture};
 use crema_core::{BaseLook, CameraInfo, CaptureTime, Format, LinearImage, Orientation, Referred};
 use crema_io::{
-    DecodeError, Extent, ShotInfo, decode, decode_extent, embedded_preview, embedded_xmp,
+    DecodeError, Extent, Region, ShotInfo, decode, decode_extent, embedded_preview, embedded_xmp,
     read_exif, read_shot_info, xmp,
 };
 
@@ -204,12 +204,195 @@ fn raw_extensions_are_exactly_what_rawler_decodes() {
     }
 }
 
-#[test]
-fn heic_is_listed_but_not_decoded() {
-    match decode(&raw_fixture("IMG_3324.HEIC")) {
-        Err(DecodeError::Unsupported { format, .. }) => assert_eq!(format, Format::Heic),
-        other => panic!("expected Unsupported, got {other:?}"),
+/// Mean sRGB code values over a 4 by 3 grid of boxes.
+type Boxes = [[[u8; 3]; 4]; 3];
+
+/// A linear image's `Boxes`, as floats, row by row.
+fn srgb_boxes(image: &LinearImage) -> Vec<[f64; 3]> {
+    let encode = |v: f32| {
+        let v = f64::from(v).clamp(0.0, 1.0);
+        255.0
+            * if v <= 0.003_130_8 {
+                v * 12.92
+            } else {
+                1.055 * v.powf(1.0 / 2.4) - 0.055
+            }
+    };
+    let (w, h) = (image.width as usize, image.height as usize);
+    let mut boxes = Vec::new();
+    for row in 0..3 {
+        for column in 0..4 {
+            let (mut sum, mut count) = ([0.0; 3], 0.0);
+            for y in (h * row / 3..h * (row + 1) / 3).step_by(3) {
+                for x in (w * column / 4..w * (column + 1) / 4).step_by(3) {
+                    let pixel = image.pixels[y * w + x];
+                    for channel in 0..3 {
+                        sum[channel] += encode(pixel[channel]);
+                    }
+                    count += 1.0;
+                }
+            }
+            boxes.push(sum.map(|s| s / count));
+        }
     }
+    boxes
+}
+
+/// Each picture as Apple's decoder shows it in sRGB, measured with `sips` and then turned
+/// upright: the boxes catch a wrong colour range, matrix, or profile, and a turned picture.
+/// IMG_3324 is Display P3 stored level, IMG_3139 is turned 90 degrees, IMG_1823 is upside
+/// down, and IMG_1851 is a panorama with no profile.
+const APPLE: [(&str, (u32, u32), Boxes); 2] = [
+    (
+        "IMG_3324.HEIC",
+        (4032, 3024),
+        [
+            [[6, 7, 12], [46, 49, 44], [50, 51, 43], [10, 12, 18]],
+            [[13, 13, 19], [86, 76, 54], [82, 77, 58], [13, 15, 24]],
+            [[10, 9, 12], [23, 18, 21], [10, 7, 10], [4, 3, 6]],
+        ],
+    ),
+    (
+        "../heic/IMG_1851.HEIC",
+        (10586, 3788),
+        [
+            [
+                [110, 138, 179],
+                [98, 121, 155],
+                [158, 161, 152],
+                [193, 184, 157],
+            ],
+            [
+                [76, 100, 126],
+                [61, 86, 107],
+                [107, 116, 108],
+                [144, 144, 119],
+            ],
+            [[63, 87, 109], [26, 72, 91], [32, 66, 75], [45, 66, 73]],
+        ],
+    ),
+];
+
+#[test]
+fn a_heic_decodes_as_apple_shows_it() {
+    for (name, size, boxes) in APPLE {
+        let decoded = decode(&raw_fixture(name)).unwrap();
+        assert_eq!((decoded.image.width, decoded.image.height), size, "{name}");
+        assert_eq!(decoded.exif.dimensions, Some(size), "{name}");
+        assert_eq!(decoded.image.referred, Referred::Display, "{name}");
+        assert_eq!(decoded.damage, None, "{name}");
+        for (got, want) in srgb_boxes(&decoded.image)
+            .iter()
+            .zip(boxes.iter().flatten())
+        {
+            for channel in 0..3 {
+                let off = (got[channel] - f64::from(want[channel])).abs();
+                assert!(off < 2.5, "{name}: {got:?} against {want:?}");
+            }
+        }
+    }
+}
+
+/// The picture is turned once, by the container, though EXIF names the same turn.
+#[test]
+fn a_heic_comes_back_upright_and_is_not_turned_again() {
+    for (name, upright) in [
+        ("../heic/IMG_3139.HEIC", (3024, 4032)),
+        ("../heic/IMG_1823.HEIC", (4032, 3024)),
+    ] {
+        let path = raw_fixture(name);
+        let summary = read_exif(&path).unwrap();
+        assert_eq!(summary.orientation, Orientation::Normal, "{name}");
+        assert_eq!(summary.dimensions, Some(upright), "{name}");
+        assert_eq!(
+            read_shot_info(&path).unwrap().orientation,
+            Orientation::Normal,
+            "{name}"
+        );
+        let decoded = decode_extent(&path, Extent::LongEdge(256)).unwrap();
+        assert_eq!(decoded.exif.orientation, Orientation::Normal, "{name}");
+        assert_eq!(decoded.exif.dimensions, Some(upright), "{name}");
+    }
+}
+
+#[test]
+fn a_turned_heic_is_the_same_picture_as_apples() {
+    let upside_down = srgb_boxes(&decode(&raw_fixture("../heic/IMG_1823.HEIC")).unwrap().image);
+    // `sips` keeps the pixels as stored: these are its boxes read back to front.
+    let stored = [
+        [[1, 71, 83], [102, 169, 191], [85, 165, 190], [8, 70, 84]],
+        [[30, 86, 104], [40, 103, 129], [45, 99, 129], [40, 98, 133]],
+        [
+            [49, 107, 188],
+            [47, 120, 217],
+            [28, 116, 224],
+            [25, 106, 200],
+        ],
+    ];
+    let flipped = stored.iter().flatten().rev();
+    for (got, want) in upside_down.iter().zip(flipped) {
+        for channel in 0..3 {
+            let off = (got[channel] - f64::from(want[channel])).abs();
+            assert!(off < 4.0, "{got:?} against {want:?}");
+        }
+    }
+}
+
+#[test]
+fn a_region_of_a_heic_is_that_part_of_the_whole_picture() {
+    let path = raw_fixture("../heic/IMG_3139.HEIC");
+    let whole = decode(&path).unwrap().image;
+    let region = Region {
+        x: 1000,
+        y: 2000,
+        width: 300,
+        height: 200,
+    };
+    let part = decode_extent(&path, Extent::Region(region)).unwrap().image;
+    assert_eq!((part.width, part.height), (300, 200));
+    for y in 0..200 {
+        for x in 0..300 {
+            assert_eq!(
+                part.pixels[y * 300 + x],
+                whole.pixels[(2000 + y) * 3024 + 1000 + x]
+            );
+        }
+    }
+}
+
+#[test]
+fn a_shrunk_heic_keeps_the_whole_pictures_size_in_its_summary() {
+    let decoded =
+        decode_extent(&raw_fixture("../heic/IMG_3139.HEIC"), Extent::LongEdge(512)).unwrap();
+    assert!(decoded.image.width.max(decoded.image.height) <= 512);
+    assert!(decoded.image.width < decoded.image.height);
+    assert_eq!(decoded.exif.dimensions, Some((3024, 4032)));
+}
+
+/// A HEIC's rows lie at the end of the file, so a copy cut anywhere loses picture. It must be
+/// refused and not shown with a hole in it.
+#[test]
+fn a_heic_cut_short_is_refused_by_name() {
+    let dir = TempDir::new("heic-cut");
+    let whole = fs::read(raw_fixture("IMG_3324.HEIC")).unwrap();
+    for percent in [0, 1, 10, 50, 90, 99] {
+        let path = dir.path().join(format!("cut{percent}.HEIC"));
+        fs::write(&path, &whole[..whole.len() * percent / 100]).unwrap();
+        let error = decode(&path).unwrap_err();
+        assert!(
+            matches!(error, DecodeError::Heic { .. }),
+            "{percent}%: {error:?}"
+        );
+        assert!(error.to_string().contains(&format!("cut{percent}.HEIC")));
+    }
+}
+
+#[test]
+fn a_file_that_only_claims_to_be_heic_is_refused() {
+    let dir = TempDir::new("heic-junk");
+    let path = dir.path().join("x.HEIC");
+    fs::write(&path, b"not a HEIC at all").unwrap();
+    assert!(matches!(decode(&path), Err(DecodeError::Heic { .. })));
 }
 
 #[test]

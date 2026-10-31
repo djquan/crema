@@ -2,7 +2,7 @@
 
 use crema_core::{AssetId, EditParams};
 
-use super::{App, Dialog, Effect, NOT_DECODED, Severity, develops, thousands};
+use super::{App, Dialog, Effect, Severity, thousands};
 use crate::panel::Section;
 
 /// Edits on the clipboard, and whether they came from a RAW, whose White Balance means
@@ -122,7 +122,7 @@ impl App {
     }
 
     /// Puts the chosen sections of `copied` onto every selected asset except `source`,
-    /// skipping what Crema cannot decode and what is locked, and saying so.
+    /// skipping what is locked and saying so.
     fn paste(
         &mut self,
         copied: &EditParams,
@@ -130,14 +130,9 @@ impl App {
         source: Option<AssetId>,
     ) -> Vec<Effect> {
         let mut effects = Vec::new();
-        let mut skipped = 0;
         let mut locked: Vec<String> = Vec::new();
         for id in self.selection.in_order(self.library.shown()) {
             if Some(id) == source {
-                continue;
-            }
-            if !self.library.asset(id).is_some_and(develops) {
-                skipped += 1;
                 continue;
             }
             if let Some(reason) = self.saves.edits_locked(id) {
@@ -161,20 +156,13 @@ impl App {
                 None => effects.extend(self.save_edits(id, edits)),
             }
         }
-        let refused = skipped + locked.len();
-        let words = match locked.first() {
-            Some(reason) if refused == 1 => {
-                Some(format!("Edits not pasted onto 1 picture: {reason}"))
-            }
-            Some(reason) => Some(format!(
+        let words = match (locked.first(), locked.len()) {
+            (Some(reason), 1) => Some(format!("Edits not pasted onto 1 picture: {reason}")),
+            (Some(reason), refused) => Some(format!(
                 "Edits not pasted onto {} pictures: {reason}",
                 thousands(refused)
             )),
-            None if skipped > 0 => Some(format!(
-                "Edits not pasted onto {} HEIC: {NOT_DECODED}",
-                thousands(skipped)
-            )),
-            None => None,
+            (None, _) => None,
         };
         if let Some(words) = words {
             self.tell(Severity::Warning, words);

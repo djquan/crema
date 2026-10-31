@@ -128,7 +128,6 @@ pub fn run(dir: &Path, cache: Option<&Path>) -> Result<(), String> {
 
 fn failure_label(error: &ThumbError) -> &'static str {
     match error {
-        ThumbError::Unsupported { .. } => "unsupported",
         ThumbError::Decode(_) => "decode",
         ThumbError::Image { .. } => "image",
         ThumbError::Io { .. } => "io",

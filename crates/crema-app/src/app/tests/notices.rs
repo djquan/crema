@@ -40,9 +40,11 @@ fn a_newer_notice_outlives_the_timer_of_the_one_it_replaced() {
 
 #[test]
 fn a_refused_paste_is_a_warning_that_goes_away_more_slowly() {
-    let mut h = Harness::fixtures();
-    h.send(Message::CellPressed(h.id("IMG_3324.HEIC")));
-    h.key("cmd+e");
+    let mut h = saving::scanned_with("IMG_4002.JPG", saving::NEWER_EDITS);
+    h.send(Message::CellPressed(h.id("IMG_4095.DNG")));
+    h.key("shift+cmd+c");
+    h.send(Message::CellPressed(h.id("IMG_4002.JPG")));
+    h.key("shift+cmd+v");
     assert_eq!(severity(&h), Severity::Warning);
     assert_eq!(expire(&mut h), Duration::from_secs(10));
     assert_eq!(h.app.notice, None);

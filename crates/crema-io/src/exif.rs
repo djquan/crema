@@ -18,6 +18,7 @@ use rawler::tags::{DngTag, TiffCommonTag};
 use crate::decode::{
     DecodeError, HEAD, classify, contain, open_raw, raw_decoder, raw_error, tiff_damage,
 };
+use crate::heic;
 
 /// The info-panel facts about a file. Every field is optional because cameras and editors
 /// omit them freely.
@@ -134,6 +135,15 @@ pub fn read_exif(path: &Path) -> Result<ExifSummary, ExifError> {
         })?);
     }
     let summary = read_container(path)?;
+    if classify(path)? == Format::Heic {
+        let size = fs::read(path)
+            .ok()
+            .and_then(|b| heic::upright_size(&b).ok());
+        return Ok(ExifSummary {
+            dimensions: size.or(summary.dimensions),
+            ..summary
+        });
+    }
     Ok(ExifSummary {
         dimensions: summary
             .dimensions
@@ -314,11 +324,21 @@ fn read_container(path: &Path) -> Result<ExifSummary, ExifError> {
         source,
     };
     let file = fs::File::open(path).map_err(|e| exif_error(exif::Error::Io(e)))?;
-    match exif::Reader::new().read_from_container(&mut BufReader::new(file)) {
-        Ok(exif) => Ok(from_kamadak(&exif)),
-        Err(exif::Error::NotFound(_)) => Ok(ExifSummary::default()),
-        Err(e) => Err(exif_error(e)),
-    }
+    let summary = match exif::Reader::new().read_from_container(&mut BufReader::new(file)) {
+        Ok(exif) => from_kamadak(&exif),
+        Err(exif::Error::NotFound(_)) => ExifSummary::default(),
+        Err(e) => return Err(exif_error(e)),
+    };
+    // The decoder has applied what the container and this tag both say.
+    let upright = path.extension().and_then(Format::from_extension) == Some(Format::Heic);
+    Ok(if upright {
+        ExifSummary {
+            orientation: Orientation::Normal,
+            ..summary
+        }
+    } else {
+        summary
+    })
 }
 
 fn is_dng(path: &Path) -> bool {

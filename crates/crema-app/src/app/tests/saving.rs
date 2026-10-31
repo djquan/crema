@@ -328,7 +328,7 @@ fn a_write_result_does_not_undo_a_newer_change_still_pending() {
 }
 
 /// A sidecar a newer Crema wrote: its edits can only be read.
-const NEWER_EDITS: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:crema="https://crema.photo/ns/1.0/" xmp:Rating="1" crema:Version="2" crema:Edits="{}"/></rdf:RDF></x:xmpmeta>"#;
+pub(super) const NEWER_EDITS: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:crema="https://crema.photo/ns/1.0/" xmp:Rating="1" crema:Version="2" crema:Edits="{}"/></rdf:RDF></x:xmpmeta>"#;
 
 #[test]
 fn edits_a_newer_crema_wrote_lock_while_the_rating_still_saves() {
@@ -365,7 +365,7 @@ fn edits_a_newer_crema_wrote_lock_while_the_rating_still_saves() {
 }
 
 /// The fixtures, scanned with `name`'s sidecar holding `doc`.
-fn scanned_with(name: &str, doc: &str) -> Harness {
+pub(super) fn scanned_with(name: &str, doc: &str) -> Harness {
     let h = Harness::fixtures();
     fs::write(sidecar(&h, name), doc).unwrap();
     Harness::open(h.dir)
@@ -639,24 +639,6 @@ fn pasting_onto_a_locked_picture_says_why() {
 }
 
 #[test]
-fn a_paste_refused_for_two_reasons_counts_both() {
-    let mut h = scanned_with(A, NEWER_EDITS);
-    let (a, b, heic) = (h.id(A), h.id(B), h.id("IMG_3324.HEIC"));
-    h.send(Message::CellPressed(b));
-    h.key("shift+cmd+c");
-    h.send(Message::CellPressed(a));
-    h.send(Message::Modifiers(Mods::COMMAND));
-    h.send(Message::CellPressed(heic));
-    h.send(Message::Modifiers(Mods::NONE));
-    h.key("shift+cmd+v");
-    let words = h.app.notice_words().unwrap();
-    assert!(
-        words.starts_with("Edits not pasted onto 2 pictures: "),
-        "{words}"
-    );
-}
-
-#[test]
 fn the_viewer_says_why_a_locked_picture_cannot_be_edited() {
     let mut h = scanned_with(A, NEWER_EDITS);
     h.view(A);
@@ -674,7 +656,7 @@ fn the_viewer_says_why_a_locked_picture_cannot_be_edited() {
 fn the_viewer_says_why_each_other_picture_cannot_be_edited() {
     let mut h = Harness::fixtures();
     h.view("IMG_3324.HEIC");
-    assert_eq!(h.app.edit_block(h.viewer()).as_deref(), Some(NOT_DECODED));
+    assert_eq!(h.app.edit_block(h.viewer()), None, "a HEIC edits");
     h.view(A);
     assert_eq!(
         h.app.edit_block(h.viewer()),

@@ -307,13 +307,7 @@ impl App {
                 center(
                     column![
                         text(format_label(asset)).size(14).color(style::MUTED),
-                        text(if crate::app::develops(asset) {
-                            "No preview"
-                        } else {
-                            "Not decoded; rate, flag, and keyword only"
-                        })
-                        .size(10)
-                        .color(style::MUTED),
+                        text("No preview").size(10).color(style::MUTED),
                     ]
                     .spacing(4)
                     .align_x(Alignment::Center),

@@ -46,9 +46,6 @@ pub struct Thumbnail {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ThumbError {
-    /// HEIC is listed but not decoded in v1; the grid shows a placeholder.
-    #[error("{}: {format:?} files have no thumbnail", path.display())]
-    Unsupported { path: PathBuf, format: Format },
     #[error(transparent)]
     Decode(#[from] DecodeError),
     #[error("{}: {source}", path.display())]
@@ -111,13 +108,6 @@ impl ThumbCache {
         asset: &Asset,
         edits: &EditParams,
     ) -> Result<Option<Thumbnail>, ThumbError> {
-        let primary = asset.primary();
-        if primary.format() == Format::Heic {
-            return Err(ThumbError::Unsupported {
-                path: primary.path().to_path_buf(),
-                format: Format::Heic,
-            });
-        }
         let path = self.path_for(asset, edits)?;
         if let Ok(image) = image::open(&path) {
             return Ok(Some(Thumbnail {
@@ -201,7 +191,8 @@ impl ThumbCache {
 /// the only one.
 fn make(asset: &Asset, edits: &EditParams) -> Result<Option<Thumbnail>, ThumbError> {
     let primary = asset.primary();
-    if edits.any_enabled() {
+    // A HEIC's own thumbnails are too small for the grid, and its colours want a develop.
+    if edits.any_enabled() || primary.format() == Format::Heic {
         return Ok(None);
     }
     if primary.format().is_raw() {

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use crema_core::{Asset, AssetId, EditParams, LinearImage, WhiteBalance};
-use crema_io::{DecodeError, Extent, Region, decode_extent, embedded_preview, read_exif, xmp};
+use crema_io::{Extent, Region, decode_extent, embedded_preview, read_exif, xmp};
 use crema_library::{DirBatch, ThumbError, Thumbnail, image_orientation};
 use crema_pipeline::{
     OutputSpec, Pyramid, Window, auto_white_balance, neutral_white_balance, orient, render_linear,
@@ -61,7 +61,6 @@ pub fn thumb_image(result: Result<Thumbnail, ThumbError>) -> Result<ThumbImage, 
                 height,
             })
         }
-        Err(ThumbError::Unsupported { .. }) => Err(crate::app::NOT_DECODED.into()),
         Err(e) => Err(e.to_string()),
     }
 }
@@ -100,10 +99,7 @@ struct Upright {
 }
 
 fn decode_upright(path: &Path, extent: Extent) -> Result<Upright, String> {
-    let decoded = decode_extent(path, extent).map_err(|e| match e {
-        DecodeError::Unsupported { .. } => crate::app::NOT_DECODED.to_owned(),
-        e => e.to_string(),
-    })?;
+    let decoded = decode_extent(path, extent).map_err(|e| e.to_string())?;
     let orientation = decoded.exif.orientation;
     let (w, h) = decoded
         .exif
@@ -453,11 +449,6 @@ mod tests {
         };
         assert_eq!((image.width, image.height), upright);
         assert!(decode_pyramid(&dir.path().join("missing.jpg"), HELD_PIXELS).is_err());
-        assert_eq!(
-            decode_pyramid(&dir.copy("IMG_3324.HEIC"), HELD_PIXELS).unwrap_err(),
-            crate::app::NOT_DECODED,
-            "the viewer says why a HEIC shows nothing"
-        );
     }
 
     #[test]

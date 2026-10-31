@@ -1730,12 +1730,13 @@ mod viewing {
     #[test]
     fn a_picture_that_does_not_decode_draws_its_panel_disabled() {
         let mut h = Harness::fixtures();
+        fs::write(h.path("IMG_3324.HEIC"), b"not a HEIC").unwrap();
         h.send(Message::CellOpened(h.id("IMG_3324.HEIC")));
         h.load();
         let Source::Failed(reason) = &h.viewer().source else {
             panic!("{:?}", h.viewer().source);
         };
-        assert_eq!(reason, NOT_DECODED, "the stage says why");
+        assert!(reason.contains("IMG_3324.HEIC"), "the stage says why");
         assert!(
             h.app.edit_block(h.viewer()).is_some(),
             "the panel draws disabled"
@@ -2083,20 +2084,15 @@ mod viewing {
         h.key("cmd+a");
         h.key("shift+cmd+v");
         let copied = h.meta(JPEG).edits.clone();
-        for name in FIXTURES.iter().filter(|&&n| n != "IMG_3324.HEIC") {
+        for name in FIXTURES {
             let edits = &h.meta(name).edits;
             assert_eq!(edits.tone, copied.tone, "{name}");
             assert_eq!(edits.hsl, copied.hsl, "{name}");
         }
         assert_eq!(h.meta("IMG_4103.DNG").edits.geometry.params.crop, crop);
         let written: Vec<String> = written_edits(&h).into_iter().map(|(n, _)| n).collect();
-        assert_eq!(
-            written.len(),
-            5,
-            "all but the source and the HEIC changed: {written:?}"
-        );
+        assert_eq!(written.len(), 6, "all but the source changed: {written:?}");
         assert!(!written.contains(&JPEG.to_string()));
-        assert!(!written.contains(&"IMG_3324.HEIC".to_string()));
     }
 
     #[test]
@@ -2516,12 +2512,12 @@ mod comparing;
 mod cropping;
 mod editing;
 mod exporting;
+mod heic;
 mod keywording;
 mod notices;
 mod pasting;
 mod saving;
 mod settings;
-mod undecoded;
 
 #[test]
 fn keys_reach_the_sidebar_the_filter_and_a_pairs_jpeg() {

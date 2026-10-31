@@ -328,13 +328,6 @@ impl App {
                 "This is the JPEG of a RAW+JPEG pair. Edits belong to the RAW: press R.".into(),
             );
         }
-        if !self
-            .library
-            .asset(viewer.asset)
-            .is_some_and(super::develops)
-        {
-            return Some(super::NOT_DECODED.into());
-        }
         if let Some(reason) = self.saves.edits_locked(viewer.asset) {
             return Some(format!("Edits locked: {reason}"));
         }

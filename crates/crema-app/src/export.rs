@@ -234,17 +234,14 @@ pub enum Phase {
 pub struct ExportSheet {
     /// What the sheet exports: the selection when it opened, in grid order.
     pub ids: Vec<AssetId>,
-    /// Selected assets left out because Crema cannot decode them.
-    pub skipped: usize,
     pub form: ExportForm,
     pub phase: Phase,
 }
 
 impl ExportSheet {
-    pub fn new(ids: Vec<AssetId>, skipped: usize, defaults: &ExportDefaults) -> ExportSheet {
+    pub fn new(ids: Vec<AssetId>, defaults: &ExportDefaults) -> ExportSheet {
         ExportSheet {
             ids,
-            skipped,
             form: ExportForm::new(defaults),
             phase: Phase::Editing,
         }

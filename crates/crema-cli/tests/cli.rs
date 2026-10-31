@@ -244,10 +244,10 @@ fn render_rejects_bad_outputs_and_inputs() {
     ]);
     assert_eq!(out.status.code(), Some(1));
 
-    let heic = dir.copy("IMG_3324.HEIC");
+    let heic = dir.path().join("IMG_3324.HEIC");
+    fs::write(&heic, b"not a HEIC").unwrap();
     let out = crema(&["render", s(&heic), "--out", s(&dir.path().join("x.jpg"))]);
     assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("not decoded"));
     assert_eq!(dir.entries(), vec!["IMG_3324.HEIC", "IMG_4002.JPG"]);
 }
 
@@ -536,25 +536,20 @@ fn thumbs_fills_a_cold_cache_then_reads_it_back() {
             ("EmbeddedPreview".to_string(), 1),
             ("PairedJpeg".to_string(), 1),
             ("Encoded".to_string(), 1),
-            ("Develop".to_string(), 1),
+            ("Develop".to_string(), 2),
         ],
         "{cold}"
     );
-    assert!(cold.contains("failures 1\n"), "{cold}");
-    assert!(
-        cold.lines()
-            .any(|l| l.split_whitespace().eq(["unsupported", "1"])),
-        "{cold}"
-    );
+    assert!(cold.contains("failures 0\n"), "{cold}");
     assert_eq!(
         fs::read_dir(cache.path().join("thumbs")).unwrap().count(),
-        4
+        5
     );
 
     let warm = ok(&["thumbs", s(photos.path()), "--cache", s(cache.path())]);
     assert_eq!(
         source_counts(&warm),
-        vec![("Cache".to_string(), 4)],
+        vec![("Cache".to_string(), 5)],
         "{warm}"
     );
     assert_eq!(photos.entries().len(), 6, "the photo folder is only read");

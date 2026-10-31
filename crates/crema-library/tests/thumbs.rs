@@ -205,16 +205,32 @@ fn a_portrait_orf_is_developed_upright() {
 }
 
 #[test]
-fn heic_is_unsupported_and_caches_nothing() {
+fn a_heic_is_developed_upright_and_cached() {
+    let setup = Setup::new();
+    let asset = setup.asset(&[("../heic/IMG_3139.HEIC", "IMG_3139.HEIC")]);
+    let cache = setup.cache();
+    let first = cache.thumbnail(&asset, &EditParams::default()).unwrap();
+    assert_eq!(first.source, ThumbSource::Develop);
+    assert!(
+        first.image.width() < first.image.height(),
+        "stood upright once"
+    );
+    assert_eq!(first.image.height(), 512);
+    assert_eq!(setup.cached_files().len(), 1);
+    let again = cache.thumbnail(&asset, &EditParams::default()).unwrap();
+    assert_eq!(again.source, ThumbSource::Cache);
+}
+
+#[test]
+fn a_heic_cut_short_has_no_thumbnail_and_caches_nothing() {
     let setup = Setup::new();
     let asset = setup.asset(&[("IMG_3324.HEIC", "IMG_3324.HEIC")]);
-    match setup.cache().thumbnail(&asset, &EditParams::default()) {
-        Err(ThumbError::Unsupported { path, format }) => {
-            assert_eq!(path, asset.primary().path());
-            assert_eq!(format, crema_core::Format::Heic);
-        }
-        other => panic!("expected Unsupported, got {other:?}"),
-    }
+    let bytes = fs::read(asset.primary().path()).unwrap();
+    fs::write(asset.primary().path(), &bytes[..bytes.len() / 2]).unwrap();
+    assert!(matches!(
+        setup.cache().thumbnail(&asset, &EditParams::default()),
+        Err(ThumbError::Decode(_))
+    ));
     assert!(setup.cached_files().is_empty());
 }
 

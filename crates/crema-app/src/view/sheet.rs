@@ -212,17 +212,8 @@ impl App {
         if valid.is_ok() {
             start = start.on_press(Message::Action(Action::Confirm));
         }
-        let skipped: Element<'a, Message> = match sheet.skipped {
-            0 => Space::new().height(0).into(),
-            n => muted(&format!(
-                "{} HEIC left out: {}.",
-                crate::app::thousands(n),
-                crate::app::NOT_DECODED
-            )),
-        };
         column![
             text(format!("Export {count} {noun}")).size(15),
-            skipped,
             field("Format", format),
             field("Quality", quality),
             field("Size", size.into()),

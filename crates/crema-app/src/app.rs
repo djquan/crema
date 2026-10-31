@@ -6,8 +6,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use crema_core::{
-    Asset, AssetId, Direction, EditParams, Flag, Format, KeywordPath, Query, Rating, RatingFilter,
-    SortKey,
+    Asset, AssetId, Direction, EditParams, Flag, KeywordPath, Query, Rating, RatingFilter, SortKey,
 };
 use crema_core::{LinearImage, WhiteBalance};
 use crema_io::xmp::{EditsLock, SidecarChange};
@@ -1019,12 +1018,10 @@ impl App {
                 self.folder_input = text;
                 Vec::new()
             }
-            Message::AddFolder => {
-                folder_path(self.folder_input.trim())
-                    .map(Effect::ProbeFolder)
-                    .into_iter()
-                    .collect()
-            }
+            Message::AddFolder => folder_path(self.folder_input.trim())
+                .map(Effect::ProbeFolder)
+                .into_iter()
+                .collect(),
             Message::FolderProbed { path, is_folder } => {
                 if !is_folder {
                     self.tell(
@@ -1906,20 +1903,11 @@ pub fn thousands(n: usize) -> String {
 /// default grid, for a sweep back to find its tiles.
 pub(crate) const THUMBS_HELD: usize = 720;
 
-/// Why an asset Crema cannot decode can be rated, flagged, and keyworded but not edited or
-/// exported.
-pub const NOT_DECODED: &str = "Crema does not decode HEIC, so it cannot edit or export it";
-
 /// Whether a scan warning about `path` is about one of `asset`'s files.
 fn warned_about(asset: &Asset, path: &Path) -> bool {
     asset.sidecar_path() == path
         || asset.old_sidecar_path().is_some_and(|old| old == path)
         || asset.primary().path() == path
-}
-
-/// Whether Crema decodes the asset's picture, so it can be edited and exported.
-pub fn develops(asset: &Asset) -> bool {
-    asset.primary().format() != Format::Heic
 }
 
 #[cfg(test)]

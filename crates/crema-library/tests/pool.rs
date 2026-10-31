@@ -9,8 +9,7 @@ use std::time::{Duration, Instant};
 use common::TempDir;
 use crema_core::{Asset, AssetId, EditParams, File, SidecarName};
 use crema_library::{
-    JobPanicked, PoolResults, PriorityPool, ThumbCache, ThumbError, ThumbSource, Work,
-    thumb_workers,
+    JobPanicked, PoolResults, PriorityPool, ThumbCache, ThumbSource, Work, thumb_workers,
 };
 
 fn id(n: usize) -> AssetId {
@@ -291,10 +290,7 @@ fn the_thumbnail_pool_delivers_each_asset_by_id() {
     assert_eq!(by_id.len(), 3);
     let source = |i: usize| by_id[&assets[i].id()].as_ref().map(|t| t.source);
     assert_eq!(source(0).unwrap(), ThumbSource::Encoded);
-    assert!(matches!(
-        by_id[&assets[1].id()],
-        Err(ThumbError::Unsupported { .. })
-    ));
+    assert_eq!(source(1).unwrap(), ThumbSource::Develop);
     assert_eq!(source(2).unwrap(), ThumbSource::Develop);
 }
 

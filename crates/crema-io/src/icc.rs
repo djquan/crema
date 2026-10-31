@@ -14,9 +14,9 @@ const CURVE_POINTS: usize = 1024;
 /// D50, the profile connection space's white.
 const D50: [f64; 3] = [0.9642, 1.0, 0.8249];
 
-/// The sRGB primaries' XYZ under D50 after Bradford adaptation from D65: columns red,
-/// green, blue.
-const PRIMARIES: [[f64; 3]; 3] = [
+/// The sRGB primaries' XYZ under D50 after Bradford adaptation from D65: red, green,
+/// blue.
+pub(crate) const SRGB_PRIMARIES: [[f64; 3]; 3] = [
     [0.436_066, 0.222_488, 0.013_916],
     [0.385_147, 0.716_873, 0.097_076],
     [0.143_066, 0.060_608, 0.714_096],
@@ -54,9 +54,9 @@ fn srgb() -> Vec<u8> {
         (&[b"desc"], description()),
         (&[b"cprt"], cprt),
         (&[b"wtpt"], xyz(D50)),
-        (&[b"rXYZ"], xyz(PRIMARIES[0])),
-        (&[b"gXYZ"], xyz(PRIMARIES[1])),
-        (&[b"bXYZ"], xyz(PRIMARIES[2])),
+        (&[b"rXYZ"], xyz(SRGB_PRIMARIES[0])),
+        (&[b"gXYZ"], xyz(SRGB_PRIMARIES[1])),
+        (&[b"bXYZ"], xyz(SRGB_PRIMARIES[2])),
         (&[b"rTRC", b"gTRC", b"bTRC"], curve),
     ];
     let tags: usize = data.iter().map(|(names, _)| names.len()).sum();

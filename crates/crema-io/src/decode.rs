@@ -22,6 +22,7 @@ use rayon::prelude::*;
 
 use crate::embedded;
 use crate::exif::{self, ExifSummary};
+use crate::heic;
 use crate::opcode::{Shading, Target, shading};
 use crate::tiff::{self, Tiff};
 
@@ -29,8 +30,6 @@ use crate::tiff::{self, Tiff};
 pub enum DecodeError {
     #[error("{}: not an image Crema reads", .0.display())]
     UnknownFormat(PathBuf),
-    #[error("{}: {format:?} files are listed but not decoded", path.display())]
-    Unsupported { path: PathBuf, format: Format },
     #[error("{}: {source}", path.display())]
     Io {
         path: PathBuf,
@@ -45,6 +44,11 @@ pub enum DecodeError {
     Image {
         path: PathBuf,
         source: image::ImageError,
+    },
+    #[error("{}: {source}", path.display())]
+    Heic {
+        path: PathBuf,
+        source: heic_rs::Error,
     },
     #[error("{}: the decoder crashed reading it: {message}", path.display())]
     Panicked { path: PathBuf, message: String },
@@ -127,10 +131,10 @@ impl Extent {
     }
 }
 
-/// Decodes a RAW, JPEG, PNG, or TIFF to linear Rec.709. RAWs get the camera's as-shot white
-/// balance and color matrix and come back scene-referred; everything else is assumed sRGB,
-/// has its transfer curve inverted, and comes back display-referred. HEIC returns
-/// `DecodeError::Unsupported`.
+/// Decodes a RAW, JPEG, PNG, TIFF, or HEIC to linear Rec.709. RAWs get the camera's as-shot
+/// white balance and color matrix and come back scene-referred; everything else has its
+/// transfer curve inverted and comes back display-referred, assumed sRGB unless it is a HEIC
+/// with a profile of its own.
 pub fn decode(path: &Path) -> Result<Decoded, DecodeError> {
     decode_extent(path, Extent::Full)
 }
@@ -144,10 +148,7 @@ pub fn decode_extent(path: &Path, extent: Extent) -> Result<Decoded, DecodeError
     let mut decoded = match classify(path)? {
         Format::Raw(_) => contain(path, || decode_raw(path, extent)),
         Format::Jpeg | Format::Png | Format::Tiff => contain(path, || decode_encoded(path, extent)),
-        format @ Format::Heic => Err(DecodeError::Unsupported {
-            path: path.to_path_buf(),
-            format,
-        }),
+        Format::Heic => contain(path, || decode_heic(path, extent)),
     }?;
     // A half-size develop may have left it past the shrunk limit but under the whole one.
     let (w, h) = decoded
@@ -242,7 +243,7 @@ pub struct Preview {
 pub(crate) const HEAD: u64 = 4 << 20;
 
 /// The RAW's embedded preview, when rawler can find one. ORF has none. Non-RAW formats
-/// return `None`: decoding them is already cheap, or (HEIC) not possible.
+/// return `None`: decoding them is already cheap.
 pub fn embedded_preview(path: &Path) -> Result<Option<Preview>, DecodeError> {
     embedded_preview_with_head(path, HEAD)
 }
@@ -1063,6 +1064,45 @@ fn decode_encoded(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
         },
         image,
         damage: cut_short.then_some("the file ends before its picture data does"),
+    })
+}
+
+/// A HEIC's picture holds 6 bytes a pixel as it decodes and 12 as floats.
+const HEIC_BYTES_PER_PIXEL: u64 = 18;
+
+fn decode_heic(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
+    let heic_error = |source| DecodeError::Heic {
+        path: path.to_path_buf(),
+        source,
+    };
+    let bytes = fs::read(path).map_err(|source| DecodeError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let (width, height) = heic::upright_size(&bytes).map_err(heic_error)?;
+    let cost = u64::from(width) * u64::from(height) * HEIC_BYTES_PER_PIXEL;
+    let _permit = GATE.admit(cost, DECODE_BUDGET);
+    let picture = heic::decode(&bytes).map_err(heic_error)?;
+    let dimensions = (picture.image.width(), picture.image.height());
+    let summary = exif::read_exif(path).unwrap_or_default();
+    let cropped = match stored_extent(extent, summary.orientation, dimensions) {
+        Extent::Region(r) => picture.image.crop_imm(r.x, r.y, r.width, r.height),
+        _ => picture.image,
+    };
+    let mut image = srgb_to_linear_image(cropped);
+    if let Some(m) = picture.to_rec709 {
+        let m = m.map(|row| row.map(|v| v as f32));
+        image.pixels.par_iter_mut().for_each(|p| {
+            *p = m.map(|row| (row[0] * p[0] + row[1] * p[1] + row[2] * p[2]).max(0.0));
+        });
+    }
+    Ok(Decoded {
+        exif: ExifSummary {
+            dimensions: Some(dimensions),
+            ..summary
+        },
+        image,
+        damage: None,
     })
 }
 

@@ -326,15 +326,22 @@ fn a_batch_reports_progress_failures_and_never_overwrites() {
         panic!("finished: {:?}", phase(&h));
     };
     assert!(!cancelled);
-    assert_eq!(progress.total, 3, "the HEIC was left out before the start");
-    assert_eq!(progress.written, [out.join("0-1.jpg"), out.join("0-2.jpg")]);
+    assert_eq!(progress.total, 4, "the HEIC exports with the rest");
+    assert_eq!(
+        progress.written,
+        [
+            out.join("0-1.jpg"),
+            out.join("0-2.jpg"),
+            out.join("0-3.jpg")
+        ]
+    );
     assert_eq!(progress.failed.len(), 1, "the broken DNG cannot be decoded");
     assert!(
         progress.failed[0].contains("IMG_4095.DNG"),
         "{}",
         progress.failed[0]
     );
-    assert_eq!(names_in(&out), ["0-1.jpg", "0-2.jpg", "0.jpg"]);
+    assert_eq!(names_in(&out), ["0-1.jpg", "0-2.jpg", "0-3.jpg", "0.jpg"]);
     assert_eq!(fs::read(out.join("0.jpg")).unwrap(), b"already here");
     let written = image::open(out.join("0-1.jpg")).unwrap();
     assert_eq!(written.width().max(written.height()), 200);

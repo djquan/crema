@@ -16,6 +16,7 @@ crema-library = { path = "crates/crema-library" }
 
 iced = "0.14"
 rawler = "0.8"
+heic-rs = "=0.1.4"
 image = "0.25"
 kamadak-exif = "0.6"
 quick-xml = "0.42"
