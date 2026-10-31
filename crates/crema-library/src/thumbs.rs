@@ -64,11 +64,12 @@ pub struct ThumbCache {
     failing: Arc<AtomicBool>,
 }
 
-/// A thumbnail pool runs a develop as a heavy job, two at most: each holds a RAW's
-/// half-size decode while it runs.
+/// A thumbnail pool runs a develop as a heavy job, four at most: each holds a RAW's
+/// half-size decode while it runs. A cold pass stops getting faster past four, and forty
+/// edited 61 MP files peak at 4.5 GB there.
 impl Work<(Asset, EditParams)> for ThumbCache {
     type Output = Result<Thumbnail, ThumbError>;
-    const HEAVY: usize = 2;
+    const HEAVY: usize = 4;
 
     fn light(&self, (asset, edits): &(Asset, EditParams)) -> Option<Self::Output> {
         self.without_develop(asset, edits).transpose()
