@@ -8,6 +8,7 @@ use crema_core::Query;
 use crema_io::{Copyright, Dpi, ExportFormat, JpegQuality, write_atomically};
 use serde::{Deserialize, Serialize};
 
+use crate::Organization;
 use crate::border::Border;
 use crate::export::NamePattern;
 use crate::scan::Root;
@@ -53,6 +54,7 @@ pub enum ConfigError {
 #[serde(default)]
 pub struct Config {
     pub roots: Vec<Root>,
+    pub organization: Organization,
     /// The root shown when the app last ran, shown again at launch.
     pub last_folder: Option<PathBuf>,
     pub last_query: Query,
@@ -75,6 +77,7 @@ impl Default for Config {
     fn default() -> Config {
         Config {
             roots: Vec::new(),
+            organization: Organization::default(),
             last_folder: None,
             last_query: Query::default(),
             thumbnail_size: 192,

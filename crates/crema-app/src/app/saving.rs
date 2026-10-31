@@ -1,14 +1,14 @@
 //! Sidecar saving as the user sees it: every change the app made and has not seen land,
 //! retried until it does, and a quit that waits for them or asks before dropping them.
 
-use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crema_core::{Asset, AssetId};
 use crema_io::xmp::{EditsLock, SidecarChange};
 
-use super::{App, Dialog, Effect, Reread};
+use super::{App, Dialog, Effect, Reread, RootCheck};
 use crate::writer::{Cause, Written};
 
 /// The longest wait between retries of failed writes.
@@ -50,9 +50,10 @@ pub struct Saves {
     armed: Option<u32>,
     /// The last failure was a folder that no longer exists, as an ejected volume: new
     /// changes wait in memory instead of being written, until a retry finds it again.
-    pub folder_missing: Option<PathBuf>,
+    pub missing_folders: BTreeSet<PathBuf>,
     /// Assets whose sidecar edits this version must not replace, with why.
     locked: HashMap<AssetId, String>,
+    saved: HashMap<AssetId, (crema_io::xmp::Sidecar, Option<std::time::SystemTime>)>,
 }
 
 impl Saves {
@@ -121,7 +122,11 @@ impl Saves {
         unsaved.asset = asset.clone();
         unsaved.change = std::mem::take(&mut unsaved.change).then(change.clone());
         unsaved.seq = seq;
-        if self.folder_missing.is_some() {
+        if self
+            .missing_folders
+            .iter()
+            .any(|folder| asset.primary().path().starts_with(folder))
+        {
             unsaved.failure = Some(folder_missing_reason());
             return None;
         }
@@ -136,9 +141,15 @@ impl Saves {
 
     /// Writes every failed change again, with everything it holds.
     pub(super) fn retry(&mut self) -> Vec<Effect> {
-        self.folder_missing = None;
+        self.retry_matching(None)
+    }
+
+    fn retry_matching(&mut self, folder: Option<&Path>) -> Vec<Effect> {
         let mut effects = Vec::new();
         for (&id, unsaved) in &mut self.unsaved {
+            if folder.is_some_and(|folder| !unsaved.asset.primary().path().starts_with(folder)) {
+                continue;
+            }
             if unsaved.failure.take().is_none() {
                 continue;
             }
@@ -154,20 +165,66 @@ impl Saves {
         effects
     }
 
+    pub(super) fn retry_folder(&mut self, folder: &Path) -> Vec<Effect> {
+        self.missing_folders.remove(folder);
+        self.retry_matching(Some(folder))
+    }
+
+    pub(super) fn begin_scan(&mut self) {
+        self.saved.clear();
+    }
+
+    pub(super) fn overlay(&self, arrival: &mut crate::library::Arrival) {
+        let id = arrival.scanned.asset.id();
+        if let Some((sidecar, mtime)) = self.saved.get(&id)
+            && arrival.sidecar_mtime <= *mtime
+        {
+            arrival.scanned.meta.rating = sidecar.rating;
+            arrival.scanned.meta.flag = sidecar.flag;
+            arrival.scanned.meta.keywords = sidecar.keywords.clone();
+            if let Ok(edits) = &sidecar.edits {
+                arrival.scanned.meta.edits = edits.clone();
+            }
+            arrival.sidecar_mtime = *mtime;
+            arrival.scanned.metadata_readable = true;
+        }
+        if let Some(unsaved) = self.unsaved.get(&id) {
+            let change = &unsaved.change;
+            let meta = &mut arrival.scanned.meta;
+            if let Some(rating) = change.rating {
+                meta.rating = rating;
+            }
+            if let Some(flag) = change.flag {
+                meta.flag = flag;
+            }
+            meta.keywords
+                .retain(|k| !change.keywords.remove.contains(k));
+            meta.keywords.extend(change.keywords.add.iter().cloned());
+            if let Some(edits) = &change.edits {
+                meta.edits = edits.clone();
+            }
+        }
+    }
+
     /// Takes a write's outcome. Returns whether it saved, and the write to send again when
     /// the sidecar refused only the edits it carried.
     fn landed(&mut self, written: &Written) -> (bool, Option<Effect>) {
         let id = written.id;
+        if let Ok((sidecar, mtime)) = &written.result {
+            self.saved.insert(id, ((**sidecar).clone(), *mtime));
+        }
         let Some(unsaved) = self.unsaved.get_mut(&id) else {
             return (written.result.is_ok(), None);
         };
         let failure = match &written.result {
             Ok(_) => {
+                let path = unsaved.asset.primary().path().to_path_buf();
                 if written.seq >= unsaved.seq {
                     self.unsaved.remove(&id);
                 }
                 self.round = 0;
-                self.folder_missing = None;
+                self.missing_folders
+                    .retain(|folder| !path.starts_with(folder));
                 return (true, None);
             }
             Err(failure) => failure,
@@ -189,8 +246,10 @@ impl Saves {
                 if written.seq >= unsaved.seq {
                     unsaved.failure = Some(failure.reason.clone());
                 }
-                if failure.cause == Cause::FolderMissing {
-                    self.folder_missing = unsaved.asset.sidecar_path().parent().map(Into::into);
+                if failure.cause == Cause::FolderMissing
+                    && let Some(folder) = unsaved.asset.sidecar_path().parent()
+                {
+                    self.missing_folders.insert(folder.to_path_buf());
                 }
                 (false, None)
             }
@@ -263,6 +322,7 @@ impl App {
                 edits: sidecar.edits.ok(),
             }]));
         }
+        effects.extend(self.check_root(RootCheck::Timer));
         let settled = self.saves.unsaved.values().all(|u| u.failure.is_some());
         match self.quit {
             Some(Quit::Saving) if self.saves.is_empty() => effects.push(Effect::Exit),
@@ -314,6 +374,7 @@ impl App {
             return Vec::new();
         }
         if self.saves.is_empty() {
+            self.quit = Some(Quit::Saving);
             return vec![Effect::Exit];
         }
         self.dialog = None;
@@ -342,19 +403,18 @@ impl App {
         let failed = self.saves.failed().count();
         let noun = if failed == 1 { "change" } else { "changes" };
         let count = super::thousands(failed);
-        match &self.saves.folder_missing {
-            Some(folder) if failed == 0 => {
+        if let Some(folder) = self.saves.missing_folders.first() {
+            if failed == 0 {
                 return Some(format!("{} is unavailable", folder.display()));
             }
-            Some(folder) => {
-                let wait = if failed == 1 { "waits" } else { "wait" };
-                return Some(format!(
-                    "{} is unavailable; {count} {noun} {wait} to be saved",
-                    folder.display()
-                ));
-            }
-            None if failed == 0 => return None,
-            None => {}
+            let wait = if failed == 1 { "waits" } else { "wait" };
+            return Some(format!(
+                "{} is unavailable; {count} {noun} {wait} to be saved",
+                folder.display()
+            ));
+        }
+        if failed == 0 {
+            return None;
         }
         let reasons = self.saves.reasons();
         let (reason, _) = &reasons[0];

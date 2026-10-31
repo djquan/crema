@@ -186,6 +186,7 @@ pub enum Action {
     DeselectAll,
     /// Puts the keyboard focus in the file name search.
     FocusSearch,
+    ChooseAlbum,
     /// Moves the Quick Filter on: everything, flagged, unrated, rejected, and round again.
     NextFilter,
     Open,
@@ -270,6 +271,7 @@ impl Action {
             Action::Extend(step) => format!("Extend selection {}", step.describe()),
             Action::SelectAll => "Select all".into(),
             Action::DeselectAll => "Deselect all".into(),
+            Action::ChooseAlbum => "Add to Album…".into(),
             Action::FocusSearch => "Search file names".into(),
             Action::NextFilter => "Next Quick Filter".into(),
             Action::Open => "Open in viewer".into(),
@@ -395,6 +397,7 @@ pub const KEYMAP: &[Binding] = {
         bind(named(Named::End), M::SHIFT, Grid, Extend(Step::Last)),
         bind(ch('a'), M::COMMAND, Grid, SelectAll),
         bind(ch('a'), M::SHIFT_COMMAND, Grid, DeselectAll),
+        bind(ch('a'), M::ALT_COMMAND, Grid, ChooseAlbum),
         bind(named(Named::Escape), M::NONE, Grid, DeselectAll),
         bind(ch('f'), M::COMMAND, Grid, FocusSearch),
         bind(ch('f'), M::NONE, Browse, NextFilter),
@@ -934,5 +937,19 @@ mod tests {
                 binding.key
             );
         }
+    }
+    #[test]
+    fn adding_to_an_album_uses_the_grid_option_command_chord_without_changing_deselect() {
+        assert_eq!(lookup(ch('a'), M::ALT_COMMAND, Grid), Some(ChooseAlbum));
+        assert_eq!(lookup(ch('a'), M::SHIFT_COMMAND, Grid), Some(DeselectAll));
+        for scope in [Viewer, Compare, Crop, Dialog] {
+            assert_eq!(lookup(ch('a'), M::ALT_COMMAND, scope), None);
+        }
+        assert!(help().iter().any(|section| {
+            section.scope == Grid
+                && section.rows.iter().any(|row| {
+                    row.action == ChooseAlbum && row.keys.contains(&(ch('a'), M::ALT_COMMAND))
+                })
+        }));
     }
 }

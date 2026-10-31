@@ -28,7 +28,7 @@ fn two_roots() -> (TempDir, TempDir, Config) {
 
 fn scanned_root(effects: &[Effect]) -> Option<PathBuf> {
     effects.iter().find_map(|e| match e {
-        Effect::Scan { root, .. } => Some(root.path.clone()),
+        Effect::Scan { roots, .. } => roots.first().map(|root| root.path.clone()),
         _ => None,
     })
 }
@@ -54,7 +54,7 @@ fn the_folder_shown_last_opens_at_launch() {
 
     let (app, effects) = App::new(saved, Vec::new(), WINDOW);
     assert_eq!(scanned_root(&effects).as_deref(), Some(b.path()));
-    assert_eq!(app.folder, Some(1));
+    assert_eq!(app.folder_index(), Some(1));
     assert!(
         !effects.iter().any(|e| matches!(e, Effect::SaveConfig(_))),
         "reopening saves nothing"
@@ -73,12 +73,132 @@ fn a_last_folder_that_is_no_longer_a_root_falls_back_to_the_first() {
 fn a_command_line_folder_becomes_the_last_folder() {
     let (_a, b, config) = two_roots();
     let (app, effects) = App::new(config, vec![b.path().to_path_buf()], WINDOW);
-    assert_eq!(app.folder, Some(1));
+    assert_eq!(app.folder_index(), Some(1));
     let saved = effects.iter().find_map(|e| match e {
         Effect::SaveConfig(c) => Some((**c).clone()),
         _ => None,
     });
     assert_eq!(saved.unwrap().last_folder.as_deref(), Some(b.path()));
+}
+
+#[test]
+fn an_explicit_startup_folder_survives_an_unchanged_window_close_and_restart() {
+    for already_configured in [true, false] {
+        let dir = TempDir::new("startup-source");
+        let folder = dir.path().join("photos");
+        fs::create_dir(&folder).unwrap();
+        let mut config = Config::default();
+        let album = config
+            .organization
+            .create(
+                "Previous album".into(),
+                AlbumKind::Manual {
+                    members: BTreeSet::new(),
+                },
+            )
+            .unwrap();
+        config.organization.last_source = Some(ActiveSource::Album(album));
+        if already_configured {
+            config.roots.push(Root {
+                path: folder.clone(),
+                subfolders: true,
+            });
+            config.last_folder = Some(folder.clone());
+        }
+        config.window = Some(WindowPlacement {
+            width: WINDOW.width,
+            height: WINDOW.height,
+            x: None,
+            y: None,
+        });
+        let path = dir.path().join("settings/config.toml");
+        config.save(&path).unwrap();
+        let (mut app, effects) = App::new(config, vec![folder.clone()], WINDOW);
+        assert_eq!(app.source, Some(ActiveSource::Folder(folder.clone())));
+        assert_eq!(app.config.organization.last_source, app.source);
+        let mut snapshots = Vec::new();
+        for effect in effects {
+            if let Effect::SaveConfig(snapshot) = effect {
+                snapshot.save(&path).unwrap();
+                snapshots.push(snapshot);
+            }
+        }
+        assert_eq!(snapshots.len(), 1, "the startup source is saved once");
+        assert_eq!(*snapshots[0], app.config, "the final config is saved");
+        let closing = app.update(Message::Closing);
+        assert!(
+            !closing.iter().any(|e| matches!(e, Effect::SaveConfig(_))),
+            "unchanged geometry cannot supply a missing startup save"
+        );
+        let loaded = Config::load(&path);
+        assert_eq!(loaded.notice, None);
+        let (reopened, _) = App::new(loaded.config, Vec::new(), WINDOW);
+        assert_eq!(
+            reopened.source,
+            Some(ActiveSource::Folder(folder)),
+            "the explicit folder survives restart, already_configured={already_configured}"
+        );
+    }
+}
+
+#[test]
+fn reopening_the_same_startup_folder_does_not_save_config() {
+    let dir = TempDir::new("unchanged-startup-source");
+    let folder = dir.path().to_path_buf();
+    let mut config = Config {
+        roots: vec![Root {
+            path: folder.clone(),
+            subfolders: true,
+        }],
+        last_folder: Some(folder.clone()),
+        ..Config::default()
+    };
+    config.organization.last_source = Some(ActiveSource::Folder(folder.clone()));
+    for open in [Vec::new(), vec![folder.clone()]] {
+        let (app, effects) = App::new(config.clone(), open, WINDOW);
+        assert_eq!(app.config, config);
+        assert!(
+            !effects.iter().any(|e| matches!(e, Effect::SaveConfig(_))),
+            "an unchanged startup source is not saved again"
+        );
+    }
+}
+
+#[test]
+fn an_explicit_startup_folder_preserves_newer_album_settings() {
+    let dir = TempDir::new("protected-startup-source");
+    let path = dir.path().join("settings/config.toml");
+    Config::default().save(&path).unwrap();
+    fs::write(
+        &path,
+        fs::read_to_string(&path).unwrap().replace(
+            "version = 1",
+            "version = 2\nfuture_album_field = 'preserve me'",
+        ),
+    )
+    .unwrap();
+    let loaded = Config::load(&path);
+    assert_eq!(loaded.notice, None);
+    let organization = loaded.config.organization.clone();
+    assert!(organization.protected());
+    let folder = dir.path().join("photos");
+    fs::create_dir(&folder).unwrap();
+    let (app, effects) = App::new(loaded.config, vec![folder.clone()], WINDOW);
+    assert_eq!(app.source, Some(ActiveSource::Folder(folder.clone())));
+    assert_eq!(app.config.organization, organization);
+    let snapshots: Vec<_> = effects
+        .into_iter()
+        .filter_map(|effect| match effect {
+            Effect::SaveConfig(snapshot) => Some(snapshot),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(snapshots.len(), 1);
+    snapshots[0].save(&path).unwrap();
+    let reloaded = Config::load(&path);
+    assert_eq!(reloaded.notice, None);
+    assert_eq!(reloaded.config.organization, organization);
+    assert_eq!(reloaded.config.last_folder, Some(folder));
 }
 
 #[test]
@@ -201,7 +321,7 @@ fn a_filter_that_matches_nothing_says_so_and_clearing_it_brings_the_pictures_bac
 fn a_typed_path_that_is_no_folder_is_refused_and_stays_in_the_field() {
     let mut h = Harness::fixtures();
     let roots = h.app.config.roots.clone();
-    let open = h.app.folder;
+    let open = h.app.folder_index();
     h.saved.clear();
     for path in [
         "/no/such/folder".to_owned(),
@@ -210,12 +330,14 @@ fn a_typed_path_that_is_no_folder_is_refused_and_stays_in_the_field() {
         h.send(Message::FolderInput(path.clone()));
         h.send(Message::AddFolder);
         assert_eq!(h.app.config.roots, roots, "no dead root in the sidebar");
-        assert_eq!(h.app.folder, open);
+        assert_eq!(h.app.folder_index(), open);
         assert!(h.saved.is_empty(), "nothing is saved");
         assert_eq!(h.app.folder_input, path, "there to correct");
-        assert_eq!(
-            h.app.notice_words().map(str::to_owned),
-            Some(format!("Not a folder: {path}"))
+        assert!(
+            h.app
+                .notice_words()
+                .is_some_and(|words| words.contains(&path)),
+            "the failure names the folder path"
         );
     }
 }

@@ -431,7 +431,7 @@ fn the_running_export_sheet_keeps_the_folder_from_switching() {
     h.key("Enter");
     h.send(Message::SelectFolder(1));
     assert!(h.cancels.is_empty(), "the sheet covers the sidebar");
-    assert_eq!(h.app.folder, Some(0));
+    assert_eq!(h.app.folder_index(), Some(0));
     assert!(h.app.export_sheet().is_some());
 }
 

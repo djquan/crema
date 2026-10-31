@@ -1,0 +1,5 @@
+Generated with the built-in image generation tool. Selected by Dan on 2026-10-31.
+
+Use case: logo-brand. Create ONE finished macOS application icon for Crema, a premium RAW photography browser and editor named for the crema on espresso. Minimal confident camera-body silhouette in creamy caramel and toasted brown, centered within a sculptural rounded-square espresso-black tile. A large perfectly circular camera lens formed by three or six broad aperture-like swirls, evoking the smooth circular surface of espresso crema transitioning from light warm tan to coffee brown and black. Rich yet restrained satin material with subtle bevel, few bold shapes, readable at 32 pixels, premium native macOS app icon. No literal mug, no coffee bean, no steam, no letters, no lightning bolt, no text, no blue, no elaborate tiny details. Square 1024 canvas with a single centered tile occupying 82 percent width, clean transparent margin beyond rounded tile. One icon only, no mockup, no scene, no other objects.
+
+The generated source was scaled to 1024 by 1024 with sips. The ICNS contains the ten standard macOS icon sizes, produced with sips and iconutil.

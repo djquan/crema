@@ -7,13 +7,17 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crema_io::Dpi;
-use crema_library::{AfterExport, BorderWidth, ExportKind, MetadataPolicy};
+use crema_library::{
+    ActiveSource, AfterExport, AlbumKind, BorderWidth, ExportKind, MetadataPolicy,
+};
 
 use crema_pipeline::crop::Handle;
 
 use crema_core::KeywordPath;
 
-use crate::app::{App, CropEdit, KeywordEdit, Message, Route, Thumb};
+use crate::app::{
+    AlbumEdit, App, CropEdit, KeywordEdit, Message, Route, RuleFlag, RuleRating, Thumb,
+};
 use crate::compare::Pane;
 use crate::crop::{Grip, Guides, Mapping, Preset};
 use crate::export::{BorderColor, FormEdit, Phase};
@@ -26,6 +30,8 @@ const TIMEOUT: Duration = Duration::from_secs(180);
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Step {
+    Organization(String, String),
+    OrganizationDump(PathBuf),
     WaitScan,
     WaitThumbs,
     WaitWrites,
@@ -185,6 +191,25 @@ fn parse_step(word: &str) -> Result<Step, String> {
             .map_err(|_| format!("{word}: {arg} is not a number"))
     };
     Ok(match name {
+        "organization-dump" if !arg.is_empty() => Step::OrganizationDump(arg.into()),
+        "all-photos"
+        | "refresh"
+        | "album-new"
+        | "album-from-selection"
+        | "smart-new"
+        | "album-open"
+        | "album-add"
+        | "album-edit"
+        | "album-delete"
+        | "album-remove"
+        | "album-undo-remove"
+        | "album-save"
+        | "album-name"
+        | "smart-rating"
+        | "smart-flag"
+        | "smart-prefix"
+        | "smart-keyword"
+        | "folder-open" => Step::Organization(name.into(), arg.replace('_', " ")),
         "wait-scan" => Step::WaitScan,
         "wait-thumbs" => Step::WaitThumbs,
         "wait-writes" => Step::WaitWrites,
@@ -597,6 +622,8 @@ impl Script {
             };
         }
         let ops = match step {
+            Step::Organization(command, arg) => organization_step(app, &command, &arg),
+            Step::OrganizationDump(path) => vec![Op::Dump(path, organization_dump(app))],
             Step::Key(key, mods) => vec![Op::Dispatch(Message::Key(key, mods))],
             Step::Click(index) => match app.library.shown().get(index) {
                 Some(&id) => vec![Op::Dispatch(Message::CellPressed(id))],
@@ -1162,6 +1189,113 @@ fn dump(app: &App) -> String {
             let _ = write!(out, " {}", keywords.join(","));
         }
         out.push('\n');
+    }
+    out
+}
+
+fn organization_step(app: &App, command: &str, arg: &str) -> Vec<Op> {
+    let album = || {
+        app.config
+            .organization
+            .albums
+            .iter()
+            .find(|a| a.name == arg)
+            .map(|a| a.id)
+    };
+    let messages = match command {
+        "all-photos" => vec![Message::SelectSource(ActiveSource::AllPhotos)],
+        "refresh" => vec![Message::Refresh],
+        "folder-open" => match arg.parse::<usize>() {
+            Ok(index) => vec![Message::SelectFolder(index)],
+            Err(_) => return vec![Op::Fail("folder-open needs a numeric index".into())],
+        },
+        "album-new" | "album-from-selection" | "smart-new" => vec![
+            Message::NewAlbum {
+                smart: command == "smart-new",
+                from_selection: command == "album-from-selection",
+            },
+            Message::AlbumEdit(AlbumEdit::Name(arg.into())),
+        ],
+        "album-save" => vec![Message::Action(Action::Confirm)],
+        "album-name" => vec![Message::AlbumEdit(AlbumEdit::Name(arg.into()))],
+        "album-remove" => vec![Message::RemoveFromAlbum],
+        "album-undo-remove" => vec![Message::UndoAlbumRemoval],
+        "album-open" | "album-add" | "album-edit" | "album-delete" => {
+            let Some(id) = album() else {
+                return vec![Op::Fail(format!("No album named {arg}"))];
+            };
+            vec![match command {
+                "album-open" => Message::SelectSource(ActiveSource::Album(id)),
+                "album-add" => Message::AddToAlbum(id),
+                "album-edit" => Message::EditAlbum(id),
+                _ => Message::DeleteAlbum(id),
+            }]
+        }
+        "smart-rating" => {
+            let rating = match arg {
+                "any" => RuleRating::Any,
+                "unrated" => RuleRating::Unrated,
+                _ => match arg.parse::<u8>().ok().and_then(crema_core::Rating::new) {
+                    Some(rating) => RuleRating::AtLeast(rating),
+                    None => {
+                        return vec![Op::Fail(
+                            "smart-rating needs any, unrated, or 0 to 5".into(),
+                        )];
+                    }
+                },
+            };
+            vec![Message::AlbumEdit(AlbumEdit::Rating(rating))]
+        }
+        "smart-flag" => {
+            let flag = match arg {
+                "any" => RuleFlag::Any,
+                "picked" => RuleFlag::Picked,
+                "rejected" => RuleFlag::Rejected,
+                "none" => RuleFlag::Unflagged,
+                _ => return vec![Op::Fail("unknown smart flag".into())],
+            };
+            vec![Message::AlbumEdit(AlbumEdit::Flag(flag))]
+        }
+        "smart-prefix" => vec![Message::AlbumEdit(AlbumEdit::Prefix(arg.into()))],
+        "smart-keyword" => {
+            let Some(crate::app::Dialog::Album(sheet)) = &app.dialog else {
+                return vec![Op::Fail("Open a smart album sheet first".into())];
+            };
+            vec![
+                Message::AlbumEdit(AlbumEdit::AddKeyword),
+                Message::AlbumEdit(AlbumEdit::Keywords(sheet.keywords.len(), arg.into())),
+            ]
+        }
+        _ => return vec![Op::Fail(format!("Unknown organization command {command}"))],
+    };
+    messages.into_iter().map(Op::Dispatch).collect()
+}
+
+fn organization_dump(app: &App) -> String {
+    let mut out = format!("source {:?}\n", app.source);
+    for root in &app.config.roots {
+        let _ = writeln!(
+            out,
+            "folder {} recursive={}",
+            root.path.display(),
+            root.subfolders
+        );
+    }
+    for album in &app.config.organization.albums {
+        let _ = writeln!(out, "album {} {}", album.id.0, album.name);
+        match &album.kind {
+            AlbumKind::Manual { members } => {
+                for member in members {
+                    let _ = writeln!(out, "member {}", member.display());
+                }
+            }
+            AlbumKind::Smart { rules } => {
+                let _ = writeln!(out, "rules {rules:?}");
+            }
+        }
+    }
+    for warning in &app.scan_warnings {
+        let _ = writeln!(out, "warning {} {}", warning.path.display(), warning.text);
     }
     out
 }

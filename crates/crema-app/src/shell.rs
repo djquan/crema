@@ -111,7 +111,7 @@ pub struct Shell {
     decoder: Decoder,
     renderer: Renderer,
     writer: Option<SidecarWriter>,
-    config_file: Option<PathBuf>,
+    config_writer: Option<crate::config_writer::ConfigWriter>,
     window: Option<window::Id>,
     script: Option<Script>,
     view_time: Cell<Duration>,
@@ -127,6 +127,7 @@ pub enum Event {
     Shot(PathBuf, Screenshot),
     ShotSaved(Result<PathBuf, String>),
     CloseRequested(window::Id),
+    ExitReady(Result<(), String>),
 }
 
 impl Shell {
@@ -154,6 +155,12 @@ impl Shell {
             let _ = worker_tx.unbounded_send(message);
         });
         let (write_tx, write_rx) = mpsc::unbounded();
+        let config_tx = write_tx.clone();
+        let config_writer = options.config_file.map(|path| {
+            crate::config_writer::ConfigWriter::new(path, move |result| {
+                let _ = config_tx.unbounded_send(Message::SettingsSaved(result));
+            })
+        });
         let writer = SidecarWriter::new(WRITE_DEBOUNCE, move |written| {
             let _ = write_tx.unbounded_send(Message::Written(written));
         });
@@ -168,7 +175,7 @@ impl Shell {
             decoder,
             renderer,
             writer: Some(writer),
-            config_file: options.config_file,
+            config_writer,
             window: None,
             script: options.script,
             view_time: Cell::new(Duration::ZERO),
@@ -200,6 +207,18 @@ impl Shell {
 
     pub fn update(&mut self, event: Event) -> Task<Event> {
         match event {
+            Event::ExitReady(result) => match result {
+                Ok(()) => {
+                    if let Some(writer) = self.writer.take() {
+                        writer.abandon();
+                    }
+                    match self.window {
+                        Some(id) => window::close(id).chain(iced::exit()),
+                        None => iced::exit(),
+                    }
+                }
+                Err(reason) => self.dispatch(Message::SettingsSaved(Err(reason))),
+            },
             Event::App(message) => {
                 if let Message::ExportDone { batch, .. } = message {
                     self.exports.remove(&batch);
@@ -282,24 +301,9 @@ impl Shell {
         Subscription::batch([input, frames])
     }
 
-    /// Starts the quit: the window stays open, showing progress, until every change is
-    /// saved or the user quits anyway. The config is saved at once, since the program
-    /// may end before a background save would.
     fn close_requested(&mut self) -> Task<Event> {
         let effects = self.app.update(Message::Closing);
-        let mut tasks = Vec::new();
-        for effect in effects {
-            match effect {
-                Effect::SaveConfig(config) => {
-                    if let Some(path) = &self.config_file
-                        && let Err(e) = config.save(path)
-                    {
-                        eprintln!("crema: {e}");
-                    }
-                }
-                effect => tasks.push(self.run(effect)),
-            }
-        }
+        let tasks: Vec<_> = effects.into_iter().map(|effect| self.run(effect)).collect();
         Task::batch(tasks)
     }
 
@@ -313,11 +317,11 @@ impl Shell {
 
     fn run(&mut self, effect: Effect) -> Task<Event> {
         match effect {
-            Effect::Scan { generation, root } => {
+            Effect::Scan { generation, roots } => {
                 let (tx, rx) = mpsc::unbounded();
                 thread::spawn(move || {
                     let scanned = panic::catch_unwind(AssertUnwindSafe(|| {
-                        crema_library::scan(&[root], |batch| {
+                        crema_library::scan(&roots, |batch| {
                             let (arrivals, warnings) = disk::arrivals(batch);
                             let _ = tx.unbounded_send(Message::Scanned {
                                 generation,
@@ -328,9 +332,10 @@ impl Shell {
                     }));
                     if let Err(payload) = scanned {
                         let message = panic_message(payload.as_ref());
-                        let _ = tx.unbounded_send(Message::Failed(format!(
-                            "the folder scan crashed: {message}"
-                        )));
+                        let _ = tx.unbounded_send(Message::ScanFailed {
+                            generation,
+                            reason: format!("The photo scan crashed: {message}"),
+                        });
                     }
                     let _ = tx.unbounded_send(Message::ScanFinished { generation });
                 });
@@ -372,7 +377,7 @@ impl Shell {
             } => background("rereading sidecars", move || {
                 Some(Event::App(Message::Reread {
                     generation,
-                    rereads: disk::recheck(entries),
+                    read: disk::recheck(entries),
                 }))
             }),
             Effect::DropWrites(ids) => {
@@ -404,21 +409,42 @@ impl Shell {
                 thread::sleep(after);
                 Some(Event::App(Message::RetryWrites(round)))
             }),
-            Effect::Exit => {
-                if let Some(writer) = self.writer.take() {
-                    writer.abandon();
+            Effect::Exit => match &self.config_writer {
+                Some(writer) => {
+                    let result = writer.flush();
+                    Task::perform(
+                        async move {
+                            result
+                                .await
+                                .unwrap_or_else(|_| Err("Settings writer stopped".into()))
+                        },
+                        Event::ExitReady,
+                    )
                 }
-                match self.window {
-                    Some(id) => window::close(id).chain(iced::exit()),
-                    None => iced::exit(),
-                }
+                None => Task::done(Event::ExitReady(Ok(()))),
+            },
+            Effect::PickFolder => Task::perform(
+                async {
+                    Ok(rfd::AsyncFileDialog::new()
+                        .set_title("Add a photo folder")
+                        .pick_folder()
+                        .await
+                        .map(|handle| handle.path().to_path_buf()))
+                },
+                |result| Event::App(Message::FolderPicked(result)),
+            ),
+            Effect::ProbeFolder(path) => {
+                background(
+                    "checking the folder",
+                    move || match disk::canonical_folder(&path) {
+                        Ok(path) => Some(Event::App(Message::FolderProbed {
+                            is_folder: path.is_dir(),
+                            path,
+                        })),
+                        Err(error) => Some(Event::App(Message::FolderPicked(Err(error)))),
+                    },
+                )
             }
-            Effect::ProbeFolder(path) => background("checking the folder", move || {
-                Some(Event::App(Message::FolderProbed {
-                    is_folder: path.is_dir(),
-                    path,
-                }))
-            }),
             Effect::ExpireNotice { serial, after } => background("the notice timer", move || {
                 thread::sleep(after);
                 Some(Event::App(Message::NoticeExpired(serial)))
@@ -426,13 +452,12 @@ impl Shell {
             Effect::Trash(assets) => background("moving to the Trash", move || {
                 Some(Event::App(Message::Trashed(disk::trash(assets))))
             }),
-            Effect::SaveConfig(config) => match self.config_file.clone() {
-                Some(path) => background("saving settings", move || {
-                    let failed = config.save(&path).err();
-                    failed.map(|e| Event::App(Message::Failed(format!("Settings not saved: {e}"))))
-                }),
-                None => Task::none(),
-            },
+            Effect::SaveConfig(config) => {
+                if let Some(writer) = &self.config_writer {
+                    writer.submit(config);
+                }
+                Task::none()
+            }
             Effect::ScrollTo(y) => scroll_to(GRID, AbsoluteOffset { x: 0.0, y }),
             Effect::ScrollHelp(y) => scroll_to(crate::view::HELP, AbsoluteOffset { x: 0.0, y }),
             Effect::Open {
@@ -528,6 +553,9 @@ impl Shell {
                     .map(|e| Event::App(Message::Failed(e)))
             }),
             Effect::Focus(id) => focus(id),
+            Effect::Unfocus => iced::advanced::widget::operate(
+                iced::advanced::widget::operation::focusable::unfocus(),
+            ),
         }
     }
 

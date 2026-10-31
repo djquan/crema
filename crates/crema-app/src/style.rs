@@ -190,7 +190,11 @@ pub fn search(theme: &Theme, status: text_input::Status) -> text_input::Style {
     style.background = color!(0x2c2b30).into();
     style.border = Border {
         radius: 5.0.into(),
-        color: color!(0x3c3b40),
+        color: if matches!(status, text_input::Status::Focused { .. }) {
+            ACCENT
+        } else {
+            color!(0x3c3b40)
+        },
         width: 1.0,
     };
     style.placeholder = MUTED;
@@ -254,5 +258,25 @@ pub fn chip(_: &Theme) -> container::Style {
             ..Border::default()
         },
         ..container::Style::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_focus_has_an_accent_border_and_keeps_input_contrast() {
+        let idle = search(&Theme::Dark, text_input::Status::Active);
+        let focused = search(
+            &Theme::Dark,
+            text_input::Status::Focused { is_hovered: false },
+        );
+        assert_eq!(focused.border.color, ACCENT);
+        assert_ne!(idle.border.color, focused.border.color);
+        assert_eq!(focused.background, idle.background);
+        assert_eq!(focused.value, TEXT);
+        assert_eq!(focused.placeholder, MUTED);
+        assert_eq!(focused.border.width, idle.border.width);
     }
 }

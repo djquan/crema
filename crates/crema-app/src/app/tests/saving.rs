@@ -175,6 +175,11 @@ fn quitting_with_nothing_unsaved_exits_at_once() {
     let mut h = Harness::fixtures();
     h.send(Message::Closing);
     assert_eq!(h.exits, 1);
+    assert_eq!(
+        h.app.quit(),
+        Some(Quit::Saving),
+        "the saving overlay stays until settings flush"
+    );
 }
 
 #[test]
@@ -542,7 +547,7 @@ fn a_thumbnail_that_failed_while_the_folder_was_away_is_asked_for_when_it_return
     fs::rename(&away, h.dir.path()).unwrap();
     h.thumbs.clear();
     h.tick_root();
-    assert_eq!(h.app.saves.folder_missing, None);
+    assert!(h.app.saves.missing_folders.is_empty());
     assert!(
         matches!(h.app.thumbs.get(&id), Some(Thumb::Pending { .. })),
         "{:?}",
@@ -569,18 +574,18 @@ fn a_subfolder_that_returns_is_noticed_by_the_timer_and_lands_its_changes() {
     fs::rename(&sub, &away).unwrap();
     rate(&mut h, &[A], "3");
     h.flush_writes();
-    assert_eq!(h.app.saves.folder_missing.as_ref(), Some(&sub));
+    assert_eq!(h.app.saves.missing_folders.first(), Some(&sub));
     h.writes.clear();
     h.tick_root();
     assert!(h.writes.is_empty(), "the subfolder is still gone");
     assert_eq!(
-        h.app.saves.folder_missing.as_ref(),
+        h.app.saves.missing_folders.first(),
         Some(&sub),
         "the root being there says nothing about the subfolder"
     );
     fs::rename(&away, &sub).unwrap();
     h.tick_root();
-    assert_eq!(h.app.saves.folder_missing, None);
+    assert!(h.app.saves.missing_folders.is_empty());
     h.flush_writes();
     assert_eq!(rating_on_disk(&h, A), 3);
     assert_eq!(h.app.saves.len(), 0);

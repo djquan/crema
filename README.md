@@ -37,7 +37,23 @@ cargo build --release
 ./target/release/crema-app ~/Pictures
 ```
 
-Each folder you name on the command line becomes a root. Inside the app, type a path into **Add folder path**. There is no folder picker yet.
+On macOS, create a local app bundle with Crema's Dock and Finder icon after building:
+
+```bash
+scripts/bundle-macos.sh target/release/crema-app target/Crema.app
+```
+
+Choose a destination you can write to. The script refuses an existing app. You can use `target/debug/crema-app` for a development build. The bundle is unsigned and intended for local use.
+
+Each folder you name on the command line becomes a root. Inside the app, click **+ Add** beside **My Folders** to choose a folder in the native file manager. Use **…** beside a folder to change **Show Subfolders** or remove it from My Folders. **All Photos** shows every configured folder. **Refresh** rescans the current source.
+
+Click **+ Album** under **Albums** to create an empty album. Select photos and drag them onto a manual album in the sidebar. For the searchable picker, right-click a photo and choose **Add to Album…**, or press **Cmd+Option+A** in the grid. Search by album name. Press Enter when one album matches, or click a result. Manual albums can hold photos from several folders.
+
+**Remove from Album** changes membership without touching files. The sidebar's **Undo Remove from Album** restores the last removal during the current session, even after changing sources. This recovery is cleared when you quit. Photo edit undo remains separate.
+
+**+ Smart** creates an album with saved rules for rating, flag, filename prefix, and keywords. A photo must match every rule. Smart albums cannot accept dragged photos. Grid filters remain temporary and do not change saved rules. Use **…** beside an album to rename it, edit its rules, or delete its definition. Editing an existing album keeps your browsing context. Changes to the active smart album's rules update its visible photos.
+
+Album definitions and membership stay in the local config file and survive restarts. Membership uses file paths, so external moves and renames need manual repair. Missing folders and members are named in scan warnings and retained. A manual album still works after its folder is removed from My Folders. Smart albums cover the currently configured folders. Removing a folder or deleting an album never deletes photos or sidecars.
 
 Crema keeps its files here, using your platform's standard directories:
 
@@ -65,6 +81,7 @@ Press `?` in the app for the full list. `Cmd` means Ctrl outside macOS.
 | Grid | Arrows, `Shift`+arrows | Move, extend the selection |
 | Grid | `Enter` | Open in the viewer |
 | Grid | `Cmd+F` | Search file names |
+| Grid | `Cmd+Option+A` | Add the selection to an album |
 | Grid | `O`, `Shift+O` | Next sort, reverse sort |
 | Viewer | `Enter`, `Esc` | Back to the grid |
 | Viewer | `C` | Crop tool |
@@ -101,7 +118,7 @@ crema lookcheck <dir> [--limit N] [--cache <dir>] [--look none|ev,contrast,skew,
 - **HEIC.** Crema shows the standard picture and ignores HDR gain maps and alpha. It refuses 4:2:2 and 4:4:4 pictures (many Canon `.hif` files), PQ and HLG HDR, AV1 or JPEG inside HEIF, and image sequences, and it says which one applies.
 - **iPhone ProRAW.** Apple tone-maps each frame, so Crema's develop can differ from Apple's preview.
 - **Color.** Output is sRGB only. A P3 export is not available.
-- **Not built.** Masks, spot removal, presets, LUTs, lens correction, a native menu bar, a folder picker, and compare beyond two pictures.
+- **Not built.** Masks, spot removal, presets, LUTs, lens correction, a native menu bar, and compare beyond two pictures.
 
 ## Documentation
 
