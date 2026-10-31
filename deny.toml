@@ -1,3 +1,12 @@
+[advisories]
+ignore = [
+    { id = "RUSTSEC-2024-0436", reason = "paste is transitive through Iced's Metal backend and image's EXR and AVIF decoders; no compatible upgrade removes it." },
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser is transitive through Iced's text and windowing stacks; Iced 0.14 has no compatible replacement." },
+    { id = "RUSTSEC-2026-0370", reason = "zvariant is transitive through Iced's mundy dependency; replacing it requires mundy to migrate to zbus 6." },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names is transitive through Iced's mundy dependency; replacing it requires mundy to migrate to zbus 6." },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive is transitive through Iced's mundy dependency; replacing it requires mundy to migrate to zbus 6." },
+]
+
 # Licenses a dependency may carry. Copyleft beyond LGPL and MPL needs a decision first.
 [licenses]
 allow = [
