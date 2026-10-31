@@ -10,7 +10,7 @@ The workflow follows Nitro, the Mac photo editor from Gentlemen Coders: cull in 
 
 - **Browse.** Scans folder roots and shows a thumbnail grid. Sort by name, capture date, or modified date. Filter by rating, flag, keyword, and file name.
 - **Cull.** Rate 0 to 5 stars, flag, reject, and move to Trash. Every action applies to the whole selection.
-- **Edit.** Crop and rotate, white balance, tone, enhance, detail, levels, curves, HSL, black and white, split toning, and vignette. Undo works per picture, and you can copy and paste edits across a selection.
+- **Edit.** One-click Auto adjusts tone, contrast, and vibrancy. Crop and rotate, white balance, tone, enhance, detail, levels, curves, HSL, black and white, split toning, and vignette remain available. Undo works per picture, and you can copy and paste edits across a selection.
 - **Compare.** Shows two pictures side by side with synchronized zoom and pan.
 - **Keyword.** Hierarchical keywords, written the way Lightroom reads them.
 - **Export.** JPEG, PNG, or 16-bit TIFF in sRGB, with resizing, a border, a copyright, a DPI tag, kept or stripped metadata, and file name patterns.
@@ -71,9 +71,14 @@ Press `?` in the app for the full list. `Cmd` means Ctrl outside macOS.
 | Viewer | `[`, `]` | Rotate a quarter turn |
 | Viewer | `\` | Show the original while held |
 | Viewer | `J` | Show clipping |
+| Viewer | `Cmd+U` | Auto adjust tone and color |
 | Viewer | `Cmd+Z`, `Shift+Cmd+Z` | Undo, redo |
 | Viewer | `Cmd+0`, `Cmd+1`, `Cmd+2` | Fit, 100%, 200% |
 | Compare | `Tab`, `S` | Switch side, toggle synchronized pan |
+
+Click **Auto** above the edit sections for a starting edit of the current photo. Auto replaces the Tone and Enhance settings and leaves their sliders editable. It uses the current crop and white balance, preserving all other edits. Use **Auto WB** separately to change white balance. Undo reverses Auto in one step. Applying Auto again with the same crop, white balance, and other edits gives the same result.
+
+Auto runs locally. It uses bounded image statistics and trial renders, with conservative treatment of bright and dark scenes. It does not detect faces or subjects, and it cannot reconstruct detail missing from a clipped original.
 
 ## Command line
 

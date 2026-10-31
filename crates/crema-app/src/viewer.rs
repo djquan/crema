@@ -577,6 +577,8 @@ pub struct Viewer {
     /// The part asked for and not decoded yet.
     pub asked: Option<Window>,
     history: History,
+    pub auto_request: Option<u64>,
+    next_auto: u64,
     drag: Option<Drag>,
     pub frame: Option<Frame>,
     pub zoom: Zoom,
@@ -620,6 +622,8 @@ impl Viewer {
             detail: None,
             asked: None,
             history,
+            auto_request: None,
+            next_auto: 0,
             drag: None,
             frame: None,
             zoom: Zoom::Fit,
@@ -651,6 +655,12 @@ impl Viewer {
         &self.history
     }
 
+    pub fn begin_auto(&mut self) -> u64 {
+        self.next_auto += 1;
+        self.auto_request = Some(self.next_auto);
+        self.next_auto
+    }
+
     /// Puts `frame` on screen.
     pub fn show(&mut self, frame: Frame) {
         self.frame = Some(frame);
@@ -663,24 +673,28 @@ impl Viewer {
 
     /// Shows `edits` as the state of `drag`, recording nothing yet.
     pub fn preview(&mut self, drag: Drag, edits: EditParams) {
+        self.auto_request = None;
         self.history.preview(edits);
         self.drag = Some(drag);
     }
 
     /// Ends the drag in progress, recording what it shows as one entry.
     pub fn release(&mut self) {
+        self.auto_request = None;
         self.history.commit();
         self.drag = None;
     }
 
     /// Records `edits` as one entry. A drag in progress is over: its preview is dropped.
     pub fn record(&mut self, edits: EditParams) {
+        self.auto_request = None;
         self.history.push(edits);
         self.drag = None;
     }
 
     /// Steps back, dropping a drag in progress. Returns whether the edits changed.
     pub fn undo(&mut self) -> bool {
+        self.auto_request = None;
         self.drag = None;
         self.history.undo()
     }
@@ -688,6 +702,7 @@ impl Viewer {
     /// Steps forward. Never during a drag, whose preview would discard the redo tail.
     /// Returns whether the edits changed.
     pub fn redo(&mut self) -> bool {
+        self.auto_request = None;
         self.history.redo()
     }
 
@@ -813,12 +828,13 @@ impl Viewer {
 
     /// The decoded image is on screen at full quality and nothing more is coming.
     pub fn settled(&self) -> bool {
-        matches!(self.source, Source::Failed(_))
-            || (self.renders.idle()
-                && self.asked.is_none()
-                && self.frame.as_ref().is_some_and(|f| {
-                    f.generation == self.renders.latest() && f.quality == Quality::Full
-                }))
+        self.auto_request.is_none()
+            && (matches!(self.source, Source::Failed(_))
+                || (self.renders.idle()
+                    && self.asked.is_none()
+                    && self.frame.as_ref().is_some_and(|f| {
+                        f.generation == self.renders.latest() && f.quality == Quality::Full
+                    })))
     }
 
     /// Where the presented frame lands in the viewport, physical pixels.

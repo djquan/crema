@@ -53,8 +53,19 @@ These scripts build the release app, drive the real window on copies of the fixt
 | `scripts/sidecar-check.sh` | Culling and keywords change only their own sidecar fields, and exiftool's changes read back |
 | `scripts/viewer-check.sh` | Slider drags hold 30 fps, crop and compare hold 60 renders a second, and edits reach the thumbnail |
 | `scripts/export-check.sh` | App exports match `crema render` byte for byte, and exiftool reads the metadata |
+| `python3 scripts/auto-check.py` | Auto changes real RAW and JPEG pixels and thumbnails; undo, redo, reopen, stable repeat, preserved XMP, and exports match the CLI |
 
 `sidecar-check.sh` and `export-check.sh` need `exiftool`. Frame rates in `viewer-check.sh` depend on the machine and sit close to the 60 Hz limit.
+
+`auto-check.py` keeps its logs and screenshots in a new temporary folder and prints the path. You can pass a new artifact directory as its only argument. It refuses an existing directory or a destination under `fixtures/`.
+
+For visual evaluation on additional photos, the `auto_review` example writes before and Auto PNGs, a contact sheet with before on the left, and timing and adjustment values in `report.tsv`. The output directory must be new and outside the source photo folders. Review at most 64 photos per invocation.
+
+```bash
+cargo run --release -p crema-cli --example auto_review -- /tmp/auto-review /path/to/photo.ORF /path/to/photo.JPG
+```
+
+The Auto tests assert rendered pixels, bounds, crop and white balance context, repeat stability, and preservation of high-key and low-key scenes. A passing pixel test does not establish aesthetic quality. Inspect the contact sheet across varied subjects and lighting when tuning Auto.
 
 ## Drive the app from a script
 

@@ -1,6 +1,7 @@
 //! Pure image math: edits applied to linear Rec.709, then encoded for display. A
 //! scene-referred source gets its base look as part of that encoding.
 
+mod auto;
 mod balance;
 mod color;
 pub mod crop;
@@ -18,6 +19,7 @@ use std::borrow::Cow;
 
 use crema_core::{Curve, EditParams, LinearImage};
 
+pub use auto::{AutoAdjustments, auto_adjust};
 pub use balance::{auto_white_balance, neutral_white_balance};
 pub use geometry::orient;
 pub use kernel::Kernel;

@@ -13,13 +13,13 @@ use crema_pipeline::crop::Handle;
 
 use crema_core::KeywordPath;
 
-use crate::app::{App, CropEdit, KeywordEdit, Message, Thumb};
+use crate::app::{App, CropEdit, KeywordEdit, Message, Route, Thumb};
 use crate::compare::Pane;
 use crate::crop::{Grip, Guides, Mapping, Preset};
 use crate::export::{BorderColor, FormEdit, Phase};
 use crate::keymap::{self, Action, KeySpec, Mods};
 use crate::panel::{Knob, Section};
-use crate::viewer::{Channel, Panel, Picker, Pointer, Quality, ZoomTo};
+use crate::viewer::{Channel, Panel, Picker, Pointer, Quality, Source, Viewer, ZoomTo};
 
 /// How long a `wait-*` step may wait before the run fails.
 const TIMEOUT: Duration = Duration::from_secs(180);
@@ -46,6 +46,8 @@ pub enum Step {
     Open(Option<usize>),
     /// Waits until the viewer shows its decoded image at full quality.
     WaitRender,
+    Auto,
+    WaitAuto,
     /// Sets a slider and records it.
     Edit(Knob, f32),
     /// Drags a slider from one value to another over this many frames, one move a frame,
@@ -202,6 +204,8 @@ fn parse_step(word: &str) -> Result<Step, String> {
         "open" if arg.is_empty() => Step::Open(None),
         "open" => Step::Open(Some(number(arg)? as usize)),
         "wait-render" => Step::WaitRender,
+        "auto" => Step::Auto,
+        "wait-auto" => Step::WaitAuto,
         "edit" => {
             let (name, value) = arg
                 .split_once('=')
@@ -452,6 +456,48 @@ pub enum Op {
     Exit,
 }
 
+fn wait_state(app: &App) -> String {
+    fn viewer(viewer: &Viewer) -> String {
+        let source = match &viewer.source {
+            Source::Loading => "loading".to_string(),
+            Source::Ready(source) => format!("ready {:?}", source.size()),
+            Source::Failed(reason) => format!("failed {reason}"),
+        };
+        let frame = viewer.frame.as_ref().map(|frame| {
+            (
+                frame.generation,
+                frame.quality,
+                (frame.width, frame.height),
+                frame.placement,
+                frame.allocation.is_some(),
+            )
+        });
+        format!(
+            "{} session={} source={} renders={:?} frame={:?} detail={:?} auto={:?}",
+            viewer.path.display(),
+            viewer.session,
+            source,
+            viewer.renders,
+            frame,
+            viewer.asked,
+            viewer.auto_request
+        )
+    }
+    match &app.route {
+        Route::Grid => format!(
+            "grid scanning={} writes={}",
+            !app.scan_done(),
+            app.writes_pending()
+        ),
+        Route::Viewer(v) => viewer(v),
+        Route::Compare(compare) => format!(
+            "left [{}] right [{}]",
+            viewer(&compare.left),
+            viewer(&compare.right)
+        ),
+    }
+}
+
 pub struct Script {
     steps: VecDeque<Step>,
     finale: PathBuf,
@@ -533,7 +579,7 @@ impl Script {
             Step::WaitScan => app.scan_done(),
             Step::WaitThumbs => app.scan_done() && app.visible_thumbs_settled(),
             Step::WaitWrites => app.writes_pending() == 0,
-            Step::WaitRender => app.settled(),
+            Step::WaitRender | Step::WaitAuto => app.settled(),
             Step::WaitExport => app
                 .export_sheet()
                 .is_some_and(|s| matches!(s.phase, Phase::Finished { .. })),
@@ -542,7 +588,10 @@ impl Script {
         };
         if !ready {
             return if waited > TIMEOUT {
-                vec![Op::Fail(format!("timed out on {step:?}"))]
+                vec![Op::Fail(format!(
+                    "timed out on {step:?}; {}",
+                    wait_state(app)
+                ))]
             } else {
                 Vec::new()
             };
@@ -568,6 +617,7 @@ impl Script {
                 Op::Dispatch(Message::CurveReleased),
             ],
             Step::Curve(CurveStep::Remove(at)) => vec![Op::Dispatch(Message::CurveRemove(at))],
+            Step::Auto => vec![Op::Dispatch(Message::Auto)],
             Step::AutoWhite => vec![Op::Dispatch(Message::AutoWhiteBalance)],
             Step::Pick(picker) => vec![Op::Dispatch(Message::Pick(picker))],
             Step::ClickImage(x, y) => click_image(app, x, y),
@@ -638,6 +688,7 @@ impl Script {
             | Step::WaitThumbs
             | Step::WaitWrites
             | Step::WaitRender
+            | Step::WaitAuto
             | Step::Wait(_) => Vec::new(),
         };
         self.advance();
@@ -790,7 +841,7 @@ impl Script {
 
 /// The generations of the frames on screen: the viewer's, or each side's in compare.
 fn on_screen(app: &App) -> Vec<(u64, Duration)> {
-    let generation = |v: &crate::viewer::Viewer| {
+    let generation = |v: &Viewer| {
         v.frame
             .as_ref()
             .map_or((0, Duration::ZERO), |f| (f.generation, f.elapsed))
@@ -1144,6 +1195,14 @@ mod tests {
                 Step::Shot("/tmp/a.png".into()),
                 Step::Dump("/tmp/d.txt".into()),
             ]
+        );
+    }
+
+    #[test]
+    fn parses_auto_and_waits_for_its_full_render() {
+        assert_eq!(
+            parse("auto wait-auto").unwrap(),
+            [Step::Auto, Step::WaitAuto]
         );
     }
 

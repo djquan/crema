@@ -462,6 +462,26 @@ impl Shell {
                     Event::App(Message::Presented { session, frame })
                 })
             }
+            Effect::AutoAdjust {
+                session,
+                request,
+                source,
+                edits,
+            } => background("Auto adjustment", move || {
+                let result =
+                    panic::catch_unwind(AssertUnwindSafe(|| disk::auto_adjust(&source, &edits)))
+                        .map_err(|_| "image analysis failed".to_string())
+                        .and_then(|result| {
+                            result.ok_or_else(|| {
+                                "the picture has no usable tonal range for Auto".to_string()
+                            })
+                        });
+                Some(Event::App(Message::AutoAdjusted {
+                    session,
+                    request,
+                    result,
+                }))
+            }),
             Effect::SampleWhite {
                 session,
                 source,

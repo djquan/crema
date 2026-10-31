@@ -12,7 +12,7 @@ use crema_core::{LinearImage, WhiteBalance};
 use crema_io::xmp::{EditsLock, SidecarChange};
 use crema_library::{Config, ExportItem, ExportSettings, Root, WindowPlacement};
 use crema_pipeline::crop::Field;
-use crema_pipeline::{Pyramid, Window};
+use crema_pipeline::{AutoAdjustments, Pyramid, Window};
 use iced::widget::image::Handle;
 use iced::{Point, Size};
 
@@ -415,6 +415,12 @@ pub enum Message {
     Expand(Section),
     Crop(CropEdit),
     AutoWhiteBalance,
+    Auto,
+    AutoAdjusted {
+        session: u64,
+        request: u64,
+        result: Result<AutoAdjustments, String>,
+    },
     Pick(Picker),
     HslBand(u8),
     CurveChannel(Channel),
@@ -562,6 +568,12 @@ pub enum Effect {
         source: Arc<Pyramid>,
         edits: Box<EditParams>,
         point: Option<[f32; 2]>,
+    },
+    AutoAdjust {
+        session: u64,
+        request: u64,
+        source: Arc<Pyramid>,
+        edits: Box<EditParams>,
     },
     /// Write `items` one at a time, reporting each, until done or cancelled.
     Export {
@@ -1110,6 +1122,8 @@ impl App {
             | Message::Expand(_)
             | Message::Crop(_)
             | Message::AutoWhiteBalance
+            | Message::Auto
+            | Message::AutoAdjusted { .. }
             | Message::Pick(_)
             | Message::HslBand(_)
             | Message::CurveChannel(_)
@@ -1702,6 +1716,7 @@ impl App {
             Action::Smaller => {
                 self.set_thumb_size(self.config.thumbnail_size.saturating_sub(grid::THUMB_STEP))
             }
+            Action::Auto => self.update_viewer(Message::Auto),
             Action::Undo => self.undo(),
             Action::Redo => self.redo(),
             Action::CopyEdits => {

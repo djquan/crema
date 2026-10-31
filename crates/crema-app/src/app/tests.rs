@@ -32,6 +32,7 @@ struct Harness {
     /// The file the latest open asked to decode ahead.
     next: Option<PathBuf>,
     renders: Vec<RenderJob>,
+    auto: Vec<Effect>,
     /// The full-resolution parts the viewer asked for, each decoded at once.
     details: Vec<Window>,
     /// The most pixels `load` holds of a picture, as the decoder's `HELD_PIXELS`.
@@ -72,6 +73,7 @@ impl Harness {
             opens: Vec::new(),
             next: None,
             renders: Vec::new(),
+            auto: Vec::new(),
             details: Vec::new(),
             hold: disk::HELD_PIXELS,
             exports: Vec::new(),
@@ -149,6 +151,7 @@ impl Harness {
                     self.next = next;
                 }
                 Effect::Render(job) => self.renders.push(*job),
+                Effect::AutoAdjust { .. } => self.auto.push(effect),
                 Effect::Detail {
                     session,
                     path,
@@ -205,6 +208,27 @@ impl Harness {
                 }),
                 Effect::Exit => self.exits += 1,
             }
+        }
+    }
+
+    fn run_auto(&mut self) {
+        for effect in std::mem::take(&mut self.auto) {
+            let Effect::AutoAdjust {
+                session,
+                request,
+                source,
+                edits,
+            } = effect
+            else {
+                unreachable!()
+            };
+            let result = disk::auto_adjust(&source, &edits)
+                .ok_or_else(|| "the picture has no usable tonal range for Auto".to_string());
+            self.send(Message::AutoAdjusted {
+                session,
+                request,
+                result,
+            });
         }
     }
 
@@ -2587,3 +2611,5 @@ fn keys_reach_the_sidebar_the_filter_and_a_pairs_jpeg() {
     h.key("r");
     assert_eq!(h.viewer().side, Side::Raw);
 }
+
+mod auto;

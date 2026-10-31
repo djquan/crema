@@ -266,6 +266,18 @@ impl App {
             self.exposure_header(viewer),
             why,
             self.histogram(viewer),
+            button(
+                text(if viewer.auto_request.is_some() {
+                    "Auto…"
+                } else {
+                    "Auto"
+                })
+                .size(13)
+                .center()
+            )
+            .on_press_maybe(self.can_auto(viewer).then_some(Message::Auto))
+            .width(Fill)
+            .padding([7, 12]),
             accordion,
             footer,
         ]
@@ -413,7 +425,7 @@ impl App {
             }
             Section::WhiteBalance => parts.push(
                 row![
-                    small_button("Auto", editable.then_some(Message::AutoWhiteBalance)),
+                    small_button("Auto WB", editable.then_some(Message::AutoWhiteBalance)),
                     button(text("Eyedropper").size(11))
                         .on_press_maybe(editable.then_some(Message::Pick(Picker::WhiteBalance)))
                         .padding([2, 8])

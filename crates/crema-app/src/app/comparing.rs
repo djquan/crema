@@ -61,6 +61,9 @@ impl App {
         let mut effects = self.end_drag();
         effects.extend(self.finish_crop());
         self.keep_history();
+        if let Some(viewer) = self.viewer_mut() {
+            viewer.auto_request = None;
+        }
         let kept = match std::mem::replace(&mut self.route, Route::Grid) {
             Route::Viewer(viewer) if viewer.asset == left => Some(*viewer),
             _ => None,

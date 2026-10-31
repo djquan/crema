@@ -22,6 +22,7 @@ impl App {
         let Some(viewer) = self.editor() else {
             return effects;
         };
+        viewer.auto_request = None;
         viewer.crop = Some(CropSession::new(
             shown_geometry(viewer.history().current()),
             source,

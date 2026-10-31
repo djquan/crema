@@ -201,6 +201,39 @@ impl App {
             }
             Message::Crop(edit) => self.update_crop(edit),
             Message::AutoWhiteBalance => self.sample_white(None),
+            Message::Auto => self.auto_adjust(),
+            Message::AutoAdjusted {
+                session,
+                request,
+                result,
+            } => {
+                let current = self
+                    .viewer()
+                    .is_some_and(|v| v.session == session && v.auto_request == Some(request));
+                if !current {
+                    return Vec::new();
+                }
+                self.viewer_mut().unwrap().auto_request = None;
+                if !self.viewer().is_some_and(|v| self.can_auto(v)) {
+                    return Vec::new();
+                }
+                match result {
+                    Ok(adjustments) => self.change(|edits| {
+                        edits.tone.enabled = true;
+                        edits.tone.params = adjustments.tone;
+                        edits.enhance.enabled = true;
+                        edits.enhance.params = adjustments.enhance;
+                    }),
+                    Err(reason) => {
+                        let path = &self.viewer().unwrap().path;
+                        self.tell(
+                            Severity::Error,
+                            format!("Auto could not adjust {}: {reason}", path.display()),
+                        );
+                        Vec::new()
+                    }
+                }
+            }
             Message::Pick(picker) => {
                 if let Some(viewer) = self.editor() {
                     viewer.picker = (viewer.picker != Some(picker)).then_some(picker);
@@ -459,6 +492,31 @@ impl App {
         self.viewer_mut()
             .map(|v| render_effects(v, quality, viewport))
             .unwrap_or_default()
+    }
+
+    pub(crate) fn can_auto(&self, viewer: &Viewer) -> bool {
+        self.edit_block(viewer).is_none()
+            && viewer.pyramid().is_some()
+            && viewer.crop.is_none()
+            && viewer.drag().is_none()
+            && !viewer.before
+            && viewer.auto_request.is_none()
+    }
+
+    fn auto_adjust(&mut self) -> Vec<Effect> {
+        if !self.viewer().is_some_and(|v| self.can_auto(v)) {
+            return Vec::new();
+        }
+        let viewer = self.editor().unwrap();
+        let source = std::sync::Arc::clone(viewer.pyramid().unwrap());
+        let edits = Box::new(viewer.history().current().clone());
+        let request = viewer.begin_auto();
+        vec![Effect::AutoAdjust {
+            session: viewer.session,
+            request,
+            source,
+            edits,
+        }]
     }
 
     /// Applies `edit` to the viewer's edits as one history entry, then saves.

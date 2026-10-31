@@ -9,7 +9,8 @@ use crema_core::{Asset, AssetId, EditParams, LinearImage, WhiteBalance};
 use crema_io::{Extent, Region, decode_extent, embedded_preview, read_exif, xmp};
 use crema_library::{DirBatch, ThumbError, Thumbnail, image_orientation};
 use crema_pipeline::{
-    OutputSpec, Pyramid, Window, auto_white_balance, neutral_white_balance, orient, render_linear,
+    AutoAdjustments, OutputSpec, Pyramid, Window, auto_white_balance, frame_size,
+    neutral_white_balance, orient, render_linear,
 };
 use iced::widget::image::Handle;
 use image::DynamicImage;
@@ -137,6 +138,22 @@ pub fn info(path: &Path) -> Result<Info, String> {
         exif: read_exif(path).map_err(|e| e.to_string())?,
         file_size: fs::metadata(path).map(|m| m.len()).ok(),
     })
+}
+
+/// Chooses a proxy with enough pixels left after cropping for Auto to analyze.
+pub fn auto_adjust(source: &Pyramid, edits: &EditParams) -> Option<AutoAdjustments> {
+    let top = source.top();
+    let wanted = frame_size(top.width, top.height, edits, OutputSpec::LongEdge(512));
+    let proxy = source
+        .levels()
+        .iter()
+        .rev()
+        .find(|level| {
+            let size = frame_size(level.width, level.height, edits, OutputSpec::Full);
+            size.0 >= wanted.0 && size.1 >= wanted.1
+        })
+        .unwrap_or(top);
+    crema_pipeline::auto_adjust(proxy, edits)
 }
 
 /// The White Balance that makes the neighbourhood of `point` (a fraction of the frame
