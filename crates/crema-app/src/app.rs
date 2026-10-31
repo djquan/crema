@@ -536,10 +536,12 @@ pub enum Effect {
     ScrollTo(f32),
     /// Scroll the help overlay.
     ScrollHelp(f32),
-    /// Decode a file for the viewer, showing its embedded preview and info meanwhile.
+    /// Decode a file for the viewer, showing its embedded preview and info meanwhile, then
+    /// the file likely to be opened after it.
     Open {
         session: u64,
         path: PathBuf,
+        next: Option<PathBuf>,
     },
     Render(Box<RenderJob>),
     /// Decode `rect` of the upright picture at full resolution for the viewer.
@@ -611,6 +613,8 @@ pub struct App {
     timed_notice: u64,
     next_ticket: u64,
     next_session: u64,
+    /// Where in the shown list the viewer last opened.
+    last_opened: Option<usize>,
     /// The side panel as the last viewer left it.
     panel_layout: PanelLayout,
     /// Physical pixels per logical pixel.
@@ -690,6 +694,7 @@ impl App {
             timed_notice: 0,
             next_ticket: 0,
             next_session: 0,
+            last_opened: None,
             panel_layout: PanelLayout::default(),
             scale_factor: 1.0,
             clipboard: None,

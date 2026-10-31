@@ -435,8 +435,12 @@ impl Shell {
             },
             Effect::ScrollTo(y) => scroll_to(GRID, AbsoluteOffset { x: 0.0, y }),
             Effect::ScrollHelp(y) => scroll_to(crate::view::HELP, AbsoluteOffset { x: 0.0, y }),
-            Effect::Open { session, path } => {
-                self.decoder.open(session, path);
+            Effect::Open {
+                session,
+                path,
+                next,
+            } => {
+                self.decoder.open(session, path, next);
                 Task::none()
             }
             Effect::Render(job) => {

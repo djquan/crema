@@ -29,6 +29,8 @@ struct Harness {
     scrolls: Vec<f32>,
     /// Decodes and renders wait here until a test runs them, so it can interleave them.
     opens: Vec<(u64, PathBuf)>,
+    /// The file the latest open asked to decode ahead.
+    next: Option<PathBuf>,
     renders: Vec<RenderJob>,
     /// The full-resolution parts the viewer asked for, each decoded at once.
     details: Vec<Window>,
@@ -68,6 +70,7 @@ impl Harness {
             saved: Vec::new(),
             scrolls: Vec::new(),
             opens: Vec::new(),
+            next: None,
             renders: Vec::new(),
             details: Vec::new(),
             hold: disk::HELD_PIXELS,
@@ -137,7 +140,14 @@ impl Harness {
                 Effect::ScrollTo(y) => self.scrolls.push(y),
                 Effect::ScrollHelp(_) => {}
                 Effect::CancelThumbs => {}
-                Effect::Open { session, path } => self.opens.push((session, path)),
+                Effect::Open {
+                    session,
+                    path,
+                    next,
+                } => {
+                    self.opens.push((session, path));
+                    self.next = next;
+                }
                 Effect::Render(job) => self.renders.push(*job),
                 Effect::Detail {
                     session,
@@ -741,6 +751,45 @@ fn shift_arrows_and_select_all_build_ranges() {
     assert_eq!(h.app.status(), "Item 7 of 7; 7 Selected; Sort: Name ↑");
     h.click(4, Mods::COMMAND);
     assert_eq!(h.selected().len(), 6);
+}
+
+#[test]
+fn the_viewer_decodes_ahead_in_the_direction_it_moves() {
+    let mut h = Harness::fixtures();
+    let shown = |h: &Harness, at: usize| {
+        let id = h.app.library.shown()[at];
+        h.app
+            .library
+            .asset(id)
+            .unwrap()
+            .primary()
+            .path()
+            .to_path_buf()
+    };
+    h.click(2, Mods::NONE);
+    h.key("Enter");
+    assert_eq!(h.next, Some(shown(&h, 3)), "the first open guesses forward");
+    h.key("Right");
+    assert_eq!(h.next, Some(shown(&h, 4)));
+    h.key("Left");
+    assert_eq!(h.next, Some(shown(&h, 1)), "a step back guesses back");
+    h.key("Left");
+    assert_eq!(h.next, Some(shown(&h, 0)));
+    h.key("Left");
+    assert_eq!(h.next, None, "nothing lies before the first picture");
+    let last = h.app.library.shown().len() - 1;
+    h.key("Escape");
+    h.send(Message::CellOpened(h.app.library.shown()[last]));
+    assert_eq!(h.next, None, "nothing lies after the last picture");
+}
+
+#[test]
+fn the_jpeg_side_of_a_pair_guesses_nothing() {
+    let mut h = Harness::fixtures();
+    h.send(Message::CellOpened(h.id("P8050110.ORF")));
+    h.send(Message::ToggleSide);
+    assert_eq!(h.opens.last().unwrap().1, h.path("P8050110.JPG"));
+    assert_eq!(h.next, None);
 }
 
 #[test]

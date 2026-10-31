@@ -67,7 +67,7 @@ impl App {
         };
         let left = match kept {
             Some(viewer) => viewer,
-            None => match self.new_viewer(left, Side::Raw) {
+            None => match self.new_viewer(left, Side::Raw, None) {
                 Some((viewer, open)) => {
                     effects.push(open);
                     viewer
@@ -75,7 +75,7 @@ impl App {
                 None => return effects,
             },
         };
-        let Some((right, open)) = self.new_viewer(right, Side::Raw) else {
+        let Some((right, open)) = self.new_viewer(right, Side::Raw, None) else {
             return effects;
         };
         effects.push(open);
@@ -194,7 +194,7 @@ impl App {
         if self.compare().is_none_or(|c| c.right.asset == id) {
             return Vec::new();
         }
-        let Some((viewer, open)) = self.new_viewer(id, Side::Raw) else {
+        let Some((viewer, open)) = self.new_viewer(id, Side::Raw, None) else {
             return Vec::new();
         };
         let Some(compare) = self.compare_mut() else {

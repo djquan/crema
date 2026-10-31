@@ -470,3 +470,12 @@ fn compare_closes_when_only_the_pinned_item_is_left() {
     assert!(h.app.compare().is_none(), "nothing left to compare with");
     assert_eq!(h.focused().as_deref(), Some(names[0]));
 }
+
+#[test]
+fn compare_decodes_nothing_ahead() {
+    let mut h = two_selected();
+    h.compare_loaded();
+    assert_eq!(h.next, None, "entering guesses nothing");
+    h.key("Right");
+    assert_eq!(h.next, None, "following the focus guesses nothing");
+}

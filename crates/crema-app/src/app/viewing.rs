@@ -1,6 +1,7 @@
 //! The viewer and editor half of `App::update`.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 
 use crema_core::{Asset, AssetId, CurvePoint, EditParams, History};
 use crema_io::xmp::SidecarChange;
@@ -347,7 +348,8 @@ impl App {
 
     fn open_side(&mut self, id: AssetId, side: Side) -> Vec<Effect> {
         let mut effects = self.close_viewer();
-        if let Some((viewer, open)) = self.new_viewer(id, side) {
+        let next = (side == Side::Raw).then(|| self.likely_next(id)).flatten();
+        if let Some((viewer, open)) = self.new_viewer(id, side, next) {
             effects.push(open);
             self.route = Route::Viewer(Box::new(viewer));
         }
@@ -356,7 +358,13 @@ impl App {
     }
 
     /// A viewer session for `id`, showing its thumbnail until the decode it asks for lands.
-    pub(super) fn new_viewer(&mut self, id: AssetId, side: Side) -> Option<(Viewer, Effect)> {
+    /// `next` is the file to decode ahead after it.
+    pub(super) fn new_viewer(
+        &mut self,
+        id: AssetId,
+        side: Side,
+        next: Option<PathBuf>,
+    ) -> Option<(Viewer, Effect)> {
         let (asset, meta) = (self.library.asset(id)?, self.library.meta(id)?);
         let path = match (asset, side) {
             (Asset::Pair { jpeg, .. }, Side::Jpeg) => jpeg.path().to_path_buf(),
@@ -383,8 +391,23 @@ impl App {
         let open = Effect::Open {
             session: viewer.session,
             path,
+            next,
         };
         Some((viewer, open))
+    }
+
+    /// The file a step in the direction the viewer last moved would open.
+    fn likely_next(&mut self, id: AssetId) -> Option<PathBuf> {
+        let at = self.library.position(id)?;
+        let forward = self.last_opened.is_none_or(|last| at >= last);
+        self.last_opened = Some(at);
+        let next = if forward {
+            at.checked_add(1)
+        } else {
+            at.checked_sub(1)
+        }?;
+        let next = *self.library.shown().get(next)?;
+        Some(self.library.asset(next)?.primary().path().to_path_buf())
     }
 
     /// Leaves the viewer, recording a drag still in progress and what the crop tool

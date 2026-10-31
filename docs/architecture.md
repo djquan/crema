@@ -55,7 +55,7 @@ Each kind of work has its own policy, because each has a different idea of what 
 
 | Work | Policy | Where |
 | --- | --- | --- |
-| Viewer decode and render | Newest wins, older requests are dropped | `mailbox.rs`, `workers.rs` |
+| Viewer decode and render | Newest wins, older requests are dropped. While nothing waits, the decoder holds one picture ahead and serves it only if the file's size and date still match | `mailbox.rs`, `workers.rs` |
 | Thumbnails | Priority pool, visible cells first, with light and heavy classes | `crema-library/src/pool.rs` |
 | Sidecar writes | Never dropped, batched by folder, retried on failure | `writer.rs` |
 | Export | A cancellable batch that writes temps, then renames | `crema-library/src/export.rs` |

@@ -46,6 +46,10 @@ impl<T> Mailbox<T> {
             .retain(|(session, _)| live.contains(session));
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.waiting.lock().unwrap().is_empty()
+    }
+
     /// Blocks until something waits, then takes the request that has waited longest.
     pub fn take(&self) -> (u64, T) {
         let mut waiting = self.waiting.lock().unwrap();
