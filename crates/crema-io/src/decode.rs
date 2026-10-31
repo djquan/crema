@@ -1128,7 +1128,7 @@ fn decode_heic(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
         _ => picture.image,
     };
     let mut image = match picture.to_linear {
-        Some(table) => through_table(&cropped, &table),
+        Some(table) => through_table(cropped, &table),
         None => srgb_to_linear_image(cropped),
     };
     if let Some(m) = picture.to_rec709 {
@@ -1147,14 +1147,14 @@ fn decode_heic(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
     })
 }
 
-fn through_table(image: &DynamicImage, table: &[f32]) -> LinearImage {
+fn through_table(image: DynamicImage, table: &[f32]) -> LinearImage {
+    let (width, height) = (image.width(), image.height());
     let pixels = image
-        .to_rgb16()
-        .pixels()
-        .map(|p| p.0.map(|v| table[usize::from(v)]))
+        .into_rgb16()
+        .par_chunks_exact(3)
+        .map(|p| [0, 1, 2].map(|c| table[usize::from(p[c])]))
         .collect();
-    LinearImage::new(image.width(), image.height(), pixels)
-        .expect("one pixel for each of the image's")
+    LinearImage::new(width, height, pixels).expect("one pixel for each of the image's")
 }
 
 fn srgb_to_linear_image(decoded: DynamicImage) -> LinearImage {
@@ -1173,9 +1173,9 @@ fn srgb_to_linear_image(decoded: DynamicImage) -> LinearImage {
                 .map(|v| srgb_eotf(f32::from(v) / 65535.0))
                 .collect();
             decoded
-                .to_rgb16()
-                .pixels()
-                .map(|p| p.0.map(|v| lut[usize::from(v)]))
+                .into_rgb16()
+                .par_chunks_exact(3)
+                .map(|p| [0, 1, 2].map(|c| lut[usize::from(p[c])]))
                 .collect()
         }
         _ => {
@@ -1183,9 +1183,9 @@ fn srgb_to_linear_image(decoded: DynamicImage) -> LinearImage {
                 .map(|v| srgb_eotf(f32::from(v) / 255.0))
                 .collect();
             decoded
-                .to_rgb8()
-                .pixels()
-                .map(|p| p.0.map(|v| lut[usize::from(v)]))
+                .into_rgb8()
+                .par_chunks_exact(3)
+                .map(|p| [0, 1, 2].map(|c| lut[usize::from(p[c])]))
                 .collect()
         }
     };
@@ -1205,23 +1205,27 @@ fn srgb_eotf(encoded: f32) -> f32 {
 fn box_downsample(src: &LinearImage, factor: u32) -> LinearImage {
     let width = src.width.div_ceil(factor);
     let height = src.height.div_ceil(factor);
-    let mut pixels = Vec::with_capacity(width as usize * height as usize);
-    for by in 0..height {
-        let rows = (by * factor)..((by + 1) * factor).min(src.height);
-        for bx in 0..width {
-            let cols = (bx * factor)..((bx + 1) * factor).min(src.width);
-            let mut sum = [0.0f32; 3];
-            for y in rows.clone() {
-                let row = y as usize * src.width as usize;
-                for x in cols.clone() {
-                    let p = src.pixels[row + x as usize];
-                    sum = [sum[0] + p[0], sum[1] + p[1], sum[2] + p[2]];
+    let mut pixels = vec![[0.0f32; 3]; width as usize * height as usize];
+    pixels
+        .par_chunks_mut((width as usize).max(1))
+        .enumerate()
+        .for_each(|(by, out)| {
+            let by = by as u32;
+            let rows = (by * factor)..((by + 1) * factor).min(src.height);
+            for (bx, pixel) in (0..width).zip(out) {
+                let cols = (bx * factor)..((bx + 1) * factor).min(src.width);
+                let mut sum = [0.0f32; 3];
+                for y in rows.clone() {
+                    let row = y as usize * src.width as usize;
+                    for x in cols.clone() {
+                        let p = src.pixels[row + x as usize];
+                        sum = [sum[0] + p[0], sum[1] + p[1], sum[2] + p[2]];
+                    }
                 }
+                let n = (rows.len() * cols.len()) as f32;
+                *pixel = sum.map(|s| s / n);
             }
-            let n = (rows.len() * cols.len()) as f32;
-            pixels.push(sum.map(|s| s / n));
-        }
-    }
+        });
     src.with_pixels(width, height, pixels)
         .expect("one pixel per block")
 }
@@ -2242,5 +2246,40 @@ mod tests {
         let half = box_downsample(&src, 2);
         assert_eq!((half.width, half.height), (2, 1));
         assert_eq!(half.pixels, vec![[3.0; 3], [6.0; 3]]);
+    }
+
+    #[test]
+    fn box_downsample_keeps_rows_in_order_across_threads() {
+        let (width, height) = (5_u32, 1_000_u32);
+        let pixels = (0..width * height)
+            .map(|i| [(i / width) as f32; 3])
+            .collect();
+        let src = LinearImage::new(width, height, pixels).unwrap();
+        let half = box_downsample(&src, 2);
+        assert_eq!((half.width, half.height), (3, 500));
+        for (row, line) in half.pixels.chunks(3).enumerate() {
+            assert_eq!(line, [[row as f32 * 2.0 + 0.5; 3]; 3]);
+        }
+    }
+
+    #[test]
+    fn box_downsample_of_an_image_with_no_columns_is_empty() {
+        let src = LinearImage::new(0, 4, Vec::new()).unwrap();
+        let half = box_downsample(&src, 2);
+        assert_eq!((half.width, half.height), (0, 2));
+        assert!(half.pixels.is_empty());
+    }
+
+    #[test]
+    fn linear_tables_read_every_pixel_in_place_and_in_order() {
+        let table: Vec<f32> = (0..=u16::MAX).map(f32::from).collect();
+        let pixels: Vec<u16> = (0..3_000).collect();
+        let image = image::ImageBuffer::from_raw(10, 100, pixels.clone()).unwrap();
+        let image = DynamicImage::ImageRgb16(image);
+        let linear = through_table(image, &table);
+        assert_eq!((linear.width, linear.height), (10, 100));
+        for (seen, wanted) in linear.pixels.iter().flatten().zip(&pixels) {
+            assert_eq!(*seen, f32::from(*wanted));
+        }
     }
 }
