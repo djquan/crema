@@ -102,6 +102,27 @@ fn single(path: &Path) -> Asset {
     }
 }
 
+/// A bare file name has an empty parent, which must mean the working folder.
+#[test]
+fn a_bare_file_name_is_found_in_the_working_folder() {
+    let dir = TempDir::new("bare-name");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/synthetic/sane.HEIC");
+    fs::copy(source, dir.path().join("sane.HEIC")).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_crema"))
+            .args(args)
+            .current_dir(dir.path())
+            .output()
+            .expect("crema runs")
+    };
+    let rated = run(&["rate", "sane.HEIC", "3"]);
+    assert!(rated.status.success(), "{rated:?}");
+    assert!(dir.path().join("sane.HEIC.xmp").is_file());
+    let rendered = run(&["render", "sane.HEIC", "--out", "sane.jpg"]);
+    assert!(rendered.status.success(), "{rendered:?}");
+    assert!(dir.path().join("sane.jpg").is_file());
+}
+
 #[test]
 fn render_applies_the_sidecar_exposure() {
     let dir = TempDir::new("render");

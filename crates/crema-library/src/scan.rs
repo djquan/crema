@@ -149,7 +149,9 @@ fn list(dir: &Path) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
 /// be spelled in another case or Unicode normalization than the directory lists it, as a
 /// shell on a case-insensitive filesystem hands it over; the listed spelling wins.
 pub fn asset_of(path: &Path) -> io::Result<Option<Asset>> {
-    let dir = fs::canonicalize(path.parent().unwrap_or(Path::new(".")))?;
+    // A bare file name's parent is the empty path, which names no folder.
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    let dir = fs::canonicalize(parent.unwrap_or(Path::new(".")))?;
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a file path"))?;

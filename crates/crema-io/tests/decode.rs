@@ -401,7 +401,7 @@ fn raw_exif_without_decoding_matches_the_decode() {
 
 #[test]
 fn the_scan_read_agrees_with_the_full_read_on_every_fixture() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/raw");
+    let dir = raw_fixture("IMG_4002.JPG").parent().unwrap().to_path_buf();
     let mut images = 0;
     for entry in fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();

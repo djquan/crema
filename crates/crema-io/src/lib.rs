@@ -36,7 +36,7 @@ pub(crate) fn fixture(name: &str) -> std::path::PathBuf {
         .join(name);
     assert!(
         path.is_file(),
-        "missing {}: run scripts/fetch-fixtures.sh",
+        "missing fixture {}: run scripts/fetch-fixtures.sh",
         path.display()
     );
     path
