@@ -177,8 +177,10 @@ pub(crate) fn decode(bytes: &[u8], plan: &Plan) -> Result<Picture, Error> {
     let rgb = transform::apply_all(rgb, &libheif_mirrors(&p.transforms))?;
     let samples = rgb
         .data
-        .chunks_exact(2)
-        .map(|b| u16::from_ne_bytes([b[0], b[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| u16::from_ne_bytes(*b))
         .collect();
     let image = ImageBuffer::from_raw(rgb.width, rgb.height, samples)
         .map(DynamicImage::ImageRgb16)
