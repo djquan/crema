@@ -16,7 +16,8 @@ use rawler::rawsource::RawSource;
 use rawler::tags::{DngTag, TiffCommonTag};
 
 use crate::decode::{
-    DecodeError, HEAD, classify, contain, open_raw, raw_decoder, raw_error, tiff_damage,
+    DecodeError, HEAD, classify, contain, heic_error, open_raw, raw_decoder, raw_error, read_heic,
+    tiff_damage,
 };
 use crate::heic;
 
@@ -134,16 +135,21 @@ pub fn read_exif(path: &Path) -> Result<ExifSummary, ExifError> {
             read_raw(path, decoder.as_ref(), &source).map_err(|e| raw_error(path, e))
         })?);
     }
-    let summary = read_container(path)?;
     if classify(path)? == Format::Heic {
-        let size = fs::read(path)
-            .ok()
-            .and_then(|b| heic::upright_size(&b).ok());
-        return Ok(ExifSummary {
-            dimensions: size.or(summary.dimensions),
-            ..summary
+        let upright = contain(path, || {
+            let bytes = read_heic(path)?;
+            Ok(heic::plan(&bytes).map_err(|e| heic_error(path, e))?.upright)
         });
+        let summary = read_container(path);
+        return match upright {
+            Ok(upright) => Ok(ExifSummary {
+                dimensions: Some(upright),
+                ..summary.unwrap_or_default()
+            }),
+            Err(_) => summary,
+        };
     }
+    let summary = read_container(path)?;
     Ok(ExifSummary {
         dimensions: summary
             .dimensions

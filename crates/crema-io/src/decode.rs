@@ -1067,29 +1067,62 @@ fn decode_encoded(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
     })
 }
 
-/// A HEIC's picture holds 6 bytes a pixel as it decodes and 12 as floats.
-const HEIC_BYTES_PER_PIXEL: u64 = 18;
+/// What a decoding HEIC holds a pixel at its peak: coded planes, 16-bit RGB, and floats.
+const HEIC_BYTES_PER_PIXEL: u64 = 30;
 
-fn decode_heic(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
-    let heic_error = |source| DecodeError::Heic {
+/// No camera writes a HEIC this large; the whole file is read before it can be priced.
+const HEIC_MOST_BYTES: u64 = 1 << 30;
+
+/// A HEIC's bytes, unless it is far too large to be one.
+pub(crate) fn read_heic(path: &Path) -> Result<Vec<u8>, DecodeError> {
+    let io_error = |source| DecodeError::Io {
         path: path.to_path_buf(),
         source,
     };
-    let bytes = fs::read(path).map_err(|source| DecodeError::Io {
+    if fs::metadata(path).map_err(io_error)?.len() > HEIC_MOST_BYTES {
+        return Err(DecodeError::Damaged {
+            path: path.to_path_buf(),
+            reason: "the file is far too large to be a HEIC",
+        });
+    }
+    fs::read(path).map_err(io_error)
+}
+
+/// A heic-rs failure, naming what Crema does not read apart from what is damaged.
+pub(crate) fn heic_error(path: &Path, source: heic_rs::Error) -> DecodeError {
+    let unread = match source {
+        heic_rs::Error::MissingBox("hvcC") => "a HEIF that is not HEVC-coded",
+        heic_rs::Error::MissingBox("meta") => "an image sequence",
+        heic_rs::Error::Unsupported(what) => what,
+        source => {
+            return DecodeError::Heic {
+                path: path.to_path_buf(),
+                source,
+            };
+        }
+    };
+    DecodeError::Unimplemented {
         path: path.to_path_buf(),
-        source,
-    })?;
-    let (width, height) = heic::upright_size(&bytes).map_err(heic_error)?;
-    let cost = u64::from(width) * u64::from(height) * HEIC_BYTES_PER_PIXEL;
+        message: unread.to_owned(),
+    }
+}
+
+fn decode_heic(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
+    let bytes = read_heic(path)?;
+    let plan = heic::plan(&bytes).map_err(|e| heic_error(path, e))?;
+    let cost = plan.coded_pixels.saturating_mul(HEIC_BYTES_PER_PIXEL);
     let _permit = GATE.admit(cost, DECODE_BUDGET);
-    let picture = heic::decode(&bytes).map_err(heic_error)?;
+    let picture = heic::decode(&bytes, &plan).map_err(|e| heic_error(path, e))?;
     let dimensions = (picture.image.width(), picture.image.height());
     let summary = exif::read_exif(path).unwrap_or_default();
     let cropped = match stored_extent(extent, summary.orientation, dimensions) {
         Extent::Region(r) => picture.image.crop_imm(r.x, r.y, r.width, r.height),
         _ => picture.image,
     };
-    let mut image = srgb_to_linear_image(cropped);
+    let mut image = match picture.to_linear {
+        Some(table) => through_table(&cropped, &table),
+        None => srgb_to_linear_image(cropped),
+    };
     if let Some(m) = picture.to_rec709 {
         let m = m.map(|row| row.map(|v| v as f32));
         image.pixels.par_iter_mut().for_each(|p| {
@@ -1104,6 +1137,16 @@ fn decode_heic(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
         image,
         damage: None,
     })
+}
+
+fn through_table(image: &DynamicImage, table: &[f32]) -> LinearImage {
+    let pixels = image
+        .to_rgb16()
+        .pixels()
+        .map(|p| p.0.map(|v| table[usize::from(v)]))
+        .collect();
+    LinearImage::new(image.width(), image.height(), pixels)
+        .expect("one pixel for each of the image's")
 }
 
 fn srgb_to_linear_image(decoded: DynamicImage) -> LinearImage {

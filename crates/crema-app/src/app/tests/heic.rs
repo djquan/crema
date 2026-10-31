@@ -56,4 +56,6 @@ fn a_heic_exports_upright_as_a_jpeg() {
     let written = fs::read_dir(&out).unwrap().next().unwrap().unwrap().path();
     let picture = image::open(&written).unwrap();
     assert_eq!((picture.width(), picture.height()), (3024, 4032));
+    let exif = crema_io::read_exif(&written).unwrap();
+    assert_eq!(exif.orientation, crema_core::Orientation::Normal);
 }

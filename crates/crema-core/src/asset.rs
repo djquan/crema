@@ -99,6 +99,7 @@ const EXTENSIONS: &[(&str, Format)] = &[
     ("tiff", Format::Tiff),
     ("heic", Format::Heic),
     ("heif", Format::Heic),
+    ("hif", Format::Heic),
 ];
 
 impl Format {
@@ -372,6 +373,7 @@ mod tests {
             ("tiff", Format::Tiff),
             ("HEIC", Format::Heic),
             ("heif", Format::Heic),
+            ("hif", Format::Heic),
         ] {
             assert_eq!(
                 Format::from_extension(OsStr::new(ext)),

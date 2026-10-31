@@ -387,6 +387,102 @@ fn a_heic_cut_short_is_refused_by_name() {
     }
 }
 
+fn synthetic(name: &str) -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/synthetic")
+        .join(name)
+}
+
+/// White and black say so in a HEVC stream's range, not in any box, and Apple shows them
+/// as pure white and black.
+#[test]
+fn a_limited_range_heic_with_no_colour_box_keeps_its_white_and_black() {
+    for (name, want) in [
+        ("white_noclr.HEIC", 1.0),
+        ("white_limited_nclx.HEIC", 1.0),
+        ("black_noclr.HEIC", 0.0),
+        ("black_limited_nclx.HEIC", 0.0),
+    ] {
+        let decoded = decode(&synthetic(name)).unwrap();
+        for pixel in &decoded.image.pixels {
+            for channel in pixel {
+                assert!((channel - want).abs() < 2e-3, "{name}: {pixel:?}");
+            }
+        }
+    }
+}
+
+/// Each corner's red and green, as ImageIO shows the same files.
+#[test]
+fn a_mirrored_heic_flips_the_way_apple_flips_it() {
+    for (name, apple) in [
+        ("tr_mir0.HEIC", [(1, 0), (0, 0), (1, 1), (0, 1)]),
+        ("tr_mir1.HEIC", [(0, 1), (1, 1), (0, 0), (1, 0)]),
+        ("tr_rot1mir0.HEIC", [(1, 1), (1, 0), (0, 1), (0, 0)]),
+    ] {
+        let image = decode(&synthetic(name)).unwrap().image;
+        let (w, h) = (image.width as usize, image.height as usize);
+        let at = |x: usize, y: usize| {
+            let [r, g, _] = image.pixels[(y * w + x).min(image.pixels.len() - 1)];
+            (u8::from(r > 0.2), u8::from(g > 0.2))
+        };
+        let corners = [at(2, 2), at(w - 3, 2), at(2, h - 3), at(w - 3, h - 3)];
+        assert_eq!(corners, apple, "{name}");
+    }
+}
+
+#[test]
+fn a_heic_with_only_a_box_for_its_primaries_is_converted_from_them() {
+    let red = |name| decode(&synthetic(name)).unwrap().image.pixels[0];
+    let (srgb, p3) = (red("red_srgb.HEIC"), red("red_p3nclx.HEIC"));
+    assert!(p3[0] > srgb[0] * 1.1, "P3 red is redder: {p3:?} {srgb:?}");
+}
+
+#[test]
+fn an_adobe_rgb_heic_uses_its_own_curve() {
+    let gray = decode(&synthetic("gray_adobe.HEIC")).unwrap().image;
+    let [r, g, b] = gray.pixels[0];
+    assert!((r - 0.2195).abs() < 2e-3 && (g - r).abs() < 2e-3 && (b - r).abs() < 2e-3);
+}
+
+#[test]
+fn a_profile_with_no_colour_in_it_leaves_the_picture_alone() {
+    let picture = decode(&synthetic("zero_colorants.HEIC")).unwrap().image;
+    assert!(picture.pixels.iter().any(|p| p.iter().any(|v| *v > 0.1)));
+}
+
+/// What Crema does not read is said to be that, and never that the file is damaged.
+#[test]
+fn what_is_not_read_says_what_it_is() {
+    for (name, words) in [
+        ("red_pq2020.HEIC", "HDR"),
+        ("t422.HEIC", "4:2:2"),
+        ("t444.HEIC", "4:2:2"),
+        ("av1.heif", "not HEVC-coded"),
+        ("jpeg.heif", "not HEVC-coded"),
+        ("seq.HEIC", "image sequence"),
+    ] {
+        let error = decode(&synthetic(name)).unwrap_err();
+        assert!(
+            matches!(error, DecodeError::Unimplemented { .. }),
+            "{name}: {error:?}"
+        );
+        assert!(error.to_string().contains(words), "{name}: {error}");
+    }
+}
+
+/// The EXIF is unreadable, and the picture's size still answers.
+#[test]
+fn a_heic_with_broken_exif_still_reports_its_size() {
+    let dir = TempDir::new("heic-exif");
+    let path = dir.path().join("x.HEIC");
+    let mut bytes = fs::read(raw_fixture("IMG_3324.HEIC")).unwrap();
+    let at = bytes.windows(6).position(|w| w == b"Exif\0\0").unwrap();
+    bytes[at + 6..at + 14].fill(0xFF);
+    fs::write(&path, bytes).unwrap();
+    assert_eq!(read_exif(&path).unwrap().dimensions, Some((4032, 3024)));
+}
+
 #[test]
 fn a_file_that_only_claims_to_be_heic_is_refused() {
     let dir = TempDir::new("heic-junk");
