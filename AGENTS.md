@@ -14,6 +14,7 @@ Run these from the repository root.
 | Test one crate | `cargo test -p crema-io` |
 | Lint | `cargo clippy --workspace --all-targets` |
 | Format | `cargo fmt --all` |
+| Run the CI tests as CI does | `scripts/ci-test.sh`, then `scripts/ci-smoke.sh` |
 | Run the app | `cargo run --release -p crema-app -- <folder>` |
 | Run the CLI | `cargo run --release -p crema-cli -- scan <folder>` |
 

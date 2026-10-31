@@ -1,3 +1,4 @@
 target/
 fixtures/raw/
 fixtures/heic/
+.ci-samples/

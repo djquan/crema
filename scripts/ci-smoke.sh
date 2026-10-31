@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Drives the release CLI through public RAW samples and the synthetic HEICs. The samples come
+# from raw.pixls.us and are checked by hash. They give CI real ARW, ORF, and DNG decoding
+# without the private fixtures.
+#
+# usage: scripts/ci-smoke.sh
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+samples="$root/.ci-samples"
+work=$(mktemp -d "${TMPDIR:-/tmp}/crema-ci-smoke.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+fail() { echo "ci-smoke: FAIL: $*" >&2; exit 1; }
+sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
+
+cargo build --quiet --release --locked -p crema-cli --manifest-path "$root/Cargo.toml"
+crema="$root/target/release/crema"
+
+mkdir -p "$samples" "$work/photos"
+fetch() {
+    local name=$1 url=$2 want=$3
+    [ -f "$samples/$name" ] || curl -fsSL --retry 3 -o "$samples/$name" "$url"
+    [ "$(sha "$samples/$name")" = "$want" ] || fail "$name does not match its hash"
+    cp "$samples/$name" "$work/photos/$name"
+}
+fetch sample.ARW 'https://raw.pixls.us/data/Sony/ILCE-7M3/_DSC0009.ARW' \
+    250784580ea527442c09004417bb0eead484f2bf3ee8f9121a776ac65bb50d0f
+fetch sample.ORF 'https://raw.pixls.us/data/Olympus/E-M10/P3180165.ORF' \
+    d7f6ac99ee1f824e81ec0e71599f0f87f9b2e2675f7ddfdb21202281b8bdc5e0
+fetch sample.DNG 'https://raw.pixls.us/data/Apple/iPhone%2012%20Pro/IMG_1361.DNG' \
+    e91e77a4533ed7cce551d83330676ea5c47dd5e55fb38adda7819366afdbdfc2
+cp "$root/fixtures/synthetic/sane.HEIC" "$work/photos/sample.HEIC"
+
+for raw in sample.ARW sample.ORF sample.DNG sample.HEIC; do
+    before=$(sha "$work/photos/$raw")
+    for ext in jpg png tif; do
+        "$crema" render "$work/photos/$raw" --out "$work/$raw.$ext" --long-edge 512 >/dev/null
+        [ -s "$work/$raw.$ext" ] || fail "$raw wrote no $ext"
+    done
+    "$crema" rate "$work/photos/$raw" 3 >/dev/null
+    "$crema" flag "$work/photos/$raw" picked >/dev/null
+    [ "$(sha "$work/photos/$raw")" = "$before" ] || fail "$raw was changed"
+done
+
+for ext in jpg png tif; do
+    cp "$work/sample.ARW.$ext" "$work/photos/again.$ext"
+    "$crema" render "$work/photos/again.$ext" --out "$work/again-$ext.jpg" >/dev/null
+    [ -s "$work/again-$ext.jpg" ] || fail "an exported $ext does not read back"
+done
+
+"$crema" scan "$work/photos" | tee "$work/scan"
+grep -q 'library scan: 7 assets' "$work/scan" || fail "the scan did not find 7 assets"
+"$crema" thumbs "$work/photos" --cache "$work/cache" | tee "$work/thumbs"
+grep -q '^failures 0$' "$work/thumbs" || fail "a thumbnail failed"
+
+for hostile in bomb_65280 budget_1900 t422 red_pq2020; do
+    if "$crema" render "$root/fixtures/synthetic/$hostile.HEIC" --out "$work/no.jpg" 2>"$work/err"; then
+        fail "$hostile was rendered"
+    fi
+    [ ! -e "$work/no.jpg" ] || fail "$hostile left a file"
+done
+
+echo "ci-smoke: passed"

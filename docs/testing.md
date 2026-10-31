@@ -29,6 +29,21 @@ cargo test --workspace
 
 Three tests are ignored by default. `time_full_and_proxy_renders` is a timing run, and the other two compare partial and whole-file reads across a library.
 
+## What CI runs
+
+GitHub Actions runs `.github/workflows/ci.yml` on every push and pull request.
+
+| Job | Checks |
+| --- | --- |
+| `lint` | `cargo fmt --check`, and clippy with warnings as errors |
+| `test` | `scripts/ci-test.sh` and `scripts/ci-smoke.sh`, on Linux and macOS |
+| `msrv` | `cargo check` on Rust 1.89 |
+| `dependencies` | `cargo deny` for licenses and security advisories |
+
+The photo fixtures stay off GitHub because they are personal and many carry GPS positions. `scripts/ci-test.sh` therefore treats a test that stops at "missing fixture" as skipped, and fails on anything else or if fewer than 590 tests pass. About 360 tests need the photos, so run `cargo test --workspace` locally before you trust a change to decoding or the app.
+
+`scripts/ci-smoke.sh` covers part of that gap. It downloads three public RAW samples from raw.pixls.us, checks their hashes, and drives `crema` through render, rate, flag, scan, and thumbnails. It also confirms that hostile HEICs are refused. The app window and the frame-rate scripts do not run on CI.
+
 ## Run the end-to-end scripts
 
 These scripts build the release app, drive the real window on copies of the fixtures, and fail on a bad result. They need a display.
