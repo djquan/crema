@@ -17,6 +17,8 @@ Run these from the repository root.
 | Run the CI tests as CI does | `scripts/ci-test.sh`, then `scripts/ci-smoke.sh` |
 | Run the app | `cargo run --release -p crema-app -- <folder>` |
 | Run the CLI | `cargo run --release -p crema-cli -- scan <folder>` |
+| Check organization in a real window, after building | `scripts/organization-check.sh target/debug/crema-app` |
+| Package an existing macOS build | `scripts/bundle-macos.sh target/release/crema-app target/Crema.app` |
 
 `cargo test` fails with a message naming the script if `fixtures/raw/` is empty. Most tests need those photos, which are not in git. See [docs/testing.md](docs/testing.md).
 
@@ -60,6 +62,9 @@ Run these from the repository root.
 | App behavior and state | `crates/crema-app/src/app.rs`, `app/*.rs` |
 | Screens | `crates/crema-app/src/view.rs`, `view/*.rs` |
 | Background work | `crates/crema-app/src/workers.rs`, `mailbox.rs`, `writer.rs` |
+| Folders, albums, and saved rules | `crates/crema-library/src/organization.rs`, `crates/crema-app/src/app/organization.rs`, `crates/crema-app/src/view/organization.rs` |
+| Settings and ordered saves | `crates/crema-library/src/config.rs`, `crates/crema-app/src/config_writer.rs` |
+| Pointer dispatch and album drag hit-testing | `crates/crema-app/src/widget.rs`, root wrappers in `view.rs` |
 | Scripted app steps | `crates/crema-app/src/script.rs`, usage in `main.rs` |
 | Edit parameters | `crates/crema-core/src/edit.rs` |
 | File naming and pairing | `crates/crema-core/src/asset.rs` |
@@ -68,6 +73,7 @@ Run these from the repository root.
 | Sidecars | `crates/crema-io/src/xmp/` |
 | Export encoding | `crates/crema-io/src/export.rs`, `crates/crema-library/src/export.rs` |
 | Thumbnails | `crates/crema-library/src/thumbs.rs`, `pool.rs` |
+| macOS app bundle and icon | `scripts/bundle-macos.sh`, `assets/crema.png`, `assets/crema.icns` |
 
 ## Mistakes to avoid
 
@@ -75,3 +81,5 @@ Run these from the repository root.
 - **Double base look.** A RAW is scene-referred and gets its base look once, at output. Check `Referred` before adding anything tone-related.
 - **Files in `fixtures/raw/`.** The app's tests take every file in that folder, so a new file changes grid order and breaks them. New HEIC samples belong in `fixtures/heic/`.
 - **Large pictures next to timed tests.** Tests in one binary share the decode `GATE`. Keep big decodes out of `crates/crema-io/tests/decode.rs`, which times how fast a damaged RAW is refused.
+- **Album state is not XMP.** Membership and rules belong in config. Organization-only operations must leave photo bytes and sidecars unchanged. See [docs/organization.md](docs/organization.md).
+- **Batched pointer events.** Keep the album pointer wrapper outside the context and text-focus wrappers. Iced's final batch cursor is not necessarily the source press position. Run the widget regressions and the native group-drag check in [docs/testing.md](docs/testing.md).

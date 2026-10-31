@@ -31,11 +31,11 @@ The script copies named files from `~/Pictures/Photos`, or from the folder in `C
 cargo test --workspace
 ```
 
-Three tests are ignored by default. `time_full_and_proxy_renders` is a timing run, and the other two compare partial and whole-file reads across a library.
+Four tests are ignored by default. Two measure render or Auto timing, and two compare partial and whole-file reads across a library. Locate them with `rg -n '#\[ignore' crates` before running the relevant test explicitly.
 
 ## What CI runs
 
-GitHub Actions runs `.github/workflows/ci.yml` on every push and pull request.
+GitHub Actions runs `.github/workflows/ci.yml` on pushes and pull requests unless a commit uses GitHub's skip-CI instruction.
 
 | Job | Checks |
 | --- | --- |
@@ -49,13 +49,13 @@ of Iced and image that their current releases still require. Each exception name
 its dependency path. Vulnerability checks remain enabled; remove the exceptions
 when upstream releases stop using those crates.
 
-The photo fixtures stay off GitHub because they are personal and many carry GPS positions. `scripts/ci-test.sh` therefore treats a test that stops at "missing fixture" as skipped, and fails on anything else or if fewer than 590 tests pass. About 360 tests need the photos, so run `cargo test --workspace` locally before you trust a change to decoding or the app.
+The photo fixtures stay off GitHub because they are personal and many carry GPS positions. `scripts/ci-test.sh` therefore treats a test that stops at "missing fixture" as skipped, and fails on anything else or if fewer than 590 tests pass. This floor is `MIN_PASSED` in the script, not the full suite's expected count. Run `cargo test --workspace` with fixtures locally before you trust a change to decoding or the app.
 
 `scripts/ci-smoke.sh` covers part of that gap. It downloads three public RAW samples from raw.pixls.us, checks their hashes, and drives `crema` through render, rate, flag, scan, and thumbnails. It also confirms that hostile HEICs are refused. The app window and the frame-rate scripts do not run on CI.
 
 ## Run the end-to-end scripts
 
-These scripts build the release app, drive the real window on copies of the fixtures, and fail on a bad result. They need a display.
+These scripts drive the real window on copies of the fixtures and fail on a bad result. They need a display. The sidecar, viewer, export, and Auto checks build the release app. The organization check uses an existing binary.
 
 | Script | Checks |
 | --- | --- |
@@ -63,6 +63,7 @@ These scripts build the release app, drive the real window on copies of the fixt
 | `scripts/viewer-check.sh` | Slider drags hold 30 fps, crop and compare hold 60 renders a second, and edits reach the thumbnail |
 | `scripts/export-check.sh` | App exports match `crema render` byte for byte, and exiftool reads the metadata |
 | `python3 scripts/auto-check.py` | Auto changes real RAW and JPEG pixels and thumbnails; undo, redo, reopen, stable repeat, preserved XMP, and exports match the CLI |
+| `scripts/organization-check.sh [binary]` | Cross-folder albums, smart membership after rating changes, removal recovery, rename and restart persistence, unchanged photo bytes, and no sidecars from organization-only actions |
 
 `sidecar-check.sh` and `export-check.sh` need `exiftool`. Frame rates in `viewer-check.sh` depend on the machine and sit close to the 60 Hz limit.
 
@@ -76,6 +77,37 @@ cargo run --release -p crema-cli --example auto_review -- /tmp/auto-review /path
 
 The Auto tests assert rendered pixels, bounds, crop and white balance context, repeat stability, and preservation of high-key and low-key scenes. A passing pixel test does not establish aesthetic quality. Inspect the contact sheet across varied subjects and lighting when tuning Auto.
 
+## Check organization and native dragging
+
+Build `crema-app` before running `scripts/organization-check.sh`. The script defaults to `target/debug/crema-app`, needs Python 3.11 or newer for `tomllib`, and copies `fixtures/raw/IMG_4002.JPG` into a temporary library. It prints the directory containing its logs, screenshots, and config. Its scripted album operations exercise the reducer and persistence, not native pointer dragging or the folder picker.
+
+The organization tests are in `crates/crema-library/tests/organization.rs`, `crates/crema-library/tests/config.rs`, `crates/crema-app/src/app/tests/organization.rs`, and `crates/crema-app/src/config_writer.rs`. They cover saved definitions, protected unknown formats, missing members, source changes, picker behavior, and write failures. `crates/crema-app/src/widget.rs` also tests real Iced widget dispatch, including batched pointer events, scroll clipping, cursor masks, and touch after mouse motion.
+
+When changing drag handling or upgrading Iced, also check the native app on disposable photo copies with isolated config and cache directories:
+
+1. Add folders through **+ Add**, create a manual album, and select at least two photos.
+2. Drag a selected photo onto the album. Open the album and confirm that the entire selection arrived.
+3. Repeat the drop and confirm that membership has no duplicates.
+4. Drag over the scrolling sidebar and cancel a drag with Escape. Confirm that an album click without a drag still opens it.
+5. Remove members, refresh, and use **Undo Remove from Album**. Confirm that the members return.
+6. Quit normally and relaunch with the same temporary config. Confirm the active source and membership survive.
+7. Compare photo hashes and sidecar bytes with their pre-check values. Album operations must not change either.
+
+Do not substitute reducer messages for this native check. Iced batches can supply the destination cursor even for the source press, which is why event-time hit-testing needs separate verification. macOS group dragging and restart persistence have been checked natively. Linux CI does not establish Linux desktop behavior.
+
+## Check the macOS bundle
+
+After building an executable on macOS, package it into a new writable destination:
+
+```bash
+scripts/bundle-macos.sh target/release/crema-app /tmp/Crema-check.app
+plutil -lint /tmp/Crema-check.app/Contents/Info.plist
+```
+
+Choose a different destination if that app already exists. Open the bundle and inspect its Finder and Dock icon at small and large sizes. Check that rerunning the packaging command refuses the existing destination and leaves its contents unchanged. Broken symlinks and invalid or non-Mach-O inputs must also be refused.
+
+For an icon change, unpack `assets/crema.icns` with `iconutil -c iconset -o <new-directory>.iconset assets/crema.icns`. Check the ten standard entries, including their pixel dimensions, against `assets/crema.png`. The bundle should contain the same `.icns` bytes and an `Info.plist` whose `CFBundleIconFile` names `crema.icns`. This verifies local packaging, not signing or notarization.
+
 ## Drive the app from a script
 
 `CREMA_SCRIPT` plays a list of steps in the real window, and `CREMA_SCREENSHOT` saves a PNG and exits. Point the config and cache elsewhere so a run leaves your settings alone:
@@ -86,7 +118,21 @@ CREMA_CONFIG_DIR=/tmp/c CREMA_CACHE_DIR=/tmp/k CREMA_WINDOW=1280x860 \
     ./target/release/crema-app <folder>
 ```
 
-Run `crema-app --help` for the list of steps.
+Run `crema-app --help` for the general steps. Organization steps are listed below; `script.rs` is the parser reference. In organization arguments, underscores become spaces, and names select the first exact matching album.
+
+| Steps | Purpose |
+| --- | --- |
+| `all-photos`, `folder-open:N`, `refresh` | Choose a source or rescan; folder indices are zero-based |
+| `album-new:NAME`, `album-from-selection:NAME`, `smart-new:NAME` | Open a creation sheet |
+| `album-name:NAME`, `album-save` | Set the sheet name and save |
+| `album-open:NAME`, `album-add:NAME`, `album-edit:NAME` | Open, add the selection, or edit an album |
+| `album-delete:NAME` | Open the delete confirmation |
+| `album-remove`, `album-undo-remove` | Remove selected members or restore the last removal |
+| `smart-rating:any\|unrated\|0..5`, `smart-flag:any\|picked\|rejected\|none` | Set smart rules in the open sheet; numeric ratings mean at least that many stars |
+| `smart-prefix:TEXT`, `smart-keyword:PATH` | Set the filename prefix or add a keyword rule |
+| `organization-dump:PATH` | Write the active source, roots, album definitions, and scan warnings |
+
+Follow source changes with `wait-scan`, metadata writes with `wait-writes`, and screenshot preparation with `wait-thumbs`.
 
 ## Check a change to HEIC decoding
 

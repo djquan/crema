@@ -1,6 +1,6 @@
 # Sidecars
 
-Crema stores everything it knows about a picture in an XMP file beside it.
+Crema stores a picture's ratings, flags, keywords, and edits in an XMP file beside it. Folder roots, album definitions, and manual album memberships live separately in `config.toml`. See [Organize your photos](organization.md) for backup locations and membership limits.
 
 ## File names
 

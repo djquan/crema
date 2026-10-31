@@ -4,11 +4,12 @@ Crema is a RAW photo browser and non-destructive editor written in pure Rust. It
 
 The workflow follows Nitro, the Mac photo editor from Gentlemen Coders: cull in a grid, open a picture, edit with sliders, compare two pictures, and export.
 
-**Status:** Crema is young and has only been built and run on macOS. Linux is the intended target but has never been compiled. All testing so far is automated, and no release exists yet.
+**Status:** Crema is young, and no release exists yet. CI builds and tests it on Linux and macOS. Native app workflows have also been checked on macOS, including adding selected photos to albums by drag and drop. Linux desktop behavior still needs hands-on verification.
 
 ## What it does
 
 - **Browse.** Scans folder roots and shows a thumbnail grid. Sort by name, capture date, or modified date. Filter by rating, flag, keyword, and file name.
+- **Organize.** Add folders through the native folder picker. Collect photos across folders in manual albums, or create smart albums with saved rules. Albums survive restarts without copying photos.
 - **Cull.** Rate 0 to 5 stars, flag, reject, and move to Trash. Every action applies to the whole selection.
 - **Edit.** One-click Auto adjusts tone, contrast, and vibrancy. Crop and rotate, white balance, tone, enhance, detail, levels, curves, HSL, black and white, split toning, and vignette remain available. Undo works per picture, and you can copy and paste edits across a selection.
 - **Compare.** Shows two pictures side by side with synchronized zoom and pan.
@@ -23,7 +24,7 @@ The workflow follows Nitro, the Mac photo editor from Gentlemen Coders: cull in 
 | Encoded | `jpg`, `jpeg`, `png`, `tif`, `tiff` | Treated as sRGB. Embedded profiles are ignored. |
 | HEIC | `heic`, `heif`, `hif` | 4:2:0 and monochrome HEVC stills. See the limits below. |
 
-A RAW and a JPEG with the same name form one asset. Press `R` in the viewer to switch sides.
+A RAW and a JPEG with the same name form one asset. The grid marks these pairs with `R+J`; standalone RAW files have no format badge. Press `R` in the viewer to switch sides.
 
 ## Build and run
 
@@ -45,21 +46,15 @@ scripts/bundle-macos.sh target/release/crema-app target/Crema.app
 
 Choose a destination you can write to. The script refuses an existing app. You can use `target/debug/crema-app` for a development build. The bundle is unsigned and intended for local use.
 
-Each folder you name on the command line becomes a root. Inside the app, click **+ Add** beside **My Folders** to choose a folder in the native file manager. Use **…** beside a folder to change **Show Subfolders** or remove it from My Folders. **All Photos** shows every configured folder. **Refresh** rescans the current source.
+You can also launch without a folder to restore the last source. Each folder you name on the command line becomes a root. Inside the app, click **+ Add** beside **My Folders** to choose a folder in the native file manager. **All Photos** shows every configured folder, and **Refresh** rescans the current source.
 
-Click **+ Album** under **Albums** to create an empty album. Select photos and drag them onto a manual album in the sidebar. For the searchable picker, right-click a photo and choose **Add to Album…**, or press **Cmd+Option+A** in the grid. Search by album name. Press Enter when one album matches, or click a result. Manual albums can hold photos from several folders.
-
-**Remove from Album** changes membership without touching files. The sidebar's **Undo Remove from Album** restores the last removal during the current session, even after changing sources. This recovery is cleared when you quit. Photo edit undo remains separate.
-
-**+ Smart** creates an album with saved rules for rating, flag, filename prefix, and keywords. A photo must match every rule. Smart albums cannot accept dragged photos. Grid filters remain temporary and do not change saved rules. Use **…** beside an album to rename it, edit its rules, or delete its definition. Editing an existing album keeps your browsing context. Changes to the active smart album's rules update its visible photos.
-
-Album definitions and membership stay in the local config file and survive restarts. Membership uses file paths, so external moves and renames need manual repair. Missing folders and members are named in scan warnings and retained. A manual album still works after its folder is removed from My Folders. Smart albums cover the currently configured folders. Removing a folder or deleting an album never deletes photos or sidecars.
+Click **+ Album** under **Albums** to create an album. Return to a folder or **All Photos**, then select photos and drag them onto the album. Right-click a photo and choose **Add to Album…**, or press **Cmd+Option+A** in the grid, to open a searchable picker. **+ Smart** creates an album with saved rating, flag, filename prefix, and keyword rules. See [Organize your photos](docs/organization.md) for folder settings, removal recovery, and limits.
 
 Crema keeps its files here, using your platform's standard directories:
 
 | File | macOS location |
 | --- | --- |
-| Settings | `~/Library/Application Support/crema/config.toml` |
+| Settings and albums | `~/Library/Application Support/crema/config.toml` |
 | Thumbnail cache | `~/Library/Caches/crema/thumbs/` |
 
 ## Keys
@@ -123,6 +118,7 @@ crema lookcheck <dir> [--limit N] [--cache <dir>] [--look none|ev,contrast,skew,
 ## Documentation
 
 - [Architecture](docs/architecture.md) explains how the crates fit together and why.
+- [Organize your photos](docs/organization.md) covers folders, manual albums, smart albums, and backups.
 - [Sidecars](docs/sidecars.md) is the on-disk format reference.
 - [Testing](docs/testing.md) covers the test suite and the scripts that drive the real app.
 - [AGENTS.md](AGENTS.md) holds the rules for anyone changing the code, human or not.

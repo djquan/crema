@@ -58,6 +58,8 @@ Each kind of work has its own policy, because each has a different idea of what 
 | Viewer decode and render | Newest wins, older requests are dropped. While nothing waits, the decoder holds one picture ahead and serves it only if the file's size and date still match | `mailbox.rs`, `workers.rs` |
 | Thumbnails | Priority pool, visible cells first, with light and heavy classes | `crema-library/src/pool.rs` |
 | Sidecar writes | Never dropped, batched by folder, retried on failure | `writer.rs` |
+| Settings writes | Ordered snapshots through one writer, with the latest snapshot retained for retry and flushed before normal exit | `config_writer.rs` |
+| Auto adjustment | Background analysis with bounded image statistics and trial renders; results apply only to the matching viewer session and request | `shell.rs`, `disk.rs`, `crema-pipeline/src/auto.rs` |
 | Export | A cancellable batch that writes temps, then renames | `crema-library/src/export.rs` |
 
 Pictures over 64 MP are held at one third size and read at full size by region when you zoom, which keeps a panorama from holding gigabytes of floats.
@@ -65,3 +67,31 @@ Pictures over 64 MP are held at one third size and read at full size by region w
 ## Why sidecars instead of a database
 
 A database would be faster to query, and it would also be one more thing to lose, migrate, and keep in sync. Sidecars move with the photos and other tools can read them. They are harder to write safely, so `crema_io::xmp` patches the file's text in place and keeps everything it does not understand. A write takes a per-folder lock and merges against what is on disk, so another app's changes survive. [Sidecars](sidecars.md) has the details.
+
+## Why albums live in settings
+
+Albums describe a collection across photos, so they live in `config.toml` rather than in each photo's sidecar. `crema-library/src/organization.rs` defines `ActiveSource`, stable `AlbumId`s, and the two `AlbumKind` variants. Manual membership is a set of canonical file paths. Smart albums store `SmartRules`, which reuse the core query predicates with all rules required to match.
+
+`ActiveSource` selects all configured roots, one folder, or an album. Manual albums derive scan roots from their members' parent folders, so removing a configured root does not strand those albums. Smart albums scan the configured roots and apply their saved rules before the temporary grid filters. Missing members remain in the saved set and produce warnings rather than silent removal.
+
+`app/organization.rs` owns source changes, album dialogs, membership changes, and drag state. Removal recovery records the affected album and exact removed paths, then merges those paths into its current membership. That record is session-only and separate from photo edit history.
+
+`ConfigWriter` serializes snapshots through one channel so an older save cannot finish after a newer one. The writer retains the latest snapshot and retries it on flush. `Config::save` uses an atomic file write, and the shell waits for the flush before normal exit. Failures return to the reducer as messages for a visible retry.
+
+Unknown settings and album fields survive a save. An unsupported or invalid organization section is retained as raw TOML and protected from album changes. This protection is separate from the XMP edit-version lock. The last active source also lives in the organization section, and an explicit launch folder overrides it.
+
+The native folder picker runs as a shell effect through `rfd` 0.15.4. Its Linux XDG portal backend keeps the dependency tree free of C libraries.
+
+## Why album dragging tracks event positions
+
+Iced 0.14 can deliver several pointer events with the final cursor position attached to every event. Hit-testing that final position can send a photo's initial press to the destination album instead.
+
+The `AlbumPointer` wrapper in `widget.rs` keeps chronological mouse positions in widget tree state and supplies the event-time cursor before dispatching to children. In `App::view`, it wraps `ContextPress`, which wraps `TextFocus`. This ordering keeps both photo selection and right-click targeting consistent within a batch.
+
+The wrapper preserves unavailable and levitating cursor masks and scroll viewport clipping. Touch events clear mouse history and use their own positions. Window focus and pointer entry or exit reset history. Drawing and mouse interaction still use the current cursor. Reducer tests alone cannot verify this boundary, so widget event tests and native group-drag checks cover it separately.
+
+## How macOS gets the app icon
+
+The macOS bundle owns the Finder and Dock icon. `assets/crema.png` is the 1024-pixel master, `assets/crema.icns` contains the macOS sizes, and `assets/crema.prompt.txt` records the generation prompt.
+
+`scripts/bundle-macos.sh` packages an existing executable without building it. The script validates a Mach-O executable, writes `Info.plist`, and copies the icon into `Contents/Resources`. It stages the bundle beside the destination and reserves the destination with `mkdir` before moving the contents. Existing destinations, including broken symlinks, are refused. Bundles are unsigned local builds; the script does not install or notarize them.
