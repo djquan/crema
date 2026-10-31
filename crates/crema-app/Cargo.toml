@@ -14,6 +14,7 @@ crema-pipeline.workspace = true
 iced = { workspace = true, features = ["advanced", "canvas", "image"] }
 image.workspace = true
 trash.workspace = true
+rfd = "=0.15.4"
 
 [lints]
 workspace = true

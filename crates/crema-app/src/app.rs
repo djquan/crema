@@ -10,7 +10,9 @@ use crema_core::{
 };
 use crema_core::{LinearImage, WhiteBalance};
 use crema_io::xmp::{EditsLock, SidecarChange};
-use crema_library::{Config, ExportItem, ExportSettings, Root, WindowPlacement};
+use crema_library::{
+    ActiveSource, AlbumId, AlbumKind, Config, ExportItem, ExportSettings, Root, WindowPlacement,
+};
 use crema_pipeline::crop::Field;
 use crema_pipeline::{AutoAdjustments, Pyramid, Window};
 use iced::widget::image::Handle;
@@ -36,6 +38,8 @@ pub use comparing::{CAPTION_H, COMPARE_BAR_H, PANE_GAP};
 mod cropping;
 mod exporting;
 mod keywording;
+mod organization;
+pub use organization::{AlbumEdit, AlbumSheet, RuleFlag, RuleRating};
 mod pasting;
 mod saving;
 mod viewing;
@@ -105,6 +109,18 @@ pub enum Dialog {
     Unsaved,
     /// The files the scan could not read in full.
     ScanWarnings,
+    Album(Box<AlbumSheet>),
+    PhotoContext {
+        at: Point,
+    },
+    AddToAlbum {
+        query: String,
+    },
+    DeleteAlbum(AlbumId),
+    FolderSettings {
+        root: PathBuf,
+        subfolders: bool,
+    },
 }
 
 /// How much a notice matters, which sets its color and how long it stays.
@@ -143,6 +159,9 @@ pub enum EmptyGrid {
     /// No folder has been added.
     FirstRun,
     EmptyFolder,
+    EmptyManualAlbum,
+    EmptySmartAlbum,
+    Unavailable,
     /// There are pictures, and the filter or search hides them all.
     Filtered,
 }
@@ -259,6 +278,12 @@ pub struct Reread {
     pub edits_lock: Option<EditsLock>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct Rechecked {
+    pub rereads: Vec<Reread>,
+    pub failures: Vec<(AssetId, ScanNote)>,
+}
+
 /// What asked whether the open folder is still there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RootCheck {
@@ -285,6 +310,31 @@ pub enum Message {
         arrivals: Vec<Arrival>,
         warnings: Vec<ScanNote>,
     },
+    ScanFailed {
+        generation: u64,
+        reason: String,
+    },
+    SettingsSaved(Result<(), String>),
+    RetrySettings,
+    SelectSource(ActiveSource),
+    Refresh,
+    NewAlbum {
+        smart: bool,
+        from_selection: bool,
+    },
+    EditAlbum(AlbumId),
+    AlbumEdit(AlbumEdit),
+    DeleteAlbum(AlbumId),
+    ChooseAlbum,
+    AlbumSearch(String),
+    AddToAlbum(AlbumId),
+    RemoveFromAlbum,
+    UndoAlbumRemoval,
+    PickFolder,
+    OpenFolderSettings(PathBuf),
+    FolderSettingsSubfolders(bool),
+    RemoveFolderSetting,
+    FolderPicked(Result<Option<PathBuf>, String>),
     ScanFinished {
         generation: u64,
     },
@@ -310,7 +360,7 @@ pub enum Message {
     StopExportAndQuit,
     Reread {
         generation: u64,
-        rereads: Vec<Reread>,
+        read: Rechecked,
     },
     Trashed(Vec<(AssetId, Result<(), TrashFailure>)>),
     Failed(String),
@@ -320,6 +370,13 @@ pub enum Message {
     TextFocus(bool),
     Action(Action),
     CellPressed(AssetId),
+    CellContextCandidate(AssetId),
+    PhotoContext {
+        asset: AssetId,
+        at: Point,
+    },
+    AlbumPointer(crate::widget::AlbumPointer),
+    AlbumTargetCandidate(AlbumId),
     CellOpened(AssetId),
     Scrolled {
         offset_y: f32,
@@ -494,7 +551,7 @@ pub struct Recheck {
 pub enum Effect {
     Scan {
         generation: u64,
-        root: Root,
+        roots: Vec<Root>,
     },
     /// Queue `requests` and order the queue by distance from `visible`, dropping waiting
     /// jobs further than one screen away.
@@ -530,6 +587,7 @@ pub enum Effect {
     },
     /// Send `Message::FolderProbed` saying whether this is a folder.
     ProbeFolder(PathBuf),
+    PickFolder,
     /// Send `Message::NoticeExpired(serial)` after `after`.
     ExpireNotice {
         serial: u64,
@@ -586,11 +644,16 @@ pub enum Effect {
     Reveal(Vec<PathBuf>),
     /// Put the keyboard focus in the text field with this id.
     Focus(&'static str),
+    Unfocus,
 }
 
 pub struct App {
     pub(crate) config: Config,
-    pub(crate) folder: Option<usize>,
+    pub(crate) source: Option<ActiveSource>,
+    pub(crate) picking_folder: bool,
+    pub(crate) settings_error: Option<String>,
+    pub(crate) unknown_metadata: BTreeSet<AssetId>,
+    root_timers: BTreeSet<PathBuf>,
     pub(crate) library: Library,
     pub(crate) scan_generation: u64,
     pub(crate) scanning: bool,
@@ -598,6 +661,9 @@ pub struct App {
     /// Why an asset's tile shows less than its files hold.
     pub(crate) warned: HashMap<AssetId, String>,
     pub(crate) selection: Selection,
+    pub(crate) album_drag: Option<organization::AlbumDrag>,
+    pub(crate) removed_album_members: Option<organization::RemovedAlbumMembers>,
+    album_pointer: Option<Point>,
     pub(crate) route: Route,
     pub(crate) dialog: Option<Dialog>,
     pub(crate) thumbs: HashMap<AssetId, Thumb>,
@@ -666,9 +732,6 @@ impl App {
         }
         if let Some(index) = first {
             config.last_folder = Some(config.roots[index].path.clone());
-            if config != before {
-                effects.push(Effect::SaveConfig(Box::new(config.clone())));
-            }
         }
         let last = config
             .last_folder
@@ -677,13 +740,20 @@ impl App {
         let folder = first.or(last).or((!config.roots.is_empty()).then_some(0));
         let mut app = App {
             config,
-            folder: None,
+            source: None,
+            picking_folder: false,
+            settings_error: None,
+            unknown_metadata: BTreeSet::new(),
+            root_timers: BTreeSet::new(),
             library: Library::default(),
             scan_generation: 0,
             scanning: false,
             scan_warnings: Vec::new(),
             warned: HashMap::new(),
             selection: Selection::default(),
+            album_drag: None,
+            removed_album_members: None,
+            album_pointer: None,
             route: Route::Grid,
             dialog: None,
             thumbs: HashMap::new(),
@@ -718,14 +788,50 @@ impl App {
             exporting: BTreeSet::new(),
         };
         app.grid_size = app.grid_size_for(window);
-        if let Some(index) = folder {
-            effects.extend(app.open_folder(index));
+        let source = first
+            .map(|index| ActiveSource::Folder(app.config.roots[index].path.clone()))
+            .or_else(|| {
+                app.config
+                    .organization
+                    .last_source
+                    .clone()
+                    .filter(|source| match source {
+                        ActiveSource::Album(id) => app.config.organization.album(*id).is_some(),
+                        ActiveSource::Folder(path) => {
+                            app.config.roots.iter().any(|r| &r.path == path)
+                        }
+                        ActiveSource::AllPhotos => true,
+                    })
+            })
+            .or_else(|| {
+                folder.map(|index| ActiveSource::Folder(app.config.roots[index].path.clone()))
+            });
+        if let Some(source) = source {
+            effects.extend(app.open_source(source));
+        }
+        if first.is_some() && app.config != before {
+            effects.push(app.save());
+        }
+        if app.config.organization.protected() {
+            app.tell(Severity::Warning, "Album definitions need a newer Crema or repair. They are preserved and cannot be changed.");
         }
         (app, effects)
     }
 
     pub fn update(&mut self, message: Message) -> Vec<Effect> {
         let mut effects = self.handle(message);
+        if !matches!(self.route, Route::Grid) || self.picking_folder || self.quit.is_some() {
+            self.dismiss_photo_context();
+        }
+        if !matches!(self.route, Route::Grid)
+            || self.dialog.is_some()
+            || !self.sidebar
+            || self.picking_folder
+            || self.quit.is_some()
+        {
+            self.album_drag = None;
+            self.album_pointer = None;
+        }
         if let Some(notice) = &self.notice
             && notice.serial != self.timed_notice
             && let Some(after) = notice.severity.lifetime()
@@ -754,13 +860,146 @@ impl App {
     }
 
     fn handle(&mut self, message: Message) -> Vec<Effect> {
-        if self.dialog.is_some() && acts_behind_a_dialog(&message) {
+        if matches!(
+            message,
+            Message::WindowResized(_)
+                | Message::WindowUnfocused
+                | Message::Refresh
+                | Message::SelectSource(_)
+                | Message::SelectFolder(_)
+        ) {
+            self.dismiss_photo_context();
+        }
+        if self.album_drag.is_some()
+            && matches!(
+                message,
+                Message::RemoveFromAlbum | Message::UndoAlbumRemoval
+            )
+        {
+            return Vec::new();
+        }
+        if self.dragging_to_album()
+            && matches!(
+                message,
+                Message::SelectSource(_) | Message::SelectFolder(_) | Message::EditAlbum(_)
+            )
+        {
+            return Vec::new();
+        }
+        if self.dialog.is_some()
+            && acts_behind_a_dialog(&message)
+            && !(matches!(self.dialog, Some(Dialog::PhotoContext { .. }))
+                && matches!(message, Message::ChooseAlbum))
+        {
             return Vec::new();
         }
         match message {
+            Message::SelectSource(source) => {
+                let mut effects = self.open_source(source);
+                effects.push(self.save());
+                effects
+            }
+            Message::Refresh => self
+                .source
+                .clone()
+                .map_or_else(Vec::new, |source| self.open_source(source)),
+            Message::NewAlbum {
+                smart,
+                from_selection,
+            } => self.new_album(smart, from_selection),
+            Message::EditAlbum(id) => self.edit_album(id),
+            Message::AlbumEdit(edit) => {
+                self.edit_album_field(edit);
+                Vec::new()
+            }
+            Message::DeleteAlbum(id) => {
+                self.dialog = Some(Dialog::DeleteAlbum(id));
+                Vec::new()
+            }
+            Message::ChooseAlbum => self.choose_album(),
+            Message::AlbumSearch(text) => {
+                if let Some(Dialog::AddToAlbum { query }) = &mut self.dialog {
+                    *query = text;
+                }
+                Vec::new()
+            }
+            Message::AddToAlbum(id) => self.add_to_album(id),
+            Message::RemoveFromAlbum => self.remove_from_album(),
+            Message::UndoAlbumRemoval => self.undo_album_removal(),
+            Message::OpenFolderSettings(path) => {
+                if self.dialog.is_none()
+                    && self.album_drag.is_none()
+                    && !self.picking_folder
+                    && self.quit.is_none()
+                    && let Some(root) = self.config.roots.iter().find(|root| root.path == path)
+                {
+                    self.dialog = Some(Dialog::FolderSettings {
+                        root: root.path.clone(),
+                        subfolders: root.subfolders,
+                    });
+                }
+                Vec::new()
+            }
+            Message::FolderSettingsSubfolders(value) => {
+                if let Some(Dialog::FolderSettings { subfolders, .. }) = &mut self.dialog {
+                    *subfolders = value;
+                }
+                Vec::new()
+            }
+            Message::RemoveFolderSetting => {
+                let Some(Dialog::FolderSettings { root, .. }) = &self.dialog else {
+                    return Vec::new();
+                };
+                let index = self.config.roots.iter().position(|r| &r.path == root);
+                self.dialog = None;
+                index.map_or_else(Vec::new, |index| self.remove_folder(index))
+            }
+            Message::PickFolder => {
+                if self.picking_folder {
+                    Vec::new()
+                } else {
+                    self.picking_folder = true;
+                    vec![Effect::PickFolder]
+                }
+            }
+            Message::FolderPicked(result) => {
+                self.picking_folder = false;
+                match result {
+                    Ok(Some(path)) => vec![Effect::ProbeFolder(path)],
+                    Ok(None) => Vec::new(),
+                    Err(reason) => {
+                        self.tell(Severity::Error, reason);
+                        Vec::new()
+                    }
+                }
+            }
+            Message::ScanFailed { generation, reason } => {
+                if generation == self.scan_generation {
+                    self.tell(Severity::Error, reason);
+                }
+                Vec::new()
+            }
+            Message::SettingsSaved(result) => {
+                let retrying = self.settings_error.is_some();
+                self.settings_error = result.err();
+                if retrying && self.settings_error.is_none() {
+                    self.tell(Severity::Info, "Albums and settings saved");
+                }
+                if self.settings_error.is_some() {
+                    self.quit = None;
+                }
+                if let Some(reason) = &self.settings_error {
+                    self.tell(
+                        Severity::Error,
+                        format!("Albums and settings not saved: {reason}"),
+                    );
+                }
+                Vec::new()
+            }
+            Message::RetrySettings => vec![self.save()],
             Message::Scanned {
                 generation,
-                arrivals,
+                mut arrivals,
                 warnings,
             } => {
                 if generation != self.scan_generation {
@@ -771,6 +1010,15 @@ impl App {
                     && let Some(first) = warnings.first()
                 {
                     self.tell(Severity::Error, first.text.clone());
+                }
+                for arrival in &mut arrivals {
+                    self.saves.overlay(arrival);
+                    let asset = &arrival.scanned.asset;
+                    if !arrival.scanned.metadata_readable {
+                        self.unknown_metadata.insert(asset.id());
+                    } else {
+                        self.unknown_metadata.remove(&asset.id());
+                    }
                 }
                 for arrival in &arrivals {
                     let asset = &arrival.scanned.asset;
@@ -788,6 +1036,7 @@ impl App {
             Message::ScanFinished { generation } => {
                 if generation == self.scan_generation {
                     self.scanning = false;
+                    self.note_missing_members();
                 }
                 Vec::new()
             }
@@ -853,14 +1102,22 @@ impl App {
                 Vec::new()
             }
             Message::StopExportAndQuit => self.stop_export_and_quit(),
-            Message::Reread {
-                generation,
-                rereads,
-            } => {
+            Message::Reread { generation, read } => {
                 if generation != self.scan_generation {
                     return Vec::new();
                 }
-                self.adopt(rereads)
+                let mut effects = self.adopt(read.rereads);
+                let failed = !read.failures.is_empty();
+                for (id, note) in read.failures {
+                    self.unknown_metadata.insert(id);
+                    self.warned.insert(id, note.text.clone());
+                    self.scan_warnings.retain(|old| old.path != note.path);
+                    self.scan_warnings.push(note);
+                }
+                if failed {
+                    effects.extend(self.requery());
+                }
+                effects
             }
             Message::Trashed(results) => {
                 let mut gone = Vec::new();
@@ -890,14 +1147,19 @@ impl App {
                     };
                     self.tell(Severity::Error, words);
                 }
-                match self.folder {
-                    Some(index) if failures.iter().any(|f| f.partial) => self.open_folder(index),
+                match self.source.clone() {
+                    Some(source) if failures.iter().any(|f| f.partial) => self.open_source(source),
                     _ => self.requery(),
                 }
             }
             Message::Failed(reason) => {
                 self.tell(Severity::Error, reason);
                 Vec::new()
+            }
+            Message::Key(KeySpec::Named(iced::keyboard::key::Named::Escape), _)
+                if self.album_drag.is_some() =>
+            {
+                self.album_pointer_event(crate::widget::AlbumPointer::Cancel)
             }
             Message::Key(key, mods) => match keymap::lookup(key, mods, self.scope()) {
                 Some(action) if !self.text_focus || action == Action::Cancel => self.act(action),
@@ -912,14 +1174,11 @@ impl App {
                 Vec::new()
             }
             Message::Action(action) => self.act(action),
+            Message::AlbumPointer(event) => self.album_pointer_event(event),
+            Message::AlbumTargetCandidate(_) | Message::CellContextCandidate(_) => Vec::new(),
+            Message::PhotoContext { asset, at } => self.photo_context(asset, at),
             Message::CellPressed(id) => {
-                if self.modifiers.command {
-                    self.selection.toggle(id);
-                } else if self.modifiers.shift {
-                    self.selection.extend_to(id, self.library.shown());
-                } else {
-                    self.selection.select_only(id);
-                }
+                self.press_album_cell(id);
                 Vec::new()
             }
             Message::FilmPressed(id) if self.compare().is_some() => {
@@ -932,6 +1191,8 @@ impl App {
                 effects
             }
             Message::CellOpened(id) | Message::FilmPressed(id) => {
+                self.album_drag = None;
+                self.album_pointer = None;
                 self.selection.select_only(id);
                 self.open_viewer(id)
             }
@@ -962,7 +1223,11 @@ impl App {
                 present,
                 by,
             } => self.root_checked(generation, folder, present, by),
-            Message::WindowUnfocused => self.end_drag(),
+            Message::WindowUnfocused => {
+                self.album_drag = None;
+                self.album_pointer = None;
+                self.end_drag()
+            }
             Message::Sort(SortChoice(key)) => {
                 self.config.last_query.sort = key;
                 self.query_changed()
@@ -990,7 +1255,7 @@ impl App {
             }
             Message::ThumbSize(size) => self.set_thumb_size(size),
             Message::SelectFolder(index) => {
-                if self.folder == Some(index) || index >= self.config.roots.len() {
+                if self.folder_index() == Some(index) || index >= self.config.roots.len() {
                     Vec::new()
                 } else {
                     let mut effects = self.open_folder(index);
@@ -999,38 +1264,12 @@ impl App {
                 }
             }
             Message::ToggleSubfolders(index) => {
-                let Some(root) = self.config.roots.get_mut(index) else {
+                let Some(root) = self.config.roots.get(index) else {
                     return Vec::new();
                 };
-                root.subfolders = !root.subfolders;
-                let mut effects = vec![self.save()];
-                if self.folder == Some(index) {
-                    effects.extend(self.open_folder(index));
-                }
-                effects
+                self.set_subfolders(index, !root.subfolders)
             }
-            Message::RemoveFolder(index) => {
-                if index >= self.config.roots.len() {
-                    return Vec::new();
-                }
-                self.config.roots.remove(index);
-                let mut effects = Vec::new();
-                match self.folder {
-                    Some(open) if open == index => {
-                        self.folder = None;
-                        if self.config.roots.is_empty() {
-                            self.config.last_folder = None;
-                            effects.extend(self.close_folder());
-                        } else {
-                            effects.extend(self.open_folder(0));
-                        }
-                    }
-                    Some(open) if open > index => self.folder = Some(open - 1),
-                    _ => {}
-                }
-                effects.push(self.save());
-                effects
-            }
+            Message::RemoveFolder(index) => self.remove_folder(index),
             Message::FolderInput(text) => {
                 self.folder_input = text;
                 Vec::new()
@@ -1156,6 +1395,7 @@ impl App {
                 let sidecar = asset.sidecar_path();
                 self.scan_warnings.retain(|note| note.path != sidecar);
             }
+            changed |= self.unknown_metadata.remove(&reread.id);
             if self.saves.contains(reread.id) {
                 continue;
             }
@@ -1231,12 +1471,21 @@ impl App {
 
     /// Why the grid is empty, once there is nothing more on the way.
     pub fn empty_grid(&self) -> Option<EmptyGrid> {
-        if self.config.roots.is_empty() {
+        if self.source.is_none() {
             Some(EmptyGrid::FirstRun)
         } else if self.scanning || !self.library.shown().is_empty() {
             None
         } else if self.library.total() == 0 {
-            Some(EmptyGrid::EmptyFolder)
+            if !self.scan_warnings.is_empty() {
+                Some(EmptyGrid::Unavailable)
+            } else if let Some(ActiveSource::Album(id)) = self.source {
+                match self.config.organization.album(id).map(|a| &a.kind) {
+                    Some(AlbumKind::Manual { .. }) => Some(EmptyGrid::EmptyManualAlbum),
+                    _ => Some(EmptyGrid::EmptySmartAlbum),
+                }
+            } else {
+                Some(EmptyGrid::EmptyFolder)
+            }
         } else {
             Some(EmptyGrid::Filtered)
         }
@@ -1293,6 +1542,45 @@ impl App {
         }
     }
 
+    fn set_subfolders(&mut self, index: usize, subfolders: bool) -> Vec<Effect> {
+        let Some(root) = self.config.roots.get_mut(index) else {
+            return Vec::new();
+        };
+        if root.subfolders == subfolders {
+            return Vec::new();
+        }
+        root.subfolders = subfolders;
+        let mut effects = vec![self.save()];
+        if let Some(source) = self.source.clone() {
+            effects.extend(self.open_source(source));
+        }
+        effects
+    }
+
+    fn remove_folder(&mut self, index: usize) -> Vec<Effect> {
+        if index >= self.config.roots.len() {
+            return Vec::new();
+        }
+        self.config.roots.remove(index);
+        let mut effects = Vec::new();
+        if let Some(ActiveSource::Folder(path)) = &self.source {
+            if !self.config.roots.iter().any(|r| &r.path == path) {
+                self.config.last_folder = None;
+                if self.config.roots.is_empty() {
+                    self.source = None;
+                    self.config.organization.last_source = None;
+                    effects.extend(self.close_folder());
+                } else {
+                    effects.extend(self.open_folder(0));
+                }
+            }
+        } else if let Some(source) = self.source.clone() {
+            effects.extend(self.open_source(source));
+        }
+        effects.push(self.save());
+        effects
+    }
+
     fn grid_size_for(&self, window: Size) -> Size {
         let sidebar = if self.sidebar { SIDEBAR_W } else { 0.0 };
         Size::new(
@@ -1330,41 +1618,68 @@ impl App {
         Effect::SaveConfig(Box::new(self.config.clone()))
     }
 
+    pub(crate) fn folder_index(&self) -> Option<usize> {
+        match &self.source {
+            Some(ActiveSource::Folder(path)) => {
+                self.config.roots.iter().position(|r| &r.path == path)
+            }
+            _ => None,
+        }
+    }
+
     fn open_folder(&mut self, index: usize) -> Vec<Effect> {
+        self.open_source(ActiveSource::Folder(self.config.roots[index].path.clone()))
+    }
+
+    fn open_source(&mut self, source: ActiveSource) -> Vec<Effect> {
+        if let ActiveSource::Album(id) = source
+            && self.config.organization.album(id).is_none()
+        {
+            return Vec::new();
+        }
         let mut effects = self.close_folder();
-        self.folder = Some(index);
-        self.config.last_folder = Some(self.config.roots[index].path.clone());
+        if let ActiveSource::Folder(path) = &source {
+            self.config.last_folder = Some(path.clone());
+        }
+        if !self.config.organization.protected() {
+            self.config.organization.last_source = Some(source.clone());
+        }
+        let roots = self.config.organization.roots(&source, &self.config.roots);
+        self.source = Some(source);
         self.scanning = true;
         effects.push(Effect::Scan {
             generation: self.scan_generation,
-            root: self.config.roots[index].clone(),
+            roots,
         });
         effects.extend(self.check_root(RootCheck::Timer));
         effects
     }
 
-    /// Asks whether the open folder is still there, a volume can be ejected under it, or
-    /// the part of it a write found missing.
-    fn check_root(&self, by: RootCheck) -> Vec<Effect> {
-        let Some(root) = self.folder.and_then(|i| self.config.roots.get(i)) else {
-            return Vec::new();
-        };
-        vec![Effect::CheckRoot {
-            generation: self.scan_generation,
-            folder: self
-                .saves
-                .folder_missing
-                .as_ref()
-                .unwrap_or(&root.path)
-                .clone(),
-            by,
-        }]
+    fn check_root(&mut self, by: RootCheck) -> Vec<Effect> {
+        let mut paths: BTreeSet<PathBuf> = self
+            .source
+            .as_ref()
+            .map(|s| {
+                self.config
+                    .organization
+                    .roots(s, &self.config.roots)
+                    .into_iter()
+                    .map(|r| r.path)
+                    .collect()
+            })
+            .unwrap_or_default();
+        paths.extend(self.saves.missing_folders.iter().cloned());
+        paths
+            .into_iter()
+            .filter(|folder| by != RootCheck::Timer || self.root_timers.insert(folder.clone()))
+            .map(|folder| Effect::CheckRoot {
+                generation: self.scan_generation,
+                folder,
+                by,
+            })
+            .collect()
     }
 
-    /// A vanished folder holds writes back and shows as unavailable; once it is back the
-    /// writes go out, sidecars are read again, and thumbnails that failed are asked for
-    /// again. Its sidecars are not read while it is gone, which would show every rating as
-    /// cleared.
     fn root_checked(
         &mut self,
         generation: u64,
@@ -1372,14 +1687,14 @@ impl App {
         present: bool,
         by: RootCheck,
     ) -> Vec<Effect> {
-        if generation != self.scan_generation || self.folder.is_none() {
+        if generation != self.scan_generation {
             return Vec::new();
         }
         let mut effects = Vec::new();
         if !present {
-            self.saves.folder_missing.get_or_insert(folder);
-        } else if self.saves.folder_missing.as_ref() == Some(&folder) {
-            effects.extend(self.saves.retry());
+            self.saves.missing_folders.insert(folder.clone());
+        } else if self.saves.missing_folders.remove(&folder) {
+            effects.extend(self.saves.retry_folder(&folder));
             effects.extend(self.recheck());
             self.thumbs
                 .retain(|_, thumb| !matches!(thumb, Thumb::Failed { .. }));
@@ -1388,18 +1703,24 @@ impl App {
             effects.extend(self.recheck());
         }
         if by == RootCheck::Timer {
+            self.root_timers.remove(&folder);
             effects.extend(self.check_root(RootCheck::Timer));
         }
         effects
     }
 
     fn close_folder(&mut self) -> Vec<Effect> {
+        self.album_drag = None;
+        self.album_pointer = None;
         let mut effects = self.close_viewer();
         effects.extend(self.running_batch().map(Effect::CancelExport));
         self.scan_generation += 1;
         self.scanning = false;
         self.scan_warnings.clear();
         self.warned.clear();
+        self.unknown_metadata.clear();
+        self.root_timers.clear();
+        self.saves.begin_scan();
         self.library = Library::default();
         self.thumbs.clear();
         self.thumb_seen.clear();
@@ -1422,11 +1743,40 @@ impl App {
     /// Recomputes the shown list. A focused asset the query no longer shows hands the focus
     /// to the asset that takes its place.
     fn requery(&mut self) -> Vec<Effect> {
+        self.dismiss_photo_context();
+        self.album_drag = None;
+        self.album_pointer = None;
         let old = self
             .selection
             .focus()
             .and_then(|id| self.library.position(id));
-        self.library.requery(&self.config.last_query);
+        let source = self.source.as_ref();
+        let rules = source
+            .and_then(|s| match s {
+                ActiveSource::Album(id) => self.config.organization.album(*id),
+                _ => None,
+            })
+            .and_then(|a| match &a.kind {
+                AlbumKind::Smart { rules } => Some(rules.query()),
+                _ => None,
+            });
+        let allowed: BTreeSet<_> = self
+            .library
+            .assets()
+            .iter()
+            .filter(|a| source.is_none_or(|s| self.config.organization.contains(s, a)))
+            .filter(|a| {
+                rules.as_ref().is_none_or(|q| {
+                    (q.rating == RatingFilter::default()
+                        && q.flag.is_none()
+                        && q.keywords.is_empty())
+                        || !self.unknown_metadata.contains(&a.id())
+                })
+            })
+            .map(Asset::id)
+            .collect();
+        self.library
+            .requery_source(&self.config.last_query, rules.as_ref(), &allowed);
         let shown = self.library.shown();
         let fallback = old.and_then(|i| shown.get(i.min(shown.len().saturating_sub(1))).copied());
         self.selection.retain(shown, fallback);
@@ -1603,7 +1953,14 @@ impl App {
             .assets()
             .iter()
             .map(|asset| (asset.id(), asset))
-            .filter(|(id, _)| !self.saves.contains(*id))
+            .filter(|(id, asset)| {
+                !self.saves.contains(*id)
+                    && !self
+                        .saves
+                        .missing_folders
+                        .iter()
+                        .any(|folder| asset.primary().path().starts_with(folder))
+            })
             .map(|(id, asset)| Recheck {
                 id,
                 asset: asset.clone(),
@@ -1620,6 +1977,10 @@ impl App {
     }
 
     fn act(&mut self, action: Action) -> Vec<Effect> {
+        if action == Action::Cancel {
+            self.album_drag = None;
+            self.album_pointer = None;
+        }
         match action {
             Action::Rate(stars) => match Rating::new(stars) {
                 Some(rating) => self.tag(SidecarChange {
@@ -1642,6 +2003,7 @@ impl App {
                 self.selection.clear();
                 Vec::new()
             }
+            Action::ChooseAlbum => self.choose_album(),
             Action::FocusSearch => vec![Effect::Focus(crate::view::SEARCH)],
             Action::NextFilter => {
                 let next = FilterItem::next_quick(&self.config.last_query);
@@ -1679,6 +2041,24 @@ impl App {
                 Some(Dialog::Keywords(sheet)) => self.close_keyword_sheet(*sheet, true),
                 Some(Dialog::PasteSpecial(sheet)) => self.confirm_paste_special(*sheet),
                 Some(Dialog::Unsaved) => self.retry_now(),
+                Some(Dialog::Album(sheet)) => self.confirm_album(*sheet),
+                Some(Dialog::FolderSettings { root, subfolders }) => self
+                    .config
+                    .roots
+                    .iter()
+                    .position(|r| r.path == root)
+                    .map_or_else(Vec::new, |index| self.set_subfolders(index, subfolders)),
+                Some(Dialog::DeleteAlbum(id)) => self.delete_album(id),
+                Some(Dialog::PhotoContext { at }) => {
+                    self.dialog = Some(Dialog::PhotoContext { at });
+                    self.choose_album()
+                }
+                Some(Dialog::AddToAlbum { query }) => {
+                    let matches = self.matching_manual_albums(&query);
+                    let id = (matches.len() == 1).then(|| matches[0].id);
+                    self.dialog = Some(Dialog::AddToAlbum { query });
+                    id.map_or_else(Vec::new, |id| self.add_to_album(id))
+                }
                 Some(Dialog::Help | Dialog::ScanWarnings) | None => Vec::new(),
             },
             Action::Cancel => match self.dialog.take() {
@@ -1689,7 +2069,12 @@ impl App {
                     Dialog::Trash(_)
                     | Dialog::PasteSpecial(_)
                     | Dialog::Help
-                    | Dialog::ScanWarnings,
+                    | Dialog::ScanWarnings
+                    | Dialog::Album(_)
+                    | Dialog::FolderSettings { .. }
+                    | Dialog::AddToAlbum { .. }
+                    | Dialog::PhotoContext { .. }
+                    | Dialog::DeleteAlbum(_),
                 )
                 | None => Vec::new(),
             },
@@ -1873,7 +2258,8 @@ impl App {
 fn acts_behind_a_dialog(message: &Message) -> bool {
     matches!(
         message,
-        Message::CellPressed(_)
+        Message::PhotoContext { .. }
+            | Message::CellPressed(_)
             | Message::CellOpened(_)
             | Message::FilmPressed(_)
             | Message::Sort(_)
@@ -1883,6 +2269,14 @@ fn acts_behind_a_dialog(message: &Message) -> bool {
             | Message::Search(_)
             | Message::ThumbSize(_)
             | Message::SelectFolder(_)
+            | Message::SelectSource(_)
+            | Message::Refresh
+            | Message::EditAlbum(_)
+            | Message::ChooseAlbum
+            | Message::RemoveFromAlbum
+            | Message::UndoAlbumRemoval
+            | Message::PickFolder
+            | Message::OpenFolderSettings(_)
             | Message::ToggleSubfolders(_)
             | Message::RemoveFolder(_)
             | Message::AddFolder

@@ -4,6 +4,7 @@
 mod border;
 mod config;
 mod export;
+mod organization;
 mod pool;
 mod scan;
 mod thumbs;
@@ -23,3 +24,5 @@ pub use scan::{
     walk,
 };
 pub use thumbs::{THUMB_EDGE, ThumbCache, ThumbError, ThumbSource, Thumbnail, image_orientation};
+
+pub use organization::{ActiveSource, Album, AlbumId, AlbumKind, Organization, SmartRules};

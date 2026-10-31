@@ -43,6 +43,7 @@ struct Harness {
     reveals: Vec<Vec<PathBuf>>,
     /// Text fields the app asked to focus.
     focuses: Vec<&'static str>,
+    unfocuses: usize,
     /// Retry timers the app set, as (round, delay); flushes and exits it asked for.
     retries: Vec<(u32, Duration)>,
     flushes: usize,
@@ -80,6 +81,7 @@ impl Harness {
             cancels: Vec::new(),
             reveals: Vec::new(),
             focuses: Vec::new(),
+            unfocuses: 0,
             retries: Vec::new(),
             flushes: 0,
             exits: 0,
@@ -110,9 +112,9 @@ impl Harness {
     fn perform(&mut self, effects: Vec<Effect>) {
         for effect in effects {
             match effect {
-                Effect::Scan { generation, root } => {
+                Effect::Scan { generation, roots } => {
                     let mut messages = Vec::new();
-                    crema_library::scan(&[root], |batch| {
+                    crema_library::scan(&roots, |batch| {
                         let (arrivals, warnings) = disk::arrivals(batch);
                         messages.push(Message::Scanned {
                             generation,
@@ -130,7 +132,7 @@ impl Harness {
                     entries,
                 } => self.send(Message::Reread {
                     generation,
-                    rereads: disk::recheck(entries),
+                    read: disk::recheck(entries),
                 }),
                 Effect::Write { .. } => self.writes.push(effect),
                 Effect::Thumbs { .. } => self.thumbs.push(effect),
@@ -184,6 +186,7 @@ impl Harness {
                 Effect::CancelExport(batch) => self.cancels.push(batch),
                 Effect::Reveal(paths) => self.reveals.push(paths),
                 Effect::Focus(id) => self.focuses.push(id),
+                Effect::Unfocus => self.unfocuses += 1,
                 Effect::RetryWrites { round, after } => self.retries.push((round, after)),
                 Effect::FlushWrites => self.flushes += 1,
                 Effect::CheckRoot {
@@ -202,10 +205,14 @@ impl Harness {
                     by: RootCheck::Timer,
                 } => self.root_timers.push((generation, folder)),
                 Effect::ExpireNotice { serial, after } => self.notice_timers.push((serial, after)),
-                Effect::ProbeFolder(path) => self.send(Message::FolderProbed {
-                    is_folder: path.is_dir(),
-                    path,
-                }),
+                Effect::PickFolder => {}
+                Effect::ProbeFolder(path) => match disk::canonical_folder(&path) {
+                    Ok(path) => self.send(Message::FolderProbed {
+                        is_folder: true,
+                        path,
+                    }),
+                    Err(reason) => self.send(Message::FolderPicked(Err(reason))),
+                },
                 Effect::Exit => self.exits += 1,
             }
         }
@@ -437,7 +444,7 @@ fn a_configured_root_opens_without_saving_again() {
 
     let (app, effects) = App::new(Config::default(), Vec::new(), WINDOW);
     assert!(effects.is_empty(), "no roots, nothing to scan");
-    assert_eq!(app.folder, None);
+    assert_eq!(app.folder_index(), None);
 }
 
 #[test]
@@ -1233,7 +1240,7 @@ fn a_malformed_sidecar_names_its_file_and_marks_its_tile_until_it_is_fixed() {
     fs::write(&sidecar, "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"/>").unwrap();
     h.send(Message::Reread {
         generation: h.app.scan_generation,
-        rereads: disk::recheck(vec![Recheck {
+        read: disk::recheck(vec![Recheck {
             id,
             asset: h.app.library.asset(id).unwrap().clone(),
             known: None,
@@ -1260,9 +1267,9 @@ fn a_failed_thumbnail_is_asked_for_again_when_its_asset_changes() {
     assert!(matches!(h.app.thumbs.get(&id), Some(Thumb::Failed { .. })));
 
     let rescan = |h: &mut Harness| {
-        let root = h.app.config.roots[0].clone();
+        let roots = vec![h.app.config.roots[0].clone()];
         let mut arrivals = Vec::new();
-        crema_library::scan(&[root], |batch| arrivals.extend(disk::arrivals(batch).0));
+        crema_library::scan(&roots, |batch| arrivals.extend(disk::arrivals(batch).0));
         h.send(Message::Scanned {
             generation: h.app.scan_generation,
             arrivals,
@@ -1357,12 +1364,12 @@ fn switching_folders_starts_a_new_generation() {
     h.send(Message::AddFolder);
     assert_eq!(h.app.scan_generation, before + 1);
     assert_eq!(h.names(), ["IMG_4002.JPG"]);
-    assert_eq!(h.app.folder, Some(1));
+    assert_eq!(h.app.folder_index(), Some(1));
     assert_eq!(h.app.folder_input, "");
     h.send(Message::SelectFolder(0));
     assert_eq!(h.names().len(), 7);
     h.send(Message::RemoveFolder(0));
-    assert_eq!(h.app.folder, Some(0));
+    assert_eq!(h.app.folder_index(), Some(0));
     assert_eq!(h.names(), ["IMG_4002.JPG"]);
     assert_eq!(h.saved.last().unwrap().roots.len(), 1);
 }
@@ -1411,6 +1418,8 @@ fn big_library(count: usize) -> App {
         .into_iter()
         .map(|asset| Arrival {
             scanned: Scanned {
+                sidecar_mtime: None,
+                metadata_readable: true,
                 asset,
                 meta: AssetMeta {
                     rating: Rating::UNRATED,
@@ -2613,3 +2622,4 @@ fn keys_reach_the_sidebar_the_filter_and_a_pairs_jpeg() {
 }
 
 mod auto;
+mod organization;

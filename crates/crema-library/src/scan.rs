@@ -58,6 +58,9 @@ pub struct ScanWarning {
 pub struct Scanned {
     pub asset: Asset,
     pub meta: AssetMeta,
+    /// Sampled before reading, so stale contents cannot carry a later write's timestamp.
+    pub sidecar_mtime: Option<std::time::SystemTime>,
+    pub metadata_readable: bool,
     /// Why this version must leave the sidecar's edits as they are, if it must.
     pub edits_lock: Option<EditsLock>,
 }
@@ -82,12 +85,14 @@ pub fn walk(roots: &[Root]) -> Walk {
             .map(|root| (root.path.clone(), root.subfolders))
             .collect(),
         visited: HashSet::new(),
+        recursed: HashSet::new(),
     }
 }
 
 pub struct Walk {
     pending: Vec<(PathBuf, bool)>,
     visited: HashSet<PathBuf>,
+    recursed: HashSet<PathBuf>,
 }
 
 impl Iterator for Walk {
@@ -104,18 +109,22 @@ impl Iterator for Walk {
                 Ok(dir) => dir,
                 Err(e) => return Some(Err(unlistable(e))),
             };
-            if !self.visited.insert(dir.clone()) {
+            let first = self.visited.insert(dir.clone());
+            let descend = recurse && self.recursed.insert(dir.clone());
+            if !first && !descend {
                 continue;
             }
             let (files, subdirs) = match list(&dir) {
                 Ok(entries) => entries,
                 Err(e) => return Some(Err(unlistable(e))),
             };
-            if recurse {
+            if descend {
                 self.pending
                     .extend(subdirs.into_iter().rev().map(|d| (d, true)));
             }
-            return Some(Ok(Listing { dir, files }));
+            if first {
+                return Some(Ok(Listing { dir, files }));
+            }
         }
     }
 }
@@ -233,7 +242,12 @@ fn read_asset(asset: Asset) -> (Option<Scanned>, Vec<ScanWarning>) {
         }
     };
 
+    let sidecar_mtime = fs::metadata(asset.sidecar_path())
+        .and_then(|m| m.modified())
+        .ok();
+    let mut metadata_readable = true;
     let sidecar = xmp::read(&asset).unwrap_or_else(|e| {
+        metadata_readable = false;
         warnings.push(ScanWarning {
             path: asset.sidecar_path(),
             problem: Problem::Sidecar(e),
@@ -277,6 +291,8 @@ fn read_asset(asset: Asset) -> (Option<Scanned>, Vec<ScanWarning>) {
         Some(Scanned {
             asset,
             meta,
+            sidecar_mtime,
+            metadata_readable,
             edits_lock,
         }),
         warnings,

@@ -4,6 +4,7 @@
 mod app;
 mod canvas;
 mod compare;
+mod config_writer;
 mod crop;
 mod disk;
 mod export;

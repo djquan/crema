@@ -23,6 +23,7 @@ pub struct Library {
     shown: Vec<AssetId>,
     position: HashMap<AssetId, usize>,
     keywords: BTreeSet<KeywordPath>,
+    source_total: usize,
 }
 
 impl Library {
@@ -60,14 +61,29 @@ impl Library {
             .collect();
     }
 
-    /// Recomputes the shown ids and the keywords from the current metadata.
-    pub fn requery(&mut self, query: &Query) {
+    pub fn requery_source(
+        &mut self,
+        query: &Query,
+        rules: Option<&Query>,
+        allowed: &BTreeSet<AssetId>,
+    ) {
         self.keywords = self
             .meta
             .values()
             .flat_map(|meta| meta.keywords.iter().cloned())
             .collect();
-        self.shown = select(&self.assets, &self.meta, query);
+        let mut assets: Vec<_> = self
+            .assets
+            .iter()
+            .filter(|a| allowed.contains(&a.id()))
+            .cloned()
+            .collect();
+        if let Some(rules) = rules {
+            let matches: BTreeSet<_> = select(&assets, &self.meta, rules).into_iter().collect();
+            assets.retain(|a| matches.contains(&a.id()));
+        }
+        self.source_total = assets.len();
+        self.shown = select(&assets, &self.meta, query);
         self.position = self
             .shown
             .iter()
@@ -116,6 +132,6 @@ impl Library {
     }
 
     pub fn total(&self) -> usize {
-        self.assets.len()
+        self.source_total
     }
 }

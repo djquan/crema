@@ -1,10 +1,11 @@
 use crema_core::{Asset, AssetId, Direction, Flag};
+use crema_library::{ActiveSource, AlbumKind};
 use iced::widget::text::Wrapping;
 use iced::widget::{
     Column, Row, Space, button, center, checkbox, column, container, image, mouse_area, opaque,
-    pick_list, row, scrollable, slider, stack, text, text_input, tooltip,
+    pick_list, pin, row, scrollable, slider, stack, text, text_input, tooltip,
 };
-use iced::{Alignment, Color, ContentFit, Element, Fill};
+use iced::{Alignment, Color, ContentFit, Element, Fill, Point, Rectangle, Size};
 
 use crate::app::{
     App, Dialog, EmptyGrid, FILTER_BAR_H, FilterItem, Message, PasteSheet, Quit, Route, SIDEBAR_W,
@@ -15,17 +16,21 @@ use crate::keymap::Action;
 use crate::panel::Section;
 use crate::style;
 use crate::viewer::Side;
-use crate::widget::watch_text_focus;
+use crate::widget::{album_pointer, album_target, context_press, watch_text_focus};
 
 mod compare;
 mod editor;
 mod keywords;
+mod organization;
+use organization::organization_tip;
 mod sheet;
 
 /// The grid's scrollable, which `Effect::ScrollTo` moves.
 pub const GRID: &str = "grid";
 pub const HELP: &str = "help";
 pub const SEARCH: &str = "search";
+pub const ALBUM_SEARCH: &str = "album-search";
+pub const ALBUM_NAME: &str = "album-name";
 
 /// Average advance of an 11 px label character, for shortening names that would not fit.
 const LABEL_CHAR_W: f32 = 6.3;
@@ -43,84 +48,238 @@ impl App {
         } else {
             main.into()
         };
-        let page = match (&self.dialog, self.quit()) {
+        let page: Element<'_, Message> = match (&self.dialog, self.quit()) {
             (Some(dialog), _) => stack![body, self.dialog(dialog)].into(),
             (None, Some(Quit::Saving | Quit::StoppingExport)) => {
                 stack![body, self.saving_card()].into()
             }
-            (None, _) => body,
+            (None, _) => stack![body].into(),
         };
-        watch_text_focus(page, Message::TextFocus).into()
+        album_pointer(
+            context_press(
+                watch_text_focus(page, Message::TextFocus),
+                |message| match message {
+                    Message::CellContextCandidate(id) => Some(*id),
+                    _ => None,
+                },
+                |asset, at| Message::PhotoContext { asset, at },
+            ),
+            Message::AlbumPointer,
+            |message| match message {
+                Message::AlbumTargetCandidate(id) => Some(*id),
+                _ => None,
+            },
+            self.dragging_to_album(),
+            self.album_drag_target()
+                .is_some_and(|id| self.album_drop_allowed(id)),
+        )
+        .into()
     }
 
     fn sidebar(&self) -> Element<'_, Message> {
-        let header = row![text("My Folders").size(13), Space::new().width(Fill),]
-            .align_y(Alignment::Center)
-            .padding([0, 6]);
+        let header = row![
+            text("My Folders").size(12).color(style::MUTED),
+            Space::new().width(Fill),
+            button(text("+ Add").size(12))
+                .on_press_maybe((!self.picking_folder).then_some(Message::PickFolder))
+                .style(style::flat)
+                .padding([4, 6]),
+        ]
+        .align_y(Alignment::Center)
+        .padding([0, 6]);
         let folders = self.config.roots.iter().enumerate().map(|(index, root)| {
-            let open = self.folder == Some(index);
             let name = root.path.file_name().map_or_else(
                 || root.path.display().to_string(),
                 |n| n.to_string_lossy().into_owned(),
             );
             let label = row![
-                text(if root.subfolders { "▾" } else { "▸" })
-                    .size(11)
-                    .color(style::MUTED),
-                text("▭").size(12).color(style::ACCENT),
-                text(name).size(13).wrapping(Wrapping::None),
+                text("▭").size(12).color(style::ACCENT).width(12),
+                container(
+                    text(clipped(&name, 110.0))
+                        .size(13)
+                        .wrapping(Wrapping::None)
+                )
+                .width(Fill)
+                .clip(true),
             ]
             .spacing(6)
             .align_y(Alignment::Center);
-            let entry = button(label)
-                .on_press(Message::SelectFolder(index))
+            let entry = tooltip(
+                button(label)
+                    .on_press(Message::SelectFolder(index))
+                    .width(Fill)
+                    .height(28)
+                    .padding([4, 7])
+                    .style(style::folder(self.folder_index() == Some(index))),
+                organization_tip(root.path.display().to_string()),
+                tooltip::Position::Right,
+            );
+            let settings = tooltip(
+                button(text("…").size(13))
+                    .on_press_maybe(
+                        (!self.picking_folder && self.album_drag.is_none())
+                            .then(|| Message::OpenFolderSettings(root.path.clone())),
+                    )
+                    .width(28)
+                    .height(28)
+                    .padding([4, 6])
+                    .style(style::flat),
+                organization_tip(format!("Settings for {name}")),
+                tooltip::Position::Right,
+            );
+            row![entry, settings]
+                .spacing(2)
+                .align_y(Alignment::Center)
+                .into()
+        });
+        let albums = self.config.organization.albums.iter().map(|album| {
+            let smart = matches!(album.kind, AlbumKind::Smart { .. });
+            let open = self.source == Some(ActiveSource::Album(album.id));
+            let target = self.dragging_to_album() && self.album_drag_target() == Some(album.id);
+            let mut label = row![
+                text(if smart { "◇" } else { "▣" })
+                    .size(12)
+                    .color(style::MUTED)
+                    .width(12),
+                container(
+                    text(clipped(&album.name, if smart { 75.0 } else { 110.0 }))
+                        .size(13)
+                        .wrapping(Wrapping::None)
+                )
                 .width(Fill)
-                .padding([4, 8])
-                .style(style::folder(open));
-            let remove = button(text("×").size(13).color(style::MUTED))
-                .on_press(Message::RemoveFolder(index))
-                .padding([2, 6])
-                .style(style::flat);
-            let subfolders = checkbox(root.subfolders)
-                .label("Show Subfolders")
-                .on_toggle(move |_| Message::ToggleSubfolders(index))
-                .size(12)
-                .text_size(11);
-            column![
-                row![entry, remove].align_y(Alignment::Center),
-                container(subfolders).padding([2, 28]),
+                .clip(true),
             ]
-            .spacing(2)
+            .spacing(6)
+            .align_y(Alignment::Center);
+            if smart {
+                label = label.push(text("Smart").size(10).color(style::MUTED).width(28));
+            }
+            let entry = tooltip(
+                button(label)
+                    .on_press_maybe(
+                        (!self.dragging_to_album())
+                            .then_some(Message::SelectSource(ActiveSource::Album(album.id))),
+                    )
+                    .style(style::folder(
+                        open || (target && self.album_drop_allowed(album.id)),
+                    ))
+                    .width(Fill)
+                    .height(28)
+                    .padding([4, 7]),
+                organization_tip(album.name.clone()),
+                tooltip::Position::Right,
+            );
+            let edit = tooltip(
+                button(text("…").size(13))
+                    .on_press_maybe(
+                        (!self.dragging_to_album()).then_some(Message::EditAlbum(album.id)),
+                    )
+                    .style(style::flat)
+                    .width(28)
+                    .height(28)
+                    .padding([4, 6]),
+                organization_tip(format!("Edit {}", album.name)),
+                tooltip::Position::Right,
+            );
+            album_target(
+                row![entry, edit].spacing(2),
+                Message::AlbumTargetCandidate(album.id),
+            )
             .into()
         });
-        let add = text_input("Add folder path", &self.folder_input)
-            .on_input(Message::FolderInput)
-            .on_submit(Message::AddFolder)
-            .size(12)
-            .padding(6)
-            .style(style::search);
-        container(
-            column![
-                header,
-                Column::with_children(folders).spacing(6),
-                Space::new().height(Fill),
-                add,
+        let protected = self.config.organization.protected();
+        let collections = column![
+            button(text("All Photos").size(13))
+                .on_press(Message::SelectSource(ActiveSource::AllPhotos))
+                .width(Fill)
+                .style(style::folder(self.source == Some(ActiveSource::AllPhotos)))
+                .padding([5, 8]),
+            header,
+            Column::with_children(folders).spacing(2),
+            container(text("Albums").size(12).color(style::MUTED)).padding([4, 6]),
+            row![
+                button(text("+ Album").size(12))
+                    .on_press_maybe((!protected).then_some(Message::NewAlbum {
+                        smart: false,
+                        from_selection: false
+                    }))
+                    .style(style::flat)
+                    .padding([4, 6]),
+                button(text("+ Smart").size(12))
+                    .on_press_maybe((!protected).then_some(Message::NewAlbum {
+                        smart: true,
+                        from_selection: false
+                    }))
+                    .style(style::flat)
+                    .padding([4, 6]),
             ]
-            .spacing(10),
-        )
-        .width(SIDEBAR_W)
-        .height(Fill)
-        .padding([12, 8])
-        .style(style::fill(style::CHROME))
-        .into()
+            .spacing(4),
+            Column::with_children(albums).spacing(2),
+        ]
+        .spacing(6)
+        .padding(iced::Padding::default().right(12));
+        let mut footer = column![
+            button(text("Refresh").size(12))
+                .on_press(Message::Refresh)
+                .style(style::flat),
+        ]
+        .spacing(8);
+        if self.settings_error.is_some() {
+            footer = footer.push(
+                button(text("Retry Saving Albums").size(11))
+                    .on_press(Message::RetrySettings)
+                    .style(style::secondary),
+            );
+        }
+        if self.selection.len() > 0
+            && self
+                .source
+                .as_ref()
+                .and_then(|s| match s {
+                    ActiveSource::Album(id) => self.config.organization.album(*id),
+                    _ => None,
+                })
+                .is_some_and(|a| matches!(a.kind, AlbumKind::Manual { .. }))
+        {
+            footer = footer.push(
+                button(text("Remove from Album").size(11))
+                    .on_press_maybe(
+                        (!protected && self.album_drag.is_none())
+                            .then_some(Message::RemoveFromAlbum),
+                    )
+                    .style(style::flat),
+            );
+        }
+        if let Some(removed) = &self.removed_album_members
+            && let Some(album) = self.config.organization.album(removed.album)
+        {
+            footer = footer.push(tooltip(
+                button(text("Undo Remove from Album").size(11))
+                    .on_press_maybe(
+                        (!protected && self.album_drag.is_none() && self.dialog.is_none())
+                            .then_some(Message::UndoAlbumRemoval),
+                    )
+                    .style(style::flat),
+                text(format!("Restore removed photos to {}", album.name)).size(11),
+                tooltip::Position::Top,
+            ));
+        }
+        container(column![scrollable(collections).height(Fill), footer].spacing(10))
+            .width(SIDEBAR_W)
+            .height(Fill)
+            .padding([12, 8])
+            .style(style::fill(style::CHROME))
+            .into()
     }
 
     pub(crate) fn title(&self) -> String {
-        let folder = self
-            .folder
-            .and_then(|i| self.config.roots.get(i))
-            .and_then(|root| root.path.file_name())
-            .map(|name| name.to_string_lossy().into_owned());
+        let folder = self.source.as_ref().and_then(|source| match source {
+            ActiveSource::AllPhotos => Some("All Photos".into()),
+            ActiveSource::Folder(path) => path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned()),
+            ActiveSource::Album(id) => self.config.organization.album(*id).map(|a| a.name.clone()),
+        });
         match &self.route {
             Route::Grid => folder.unwrap_or_else(|| "Crema".into()),
             Route::Viewer(viewer) => match (self.library.asset(viewer.asset), viewer.side) {
@@ -183,8 +342,13 @@ impl App {
             row![
                 tool("◧", Message::ToggleSidebar),
                 back,
-                text(self.title()).size(13),
-                Space::new().width(Fill),
+                tooltip(
+                    container(text(self.title()).size(13).wrapping(Wrapping::None))
+                        .width(Fill)
+                        .clip(true),
+                    organization_tip(self.title()),
+                    tooltip::Position::Bottom,
+                ),
                 text("Sort").size(12).color(style::MUTED),
                 pick_list(
                     &SortChoice::ALL[..],
@@ -329,10 +493,8 @@ impl App {
         };
 
         let mut left: Vec<Element<'_, Message>> = Vec::new();
-        match asset {
-            Asset::Pair { .. } => left.push(badge("R+J", style::BADGE_TEXT)),
-            _ if asset.primary().format().is_raw() => left.push(badge("R", style::BADGE_TEXT)),
-            _ => {}
+        if matches!(asset, Asset::Pair { .. }) {
+            left.push(badge("R+J", style::BADGE_TEXT));
         }
         if self.pinned() == Some(id) {
             left.push(pin_badge());
@@ -416,11 +578,14 @@ impl App {
         mouse_area(tile)
             .on_press(Message::CellPressed(id))
             .on_double_click(Message::CellOpened(id))
+            .on_right_press(Message::CellContextCandidate(id))
             .into()
     }
 
     fn status_bar(&self) -> Element<'_, Message> {
-        let activity = if let Some(Quit::Saving) = self.quit() {
+        let activity = if let Some(words) = self.album_drag_words() {
+            words
+        } else if let Some(Quit::Saving) = self.quit() {
             format!("Saving {}…", changes(self.writes_pending()))
         } else if self.scanning {
             format!("Scanning… {}", crate::app::thousands(self.library.total()))
@@ -488,8 +653,53 @@ impl App {
         .into()
     }
 
+    fn photo_context_menu(&self, at: Point) -> Element<'_, Message> {
+        let bounds = photo_context_bounds(at, self.window);
+        let cancel = Message::Action(Action::Cancel);
+        let backdrop = opaque(
+            mouse_area(Space::new().width(Fill).height(Fill))
+                .on_press(cancel.clone())
+                .on_right_press(cancel.clone())
+                .on_scroll(move |_| Message::Action(Action::Cancel)),
+        );
+        let shortcut = crate::keymap::chord(
+            crate::keymap::KeySpec::Char('a'),
+            crate::keymap::Mods::ALT_COMMAND,
+        );
+        let menu = container(
+            button(
+                row![
+                    text("Add to Album…").size(13),
+                    Space::new().width(Fill),
+                    text(shortcut).size(11).color(style::MUTED)
+                ]
+                .align_y(Alignment::Center)
+                .spacing(16),
+            )
+            .on_press_maybe(
+                (!self.config.organization.protected())
+                    .then_some(Message::Action(Action::ChooseAlbum)),
+            )
+            .width(Fill)
+            .padding([7, 8])
+            .style(style::flat),
+        )
+        .width(bounds.width)
+        .height(bounds.height)
+        .padding(4)
+        .clip(true)
+        .style(style::tooltip);
+        let menu = opaque(
+            mouse_area(menu)
+                .on_right_press(cancel)
+                .on_scroll(|_| Message::Action(Action::Cancel)),
+        );
+        stack![backdrop, pin(menu).position(bounds.position())].into()
+    }
+
     fn dialog<'a>(&'a self, dialog: &'a Dialog) -> Element<'a, Message> {
         let card = match dialog {
+            Dialog::PhotoContext { at } => return self.photo_context_menu(*at),
             Dialog::Trash(ids) => trash_card(ids),
             Dialog::Export(sheet) => self.export_card(sheet),
             Dialog::Keywords(sheet) => self.keyword_card(sheet),
@@ -497,6 +707,16 @@ impl App {
             Dialog::Help => self.help_card(),
             Dialog::Unsaved => self.unsaved_card(),
             Dialog::ScanWarnings => self.scan_warnings_card(),
+            Dialog::Album(sheet) => return self.organization_overlay(self.album_card(sheet)),
+            Dialog::AddToAlbum { query } => {
+                return self.organization_overlay(self.add_to_album_card(query));
+            }
+            Dialog::FolderSettings { root, subfolders } => {
+                return self.organization_overlay(self.folder_card(root, *subfolders));
+            }
+            Dialog::DeleteAlbum(id) => {
+                return self.organization_overlay(self.delete_album_card(*id));
+            }
         };
         // A card taller than a small window scrolls instead of running off its bottom.
         opaque(
@@ -694,12 +914,41 @@ fn trash_card<'a>(ids: &[AssetId]) -> Element<'a, Message> {
     card.into()
 }
 
+fn photo_context_bounds(at: Point, window: Size) -> Rectangle {
+    let margin_x = 4.0_f32.min(window.width.max(0.0) / 2.0);
+    let margin_y = 4.0_f32.min(window.height.max(0.0) / 2.0);
+    let width = 280.0_f32.min((window.width - 2.0 * margin_x).max(0.0));
+    let height = 44.0_f32.min((window.height - 2.0 * margin_y).max(0.0));
+    Rectangle {
+        x: at
+            .x
+            .clamp(margin_x, (window.width - width - margin_x).max(margin_x)),
+        y: at
+            .y
+            .clamp(margin_y, (window.height - height - margin_y).max(margin_y)),
+        width,
+        height,
+    }
+}
+
 /// What the grid says when it has nothing to show, and what to do about it.
 fn empty_grid<'a>(empty: EmptyGrid) -> Element<'a, Message> {
     let (title, hint) = match empty {
         EmptyGrid::FirstRun => (
             "Add a folder to get started",
-            "Type its path in the field at the bottom left, like ~/Pictures, then press Return.",
+            "Click Add beside My Folders to choose a folder.",
+        ),
+        EmptyGrid::EmptyManualAlbum => (
+            "This album is empty",
+            "Choose photos in All Photos or a folder, then drag them onto this album. Right-click photos for more album options.",
+        ),
+        EmptyGrid::EmptySmartAlbum => (
+            "No photos match these rules",
+            "Edit the smart album rules or check the grid filters.",
+        ),
+        EmptyGrid::Unavailable => (
+            "Some photos are unavailable",
+            "Open scan warnings to see the paths. Reconnect the folder and refresh.",
         ),
         EmptyGrid::EmptyFolder => (
             "No pictures in this folder",
@@ -820,7 +1069,7 @@ fn clipped(words: &str, room: f32) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{clipped, fit, status_side_width};
+    use super::{clipped, fit, photo_context_bounds, status_side_width};
 
     #[test]
     fn long_names_keep_their_start_and_extension() {
@@ -848,5 +1097,23 @@ mod tests {
         let room = status_side_width(640.0, status);
         assert!(room > 60.0 && room < 200.0, "{room}");
         assert!(status_side_width(100.0, status) == 0.0);
+    }
+    #[test]
+    fn the_photo_context_menu_fits_at_window_edges_and_in_tiny_windows() {
+        for window in [
+            iced::Size::new(800.0, 600.0),
+            iced::Size::new(100.0, 25.0),
+            iced::Size::new(1.0, 1.0),
+        ] {
+            for at in [
+                iced::Point::ORIGIN,
+                iced::Point::new(window.width, window.height),
+            ] {
+                let bounds = photo_context_bounds(at, window);
+                assert!(bounds.x >= 0.0 && bounds.y >= 0.0);
+                assert!(bounds.x + bounds.width <= window.width);
+                assert!(bounds.y + bounds.height <= window.height);
+            }
+        }
     }
 }

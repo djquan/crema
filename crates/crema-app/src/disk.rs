@@ -15,9 +15,17 @@ use crema_pipeline::{
 use iced::widget::image::Handle;
 use image::DynamicImage;
 
-use crate::app::{Recheck, Reread, ScanNote, ThumbImage};
+use crate::app::{Recheck, Rechecked, Reread, ScanNote, ThumbImage};
 use crate::library::Arrival;
 use crate::viewer::Info;
+
+pub fn canonical_folder(path: &Path) -> Result<PathBuf, String> {
+    let canonical = fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !canonical.is_dir() {
+        return Err(format!("Not a folder: {}", path.display()));
+    }
+    Ok(canonical)
+}
 
 pub fn sidecar_mtime(asset: &Asset) -> Option<SystemTime> {
     fs::metadata(asset.sidecar_path())
@@ -31,7 +39,7 @@ pub fn arrivals(batch: DirBatch) -> (Vec<Arrival>, Vec<ScanNote>) {
         .assets
         .into_iter()
         .map(|scanned| Arrival {
-            sidecar_mtime: sidecar_mtime(&scanned.asset),
+            sidecar_mtime: scanned.sidecar_mtime,
             scanned,
         })
         .collect();
@@ -191,16 +199,15 @@ fn average_around(image: &LinearImage, point: [f32; 2], radius: i64) -> [f32; 3]
 }
 
 /// Reads again every sidecar whose mtime differs from the one last seen.
-pub fn recheck(entries: Vec<Recheck>) -> Vec<Reread> {
-    entries
-        .into_iter()
-        .filter_map(|entry| {
-            let mtime = sidecar_mtime(&entry.asset);
-            if mtime == entry.known {
-                return None;
-            }
-            let sidecar = xmp::read(&entry.asset).ok()?;
-            Some(Reread {
+pub fn recheck(entries: Vec<Recheck>) -> Rechecked {
+    let mut read = Rechecked::default();
+    for entry in entries {
+        let mtime = sidecar_mtime(&entry.asset);
+        if mtime == entry.known {
+            continue;
+        }
+        match xmp::read(&entry.asset) {
+            Ok(sidecar) => read.rereads.push(Reread {
                 id: entry.id,
                 sidecar_mtime: mtime,
                 rating: sidecar.rating,
@@ -208,9 +215,17 @@ pub fn recheck(entries: Vec<Recheck>) -> Vec<Reread> {
                 edits_lock: sidecar.edits_lock(),
                 keywords: sidecar.keywords,
                 edits: sidecar.edits.ok(),
-            })
-        })
-        .collect()
+            }),
+            Err(error) => read.failures.push((
+                entry.id,
+                ScanNote {
+                    path: entry.asset.sidecar_path(),
+                    text: error.to_string(),
+                },
+            )),
+        }
+    }
+    read
 }
 
 /// Shows `paths` in the file manager: selected in Finder on macOS, their folder elsewhere.
@@ -573,7 +588,10 @@ mod tests {
                 },
             ]
         };
-        assert!(recheck(entries(None, None)).is_empty(), "no sidecars yet");
+        assert!(
+            recheck(entries(None, None)).rereads.is_empty(),
+            "no sidecars yet"
+        );
 
         xmp::write(
             &a,
@@ -584,7 +602,7 @@ mod tests {
             },
         )
         .unwrap();
-        let rereads = recheck(entries(None, None));
+        let rereads = recheck(entries(None, None)).rereads;
         assert_eq!(rereads.len(), 1);
         assert_eq!(rereads[0].id, a.id());
         assert_eq!(rereads[0].rating, Rating::new(4).unwrap());
@@ -593,7 +611,7 @@ mod tests {
         assert!(rereads[0].sidecar_mtime.is_some());
 
         assert!(
-            recheck(entries(sidecar_mtime(&a), None)).is_empty(),
+            recheck(entries(sidecar_mtime(&a), None)).rereads.is_empty(),
             "a known mtime is not read again"
         );
     }
