@@ -8,6 +8,10 @@ const MAX_EDGE: u32 = 16_888;
 
 const SPS_NAL: u8 = 33;
 
+/// H.265's bounds on reference sets in one SPS, and on pictures in one set.
+const MOST_REFERENCE_SETS: u32 = 64;
+const MOST_REFERENCES: usize = 32;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Signal {
     pub full_range: bool,
@@ -32,7 +36,10 @@ pub(crate) struct Sps {
 pub(crate) fn all(parameter_sets: &[&[u8]]) -> Option<Vec<Sps>> {
     parameter_sets
         .iter()
-        .filter(|nal| nal.first().is_some_and(|b| (b >> 1) & 0x3f == SPS_NAL))
+        .filter(|nal| {
+            let base_layer = nal.len() >= 2 && nal[0] & 1 == 0 && nal[1] >> 3 == 0;
+            base_layer && (nal[0] >> 1) & 0x3f == SPS_NAL
+        })
         .map(|nal| parse(&unescape(nal.get(2..)?)))
         .collect()
 }
@@ -93,9 +100,15 @@ fn signal(r: &mut Bits<'_>, sub_layers: u32) -> Option<Signal> {
         r.ue()?;
         r.skip(1)?;
     }
-    // A still picture refers to no other: reference sets are a video's.
-    if r.ue()? != 0 || r.flag()? {
-        return None;
+    reference_sets(r)?;
+    if r.flag()? {
+        let long_term = r.ue()?;
+        if long_term > 32 {
+            return None;
+        }
+        for _ in 0..long_term {
+            r.skip(poc_bits as usize + 1)?;
+        }
     }
     r.skip(2)?;
     if !r.flag()? {
@@ -141,6 +154,50 @@ fn profile_tier_level(r: &mut Bits<'_>, sub_layers: u32) -> Option<()> {
         }
         if level {
             r.skip(8)?;
+        }
+    }
+    Some(())
+}
+
+/// Skips `st_ref_pic_set` for each set (7.3.7). A set predicted from the one before it needs
+/// that set's size, which comes from following its deltas (7.4.8).
+fn reference_sets(r: &mut Bits<'_>) -> Option<()> {
+    let sets = r.ue()?;
+    if sets > MOST_REFERENCE_SETS {
+        return None;
+    }
+    let mut deltas: Vec<i64> = Vec::new();
+    for set in 0..sets {
+        deltas = if set != 0 && r.flag()? {
+            let negative = r.flag()?;
+            let step = i64::from(r.ue()?) + 1;
+            let step = if negative { -step } else { step };
+            let mut next = Vec::new();
+            for &delta in deltas.iter().chain(&[0]) {
+                let used = r.flag()? || r.flag()?;
+                if used && delta + step != 0 {
+                    next.push(delta + step);
+                }
+            }
+            next
+        } else {
+            let (before, after) = (r.ue()?, r.ue()?);
+            if u64::from(before) + u64::from(after) > MOST_REFERENCES as u64 {
+                return None;
+            }
+            let mut next = Vec::new();
+            for sign in [-1, 1] {
+                let mut delta = 0;
+                for _ in 0..if sign < 0 { before } else { after } {
+                    delta += sign * (i64::from(r.ue()?) + 1);
+                    r.skip(1)?;
+                    next.push(delta);
+                }
+            }
+            next
+        };
+        if deltas.len() > MOST_REFERENCES {
+            return None;
         }
     }
     Some(())
@@ -249,27 +306,237 @@ mod tests {
         }
     }
 
-    /// An SPS as an iPhone writes it, up to the signal description.
-    fn sps(width: u32, height: u32, full_range: bool) -> Vec<u8> {
+    /// The syntax an SPS may or may not carry, each writing itself when set.
+    #[derive(Default)]
+    struct Parts {
+        sub_layers: u32,
+        separate_planes: bool,
+        window: bool,
+        one_ordering: bool,
+        scaling: bool,
+        pcm: bool,
+        reference_sets: Option<fn(&mut Writer)>,
+        long_term: u32,
+        extended_aspect: bool,
+        overscan: bool,
+    }
+
+    /// An SPS with a signal, width and height as asked.
+    fn build(width: u32, height: u32, full_range: bool, parts: &Parts) -> Vec<u8> {
         let mut w = Writer::default();
-        w.u(4, 0).u(3, 0).u(1, 1);
+        w.u(4, 0).u(3, parts.sub_layers).u(1, 1);
         for _ in 0..12 {
             w.u(8, 0);
         }
-        w.ue(0).ue(1).ue(width).ue(height);
-        w.u(1, 0).ue(0).ue(0).ue(4).u(1, 1).ue(0).ue(0).ue(0);
+        for _ in 0..parts.sub_layers {
+            w.u(1, 1).u(1, 1);
+        }
+        if parts.sub_layers > 0 {
+            w.u(2 * (8 - parts.sub_layers), 0);
+        }
+        for _ in 0..parts.sub_layers {
+            for _ in 0..12 {
+                w.u(8, 0);
+            }
+        }
+        w.ue(0);
+        if parts.separate_planes {
+            w.ue(3).u(1, 1);
+        } else {
+            w.ue(1);
+        }
+        w.ue(width).ue(height);
+        w.u(1, u32::from(parts.window));
+        if parts.window {
+            w.ue(1).ue(1).ue(1).ue(1);
+        }
+        w.ue(0).ue(0).ue(4);
+        w.u(1, u32::from(!parts.one_ordering));
+        let orderings = if parts.one_ordering {
+            1
+        } else {
+            parts.sub_layers + 1
+        };
+        for _ in 0..orderings {
+            w.ue(0).ue(0).ue(0);
+        }
         for _ in 0..6 {
             w.ue(0);
         }
-        w.u(1, 0).u(2, 0).u(1, 0).ue(0).u(1, 0).u(2, 0);
-        w.u(1, 1)
-            .u(1, 0)
-            .u(1, 0)
-            .u(1, 1)
-            .u(3, 5)
-            .u(1, u32::from(full_range));
+        w.u(1, u32::from(parts.scaling));
+        if parts.scaling {
+            w.u(1, 1);
+            for size in 0..4_u32 {
+                for _ in (0..6).step_by(if size == 3 { 3 } else { 1 }) {
+                    w.u(1, 0).ue(0);
+                }
+            }
+        }
+        w.u(2, 0).u(1, u32::from(parts.pcm));
+        if parts.pcm {
+            w.u(8, 0x77).ue(0).ue(0).u(1, 0);
+        }
+        match parts.reference_sets {
+            Some(write) => write(&mut w),
+            None => {
+                w.ue(0);
+            }
+        }
+        w.u(1, u32::from(parts.long_term > 0));
+        if parts.long_term > 0 {
+            w.ue(parts.long_term);
+            for _ in 0..parts.long_term {
+                w.u(8, 3).u(1, 1);
+            }
+        }
+        w.u(2, 0).u(1, 1);
+        w.u(1, u32::from(parts.extended_aspect));
+        if parts.extended_aspect {
+            w.u(8, 255).u(16, 4).u(16, 3);
+        }
+        w.u(1, u32::from(parts.overscan));
+        if parts.overscan {
+            w.u(1, 1);
+        }
+        w.u(1, 1).u(3, 5).u(1, u32::from(full_range));
         w.u(1, 1).u(8, 12).u(8, 13).u(8, 6);
         w.bytes
+    }
+
+    fn sps(width: u32, height: u32, full_range: bool) -> Vec<u8> {
+        build(width, height, full_range, &Parts::default())
+    }
+
+    /// Each optional part, alone: the bits after it must still land on the signal.
+    #[test]
+    fn the_signal_is_found_past_every_optional_part() {
+        let cases = [
+            (
+                "two sub-layers",
+                Parts {
+                    sub_layers: 1,
+                    ..Parts::default()
+                },
+            ),
+            (
+                "six sub-layers",
+                Parts {
+                    sub_layers: 5,
+                    ..Parts::default()
+                },
+            ),
+            (
+                "one ordering",
+                Parts {
+                    sub_layers: 2,
+                    one_ordering: true,
+                    ..Parts::default()
+                },
+            ),
+            (
+                "separate planes",
+                Parts {
+                    separate_planes: true,
+                    ..Parts::default()
+                },
+            ),
+            (
+                "window",
+                Parts {
+                    window: true,
+                    ..Parts::default()
+                },
+            ),
+            (
+                "scaling",
+                Parts {
+                    scaling: true,
+                    ..Parts::default()
+                },
+            ),
+            (
+                "pcm",
+                Parts {
+                    pcm: true,
+                    ..Parts::default()
+                },
+            ),
+            (
+                "long term",
+                Parts {
+                    long_term: 2,
+                    ..Parts::default()
+                },
+            ),
+            (
+                "aspect",
+                Parts {
+                    extended_aspect: true,
+                    ..Parts::default()
+                },
+            ),
+            (
+                "overscan",
+                Parts {
+                    overscan: true,
+                    ..Parts::default()
+                },
+            ),
+            (
+                "explicit sets",
+                Parts {
+                    reference_sets: Some(|w| {
+                        w.ue(2);
+                        w.ue(1).ue(1).ue(0).u(1, 1).ue(2).u(1, 0);
+                        w.u(1, 0).ue(0).ue(0);
+                    }),
+                    ..Parts::default()
+                },
+            ),
+            (
+                "a predicted set",
+                Parts {
+                    reference_sets: Some(|w| {
+                        w.ue(3);
+                        w.ue(1).ue(1).ue(0).u(1, 1).ue(0).u(1, 1);
+                        // -1 and +1 stepped by +1: 0 is dropped, +2 kept, +1 new.
+                        w.u(1, 1).u(1, 0).ue(0).u(1, 1).u(1, 1).u(1, 1);
+                        w.u(1, 1).u(1, 1).ue(0).u(1, 1).u(1, 0).u(1, 0).u(1, 1);
+                    }),
+                    ..Parts::default()
+                },
+            ),
+        ];
+        for (name, parts) in &cases {
+            let parsed = parse(&build(512, 384, true, parts)).expect(name);
+            assert_eq!((parsed.width, parsed.height), (512, 384), "{name}");
+            let want = Signal {
+                full_range: true,
+                primaries: 12,
+                transfer: 13,
+                matrix: 6,
+            };
+            assert_eq!(parsed.signal, Some(want), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_reference_list_past_any_level_gives_no_signal_and_keeps_the_size() {
+        let parts = Parts {
+            reference_sets: Some(|w| {
+                w.ue(1).ue(40).ue(0);
+            }),
+            ..Parts::default()
+        };
+        let parsed = parse(&build(512, 384, true, &parts)).unwrap();
+        assert_eq!((parsed.width, parsed.signal), (512, None));
+    }
+
+    #[test]
+    fn a_higher_layers_set_is_not_this_pictures() {
+        let mut nal = vec![SPS_NAL << 1, 1 << 3];
+        nal.extend(sps(512, 384, true));
+        assert_eq!(all(&[&nal]), Some(Vec::new()));
     }
 
     #[test]
@@ -323,7 +590,7 @@ mod tests {
 
     #[test]
     fn a_header_with_no_sps_lists_none_and_a_bad_one_fails_the_list() {
-        assert_eq!(all(&[&[32 << 1, 1, 0]]), Some(Vec::new()));
-        assert_eq!(all(&[&[SPS_NAL << 1, 1]]), None);
+        assert_eq!(all(&[&[32 << 1, 0, 0]]), Some(Vec::new()));
+        assert_eq!(all(&[&[SPS_NAL << 1, 0, 0]]), None);
     }
 }

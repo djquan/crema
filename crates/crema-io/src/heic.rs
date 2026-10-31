@@ -23,6 +23,9 @@ use crate::sps::{self, Signal, Sps};
 /// The most pixels a file's coded pictures may hold together, however many tiles it has.
 const MAX_CODED_PIXELS: u64 = DEFAULT_MAX_PIXELS * 2;
 
+/// H.265 allows sixteen SPS ids.
+const MOST_PARAMETER_SETS: usize = 16;
+
 /// Real files carry at most one crop, rotation, and mirror; each applied copies the picture.
 const MAX_TRANSFORMS: usize = 12;
 
@@ -52,10 +55,20 @@ pub(crate) struct Plan {
 
 pub(crate) fn plan(bytes: &[u8]) -> Result<Plan, Error> {
     let ctx = Context::open(bytes)?;
-    plan_item(&ctx, ctx.meta.primary, &ctx.props(ctx.meta.primary)?)
+    plan_item(
+        &ctx,
+        ctx.meta.primary,
+        &ctx.props(ctx.meta.primary)?,
+        bytes.len(),
+    )
 }
 
-fn plan_item(ctx: &Context<'_>, id: u32, p: &ItemProps<'_>) -> Result<Plan, Error> {
+fn plan_item(
+    ctx: &Context<'_>,
+    id: u32,
+    p: &ItemProps<'_>,
+    file_len: usize,
+) -> Result<Plan, Error> {
     if p.transforms.len() > MAX_TRANSFORMS {
         return Err(Error::Malformed("too many transforms on the picture"));
     }
@@ -67,8 +80,13 @@ fn plan_item(ctx: &Context<'_>, id: u32, p: &ItemProps<'_>) -> Result<Plan, Erro
     let items = grid
         .as_ref()
         .map_or_else(|| vec![id], |(_, tiles)| tiles.clone());
-    let (mut coded_pixels, mut largest, mut first) = (0_u64, (0, 0), None);
+    let (mut coded_pixels, mut stream_bytes, mut largest, mut first) = (0_u64, 0, (0, 0), None);
     for item in items {
+        // Each tile unpacks its stream apart, so tiles sharing one would multiply the file.
+        stream_bytes += ctx.item_data(item)?.len();
+        if stream_bytes > file_len {
+            return Err(Error::Malformed("tiles sharing their picture data"));
+        }
         let sets = coded_sets(ctx, item)?;
         let widest = sets.iter().map(|s| s.width).max();
         let tallest = sets.iter().map(|s| s.height).max();
@@ -83,7 +101,8 @@ fn plan_item(ctx: &Context<'_>, id: u32, p: &ItemProps<'_>) -> Result<Plan, Erro
             });
         }
         largest = (largest.0.max(width), largest.1.max(height));
-        first = first.or(sets.first().copied());
+        // Of two sets with one id the later stands, and a picture has only the one.
+        first = first.or(sets.last().copied());
     }
     let first = first.ok_or(Error::Malformed("a grid with no tiles"))?;
     if let Some((grid, _)) = grid {
@@ -107,6 +126,9 @@ fn coded_sets(ctx: &Context<'_>, id: u32) -> Result<Vec<Sps>, Error> {
     let hvcc = p.hvcc.as_ref().ok_or(Error::MissingBox("hvcC"))?;
     let sets = sps::all(&hvcc.parameter_sets())
         .ok_or(Error::Malformed("an unreadable sequence parameter set"))?;
+    if sets.len() > MOST_PARAMETER_SETS {
+        return Err(Error::Malformed("more parameter sets than ids"));
+    }
     if sets.iter().any(|s| s.chroma == 2 || s.chroma == 3) {
         return Err(Error::Unsupported("4:2:2 and 4:4:4 pictures"));
     }
@@ -117,19 +139,14 @@ pub(crate) fn decode(bytes: &[u8], plan: &Plan) -> Result<Picture, Error> {
     let ctx = Context::open(bytes)?;
     let id = ctx.meta.primary;
     let p = ctx.props(id)?;
-    let (frame, first) = match ctx.grid(id)? {
-        Some((grid, tiles)) => {
-            let first = tiles
+    let grid = ctx.grid(id)?;
+    let first = match &grid {
+        Some((_, tiles)) => ctx.props(
+            *tiles
                 .first()
-                .ok_or(Error::Malformed("a grid with no tiles"))?;
-            let first = ctx.props(*first)?;
-            let frames = tiles
-                .par_iter()
-                .map(|&tile| coded_picture(&ctx, tile))
-                .collect::<Result<Vec<_>, _>>()?;
-            (grid::compose(&grid, &frames, DEFAULT_MAX_PIXELS)?, first)
-        }
-        None => (coded_picture(&ctx, id)?, p.clone()),
+                .ok_or(Error::Malformed("a grid with no tiles"))?,
+        )?,
+        None => p.clone(),
     };
     let nclx = colour(p.nclx.or(first.nclx), plan.first.signal);
     if HDR_TRANSFERS.contains(&nclx.transfer) {
@@ -138,6 +155,16 @@ pub(crate) fn decode(bytes: &[u8], plan: &Plan) -> Result<Picture, Error> {
     if matches!(nclx.matrix, MatrixCoefficients::Other(_)) {
         return Err(Error::Unsupported("an unknown colour matrix"));
     }
+    let frame = match grid {
+        Some((grid, tiles)) => {
+            let frames = tiles
+                .par_iter()
+                .map(|&tile| coded_picture(&ctx, tile))
+                .collect::<Result<Vec<_>, _>>()?;
+            grid::compose(&grid, &frames, DEFAULT_MAX_PIXELS)?
+        }
+        None => coded_picture(&ctx, id)?,
+    };
     let rgb = heic_rs::color::convert(
         &frame,
         None,
@@ -275,9 +302,18 @@ fn linear_table(profile: &[u8]) -> Option<Vec<f32>> {
     });
     (!close).then(|| {
         (0..=u16::MAX)
-            .map(|v| curve(f64::from(v) / 65535.0) as f32)
+            .map(|v| finite(curve(f64::from(v) / 65535.0)))
             .collect()
     })
+}
+
+/// A profile's curve, which may be nonsense, as a light level the pipeline can hold.
+fn finite(light: f64) -> f32 {
+    if light.is_finite() {
+        light.clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    }
 }
 
 fn srgb_to_linear(v: f64) -> f64 {
@@ -483,7 +519,7 @@ mod tests {
         for name in ["bomb_4096.HEIC", "bomb_65280.HEIC", "budget_1900.HEIC"] {
             assert!(plan(&synthetic(name)).is_err(), "{name}");
         }
-        assert!(plan(&synthetic("honest_small.HEIC")).is_ok());
+        assert!(plan(&std::fs::read(crate::fixture("IMG_3324.HEIC")).unwrap()).is_ok());
     }
 
     #[test]
@@ -575,6 +611,35 @@ mod tests {
             sampled.extend(((v * 65535.0).round() as u16).to_be_bytes());
         }
         assert!(linear_table(&with_curve(&sampled)).is_none());
+    }
+
+    #[test]
+    fn a_curve_of_nonsense_gives_light_the_pipeline_can_hold() {
+        let mut para = b"para\0\0\0\0\0\x00\0\0".to_vec();
+        para.extend((-2 * 65536_i32).to_be_bytes());
+        let table = linear_table(&with_curve(&para)).unwrap();
+        assert!(
+            table.iter().all(|v| (0.0..=1.0).contains(v)),
+            "{}",
+            table[0]
+        );
+    }
+
+    /// 25 tiles name one item, so the file would be unpacked 25 times.
+    #[test]
+    fn tiles_sharing_their_data_are_refused() {
+        assert!(matches!(
+            plan(&synthetic("shared_item.HEIC")),
+            Err(Error::Malformed("tiles sharing their picture data"))
+        ));
+    }
+
+    #[test]
+    fn hdr_is_refused_before_anything_is_decoded() {
+        let bytes = synthetic("red_pq2020.HEIC");
+        let plan = plan(&bytes).unwrap();
+        assert!(matches!(decode(&bytes, &plan), Err(Error::Unsupported(_))));
+        assert!(HDR_TRANSFERS.contains(&16) && HDR_TRANSFERS.contains(&18));
     }
 
     #[test]

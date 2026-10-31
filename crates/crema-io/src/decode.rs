@@ -1067,8 +1067,13 @@ fn decode_encoded(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
     })
 }
 
-/// What a decoding HEIC holds a pixel at its peak: coded planes, 16-bit RGB, and floats.
-const HEIC_BYTES_PER_PIXEL: u64 = 30;
+/// What a decoding HEIC holds a pixel at its peak: coded planes, 16-bit RGB, and floats,
+/// with a copy of the cut when it reads a region.
+const HEIC_BYTES_PER_PIXEL: u64 = 36;
+
+/// What it holds for each byte of file: the file, its unescaped stream, and a marker for
+/// every escape, which at worst is one in three bytes.
+const HEIC_BYTES_PER_FILE_BYTE: u64 = 4;
 
 /// No camera writes a HEIC this large; the whole file is read before it can be priced.
 const HEIC_MOST_BYTES: u64 = 1 << 30;
@@ -1110,7 +1115,10 @@ pub(crate) fn heic_error(path: &Path, source: heic_rs::Error) -> DecodeError {
 fn decode_heic(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
     let bytes = read_heic(path)?;
     let plan = heic::plan(&bytes).map_err(|e| heic_error(path, e))?;
-    let cost = plan.coded_pixels.saturating_mul(HEIC_BYTES_PER_PIXEL);
+    let cost = plan
+        .coded_pixels
+        .saturating_mul(HEIC_BYTES_PER_PIXEL)
+        .saturating_add(bytes.len() as u64 * HEIC_BYTES_PER_FILE_BYTE);
     let _permit = GATE.admit(cost, DECODE_BUDGET);
     let picture = heic::decode(&bytes, &plan).map_err(|e| heic_error(path, e))?;
     let dimensions = (picture.image.width(), picture.image.height());
