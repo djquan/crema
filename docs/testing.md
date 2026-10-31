@@ -2,6 +2,10 @@
 
 Crema has no mocks. Tests use real files, real decoders, and real writes in temp folders.
 
+The tests also need `exiftool` for metadata interoperability and `xmllint` for XML
+well-formedness. On macOS, run `brew install exiftool`; `xmllint` ships with the OS.
+On Ubuntu, run `sudo apt-get install libimage-exiftool-perl libxml2-utils`.
+
 ## Get the fixtures
 
 Most tests need real photos, which are too large and too private for git.
@@ -39,6 +43,11 @@ GitHub Actions runs `.github/workflows/ci.yml` on every push and pull request.
 | `test` | `scripts/ci-test.sh` and `scripts/ci-smoke.sh`, on Linux and macOS |
 | `msrv` | `cargo check` on Rust 1.89 |
 | `dependencies` | `cargo deny` for licenses and security advisories |
+
+`deny.toml` lists five maintenance advisory exceptions for transitive dependencies
+of Iced and image that their current releases still require. Each exception names
+its dependency path. Vulnerability checks remain enabled; remove the exceptions
+when upstream releases stop using those crates.
 
 The photo fixtures stay off GitHub because they are personal and many carry GPS positions. `scripts/ci-test.sh` therefore treats a test that stops at "missing fixture" as skipped, and fails on anything else or if fewer than 590 tests pass. About 360 tests need the photos, so run `cargo test --workspace` locally before you trust a change to decoding or the app.
 

@@ -39,6 +39,14 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Install test tools on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y libimage-exiftool-perl libxml2-utils
+      - name: Install test tools on macOS
+        if: runner.os == 'macOS'
+        run: brew install exiftool
       - run: scripts/ci-test.sh
       - uses: actions/cache@v5
         with:
