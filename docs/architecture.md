@@ -1,0 +1,67 @@
+# About Crema's architecture
+
+Crema is six crates with one idea behind them: the picture on disk never changes, so everything the user does is a small set of parameters, and every view of a picture is computed from the file plus those parameters.
+
+```mermaid
+flowchart TD
+    app[crema-app<br/>iced GUI] --> library[crema-library<br/>scan, thumbnails, config, export]
+    cli[crema-cli] --> library
+    library --> io[crema-io<br/>decode, EXIF, XMP, encode]
+    library --> pipeline[crema-pipeline<br/>image math]
+    io --> core[crema-core<br/>shared types]
+    pipeline --> core
+```
+
+The arrows show the main direction of use, and the app and the CLI also call the lower crates directly. Nothing points upward.
+
+`crema-core` holds the types everyone shares: `Asset`, `EditParams`, `Rating`, `Flag`, and undo history. `crema-pipeline` is pure math, so it can be tested without a file. `crema-io` is the boundary with the filesystem and with every parser that handles untrusted bytes. `crema-library` adds folders, caches, and batches. The CLI and the app sit on top and share all of it, which is why `crema render` and the app's export can produce identical bytes.
+
+## Why the app is a reducer
+
+`App::update` takes a `Message` and returns a list of `Effect`s. It never touches disk or starts a thread. The `Shell` in `shell.rs` runs those effects and turns their results back into messages.
+
+The cost is some indirection. The benefit is large: the test harness in `app/tests.rs` drives the real application logic with no window, and runs the effects itself. Almost every bug found in review could be written as a test this way. `script.rs` adds the same control over the real window, for checks that need real frames.
+
+## How a picture becomes pixels
+
+```mermaid
+flowchart LR
+    file[File] --> decode[decode_extent]
+    decode --> linear[LinearImage<br/>linear Rec.709]
+    linear --> edits[render with EditParams]
+    edits --> look[Base look, RAW only]
+    look --> out[sRGB output]
+```
+
+Everything meets in linear Rec.709. A RAW arrives scene-referred, marked `Referred::Scene`, and a JPEG or HEIC arrives display-referred. The base look is applied once, at output, because RAW files need a contrast curve that an already finished JPEG must not get twice. `crema lookcheck` is the tool for tuning that curve: it compares each develop with the camera's own preview.
+
+## Why decoding is defended so heavily
+
+Decoders run on files nobody checked, on threads the user is waiting on. Three layers keep a bad file from taking the app down:
+
+- `contain` turns a panic inside a decoder into a `DecodeError` naming the file.
+- `tiff_damage` and `heic::plan` read a file's structure before a decoder trusts it.
+- `GATE` is a byte budget shared by all decodes, so several large pictures cannot run at once.
+
+The HEIC path shows why the third layer needs the second. A file's boxes can claim any size, so `sps.rs` reads the size from the HEVC parameter sets, which is what the decoder really allocates. An early version priced the claimed size, and a 146 KB file reached 8 GB.
+
+## Why HEIC decoding is not one call
+
+`heic_rs::decode` assumes BT.709 limited range for a file with no `nclx` box, and iPhone photos are BT.601 full range and say so only in the HEVC stream. So `heic.rs` calls the crate's lower-level steps with the right color. It also swaps `imir` mirror axes to match Apple and libheif, and handles profiles itself, because Crema's working space is Rec.709 and nearly all iPhone photos are Display P3. The `heic` crate was the other option. It is AGPL or commercial, which does not suit an MIT project.
+
+## How work moves off the UI thread
+
+Each kind of work has its own policy, because each has a different idea of what can be thrown away.
+
+| Work | Policy | Where |
+| --- | --- | --- |
+| Viewer decode and render | Newest wins, older requests are dropped | `mailbox.rs`, `workers.rs` |
+| Thumbnails | Priority pool, visible cells first, with light and heavy classes | `crema-library/src/pool.rs` |
+| Sidecar writes | Never dropped, batched by folder, retried on failure | `writer.rs` |
+| Export | A cancellable batch that writes temps, then renames | `crema-library/src/export.rs` |
+
+Pictures over 64 MP are held at one third size and read at full size by region when you zoom, which keeps a panorama from holding gigabytes of floats.
+
+## Why sidecars instead of a database
+
+A database would be faster to query, and it would also be one more thing to lose, migrate, and keep in sync. Sidecars move with the photos and other tools can read them. They are harder to write safely, so `crema_io::xmp` patches the file's text in place and keeps everything it does not understand. A write takes a per-folder lock and merges against what is on disk, so another app's changes survive. [Sidecars](sidecars.md) has the details.

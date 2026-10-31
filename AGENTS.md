@@ -1,0 +1,76 @@
+# Working on Crema
+
+Crema is a pure-Rust RAW browser and non-destructive editor. [README.md](README.md) says what it does. [docs/architecture.md](docs/architecture.md) says how it is built.
+
+## Commands
+
+Run these from the repository root.
+
+| Task | Command |
+| --- | --- |
+| Get fixtures, needed once | `scripts/fetch-fixtures.sh` |
+| Build | `cargo build --workspace` |
+| Test everything | `cargo test --workspace` |
+| Test one crate | `cargo test -p crema-io` |
+| Lint | `cargo clippy --workspace --all-targets` |
+| Format | `cargo fmt --all` |
+| Run the app | `cargo run --release -p crema-app -- <folder>` |
+| Run the CLI | `cargo run --release -p crema-cli -- scan <folder>` |
+
+`cargo test` fails with a message naming the script if `fixtures/raw/` is empty. Most tests need those photos, which are not in git. See [docs/testing.md](docs/testing.md).
+
+## Rules that protect photos
+
+- **Never write to an original or its folder from a test.** Tests and scripts work on copies in a temp folder. Use real copies, because a symlink lets a write reach the original.
+- **Sidecars are the only files Crema writes beside photos.** Patch them through `crema_io::xmp`. That code keeps every field it does not understand. Never rewrite a sidecar from scratch.
+- **Refuse rather than guess.** A file that cannot be read says why, by name. Do not show a picture with a hole in it, and do not overwrite edits written by a newer Crema.
+- **Every file is untrusted.** Check sizes against what the data really holds, not what a header claims. Run decoders inside `contain` in `crates/crema-io/src/decode.rs`, and hold a `GATE` permit priced for the real peak.
+
+## Rules for code
+
+- **No C dependencies.** The whole tree stays pure Rust. `unsafe` is forbidden by the workspace lints.
+- **Ask before adding a dependency.** Pick the most used, best maintained option, and check its license. Crema is MIT, so copyleft crates are a decision for the owner. `heic-rs` is pinned with `=` because it is young and parses untrusted input. Moving the pin needs a re-run of the HEIC checks in [docs/testing.md](docs/testing.md).
+- **Respect the crate direction.** `crema-core` depends on no other crema crate. `crema-pipeline` is pure math and does no I/O. File formats belong in `crema-io`, and folders, caches, and batches in `crema-library`. `App::update` reaches disk only through `Effect`s, which the `Shell` runs.
+- **Keep `App::update` pure.** It takes a `Message` and returns `Vec<Effect>`, so tests can drive the whole app without a window.
+- **Fix the cause.** A workaround that hides a symptom is not a fix. Delete dead code in the same change, and leave no comment saying where code moved.
+- **Comment only what the code cannot say.** Most functions need one line of `///` or nothing. Write comments as plain statements of why.
+- **Match the punctuation.** Use no em dashes in code, comments, or docs.
+
+## Rules for tests
+
+- **No mocks.** Use real files, a real writer, and real decoders. If a test seems to need a mock, ask first.
+- **Name the behavior.** Test names are sentences, such as `a_heic_cut_short_is_refused_by_name`.
+- **Test what a user would notice.** Assert pixels, bytes on disk, and messages, and include what must not happen. Reference values for HEIC come from Apple's decoder, not from Crema's own output.
+- **Run what you touched.** Run the whole suite before a commit.
+- **Keep private photos out of git.** `fixtures/raw/` and `fixtures/heic/` are ignored. Anything committed under `fixtures/synthetic/` must be generated, never a real photo.
+
+## Commits
+
+- Commit directly to `main` in this repository, and never push unless told to.
+- Keep each commit independent. Each one must compile and pass the tests and clippy.
+- Write a short imperative subject that says what changed for the user, and explain why in the body. Do not add attribution lines.
+- Run `git status` before `git add`, and stage named paths. Do not use `git add -A` from the root.
+
+## Where things are
+
+| To change | Look in |
+| --- | --- |
+| Keys and the help overlay | `crates/crema-app/src/keymap.rs` |
+| App behavior and state | `crates/crema-app/src/app.rs`, `app/*.rs` |
+| Screens | `crates/crema-app/src/view.rs`, `view/*.rs` |
+| Background work | `crates/crema-app/src/workers.rs`, `mailbox.rs`, `writer.rs` |
+| Scripted app steps | `crates/crema-app/src/script.rs`, usage in `main.rs` |
+| Edit parameters | `crates/crema-core/src/edit.rs` |
+| File naming and pairing | `crates/crema-core/src/asset.rs` |
+| Image math | `crates/crema-pipeline/src/` |
+| Decoding | `crates/crema-io/src/decode.rs`, `heic.rs`, `sps.rs` |
+| Sidecars | `crates/crema-io/src/xmp/` |
+| Export encoding | `crates/crema-io/src/export.rs`, `crates/crema-library/src/export.rs` |
+| Thumbnails | `crates/crema-library/src/thumbs.rs`, `pool.rs` |
+
+## Mistakes to avoid
+
+- **HEIC orientation.** The decoder applies the container's rotation, so a HEIC's `ExifSummary.orientation` is always `Normal`. Applying EXIF again turns the picture twice.
+- **Double base look.** A RAW is scene-referred and gets its base look once, at output. Check `Referred` before adding anything tone-related.
+- **Files in `fixtures/raw/`.** The app's tests take every file in that folder, so a new file changes grid order and breaks them. New HEIC samples belong in `fixtures/heic/`.
+- **Large pictures next to timed tests.** Tests in one binary share the decode `GATE`. Keep big decodes out of `crates/crema-io/tests/decode.rs`, which times how fast a damaged RAW is refused.
