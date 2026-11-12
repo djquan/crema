@@ -16,7 +16,7 @@ use unicode_normalization::char::is_combining_mark;
 use crate::embedded::JPEG_XMP_SIGNATURE;
 use crate::exif::{Coordinate, Fraction, Gps};
 use crate::icc::SRGB;
-use crate::xmp::{Descriptive, escape_text, keyword_bags, write_atomically};
+use crate::xmp::{Descriptive, escape_text, keyword_bags, write_temp};
 
 /// The `iTXt` keyword, compression flag and method, and empty language and translated
 /// keyword that mark a PNG's XMP packet.
@@ -340,7 +340,7 @@ pub fn encode_to(
     Ok(())
 }
 
-/// Encodes `img` and writes it atomically to `dest`, replacing any file there.
+/// Encodes `img` at `dest`, refusing any existing file or symlink.
 pub fn export(
     img: &Rgb16Image,
     format: ExportFormat,
@@ -348,10 +348,50 @@ pub fn export(
     dest: &Path,
 ) -> Result<(), ExportError> {
     let encoded = encode(img, format, tags)?;
-    write_atomically(dest, &encoded).map_err(|source| ExportError::Io {
+    let error = |source| ExportError::Io {
         path: dest.to_path_buf(),
         source,
-    })
+    };
+    match std::fs::symlink_metadata(dest) {
+        Ok(_) => {
+            return Err(error(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "the destination already exists",
+            )));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(error(e)),
+    }
+    let temp = write_temp(dest, &encoded).map_err(error)?;
+    let result = publish_new(&temp, dest);
+    let removed = std::fs::remove_file(temp);
+    result.map_err(error)?;
+    removed.map_err(error)
+}
+
+/// Publishes a completed temporary file without replacing a destination. Filesystems
+/// without hard links stream into an exclusively created file, which can remain partial
+/// if writing fails or the process stops. No failure removes the destination path.
+pub fn publish_new(temp: &Path, dest: &Path) -> io::Result<()> {
+    let mut source = std::fs::File::open(temp)?;
+    source.sync_all()?;
+    match std::fs::hard_link(temp, dest) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Err(error),
+        Err(_) => {
+            let mut output = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dest)?;
+            io::copy(&mut source, &mut output)?;
+            output.sync_all()?;
+        }
+    }
+    let dir = dest
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::File::open(dir)?.sync_all()
 }
 
 fn field(tag: Tag, value: Value) -> Field {

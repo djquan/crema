@@ -165,8 +165,12 @@ pub enum SidecarName {
     /// `NAME.EXT.xmp` once written; until then `STEM.xmp` beside the file is read, because
     /// an earlier Crema named a lone non-RAW file's sidecar that way. Only for a file whose
     /// stem no other asset in the directory shares, so that old sidecar can be no one else's.
-    /// The first write seeds `NAME.EXT.xmp` from it and leaves it in place.
+    /// The first write seeds `NAME.EXT.xmp` from it and leaves it in place. Also retains an
+    /// existing file-specific RAW sidecar when this asset owns the stem.
     FileNameAfterStem,
+    /// `NAME.EXT.xmp`, with an unassigned `STEM.xmp` that must never be guessed as this
+    /// asset's metadata. The stem is shared by several possible owners.
+    FileNameWithAmbiguousStem,
 }
 
 /// One grid cell.
@@ -176,8 +180,7 @@ pub enum Asset {
         file: File,
         sidecar: SidecarName,
     },
-    /// `SidecarName::Stem` unless another file in the directory is named after the stem,
-    /// since `STEM.xmp` is also where Lightroom keeps the RAW's rating.
+    /// Shares the RAW's sidecar. An existing file-specific sidecar remains authoritative.
     Pair {
         raw: File,
         jpeg: File,
@@ -216,7 +219,9 @@ impl Asset {
     pub fn sidecar_path(&self) -> PathBuf {
         match self.sidecar_name() {
             SidecarName::Stem => self.stem_sidecar(),
-            SidecarName::FileName | SidecarName::FileNameAfterStem => {
+            SidecarName::FileName
+            | SidecarName::FileNameAfterStem
+            | SidecarName::FileNameWithAmbiguousStem => {
                 let mut name = self.primary().path().as_os_str().to_os_string();
                 name.push(".xmp");
                 PathBuf::from(name)
@@ -229,8 +234,16 @@ impl Asset {
     pub fn old_sidecar_path(&self) -> Option<PathBuf> {
         match self.sidecar_name() {
             SidecarName::FileNameAfterStem => Some(self.stem_sidecar()),
-            SidecarName::Stem | SidecarName::FileName => None,
+            SidecarName::Stem | SidecarName::FileName | SidecarName::FileNameWithAmbiguousStem => {
+                None
+            }
         }
+    }
+
+    /// A shared legacy sidecar whose owner cannot be inferred when the canonical sidecar
+    /// is absent. It is a conflict to report, never a fallback to import.
+    pub fn ambiguous_sidecar_path(&self) -> Option<PathBuf> {
+        (self.sidecar_name() == SidecarName::FileNameWithAmbiguousStem).then(|| self.stem_sidecar())
     }
 
     /// Where Camera Raw keeps this asset's own settings and enhanced data, `STEM.acr`. A file
@@ -240,7 +253,7 @@ impl Asset {
             SidecarName::Stem | SidecarName::FileNameAfterStem => {
                 Some(self.primary().path().with_extension("acr"))
             }
-            SidecarName::FileName => None,
+            SidecarName::FileName | SidecarName::FileNameWithAmbiguousStem => None,
         }
     }
 
@@ -251,18 +264,37 @@ impl Asset {
 
 /// Classifies `paths` and groups them by directory and stem, ignoring case and Unicode
 /// normalization, the way APFS and NTFS compare names. A group with exactly one RAW and
-/// exactly one JPEG becomes a pair; every other file stands alone. Unclassified paths are
-/// dropped. The result is ordered by directory, then folded stem, then path.
+/// exactly one JPEG becomes a pair unless the JPEG has a file-specific sidecar. Every other
+/// file stands alone. Supply the complete directory listing so existing sidecars keep their
+/// owners. Unclassified paths are never displayed. The result is ordered by directory,
+/// then folded stem, then path.
 ///
-/// A pair and a group's only RAW are named `STEM.xmp`. Every other asset is named
+/// An existing file-specific sidecar remains authoritative. Otherwise a pair and a group's
+/// only RAW are named `STEM.xmp`. Every other asset is named
 /// `NAME.EXT.xmp`, with `STEM.xmp` read as an older spelling when the asset is alone under
 /// its stem (see [`SidecarName::FileNameAfterStem`]). An asset whose stem is the full name
 /// of another file in the directory (`X.tif.jpg` beside `X.tif`) never touches `STEM.xmp`,
 /// since that is the other file's `NAME.EXT.xmp`. No two assets in a directory ever share a
-/// sidecar, even on a case-insensitive filesystem.
+/// sidecar, even on a case-insensitive filesystem. An unassigned shared stem is a conflict,
+/// never an implicit source for a new sidecar.
 pub fn group_into_assets(paths: impl IntoIterator<Item = PathBuf>) -> Vec<Asset> {
+    let paths: Vec<PathBuf> = paths.into_iter().collect();
+    let listed: HashSet<(PathBuf, Vec<u8>)> = paths
+        .iter()
+        .map(|path| {
+            (
+                path.parent().unwrap_or(Path::new("")).to_path_buf(),
+                fold_name(path.file_name().unwrap_or_default()),
+            )
+        })
+        .collect();
     let files: Vec<File> = paths.into_iter().filter_map(File::new).collect();
     let dir_of = |file: &File| file.path.parent().unwrap_or(Path::new("")).to_path_buf();
+    let has_full_sidecar = |file: &File| {
+        let mut name = file.name().to_os_string();
+        name.push(".xmp");
+        listed.contains(&(dir_of(file), fold_name(&name)))
+    };
     let names: HashSet<(PathBuf, Vec<u8>)> = files
         .iter()
         .map(|file| (dir_of(file), fold_name(file.name())))
@@ -279,25 +311,34 @@ pub fn group_into_assets(paths: impl IntoIterator<Item = PathBuf>) -> Vec<Asset>
         files.sort_by(|a, b| a.path.cmp(&b.path));
         let raws = files.iter().filter(|f| f.format.is_raw()).count();
         let jpegs = files.iter().filter(|f| f.format == Format::Jpeg).count();
-        let paired = raws == 1 && jpegs == 1;
+        let jpeg_has_sidecar = files
+            .iter()
+            .any(|file| file.format == Format::Jpeg && has_full_sidecar(file));
+        let paired = raws == 1 && jpegs == 1 && !jpeg_has_sidecar;
         let alone = files.len() == 1;
+        let ambiguous_stem =
+            stem_is_free && (raws > 1 || (raws == 1 && jpeg_has_sidecar) || (raws == 0 && !alone));
         if paired {
             let (two, rest): (Vec<File>, Vec<File>) = files
                 .into_iter()
                 .partition(|f| f.format.is_raw() || f.format == Format::Jpeg);
             let [a, b]: [File; 2] = two.try_into().expect("one RAW and one JPEG");
             let (raw, jpeg) = if a.format.is_raw() { (a, b) } else { (b, a) };
-            let sidecar = if stem_is_free {
-                SidecarName::Stem
-            } else {
+            let sidecar = if !stem_is_free {
                 SidecarName::FileName
+            } else if has_full_sidecar(&raw) {
+                SidecarName::FileNameAfterStem
+            } else {
+                SidecarName::Stem
             };
             assets.push(Asset::Pair { raw, jpeg, sidecar });
             files = rest;
         }
         assets.extend(files.into_iter().map(|file| {
             let sidecar = match (file.format.is_raw(), stem_is_free) {
-                (true, true) if raws == 1 => SidecarName::Stem,
+                _ if ambiguous_stem => SidecarName::FileNameWithAmbiguousStem,
+                (true, true) if raws == 1 && !has_full_sidecar(&file) => SidecarName::Stem,
+                (true, true) if raws == 1 => SidecarName::FileNameAfterStem,
                 (false, true) if alone => SidecarName::FileNameAfterStem,
                 _ => SidecarName::FileName,
             };
@@ -341,6 +382,13 @@ mod tests {
         Asset::Single {
             file: file(path),
             sidecar: SidecarName::FileName,
+        }
+    }
+
+    fn shared_stem(path: &str) -> Asset {
+        Asset::Single {
+            file: file(path),
+            sidecar: SidecarName::FileNameWithAmbiguousStem,
         }
     }
 
@@ -474,7 +522,7 @@ mod tests {
         assert!(
             assets
                 .iter()
-                .all(|a| a.sidecar_name() == SidecarName::FileName),
+                .all(|a| a.sidecar_name() == SidecarName::FileNameWithAmbiguousStem),
             "{assets:?}"
         );
         assert_eq!(
@@ -486,7 +534,10 @@ mod tests {
     #[test]
     fn stems_differing_only_by_case_get_full_name_sidecars() {
         let assets = group_into_assets(paths(&["/p/X.jpg", "/p/x.png"]));
-        assert_eq!(assets, vec![by_name("/p/X.jpg"), by_name("/p/x.png")]);
+        assert_eq!(
+            assets,
+            vec![shared_stem("/p/X.jpg"), shared_stem("/p/x.png")]
+        );
         let assets = group_into_assets(paths(&["/p/X.ORF", "/p/x.tif"]));
         assert_eq!(sidecars(&assets), paths(&["/p/X.xmp", "/p/x.tif.xmp"]));
     }
@@ -520,8 +571,8 @@ mod tests {
         assert_eq!(
             pair,
             vec![
-                by_name("/p/X.HEIC"),
-                by_name("/p/X.jpg"),
+                shared_stem("/p/X.HEIC"),
+                shared_stem("/p/X.jpg"),
                 Asset::Pair {
                     raw: file("/p/X.jpg.ORF"),
                     jpeg: file("/p/X.jpg.JPG"),
@@ -683,9 +734,9 @@ mod tests {
         assert_eq!(
             two_raws,
             vec![
-                by_name("/p/X.DNG"),
-                by_name("/p/X.ORF"),
-                by_name("/p/X.jpg"),
+                shared_stem("/p/X.DNG"),
+                shared_stem("/p/X.ORF"),
+                shared_stem("/p/X.jpg"),
             ]
         );
         let two_jpegs = group_into_assets(paths(&["/p/X.ORF", "/p/X.jpg", "/p/X.jpeg"]));
@@ -800,7 +851,10 @@ mod tests {
         let assets = group_into_assets(paths(&["/p/IMG_2725.jpg", "/p/IMG_2725.HEIC"]));
         assert_eq!(
             assets,
-            vec![by_name("/p/IMG_2725.HEIC"), by_name("/p/IMG_2725.jpg")]
+            vec![
+                shared_stem("/p/IMG_2725.HEIC"),
+                shared_stem("/p/IMG_2725.jpg")
+            ]
         );
         assert_eq!(
             sidecars(&assets),
@@ -891,6 +945,8 @@ mod tests {
                     SidecarName::Stem
                 } else if assets.len() == 1 && !is_raw {
                     SidecarName::FileNameAfterStem
+                } else if raws.clone().count() > 1 || raws.clone().count() == 0 {
+                    SidecarName::FileNameWithAmbiguousStem
                 } else {
                     SidecarName::FileName
                 };
@@ -938,5 +994,59 @@ mod tests {
     #[test]
     fn id_is_pinned() {
         assert_eq!(single("/p/X.ORF").id(), AssetId(7_562_253_046_189_392_342));
+    }
+
+    #[test]
+    fn an_existing_full_name_sidecar_keeps_a_raws_destination_and_acr_owner() {
+        for names in [
+            vec!["/p/A.ORF", "/p/A.ORF.xmp"],
+            vec!["/p/A.ORF", "/p/A.JPG", "/p/A.ORF.xmp"],
+        ] {
+            let assets = group_into_assets(paths(&names));
+            assert_eq!(assets.len(), 1);
+            assert_eq!(assets[0].sidecar_path(), PathBuf::from("/p/A.ORF.xmp"));
+            assert_eq!(assets[0].camera_raw_path(), Some(PathBuf::from("/p/A.acr")));
+        }
+    }
+
+    #[test]
+    fn a_jpegs_own_sidecar_declines_pairing_with_normalized_names() {
+        for names in [
+            vec!["/p/A.ORF", "/p/A.JPG", "/p/a.jpg.xmp"],
+            vec![
+                "/p/Caf\u{e9}.ORF",
+                "/p/Cafe\u{301}.JPG",
+                "/p/Caf\u{e9}.JPG.xmp",
+            ],
+        ] {
+            let assets = group_into_assets(paths(&names));
+            assert_eq!(assets.len(), 2, "{names:?}");
+            assert!(
+                assets
+                    .iter()
+                    .all(|asset| matches!(asset, Asset::Single { .. }))
+            );
+            assert!(
+                assets
+                    .iter()
+                    .all(|asset| asset.ambiguous_sidecar_path().is_some())
+            );
+        }
+    }
+
+    #[test]
+    fn another_files_canonical_sidecar_is_never_an_ambiguous_legacy_candidate() {
+        let assets = group_into_assets(paths(&[
+            "/p/X.tif",
+            "/p/X.tif.jpg",
+            "/p/X.tif.ORF",
+            "/p/X.tif.xmp",
+        ]));
+        let nested = assets
+            .iter()
+            .find(|asset| asset.primary().path() == Path::new("/p/X.tif.ORF"))
+            .unwrap();
+        assert_eq!(nested.sidecar_path(), PathBuf::from("/p/X.tif.ORF.xmp"));
+        assert_eq!(nested.ambiguous_sidecar_path(), None);
     }
 }

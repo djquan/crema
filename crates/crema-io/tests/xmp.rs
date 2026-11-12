@@ -108,6 +108,18 @@ fn single(path: PathBuf) -> Asset {
     }
 }
 
+fn bound_to_source(doc: &str, asset: &Asset) -> String {
+    let name = String::from_utf8(crema_core::fold_name(asset.primary().name())).unwrap();
+    doc.replacen(
+        "<rdf:Description",
+        &format!(
+            "<rdf:Description xmlns:owner=\"{}\" owner:SourceFile=\"name:{name}\"",
+            xmp::CREMA_NS
+        ),
+        1,
+    )
+}
+
 #[test]
 fn lightroom_fixture_parses_as_unrated_and_unflagged() {
     let sidecar = xmp::parse(&xmp_fixture(LIGHTROOM)).unwrap();
@@ -312,7 +324,11 @@ fn a_document_opening_with_a_byte_order_mark_reads_and_patches() {
 fn a_sidecar_opening_with_a_byte_order_mark_takes_a_write() {
     let dir = TempDir::new("bom");
     let asset = single(dir.path().join("B.ORF"));
-    fs::write(asset.sidecar_path(), format!("\u{FEFF}{ELEMENT_FORM}")).unwrap();
+    fs::write(
+        asset.sidecar_path(),
+        format!("\u{FEFF}{}", bound_to_source(ELEMENT_FORM, &asset)),
+    )
+    .unwrap();
     assert_eq!(xmp::read(&asset).unwrap().rating, rating(2));
     xmp::write(
         &asset,
@@ -341,7 +357,7 @@ fn patching_lightroom_only_inserts_attributes_on_the_first_description() {
         format!(
             "\n   xmlns:crema=\"https://crema.photo/ns/1.0/\"\
              \n   xmp:Rating=\"4\"\
-             \n   crema:Version=\"1\"\
+             \n   crema:Version=\"2\"\
              \n   crema:Flag=\"picked\"\
              \n   crema:Edits=\"{edits}\""
         )
@@ -622,7 +638,10 @@ fn write_seeds_a_new_sidecar_from_the_jpeg_packet() {
     .unwrap();
 
     let sidecar = fs::read_to_string(dir.path().join("IMG_4002.xmp")).unwrap();
-    assert_eq!(inserted_text(&packet, &sidecar), " xmp:Rating=\"3\"");
+    assert_eq!(
+        inserted_text(&packet, &sidecar),
+        " xmp:Rating=\"3\" xmlns:crema=\"https://crema.photo/ns/1.0/\" crema:Version=\"2\" crema:SourceFile=\"name:img_4002.jpg\""
+    );
     assert_eq!(
         fs::read(&jpeg).unwrap(),
         fs::read(raw_fixture("IMG_4002.JPG")).unwrap()
@@ -1141,11 +1160,8 @@ fn a_batch_naming_a_sidecar_twice_applies_both_changes_in_order() {
     );
 }
 
-/// A lone JPEG reads its old `STEM.xmp` until its first write. When an earlier job in the
-/// same batch wrote that file as another asset's sidecar, the JPEG starts from what that job
-/// wrote, as it would after a lone write.
 #[test]
-fn a_batch_job_reading_an_old_sidecar_sees_an_earlier_jobs_write_to_it() {
+fn a_batch_never_seeds_a_jpeg_from_an_earlier_raw_owned_stem_write() {
     let dir = TempDir::new("batch-old-sidecar");
     let raw = dir.path().join("IMG_4002.ARW");
     fs::copy(raw_fixture("DSC00294.ARW"), &raw).unwrap();
@@ -1164,9 +1180,10 @@ fn a_batch_job_reading_an_old_sidecar_sees_an_earlier_jobs_write_to_it() {
         ..SidecarChange::default()
     };
     let results = xmp::write_batch(&[(&raw, &three), (&jpeg, &picked)]);
-    let jpeg_now = results[1].as_ref().unwrap();
-    assert_eq!((jpeg_now.rating, jpeg_now.flag), (rating(3), Flag::Picked));
-    assert_eq!(*jpeg_now, xmp::read(&jpeg).unwrap());
+    assert!(results[0].is_ok());
+    assert!(matches!(results[1], Err(XmpError::SourceMismatch(_))));
+    assert!(!jpeg.sidecar_path().exists());
+    assert_eq!(xmp::read(&raw).unwrap().rating, rating(3));
 }
 
 fn lone_jpeg(dir: &TempDir) -> Asset {
@@ -1179,7 +1196,7 @@ fn lone_jpeg(dir: &TempDir) -> Asset {
 /// An earlier Crema wrote a lone JPEG's sidecar as `STEM.xmp`. It is read until the first
 /// write, which seeds `NAME.EXT.xmp` from it; the old file is never changed or removed.
 #[test]
-fn an_old_stem_sidecar_of_a_lone_jpeg_is_read_then_migrated_by_the_first_write() {
+fn an_owner_bound_jpeg_stem_sidecar_is_migrated_by_the_first_write() {
     let dir = TempDir::new("migrate-stem");
     let asset = lone_jpeg(&dir);
     let old = dir.path().join("IMG_4002.xmp");
@@ -1201,6 +1218,7 @@ fn an_old_stem_sidecar_of_a_lone_jpeg_is_read_then_migrated_by_the_first_write()
         },
     )
     .unwrap();
+    let legacy = bound_to_source(&legacy, &asset);
     fs::write(&old, &legacy).unwrap();
 
     let read = xmp::read(&asset).unwrap();
@@ -1254,8 +1272,11 @@ fn a_jpeg_sharing_its_stem_does_not_read_stem_xmp() {
     .unwrap();
     for asset in crema_core::group_into_assets([jpeg, png]) {
         assert_eq!(asset.old_sidecar_path(), None, "{asset:?}");
-        assert_eq!(asset.sidecar_name(), SidecarName::FileName);
-        assert_ne!(xmp::read(&asset).unwrap().rating, rating(5), "{asset:?}");
+        assert_eq!(asset.sidecar_name(), SidecarName::FileNameWithAmbiguousStem);
+        assert!(matches!(
+            xmp::read(&asset),
+            Err(XmpError::AmbiguousOwner(_))
+        ));
     }
 }
 
@@ -1268,9 +1289,10 @@ fn edits_this_version_cannot_read_are_never_overwritten() {
     let asset = single(dir.copy_raw_fixture("IMG_4002.JPG"));
     let future = "[tone]\nenabled = true\n\n[tone.params]\nexposure_ev = 1.0\n\n[geometry]\nenabled = true\n\n[geometry.params]\nrotation = \"deg45\"\n";
     let doc = format!(
-        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:crema="https://crema.photo/ns/1.0/" xmp:Rating="4" crema:Version="2" crema:Edits="{}"/></rdf:RDF></x:xmpmeta>"#,
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:crema="https://crema.photo/ns/1.0/" xmp:Rating="4" crema:Version="3" crema:Edits="{}"/></rdf:RDF></x:xmpmeta>"#,
         future.replace('"', "&quot;").replace('\n', "&#xA;")
     );
+    let doc = bound_to_source(&doc, &asset);
     fs::write(asset.sidecar_path(), &doc).unwrap();
     let read = xmp::read(&asset).unwrap();
     assert!(
@@ -1291,7 +1313,7 @@ fn edits_this_version_cannot_read_are_never_overwritten() {
     )
     .unwrap_err();
     assert!(
-        matches!(refused, XmpError::EditsLocked(EditsLock::Newer(ref v)) if v == "2"),
+        matches!(refused, XmpError::EditsLocked(EditsLock::Newer(ref v)) if v == "3"),
         "{refused}"
     );
     assert_eq!(
@@ -1312,7 +1334,7 @@ fn edits_this_version_cannot_read_are_never_overwritten() {
     .unwrap();
     let after = fs::read_to_string(asset.sidecar_path()).unwrap();
     assert!(
-        after.contains("crema:Version=\"2\""),
+        after.contains("crema:Version=\"3\""),
         "the version is never lowered: {after}"
     );
     assert!(
@@ -1330,7 +1352,7 @@ fn edits_this_version_cannot_read_are_never_overwritten() {
     // they hold rather than by the version.
     fs::write(
         asset.sidecar_path(),
-        doc.replace("crema:Version=\"2\"", "crema:Version=\"1\""),
+        doc.replace("crema:Version=\"3\"", "crema:Version=\"1\""),
     )
     .unwrap();
     let refused = xmp::write(
@@ -1367,6 +1389,7 @@ fn modules_from_a_newer_version_survive_an_edit() {
         r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:crema="https://crema.photo/ns/1.0/" crema:Version="1" crema:Edits="{}"/></rdf:RDF></x:xmpmeta>"#,
         future.replace('"', "&quot;").replace('\n', "&#xA;")
     );
+    let doc = bound_to_source(&doc, &asset);
     fs::write(asset.sidecar_path(), &doc).unwrap();
     let mut edits = xmp::read(&asset).unwrap().edits.unwrap();
     assert_eq!(edits.tone.params.exposure_ev, 1.0);
@@ -1564,9 +1587,9 @@ fn a_symlinked_sidecar_is_written_through_to_its_target() {
     let dir = TempDir::new("symlink");
     fs::create_dir(dir.path().join("synced")).unwrap();
     let target = dir.path().join("synced/real.xmp");
-    fs::write(&target, ELEMENT_FORM).unwrap();
-    symlink("synced/real.xmp", dir.path().join("hop.xmp")).unwrap();
     let asset = single(dir.copy_raw_fixture("P8020007.ORF"));
+    fs::write(&target, bound_to_source(ELEMENT_FORM, &asset)).unwrap();
+    symlink("synced/real.xmp", dir.path().join("hop.xmp")).unwrap();
     symlink("hop.xmp", asset.sidecar_path()).unwrap();
 
     xmp::write(&asset, &full_change()).unwrap();
@@ -2410,8 +2433,8 @@ fn keywords_read_from_the_embedded_packet_without_a_sidecar() {
 fn reading_a_sidecar_says_whether_its_edits_may_be_replaced() {
     assert_eq!(xmp::parse(ELEMENT_FORM).unwrap().edits_lock(), None);
 
-    let newer = xmp::parse(&ELEMENT_FORM.replace("<c:Version>1<", "<c:Version>2<")).unwrap();
-    assert_eq!(newer.edits_lock(), Some(EditsLock::Newer("2".into())));
+    let newer = xmp::parse(&ELEMENT_FORM.replace("<c:Version>1<", "<c:Version>3<")).unwrap();
+    assert_eq!(newer.edits_lock(), Some(EditsLock::Newer("3".into())));
     assert_eq!(
         newer.edits.as_ref().unwrap().tone.params.exposure_ev,
         0.5,
@@ -2430,7 +2453,7 @@ fn reading_a_sidecar_says_whether_its_edits_may_be_replaced() {
     );
 
     for doc in [
-        ELEMENT_FORM.replace("<c:Version>1<", "<c:Version>2<"),
+        ELEMENT_FORM.replace("<c:Version>1<", "<c:Version>3<"),
         broken,
     ] {
         let lock = xmp::parse(&doc).unwrap().edits_lock().unwrap();
@@ -2439,4 +2462,130 @@ fn reading_a_sidecar_says_whether_its_edits_may_be_replaced() {
         };
         assert_eq!(refused, lock, "reading and writing agree on the lock");
     }
+}
+
+#[test]
+fn every_version_property_protects_newer_edits() {
+    for versions in [
+        "<c:Version>1</c:Version><c:Version>3</c:Version>",
+        "<c:Version>3</c:Version><c:Version>1</c:Version>",
+        "<c:Version><rdf:value>3</rdf:value></c:Version>",
+        "<c:Version>1</c:Version><c:Version>future</c:Version>",
+    ] {
+        let doc = ELEMENT_FORM.replace("<c:Version>1</c:Version>", versions);
+        assert!(
+            xmp::parse(&doc).unwrap().edits_lock().is_some(),
+            "{versions}"
+        );
+        assert!(
+            matches!(
+                xmp::patch(&doc, &full_change()),
+                Err(XmpError::EditsLocked(_))
+            ),
+            "{versions}"
+        );
+        let flagged = xmp::patch(
+            &doc,
+            &SidecarChange {
+                flag: Some(Flag::Picked),
+                ..SidecarChange::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            flagged.contains(versions),
+            "version bytes changed: {flagged}"
+        );
+        assert!(flagged.contains("<c:Flag>picked</c:Flag>"), "{flagged}");
+        assert!(
+            xmp::parse(&flagged).unwrap().edits_lock().is_some(),
+            "{flagged}"
+        );
+    }
+}
+
+#[test]
+fn known_version_properties_still_allow_edits() {
+    for versions in [
+        "<c:Version>0</c:Version><c:Version>1</c:Version>",
+        "<c:Version>1</c:Version><c:Version>1</c:Version>",
+    ] {
+        let doc = ELEMENT_FORM.replace("<c:Version>1</c:Version>", versions);
+        assert!(
+            xmp::parse(&doc).unwrap().edits_lock().is_none(),
+            "{versions}"
+        );
+        assert!(xmp::patch(&doc, &full_change()).is_ok(), "{versions}");
+    }
+}
+
+#[test]
+fn patching_metadata_never_changes_a_protected_source_owner() {
+    let asset = single(PathBuf::from("/p/A.ORF"));
+    let doc = bound_to_source(ELEMENT_FORM, &asset);
+    let patched = xmp::patch(&doc, &full_change()).unwrap();
+    assert!(patched.contains("owner:SourceFile=\"name:a.orf\""));
+    assert!(!patched.contains("crema:SourceFile"));
+    assert_eq!(xmp::parse(&patched).unwrap().edits.unwrap(), sample_edits());
+}
+
+#[test]
+fn a_renamed_stem_owner_is_refused_until_a_full_name_explicitly_reassigns_it() {
+    let dir = TempDir::new("different-source");
+    let a = single(dir.copy_raw_fixture("P8020007.ORF"));
+    xmp::write(&a, &full_change()).unwrap();
+    let bytes = fs::read(a.sidecar_path()).unwrap();
+    let b_path = dir.path().join("Other.ORF");
+    fs::copy(a.primary().path(), &b_path).unwrap();
+    let b = single(b_path.clone());
+    fs::write(b.sidecar_path(), &bytes).unwrap();
+    assert!(matches!(xmp::read(&b), Err(XmpError::SourceMismatch(_))));
+    assert!(matches!(
+        xmp::write(&b, &full_change()),
+        Err(XmpError::SourceMismatch(_))
+    ));
+    assert_eq!(fs::read(b.sidecar_path()).unwrap(), bytes);
+
+    let assigned = Asset::Single {
+        file: File::new(b_path).unwrap(),
+        sidecar: SidecarName::FileName,
+    };
+    fs::rename(b.sidecar_path(), assigned.sidecar_path()).unwrap();
+    assert_eq!(xmp::read(&assigned).unwrap().edits.unwrap(), sample_edits());
+    xmp::write(
+        &assigned,
+        &SidecarChange {
+            rating: Some(rating(2)),
+            ..SidecarChange::default()
+        },
+    )
+    .unwrap();
+    let rebound = fs::read_to_string(assigned.sidecar_path()).unwrap();
+    assert!(
+        rebound.contains("SourceFile=\"name:other.orf\""),
+        "{rebound}"
+    );
+    assert!(!rebound.contains("name:p8020007.orf"), "{rebound}");
+    assert_eq!(xmp::read(&assigned).unwrap().edits.unwrap(), sample_edits());
+    assert_eq!(fs::read(a.sidecar_path()).unwrap(), bytes);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn source_ownership_round_trips_non_utf8_names_without_guessing() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    let dir = TempDir::new("non-utf8-owner");
+    let path = dir
+        .path()
+        .join(OsString::from_vec(b"photo\xff.ORF".to_vec()));
+    fs::copy(raw_fixture("P8020007.ORF"), &path).unwrap();
+    let asset = single(path);
+    xmp::write(&asset, &full_change()).unwrap();
+    assert!(
+        fs::read_to_string(asset.sidecar_path())
+            .unwrap()
+            .contains("SourceFile=\"bytes:")
+    );
+    assert_eq!(xmp::read(&asset).unwrap().edits.unwrap(), sample_edits());
 }

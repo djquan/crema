@@ -272,6 +272,29 @@ fn render_rejects_bad_outputs_and_inputs() {
     assert_eq!(dir.entries(), vec!["IMG_3324.HEIC", "IMG_4002.JPG"]);
 }
 
+#[test]
+fn render_refuses_to_replace_any_existing_photo_or_export() {
+    let dir = TempDir::new("render-no-clobber");
+    let source = dir.path().join("original.jpg");
+    image::RgbImage::from_pixel(8, 6, image::Rgb([30, 80, 140]))
+        .save(&source)
+        .unwrap();
+    let original = fs::read(&source).unwrap();
+    let occupied = dir.path().join("other.png");
+    fs::write(&occupied, b"keep these bytes").unwrap();
+    for dest in [&source, &occupied] {
+        let out = crema(&["render", s(&source), "--out", s(dest)]);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(s(dest)),
+            "{out:?}"
+        );
+    }
+    assert_eq!(fs::read(source).unwrap(), original);
+    assert_eq!(fs::read(occupied).unwrap(), b"keep these bytes");
+    assert_eq!(dir.entries(), ["original.jpg", "other.png"]);
+}
+
 /// Every line of `original` appears in `written`, in order, so nothing Lightroom wrote was
 /// dropped or reordered. A trailing `>` is ignored because new attributes are inserted
 /// before the tag closes.

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crema_core::{BaseLook, Format, LinearImage, Orientation, Referred};
-use image::{DynamicImage, ImageReader, RgbImage};
+use image::{DynamicImage, ImageDecoder, ImageReader, RgbImage};
 use rawler::RawImage;
 use rawler::decoders::{Decoder, RawDecodeParams, WellKnownIFD};
 use rawler::formats::tiff::{Rational, Value};
@@ -223,10 +223,9 @@ impl Drop for Permit {
 
 /// What a decode of `path` holds at its peak, from the file's size: the file itself, and
 /// the sensor data it unpacks to, which compressed RAWs hold in about twice their size.
-/// An encoded picture unpacks to bytes and then floats, about 40 times a JPEG's size.
-fn decode_cost(path: &Path, raw: bool) -> u64 {
+fn raw_decode_cost(path: &Path) -> u64 {
     let len = fs::metadata(path).map_or(0, |m| m.len());
-    if raw { len * 3 } else { len * 40 }
+    len.saturating_mul(3)
 }
 
 /// The camera-made JPEG inside a RAW. It is stored as the sensor saw it, so it carries the
@@ -252,6 +251,7 @@ fn embedded_preview_with_head(path: &Path, head: u64) -> Result<Option<Preview>,
     if !classify(path)?.is_raw() {
         return Ok(None);
     }
+    let _permit = GATE.admit(raw_decode_cost(path), DECODE_BUDGET);
     if let Ok(Some(preview)) = contain(path, || Ok(preview_from_head(path, head))) {
         return Ok(Some(preview));
     }
@@ -606,7 +606,7 @@ const LINEAR_DEVELOP: &[ProcessingStep] = &[
 ];
 
 fn decode_raw(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
-    let _permit = GATE.admit(decode_cost(path, true), DECODE_BUDGET);
+    let _permit = GATE.admit(raw_decode_cost(path), DECODE_BUDGET);
     let source = open_raw(path)?;
     if let Some(reason) = picture_cut_short(source.reader()) {
         return Err(DecodeError::Damaged {
@@ -1027,12 +1027,60 @@ fn dim_u32(n: usize) -> u32 {
 }
 
 fn decode_encoded(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
-    let _permit = GATE.admit(decode_cost(path, false), DECODE_BUDGET);
+    with_encoded(path, |decoded| {
+        let dimensions = (decoded.width(), decoded.height());
+        let summary = exif::read_exif(path).unwrap_or_default();
+        let decoded = match stored_extent(extent, summary.orientation, dimensions) {
+            Extent::Region(r) => decoded.crop_imm(r.x, r.y, r.width, r.height),
+            _ => decoded,
+        };
+        let image = srgb_to_linear_image(decoded);
+        Ok(Decoded {
+            exif: ExifSummary {
+                dimensions: Some(dimensions),
+                ..summary
+            },
+            image,
+            damage: encoded_damage(path)?,
+        })
+    })
+}
+
+/// A bounded, stored-orientation preview of an encoded image. Decoding and resizing share
+/// the viewer's memory budget, and incomplete JPEGs are refused rather than cached.
+pub fn encoded_preview(path: &Path, edge: u32) -> Result<Preview, DecodeError> {
+    contain(path, || {
+        with_encoded(path, |decoded| {
+            if let Some(reason) = encoded_damage(path)? {
+                return Err(DecodeError::Damaged {
+                    path: path.to_path_buf(),
+                    reason,
+                });
+            }
+            let orientation = exif::read_exif(path).unwrap_or_default().orientation;
+            let edge = edge.max(1);
+            let image = if decoded.width().max(decoded.height()) > edge {
+                decoded.thumbnail(edge, edge)
+            } else {
+                decoded
+            };
+            Ok(Preview {
+                image: image.into_rgb8(),
+                orientation,
+            })
+        })
+    })
+}
+
+fn with_encoded<T>(
+    path: &Path,
+    use_image: impl FnOnce(DynamicImage) -> Result<T, DecodeError>,
+) -> Result<T, DecodeError> {
     let image_error = |source| DecodeError::Image {
         path: path.to_path_buf(),
         source,
     };
-    let decoded = ImageReader::open(path)
+    let mut decoder = ImageReader::open(path)
         .map_err(|source| DecodeError::Io {
             path: path.to_path_buf(),
             source,
@@ -1042,29 +1090,27 @@ fn decode_encoded(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
             path: path.to_path_buf(),
             source,
         })?
-        .decode()
+        .into_decoder()
         .map_err(image_error)?;
-    let dimensions = (decoded.width(), decoded.height());
-    let summary = exif::read_exif(path).unwrap_or_default();
-    let decoded = match stored_extent(extent, summary.orientation, dimensions) {
-        Extent::Region(r) => decoded.crop_imm(r.x, r.y, r.width, r.height),
-        _ => decoded,
-    };
-    let image = srgb_to_linear_image(decoded);
+    let mut limits = image::Limits::default();
+    limits.reserve(decoder.total_bytes()).map_err(image_error)?;
+    decoder.set_limits(limits).map_err(image_error)?;
+    let (width, height) = decoder.dimensions();
+    let cost = (u64::from(width) * u64::from(height))
+        .saturating_mul(32)
+        .saturating_add(fs::metadata(path).map_or(0, |m| m.len()));
+    let _permit = GATE.admit(cost, DECODE_BUDGET);
+    use_image(DynamicImage::from_decoder(decoder).map_err(image_error)?)
+}
+
+fn encoded_damage(path: &Path) -> Result<Option<&'static str>, DecodeError> {
     let is_jpeg = matches!(classify(path)?, Format::Jpeg);
     let cut_short = is_jpeg
         && jpeg_ends_early(&fs::read(path).map_err(|source| DecodeError::Io {
             path: path.to_path_buf(),
             source,
         })?);
-    Ok(Decoded {
-        exif: ExifSummary {
-            dimensions: Some(dimensions),
-            ..summary
-        },
-        image,
-        damage: cut_short.then_some("the file ends before its picture data does"),
-    })
+    Ok(cut_short.then_some("the file ends before its picture data does"))
 }
 
 /// What a decoding HEIC holds a pixel at its peak: coded planes, 16-bit RGB, and floats,
@@ -1235,6 +1281,37 @@ mod tests {
     use super::*;
     use crate::fixture;
     use std::io::Cursor;
+
+    #[test]
+    fn an_encoded_preview_waits_for_the_shared_memory_budget() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let path =
+            std::env::temp_dir().join(format!("crema-preview-budget-{}.jpg", std::process::id()));
+        RgbImage::from_pixel(8, 6, image::Rgb([30, 80, 140]))
+            .save(&path)
+            .unwrap();
+        let held = GATE.admit(DECODE_BUDGET, DECODE_BUDGET);
+        let (tx, rx) = mpsc::channel();
+        let (started, waiting) = mpsc::channel();
+        let worker_path = path.clone();
+        let worker = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            tx.send(encoded_preview(&worker_path, 4)).unwrap();
+        });
+        waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        drop(held);
+        let preview = rx.recv_timeout(Duration::from_secs(60)).unwrap().unwrap();
+        assert_eq!(preview.image.dimensions(), (4, 3));
+        assert_eq!(preview.orientation, Orientation::Normal);
+        worker.join().unwrap();
+        fs::remove_file(path).unwrap();
+    }
 
     fn pixels(most: u64) -> Extent {
         Extent::Pixels {

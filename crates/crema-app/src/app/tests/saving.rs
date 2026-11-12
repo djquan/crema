@@ -333,7 +333,7 @@ fn a_write_result_does_not_undo_a_newer_change_still_pending() {
 }
 
 /// A sidecar a newer Crema wrote: its edits can only be read.
-pub(super) const NEWER_EDITS: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:crema="https://crema.photo/ns/1.0/" xmp:Rating="1" crema:Version="2" crema:Edits="{}"/></rdf:RDF></x:xmpmeta>"#;
+pub(super) const NEWER_EDITS: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:crema="https://crema.photo/ns/1.0/" xmp:Rating="1" crema:Version="3" crema:Edits="{}"/></rdf:RDF></x:xmpmeta>"#;
 
 #[test]
 fn edits_a_newer_crema_wrote_lock_while_the_rating_still_saves() {
@@ -348,7 +348,7 @@ fn edits_a_newer_crema_wrote_lock_while_the_rating_still_saves() {
     assert!(
         locked
             .as_deref()
-            .is_some_and(|r| r.contains("newer Crema (version 2)")),
+            .is_some_and(|r| r.contains("newer Crema (version 3)")),
         "{locked:?}"
     );
     h.flush_writes();
@@ -358,7 +358,7 @@ fn edits_a_newer_crema_wrote_lock_while_the_rating_still_saves() {
         text.contains(r#"crema:Edits="{}""#),
         "the newer edits stay: {text}"
     );
-    assert!(text.contains(r#"crema:Version="2""#), "{text}");
+    assert!(text.contains(r#"crema:Version="3""#), "{text}");
     assert_eq!(
         rating_on_disk(&h, A),
         3,
@@ -390,7 +390,7 @@ fn edits_a_newer_crema_wrote_are_locked_from_the_scan() {
     assert!(
         locked
             .as_deref()
-            .is_some_and(|r| r.contains("newer Crema (version 2)")),
+            .is_some_and(|r| r.contains("newer Crema (version 3)")),
         "known before any write: {locked:?}"
     );
     assert_eq!(h.app.saves().edits_locked(h.id(B)), None);
@@ -422,7 +422,7 @@ fn edits_a_newer_crema_wrote_are_locked_from_the_scan() {
 #[test]
 fn edits_this_version_cannot_read_are_locked_from_the_scan() {
     let broken = NEWER_EDITS
-        .replace(r#"crema:Version="2""#, r#"crema:Version="1""#)
+        .replace(r#"crema:Version="3""#, r#"crema:Version="1""#)
         .replace(r#"crema:Edits="{}""#, r#"crema:Edits="= broken""#);
     let mut h = scanned_with(A, &broken);
     let locked = h.app.saves().edits_locked(h.id(A)).map(str::to_owned);
@@ -443,7 +443,7 @@ fn a_locked_sidecar_another_app_rewrites_readable_unlocks_on_focus() {
     let mut h = scanned_with(A, NEWER_EDITS);
     assert!(h.app.saves().edits_locked(h.id(A)).is_some());
     let readable = NEWER_EDITS
-        .replace(r#"crema:Version="2""#, r#"crema:Version="1""#)
+        .replace(r#"crema:Version="3""#, r#"crema:Version="1""#)
         .replace(r#"crema:Edits="{}""#, r#"crema:Edits="""#);
     let path = sidecar(&h, A);
     fs::write(&path, readable).unwrap();
@@ -674,4 +674,315 @@ fn the_viewer_says_why_each_other_picture_cannot_be_edited() {
     h.load();
     let why = h.app.edit_block(h.viewer()).expect("its JPEG does not");
     assert!(why.contains("press R"), "{why}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_failed_trash_keeps_the_photos_pending_changes() {
+    let mut h = Harness::fixtures();
+    let path = h.path(A);
+    assert!(
+        std::process::Command::new("chflags")
+            .arg("uchg")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    rate(&mut h, &[A], "4");
+    let id = h.id(A);
+    h.key("Delete");
+    h.key("Enter");
+    assert!(
+        h.app.saves().contains(id),
+        "a move does not discard pending changes"
+    );
+    assert!(h.trash.is_empty(), "the move waits for the writer");
+    h.flush_writes();
+    assert_eq!(rating_on_disk(&h, A), 4);
+    h.send(Message::Closing);
+    assert_eq!(h.exits, 0);
+    for assets in std::mem::take(&mut h.trash) {
+        let result = disk::trash(assets);
+        assert!(result.iter().all(|(_, r)| r.is_err()));
+        h.send(Message::Trashed(result));
+    }
+    assert!(
+        std::process::Command::new("chflags")
+            .arg("nouchg")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(path.is_file());
+    assert_eq!(h.exits, 0, "a failed move cancels the pending quit");
+    assert_eq!(h.meta(A).rating.stars(), 4);
+    assert_eq!(
+        rating_on_disk(&h, A),
+        4,
+        "the retained photo keeps its saved changes"
+    );
+    assert!(h.app.trash_progress().is_none());
+}
+
+#[test]
+fn a_failed_save_cancels_the_trash_and_keeps_the_change_for_retry() {
+    let mut h = Harness::fixtures();
+    block(&h, A);
+    rate(&mut h, &[A], "4");
+    let id = h.id(A);
+    h.key("Delete");
+    h.key("Enter");
+    h.flush_writes();
+    assert!(h.trash.is_empty());
+    assert!(h.app.trash_progress().is_none());
+    assert!(h.app.saves().contains(id));
+    assert!(h.app.notice_words().unwrap().contains("could not be saved"));
+    unblock(&h, A);
+    h.send(Message::RetryWrites(0));
+    h.flush_writes();
+    assert_eq!(rating_on_disk(&h, A), 4);
+}
+
+#[test]
+fn trash_waits_for_writes_and_blocks_new_changes_until_it_finishes() {
+    let mut h = trash_harness();
+    rate(&mut h, &[A], "4");
+    h.key("Delete");
+    h.key("Enter");
+    assert!(h.app.trash_progress().unwrap().starts_with("Saving"));
+    h.key("5");
+    h.send(Message::Refresh);
+    assert_eq!(h.meta(A).rating.stars(), 4);
+    h.flush_writes();
+    assert!(h.app.trash_progress().unwrap().starts_with("Moving"));
+    assert_eq!(h.trash.len(), 1);
+    h.key("2");
+    h.key("Delete");
+    h.key("Enter");
+    assert!(h.writes.is_empty());
+    assert_eq!(h.trash.len(), 1);
+    for assets in std::mem::take(&mut h.trash) {
+        let results = disk::trash(assets);
+        assert!(results.iter().all(|(_, r)| r.is_ok()), "{results:?}");
+        h.send(Message::Trashed(results));
+    }
+    assert!(h.app.trash_progress().is_none());
+    assert!(h.writes.is_empty());
+}
+
+#[test]
+fn closing_during_trash_waits_for_the_move_and_quits_after_success() {
+    let mut h = trash_harness();
+    rate(&mut h, &[A], "4");
+    h.key("Delete");
+    h.key("Enter");
+    h.send(Message::Closing);
+    assert_eq!(h.exits, 0);
+    h.flush_writes();
+    assert_eq!(h.exits, 0, "the writer finishing does not finish the move");
+    let path = h.path(A);
+    let sidecar = sidecar(&h, A);
+    let batches = std::mem::take(&mut h.trash);
+    assert_eq!(batches.len(), 1);
+    for assets in batches {
+        let results = disk::trash(assets);
+        assert!(results.iter().all(|(_, r)| r.is_ok()), "{results:?}");
+        h.send(Message::Trashed(results));
+    }
+    assert_eq!(h.exits, 1);
+    assert!(!path.exists());
+    assert!(
+        !sidecar.exists(),
+        "the writer cannot recreate the sidecar after the move"
+    );
+    h.flush_writes();
+    assert!(!sidecar.exists());
+}
+
+fn trash_harness() -> Harness {
+    let dir = TempDir::new("trash-order");
+    image::RgbImage::from_pixel(8, 8, image::Rgb([80, 90, 100]))
+        .save(dir.path().join(A))
+        .unwrap();
+    Harness::open(dir)
+}
+
+#[test]
+fn cancelling_trash_while_saving_keeps_the_pending_change() {
+    let mut h = trash_harness();
+    rate(&mut h, &[A], "4");
+    h.key("Delete");
+    h.key("Enter");
+    h.send(Message::Closing);
+    h.key("Escape");
+    assert!(h.app.trash_progress().is_none());
+    assert_eq!(h.exits, 0);
+    h.flush_writes();
+    assert!(h.trash.is_empty());
+    assert_eq!(h.exits, 0);
+    assert_eq!(rating_on_disk(&h, A), 4);
+}
+
+#[test]
+fn trash_retires_the_viewers_pending_analysis_session() {
+    let mut h = trash_harness();
+    h.view(A);
+    h.send(Message::Auto);
+    assert_eq!(h.auto.len(), 1);
+    h.key("Delete");
+    h.key("Enter");
+    assert!(h.app.viewer().is_none());
+    h.run_auto();
+    assert!(h.writes.is_empty());
+    assert_eq!(h.trash.len(), 1);
+}
+
+#[test]
+fn a_folder_picker_completion_is_not_lost_while_trash_runs() {
+    let mut h = trash_harness();
+    h.send(Message::CellPressed(h.id(A)));
+    h.key("Delete");
+    h.key("Enter");
+    h.app.picking_folder = true;
+    h.send(Message::FolderPicked(Ok(None)));
+    assert!(!h.app.picking_folder);
+}
+
+#[test]
+fn a_delayed_sidecar_reread_cannot_undo_newer_saved_edits() {
+    let mut h = trash_harness();
+    h.view(A);
+    h.send(Message::SetKnob(Knob::Exposure, 1.0));
+    h.flush_writes();
+    let asset = h.app.library.asset(h.id(A)).unwrap().clone();
+    let mut external = xmp::read(&asset).unwrap().edits.unwrap();
+    external.tone.params.exposure_ev = 2.0;
+    xmp::write(
+        &asset,
+        &SidecarChange {
+            edits: Some(external),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let effects = h.app.recheck();
+    let (generation, read) = effects
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::Recheck {
+                generation,
+                entries,
+            } => Some((generation, disk::recheck(entries))),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(read.rereads.len(), 1);
+    h.send(Message::SetKnob(Knob::Exposure, 3.0));
+    h.flush_writes();
+    assert_eq!(
+        xmp::read(&asset)
+            .unwrap()
+            .edits
+            .unwrap()
+            .tone
+            .params
+            .exposure_ev,
+        3.0
+    );
+    h.send(Message::Reread { generation, read });
+    h.send(Message::SetKnob(Knob::Contrast, 0.2));
+    h.flush_writes();
+    assert_eq!(
+        xmp::read(&asset)
+            .unwrap()
+            .edits
+            .unwrap()
+            .tone
+            .params
+            .exposure_ev,
+        3.0,
+        "the next edit must retain the newer saved exposure"
+    );
+}
+
+#[test]
+fn a_current_external_reread_is_accepted_even_when_its_mtime_goes_backwards() {
+    let mut h = trash_harness();
+    rate(&mut h, &[A], "1");
+    h.flush_writes();
+    let asset = h.app.library.asset(h.id(A)).unwrap().clone();
+    xmp::write(
+        &asset,
+        &SidecarChange {
+            rating: Rating::new(2),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    fs::File::options()
+        .write(true)
+        .open(asset.sidecar_path())
+        .unwrap()
+        .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(100))
+        .unwrap();
+    h.send(Message::WindowFocused);
+    assert_eq!(h.meta(A).rating.stars(), 2);
+}
+
+#[test]
+fn a_delayed_failed_reread_cannot_hide_a_later_successful_save() {
+    let mut h = trash_harness();
+    rate(&mut h, &[A], "1");
+    h.flush_writes();
+    let id = h.id(A);
+    let path = sidecar(&h, A);
+    let valid = fs::read(&path).unwrap();
+    fs::write(&path, b"<broken").unwrap();
+    let (generation, read) = h
+        .app
+        .recheck()
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::Recheck {
+                generation,
+                entries,
+            } => Some((generation, disk::recheck(entries))),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(read.failures.len(), 1);
+    fs::write(&path, valid).unwrap();
+    rate(&mut h, &[A], "4");
+    h.flush_writes();
+    h.send(Message::Reread { generation, read });
+    assert!(!h.app.unknown_metadata.contains(&id));
+    assert!(!h.app.warned.contains_key(&id));
+    assert_eq!(h.meta(A).rating.stars(), 4);
+}
+
+#[test]
+fn a_panicked_trash_cancels_quit_and_releases_the_library() {
+    let mut h = trash_harness();
+    let id = h.id(A);
+    h.send(Message::CellPressed(id));
+    h.key("Delete");
+    h.key("Enter");
+    h.send(Message::Closing);
+    assert_eq!(h.exits, 0);
+    let panic = std::panic::catch_unwind(|| panic!("the file operation panicked"));
+    h.send(crate::shell::trash_end(vec![id], panic));
+    assert!(h.app.trash_progress().is_none());
+    assert_eq!(h.exits, 0);
+    assert!(h.path(A).is_file());
+    assert!(
+        h.app
+            .notice_words()
+            .unwrap()
+            .contains("the file operation panicked")
+    );
+    rate(&mut h, &[A], "4");
+    h.flush_writes();
+    assert_eq!(rating_on_disk(&h, A), 4);
 }

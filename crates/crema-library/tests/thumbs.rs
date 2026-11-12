@@ -235,6 +235,22 @@ fn a_heic_cut_short_has_no_thumbnail_and_caches_nothing() {
 }
 
 #[test]
+fn a_jpeg_cut_short_has_no_thumbnail_and_caches_nothing() {
+    let setup = Setup::new();
+    let asset = setup.asset(&[("IMG_4002.JPG", "cut.JPG")]);
+    let path = asset.primary().path();
+    let bytes = fs::read(path).unwrap();
+    fs::write(path, &bytes[..bytes.len() / 2]).unwrap();
+    let error = setup
+        .cache()
+        .thumbnail(&asset, &EditParams::default())
+        .unwrap_err();
+    assert!(error.to_string().contains("cut.JPG"), "{error}");
+    assert!(error.to_string().contains("ends before"), "{error}");
+    assert!(setup.cached_files().is_empty());
+}
+
+#[test]
 fn edits_render_through_the_pipeline_even_when_a_cheaper_source_exists() {
     let setup = Setup::new();
     let cache = setup.cache();
@@ -336,6 +352,26 @@ fn a_corrupt_cache_entry_is_replaced() {
         image::open(&path).unwrap().into_rgb8().dimensions(),
         (384, 512)
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn replacing_a_cache_symlink_never_changes_the_original_it_points_to() {
+    let setup = Setup::new();
+    let asset = setup.asset(&[("IMG_4002.JPG", "photo.JPG")]);
+    let original = setup.files.copy_fixture("P8020007.ORF", "original.ORF");
+    let before = fs::read(&original).unwrap();
+    let cache = setup.cache();
+    let path = cache.path_for(&asset, &EditParams::default()).unwrap();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&original, &path).unwrap();
+    let thumb = make(&cache, &asset, &EditParams::default());
+    assert_eq!(thumb.source, ThumbSource::Encoded);
+    assert!(
+        fs::read(original).unwrap() == before,
+        "an original is never a cache output"
+    );
+    assert!(!fs::symlink_metadata(path).unwrap().is_symlink());
 }
 
 #[test]

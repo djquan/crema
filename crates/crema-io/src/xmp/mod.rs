@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crema_core::{Asset, EditParams, Flag, Keyword, KeywordPath, Rating};
+use crema_core::{Asset, EditParams, Flag, Keyword, KeywordPath, Rating, fold_name};
 
 pub use descriptive::{Descriptive, descriptive};
 pub use edits::{EditsError, decode_edits, encode_edits};
@@ -35,6 +35,10 @@ pub enum XmpError {
     Empty(PathBuf),
     #[error("{}: not an image Crema reads", .0.display())]
     UnknownFormat(PathBuf),
+    #[error("{}: sidecar ownership is ambiguous; rename it to its owner's full image name plus .xmp", .0.display())]
+    AmbiguousOwner(PathBuf),
+    #[error("{}: the sidecar belongs to a different source file", .0.display())]
+    SourceMismatch(PathBuf),
     #[error("malformed XMP: {0}")]
     Xml(String),
     #[error("XMP has no top-level rdf:Description to hold properties")]
@@ -161,7 +165,7 @@ impl KeywordChange {
 
 /// The format version this build writes into `crema:Version`. A sidecar carrying a higher
 /// one was written by a newer Crema whose edits this build may read but must not rewrite.
-const CREMA_VERSION: u32 = 1;
+const CREMA_VERSION: u32 = 2;
 
 pub(crate) const MINIMAL_DOCUMENT: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="Crema">
  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
@@ -193,14 +197,19 @@ pub fn parse(doc: &str) -> Result<Sidecar, XmpError> {
 /// `crema:Version` when it is not one this build or an older one wrote: a number above
 /// [`CREMA_VERSION`], or anything that is not a number.
 fn newer_version(scan: &scan::Scan) -> Option<String> {
-    let version = scan.found.iter().find_map(|f| match &f.value {
-        Value::Text(text) if f.prop == Prop::Version => Some(text.trim()),
-        _ => None,
-    })?;
-    match version.parse::<u32>() {
-        Ok(n) if n <= CREMA_VERSION => None,
-        _ => Some(version.to_string()),
-    }
+    scan.found
+        .iter()
+        .filter(|found| found.prop == Prop::Version)
+        .find_map(|found| match &found.value {
+            Value::Text(text) => {
+                let version = text.trim();
+                match version.parse::<u32>() {
+                    Ok(n) if n <= CREMA_VERSION => None,
+                    _ => Some(version.to_string()),
+                }
+            }
+            Value::Markup | Value::Items(_) => Some("non-text value".to_string()),
+        })
 }
 
 /// The items of every bag found for `prop`, in document order.
@@ -316,6 +325,14 @@ enum NewValue {
 /// form. Every other byte is copied through, and so are bag items Crema cannot read (see
 /// [`unread_items`]). The document's own line ending and indentation unit are used.
 pub fn patch(doc: &str, change: &SidecarChange) -> Result<String, XmpError> {
+    patch_with_source(doc, change, None)
+}
+
+fn patch_with_source(
+    doc: &str,
+    change: &SidecarChange,
+    source: Option<&str>,
+) -> Result<String, XmpError> {
     let scan = scan::scan(doc)?;
     let layout = Layout::of(doc);
     let value = |prop: Prop| scan.found.iter().find(|f| f.prop == prop).map(|f| &f.value);
@@ -343,7 +360,8 @@ pub fn patch(doc: &str, change: &SidecarChange) -> Result<String, XmpError> {
             },
         })
         .transpose()?;
-    let touches_crema = change.flag.is_some() || edits.is_some();
+    let touches_crema = (change.flag.is_some() || edits.is_some() || source.is_some())
+        && newer_version(&scan).is_none();
     // Never below what is stored: a flag written by this build must not make a newer
     // Crema's sidecar look like this build's.
     let new_version = match &version {
@@ -376,6 +394,7 @@ pub fn patch(doc: &str, change: &SidecarChange) -> Result<String, XmpError> {
                 .flag
                 .map(|f| NewValue::Text(flag_value(f).to_string())),
             Prop::Edits => edits.clone().map(NewValue::Text),
+            Prop::SourceFile => source.map(|source| NewValue::Text(source.to_string())),
             Prop::Subject => bag(subject.clone()),
             Prop::HierarchicalSubject => bag(hierarchical.clone()),
         }
@@ -666,7 +685,7 @@ pub fn write_batch(jobs: &[(&Asset, &SidecarChange)]) -> Vec<Result<Sidecar, Xmp
         sweep_stale_temps(&dir);
         let mut staged: Vec<Staged> = Vec::new();
         let mut written = false;
-        for index in indices {
+        for &index in &indices {
             let (asset, change) = jobs[index];
             let path = follow_links(&asset.sidecar_path());
             let old = asset.old_sidecar_path().map(|old| follow_links(&old));
@@ -679,10 +698,15 @@ pub fn write_batch(jobs: &[(&Asset, &SidecarChange)]) -> Vec<Result<Sidecar, Xmp
             results[index] = stage(index, asset, change, path, &mut staged);
         }
         written |= commit(&dir, &mut staged, &mut results);
-        if written {
-            // A failed directory fsync is the only way the batch's renames could still be
-            // lost in a crash, and it is rare enough that it does not change the results.
-            let _ = flush_drive(&dir);
+        if written && let Err(error) = flush_drive(&dir) {
+            for index in indices {
+                if results[index].as_ref().is_some_and(Result::is_ok) {
+                    results[index] = Some(Err(XmpError::Io {
+                        path: jobs[index].0.sidecar_path(),
+                        source: io::Error::new(error.kind(), error.to_string()),
+                    }));
+                }
+            }
         }
         drop(turn);
     }
@@ -721,6 +745,11 @@ fn stage(
     if current.as_deref() == Some(patched.as_str()) {
         return Some(parse(&patched));
     }
+    let source = source_file(asset);
+    let patched = match patch_with_source(&patched, &SidecarChange::default(), Some(&source)) {
+        Ok(patched) => patched,
+        Err(e) => return Some(Err(e)),
+    };
     match write_temp(&path, patched.as_bytes()) {
         Ok(tmp) => {
             staged.push(Staged {
@@ -774,15 +803,14 @@ fn commit(
     written
 }
 
-/// An exclusive advisory lock on `dir`, held until the handle drops. `None` on a filesystem
-/// without locks, where writers fall back to racing as they did before. Waits up to
-/// [`LOCK_WAIT`] for another process to let go.
-fn lock_dir(dir: &Path) -> io::Result<Option<fs::File>> {
+/// An exclusive advisory lock on `dir`, held until the handle drops. Waits up to
+/// [`LOCK_WAIT`] for another process to let go. Filesystems without locks are refused.
+fn lock_dir(dir: &Path) -> io::Result<fs::File> {
     let handle = fs::File::open(dir)?;
     let deadline = Instant::now() + LOCK_WAIT;
     loop {
         match handle.try_lock() {
-            Ok(()) => return Ok(Some(handle)),
+            Ok(()) => return Ok(handle),
             Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
                 thread::sleep(Duration::from_millis(20));
             }
@@ -795,7 +823,12 @@ fn lock_dir(dir: &Path) -> io::Result<Option<fs::File>> {
                     ),
                 ));
             }
-            Err(fs::TryLockError::Error(e)) if locks_unsupported(&e) => return Ok(None),
+            Err(fs::TryLockError::Error(e)) if locks_unsupported(&e) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "this filesystem cannot lock the folder; sidecars cannot be written safely",
+                ));
+            }
             Err(fs::TryLockError::Error(e)) => return Err(e),
         }
     }
@@ -832,13 +865,15 @@ fn parent_dir(path: &Path) -> &Path {
 }
 
 fn current_document(asset: &Asset) -> Result<Option<String>, XmpError> {
-    if let Some(doc) = read_sidecar(&asset.sidecar_path())?.text() {
-        return Ok(Some(doc));
+    let path = asset.sidecar_path();
+    if let Some(doc) = read_sidecar(&path)?.text() {
+        return Ok(Some(owned_document(asset, &path, doc)?));
     }
+    refuse_ambiguous_sidecar(asset)?;
     if let Some(old) = asset.old_sidecar_path()
         && let Some(doc) = read_sidecar(&old)?.text()
     {
-        return Ok(Some(doc));
+        return Ok(Some(owned_document(asset, &old, doc)?));
     }
     embedded_document(asset)
 }
@@ -856,16 +891,80 @@ fn current_document_for_write(asset: &Asset) -> Result<Option<String>, XmpError>
                 thread::sleep(Duration::from_millis(50));
             }
             SidecarFile::Empty => return Err(XmpError::Empty(path)),
-            SidecarFile::Text(doc) => return Ok(Some(doc)),
+            SidecarFile::Text(doc) => return Ok(Some(owned_document(asset, &path, doc)?)),
             SidecarFile::Missing => break,
         }
     }
+    refuse_ambiguous_sidecar(asset)?;
     if let Some(old) = asset.old_sidecar_path()
         && let Some(doc) = read_sidecar(&old)?.text()
     {
-        return Ok(Some(doc));
+        return Ok(Some(owned_document(asset, &old, doc)?));
     }
     embedded_document(asset)
+}
+
+fn source_file(asset: &Asset) -> String {
+    let bytes = fold_name(asset.primary().name());
+    match std::str::from_utf8(&bytes) {
+        Ok(name)
+            if name
+                .chars()
+                .all(|c| !c.is_control() && !matches!(c, '\u{FFFE}' | '\u{FFFF}')) =>
+        {
+            format!("name:{name}")
+        }
+        _ => format!(
+            "bytes:{}",
+            bytes
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        ),
+    }
+}
+
+fn owned_document(asset: &Asset, path: &Path, doc: String) -> Result<String, XmpError> {
+    let mut canonical = asset.primary().name().to_os_string();
+    canonical.push(".xmp");
+    let assigned = fold_name(path.file_name().unwrap_or_default()) == fold_name(&canonical);
+    if assigned {
+        return Ok(doc);
+    }
+    let scan = scan::scan(&doc)?;
+    let expected = source_file(asset);
+    let sources: Vec<&Value> = scan
+        .found
+        .iter()
+        .filter(|found| found.prop == Prop::SourceFile)
+        .map(|found| &found.value)
+        .collect();
+    if sources
+        .iter()
+        .any(|source| !matches!(source, Value::Text(value) if *value == expected))
+    {
+        return Err(XmpError::SourceMismatch(path.to_path_buf()));
+    }
+    if sources.is_empty()
+        && scan
+            .found
+            .iter()
+            .any(|found| matches!(found.prop, Prop::Edits | Prop::Flag | Prop::Version))
+    {
+        return Err(XmpError::AmbiguousOwner(path.to_path_buf()));
+    }
+    Ok(doc)
+}
+
+fn refuse_ambiguous_sidecar(asset: &Asset) -> Result<(), XmpError> {
+    let Some(path) = asset.ambiguous_sidecar_path() else {
+        return Ok(());
+    };
+    match fs::symlink_metadata(&path) {
+        Ok(_) => Err(XmpError::AmbiguousOwner(path)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(XmpError::Io { path, source }),
+    }
 }
 
 enum SidecarFile {
@@ -910,10 +1009,9 @@ fn embedded_document(asset: &Asset) -> Result<Option<String>, XmpError> {
 /// Writes to a temporary file beside `path`, flushes it to the drive, renames it into place,
 /// and flushes the directory, so a crash leaves either the old file or the new one. An
 /// existing file keeps its permissions, and one that is read-only is left alone with an
-/// error. When `path` is a symlink, the link stays and the file it points to is replaced,
-/// beside itself.
+/// error. A final symlink is replaced at `path`; its target is never replaced. Sidecar
+/// writes resolve their intentional links before reaching this boundary.
 pub fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let path = &follow_links(path);
     let dir = parent_dir(path);
     sweep_stale_temps(dir);
     let tmp = write_temp(path, bytes)?;
@@ -951,7 +1049,7 @@ const O_SYNC: i32 = 0x80;
 
 /// Writes `bytes` to a new temporary file beside `path`, through to the drive, and returns
 /// its path. Refuses when `path` exists and is read-only.
-fn write_temp(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
+pub(crate) fn write_temp(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let dir = parent_dir(path);
     let existing = match fs::OpenOptions::new().write(true).open(path) {
@@ -959,25 +1057,31 @@ fn write_temp(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
-    let suffix = format!(
-        "{TEMP_MARKER}{}-{}.tmp",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    );
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let room = NAME_MAX - 1 - suffix.len();
-    let mut keep = name.len().min(room);
-    while !name.is_char_boundary(keep) {
-        keep -= 1;
-    }
-    let tmp = dir.join(format!(".{}{suffix}", &name[..keep]));
-    let result = (|| {
-        let mut file = fs::OpenOptions::new()
+    let (tmp, mut file) = loop {
+        let suffix = format!(
+            "{TEMP_MARKER}{}-{}.tmp",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        let room = NAME_MAX - 1 - suffix.len();
+        let mut keep = name.len().min(room);
+        while !name.is_char_boundary(keep) {
+            keep -= 1;
+        }
+        let tmp = dir.join(format!(".{}{suffix}", &name[..keep]));
+        match fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .custom_flags(O_SYNC)
-            .open(&tmp)?;
+            .open(&tmp)
+        {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let result = (|| {
         if let Some(meta) = &existing {
             file.set_permissions(meta.permissions())?;
         }
@@ -1029,5 +1133,39 @@ fn sweep_stale_temps(dir: &Path) {
         if stale {
             let _ = fs::remove_file(entry.path());
         }
+    }
+}
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::*;
+    use crema_core::{File, SidecarName};
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    #[test]
+    fn source_identity_preserves_non_utf8_bytes_and_normalizes_valid_names() {
+        let asset = |name| Asset::Single {
+            file: File::new(PathBuf::from(name)).unwrap(),
+            sidecar: SidecarName::Stem,
+        };
+        let invalid = asset(OsString::from_vec(b"PHOTO\xff.ORF".to_vec()));
+        assert_eq!(source_file(&invalid), "bytes:70686f746fff2e6f7266");
+        assert_eq!(
+            source_file(&asset("photo\n.ORF".into())),
+            "bytes:70686f746f0a2e6f7266"
+        );
+        assert_eq!(
+            source_file(&asset("photo\u{1}.ORF".into())),
+            "bytes:70686f746f012e6f7266"
+        );
+        assert_eq!(
+            source_file(&asset("photo\u{FFFF}.ORF".into())),
+            "bytes:70686f746fefbfbf2e6f7266"
+        );
+        assert_eq!(
+            source_file(&asset("Caf\u{e9}.ORF".into())),
+            source_file(&asset("Cafe\u{301}.orf".into()))
+        );
     }
 }

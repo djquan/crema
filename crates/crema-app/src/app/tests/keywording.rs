@@ -557,7 +557,7 @@ fn compare_tags_only_the_focused_side() {
 }
 
 #[test]
-fn a_keyword_write_changes_only_the_keyword_bags_of_a_lightroom_sidecar() {
+fn a_keyword_write_preserves_everything_beyond_keyword_bags_and_source_ownership() {
     let mut h = Harness::fixtures();
     let before = fs::read_to_string(h.path("DSC00294.xmp")).unwrap();
     h.click(0, Mods::NONE);
@@ -574,7 +574,11 @@ fn a_keyword_write_changes_only_the_keyword_bags_of_a_lightroom_sidecar() {
     stripped.replace_range(start..end, "");
     stripped.replace_range(at..at + declaration.len(), "");
     assert_eq!(
-        stripped, before,
+        strip_attributes(
+            &stripped,
+            &["xmlns:crema", "crema:Version", "crema:SourceFile"]
+        ),
+        before,
         "everything else is byte for byte the same"
     );
 }

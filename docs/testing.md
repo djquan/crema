@@ -44,7 +44,7 @@ GitHub Actions runs `.github/workflows/ci.yml` on pushes and pull requests unles
 | `msrv` | `cargo check` on Rust 1.89 |
 | `dependencies` | `cargo deny` for licenses and security advisories |
 
-`deny.toml` lists five maintenance advisory exceptions for transitive dependencies
+`deny.toml` lists six maintenance advisory exceptions for transitive dependencies
 of Iced and image that their current releases still require. Each exception names
 its dependency path. Vulnerability checks remain enabled; remove the exceptions
 when upstream releases stop using those crates.

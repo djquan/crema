@@ -1,8 +1,7 @@
-use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 
-use crema_library::Config;
+use crema_library::{Config, ConfigLease};
 use iced::futures::channel::oneshot;
 
 enum Command {
@@ -15,7 +14,7 @@ pub struct ConfigWriter {
 }
 
 impl ConfigWriter {
-    pub fn new(path: PathBuf, saved: impl Fn(Result<(), String>) + Send + 'static) -> Self {
+    pub fn new(lease: ConfigLease, saved: impl Fn(Result<(), String>) + Send + 'static) -> Self {
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
             let mut latest: Option<Box<Config>> = None;
@@ -27,13 +26,13 @@ impl ConfigWriter {
                         result = latest
                             .as_ref()
                             .unwrap()
-                            .save(&path)
+                            .save(lease.path())
                             .map_err(|e| e.to_string());
                         saved(result.clone());
                     }
                     Command::Flush(reply) => {
                         if let Some(config) = &latest {
-                            result = config.save(&path).map_err(|e| e.to_string());
+                            result = config.save(lease.path()).map_err(|e| e.to_string());
                         }
                         let _ = reply.send(result.clone());
                     }
@@ -65,7 +64,7 @@ mod tests {
     fn the_latest_album_snapshot_is_durable_after_flush() {
         let dir = TempDir::new("ordered-settings");
         let path = dir.path().join("config.toml");
-        let writer = ConfigWriter::new(path.clone(), |_| {});
+        let writer = ConfigWriter::new(ConfigLease::acquire(&path).unwrap(), |_| {});
         let mut config = Config::default();
         for i in 0..40 {
             config
@@ -89,9 +88,9 @@ mod tests {
     fn a_failed_save_keeps_the_latest_snapshot_for_retry() {
         let dir = TempDir::new("retry-settings");
         let parent = dir.path().join("settings");
-        std::fs::write(&parent, "blocks directory").unwrap();
         let path = parent.join("config.toml");
-        let writer = ConfigWriter::new(path.clone(), |_| {});
+        let writer = ConfigWriter::new(ConfigLease::acquire(&path).unwrap(), |_| {});
+        std::fs::create_dir(&path).unwrap();
         let mut config = Config::default();
         config
             .organization
@@ -108,10 +107,49 @@ mod tests {
                 .unwrap()
                 .is_err()
         );
-        std::fs::remove_file(&parent).unwrap();
+        std::fs::remove_dir(&path).unwrap();
         iced::futures::executor::block_on(writer.flush())
             .unwrap()
             .unwrap();
+        assert_eq!(Config::load(&path).config, config);
+    }
+
+    #[test]
+    fn a_config_lease_stays_held_until_the_writer_finishes() {
+        let dir = TempDir::new("settings-lease-lifetime");
+        let path = dir.path().join("config.toml");
+        let (saved, observed) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let writer = ConfigWriter::new(ConfigLease::acquire(&path).unwrap(), move |result| {
+            saved.send(result).unwrap();
+            released.recv().unwrap();
+        });
+        let config = Config::default();
+        writer.submit(Box::new(config.clone()));
+        observed
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        drop(writer);
+        assert!(matches!(
+            ConfigLease::acquire(&path),
+            Err(crema_library::ConfigError::InUse { .. })
+        ));
+        release.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let _lease = loop {
+            match ConfigLease::acquire(&path) {
+                Ok(lease) => break lease,
+                Err(crema_library::ConfigError::InUse { .. }) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the finished writer releases its lease"
+                    );
+                    thread::yield_now();
+                }
+                Err(error) => panic!("{error}"),
+            }
+        };
         assert_eq!(Config::load(&path).config, config);
     }
 }

@@ -19,6 +19,8 @@ pub struct Library {
     assets: Vec<Asset>,
     meta: Metadata,
     sidecar_mtimes: HashMap<AssetId, Option<SystemTime>>,
+    revisions: HashMap<AssetId, u64>,
+    next_revision: u64,
     by_id: HashMap<AssetId, usize>,
     shown: Vec<AssetId>,
     position: HashMap<AssetId, usize>,
@@ -35,6 +37,7 @@ impl Library {
         } in arrivals
         {
             let id = scanned.asset.id();
+            self.revise(id);
             self.meta.insert(id, scanned.meta);
             self.sidecar_mtimes.insert(id, sidecar_mtime);
             match self.by_id.get(&id) {
@@ -50,6 +53,7 @@ impl Library {
     pub fn remove(&mut self, ids: &[AssetId]) {
         for id in ids {
             self.meta.remove(id);
+            self.revisions.remove(id);
             self.sidecar_mtimes.remove(id);
         }
         self.assets.retain(|a| !ids.contains(&a.id()));
@@ -118,7 +122,19 @@ impl Library {
     }
 
     pub fn meta_mut(&mut self, id: AssetId) -> Option<&mut AssetMeta> {
+        if self.meta.contains_key(&id) {
+            self.revise(id);
+        }
         self.meta.get_mut(&id)
+    }
+
+    pub fn revision(&self, id: AssetId) -> Option<u64> {
+        self.revisions.get(&id).copied()
+    }
+
+    fn revise(&mut self, id: AssetId) {
+        self.next_revision += 1;
+        self.revisions.insert(id, self.next_revision);
     }
 
     pub fn sidecar_mtime(&self, id: AssetId) -> Option<SystemTime> {

@@ -60,13 +60,13 @@ Each kind of work has its own policy, because each has a different idea of what 
 | Sidecar writes | Never dropped, batched by folder, retried on failure | `writer.rs` |
 | Settings writes | Ordered snapshots through one writer, with the latest snapshot retained for retry and flushed before normal exit | `config_writer.rs` |
 | Auto adjustment | Background analysis with bounded image statistics and trial renders; results apply only to the matching viewer session and request | `shell.rs`, `disk.rs`, `crema-pipeline/src/auto.rs` |
-| Export | A cancellable batch that writes temps, then renames | `crema-library/src/export.rs` |
+| Export | A cancellable batch that publishes completed temps without replacing files, with exclusive streaming on filesystems without hard links | `crema-library/src/export.rs` |
 
 Pictures over 64 MP are held at one third size and read at full size by region when you zoom, which keeps a panorama from holding gigabytes of floats.
 
 ## Why sidecars instead of a database
 
-A database would be faster to query, and it would also be one more thing to lose, migrate, and keep in sync. Sidecars move with the photos and other tools can read them. They are harder to write safely, so `crema_io::xmp` patches the file's text in place and keeps everything it does not understand. A write takes a per-folder lock and merges against what is on disk, so another app's changes survive. [Sidecars](sidecars.md) has the details.
+A database would be faster to query, and it would also be one more thing to lose, migrate, and keep in sync. Sidecars move with the photos and other tools can read them. They are harder to write safely, so `crema_io::xmp` patches the existing document without reserializing it and keeps everything it does not understand. A write takes a per-folder lock and merges against the document read at write time. The lock coordinates Crema writers. Other editors may not honor it, so simultaneous saves to the same sidecar are unsupported. [Sidecars](sidecars.md) has the ownership and migration rules.
 
 ## Why albums live in settings
 

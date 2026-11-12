@@ -24,7 +24,7 @@ The workflow follows Nitro, the Mac photo editor from Gentlemen Coders: cull in 
 | Encoded | `jpg`, `jpeg`, `png`, `tif`, `tiff` | Treated as sRGB. Embedded profiles are ignored. |
 | HEIC | `heic`, `heif`, `hif` | 4:2:0 and monochrome HEVC stills. See the limits below. |
 
-A RAW and a JPEG with the same name form one asset. The grid marks these pairs with `R+J`; standalone RAW files have no format badge. Press `R` in the viewer to switch sides.
+A RAW and a JPEG with the same name form one asset unless the JPEG already has its own file-specific sidecar. Edited JPEGs stay independent. The grid marks pairs with `R+J`; standalone RAW files have no format badge. Press `R` in the viewer to switch sides of a pair.
 
 ## Build and run
 
@@ -121,6 +121,7 @@ crema lookcheck <dir> [--limit N] [--cache <dir>] [--look none|ev,contrast,skew,
 - [Organize your photos](docs/organization.md) covers folders, manual albums, smart albums, and backups.
 - [Sidecars](docs/sidecars.md) is the on-disk format reference.
 - [Testing](docs/testing.md) covers the test suite and the scripts that drive the real app.
+- [Production readiness](docs/production-readiness.md) records the safety fixes, sidecar migration, and remaining adoption limits.
 - [AGENTS.md](AGENTS.md) holds the rules for anyone changing the code, human or not.
 
 ## License

@@ -5,6 +5,7 @@ ignore = [
     { id = "RUSTSEC-2026-0370", reason = "zvariant is transitive through Iced's mundy dependency; replacing it requires mundy to migrate to zbus 6." },
     { id = "RUSTSEC-2026-0371", reason = "zbus_names is transitive through Iced's mundy dependency; replacing it requires mundy to migrate to zbus 6." },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive is transitive through Iced's mundy dependency; replacing it requires mundy to migrate to zbus 6." },
+    { id = "RUSTSEC-2026-0441", reason = "pin-utils is unmaintained, with no vulnerability reported. It is transitive through wasmtimer in Iced's WebAssembly backend and is absent from the native macOS dependency graph; remove this exception when upstream replaces it." },
 ]
 
 # Licenses a dependency may carry. Copyleft beyond LGPL and MPL needs a decision first.

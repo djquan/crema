@@ -42,6 +42,8 @@ mod organization;
 pub use organization::{AlbumEdit, AlbumSheet, RuleFlag, RuleRating};
 mod pasting;
 mod saving;
+mod trashing;
+use trashing::Trashing;
 mod viewing;
 
 pub use keywording::{KEYWORD_FIELD, KeywordEdit, KeywordSheet};
@@ -282,6 +284,7 @@ pub struct Reread {
 pub struct Rechecked {
     pub rereads: Vec<Reread>,
     pub failures: Vec<(AssetId, ScanNote)>,
+    pub revisions: HashMap<AssetId, u64>,
 }
 
 /// What asked whether the open folder is still there.
@@ -542,6 +545,7 @@ pub struct ThumbRequest {
 #[derive(Clone, Debug)]
 pub struct Recheck {
     pub id: AssetId,
+    pub revision: u64,
     pub asset: Asset,
     pub known: Option<SystemTime>,
 }
@@ -570,8 +574,6 @@ pub enum Effect {
         generation: u64,
         entries: Vec<Recheck>,
     },
-    /// Forget the sidecar writes still waiting for these assets.
-    DropWrites(Vec<AssetId>),
     /// Write what is waiting now instead of after the debounce, as when quitting.
     FlushWrites,
     /// Send `Message::RootChecked` saying whether `folder` is there, after `by`'s delay.
@@ -684,6 +686,7 @@ pub struct App {
     pub(crate) sidebar: bool,
     pub(crate) folder_input: String,
     saves: Saves,
+    trashing: Option<Trashing>,
     quit: Option<Quit>,
     pub(crate) notice: Option<Notice>,
     next_notice: u64,
@@ -770,6 +773,7 @@ impl App {
             sidebar: true,
             folder_input: String::new(),
             saves: Saves::default(),
+            trashing: None,
             quit: None,
             notice: None,
             next_notice: 0,
@@ -820,6 +824,7 @@ impl App {
 
     pub fn update(&mut self, message: Message) -> Vec<Effect> {
         let mut effects = self.handle(message);
+        effects.extend(self.continue_trash());
         if !matches!(self.route, Route::Grid) || self.picking_folder || self.quit.is_some() {
             self.dismiss_photo_context();
         }
@@ -860,6 +865,19 @@ impl App {
     }
 
     fn handle(&mut self, message: Message) -> Vec<Effect> {
+        if self.trashing.is_some() {
+            if matches!(
+                message,
+                Message::Action(Action::Cancel)
+                    | Message::Key(KeySpec::Named(iced::keyboard::key::Named::Escape), _)
+            ) {
+                self.cancel_trash();
+                return Vec::new();
+            }
+            if !trashing::background(&message) {
+                return Vec::new();
+            }
+        }
         if matches!(
             message,
             Message::WindowResized(_)
@@ -1102,10 +1120,17 @@ impl App {
                 Vec::new()
             }
             Message::StopExportAndQuit => self.stop_export_and_quit(),
-            Message::Reread { generation, read } => {
+            Message::Reread {
+                generation,
+                mut read,
+            } => {
                 if generation != self.scan_generation {
                     return Vec::new();
                 }
+                let current =
+                    |id: &AssetId| self.library.revision(*id) == read.revisions.get(id).copied();
+                read.rereads.retain(|reread| current(&reread.id));
+                read.failures.retain(|(id, _)| current(id));
                 let mut effects = self.adopt(read.rereads);
                 let failed = !read.failures.is_empty();
                 for (id, note) in read.failures {
@@ -1120,6 +1145,7 @@ impl App {
                 effects
             }
             Message::Trashed(results) => {
+                let quit_after = self.trashing.take().is_some_and(|trash| trash.quit_after);
                 let mut gone = Vec::new();
                 let mut failures = Vec::new();
                 for (id, result) in results {
@@ -1147,10 +1173,14 @@ impl App {
                     };
                     self.tell(Severity::Error, words);
                 }
-                match self.source.clone() {
+                let mut effects = match self.source.clone() {
                     Some(source) if failures.iter().any(|f| f.partial) => self.open_source(source),
                     _ => self.requery(),
+                };
+                if quit_after && failures.is_empty() {
+                    effects.extend(self.request_quit());
                 }
+                effects
             }
             Message::Failed(reason) => {
                 self.tell(Severity::Error, reason);
@@ -1963,6 +1993,7 @@ impl App {
             })
             .map(|(id, asset)| Recheck {
                 id,
+                revision: self.library.revision(id).unwrap(),
                 asset: asset.clone(),
                 known: self.library.sidecar_mtime(id),
             })
@@ -2029,14 +2060,7 @@ impl App {
                 Vec::new()
             }
             Action::Confirm => match self.dialog.take() {
-                Some(Dialog::Trash(ids)) => {
-                    let assets: Vec<(AssetId, Asset)> = ids
-                        .iter()
-                        .filter_map(|&id| self.library.asset(id).map(|a| (id, a.clone())))
-                        .collect();
-                    self.saves.forget(&ids);
-                    vec![Effect::DropWrites(ids), Effect::Trash(assets)]
-                }
+                Some(Dialog::Trash(ids)) => self.begin_trash(ids),
                 Some(Dialog::Export(sheet)) => self.confirm_export(sheet),
                 Some(Dialog::Keywords(sheet)) => self.close_keyword_sheet(*sheet, true),
                 Some(Dialog::PasteSpecial(sheet)) => self.confirm_paste_special(*sheet),

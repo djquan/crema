@@ -136,15 +136,6 @@ impl SidecarWriter {
         self.shared.wake.notify_all();
     }
 
-    /// Drops the writes waiting for `ids`, as for assets about to be trashed. A write
-    /// already running finishes.
-    pub fn cancel(&self, ids: &[AssetId]) {
-        let mut state = lock(&self.shared);
-        for id in ids {
-            state.pending.remove(id);
-        }
-    }
-
     /// Writes everything pending, and everything submitted from now on, without waiting
     /// out the debounce.
     pub fn flush(&self) {
@@ -256,14 +247,19 @@ fn run(shared: &Shared, done: &(impl Fn(Written) + ?Sized)) {
                 vec![Err(failure); jobs.len()]
             }
         };
+        let delivered = panic::catch_unwind(AssertUnwindSafe(|| {
+            for ((id, job), result) in jobs.into_iter().zip(results) {
+                done(Written {
+                    id,
+                    seq: job.seq,
+                    result,
+                });
+            }
+        }));
         lock(shared).busy.remove(&folder);
         shared.wake.notify_all();
-        for ((id, job), result) in jobs.into_iter().zip(results) {
-            done(Written {
-                id,
-                seq: job.seq,
-                result,
-            });
+        if let Err(payload) = delivered {
+            panic::resume_unwind(payload);
         }
     }
 }
@@ -464,26 +460,6 @@ mod tests {
     }
 
     #[test]
-    fn a_cancelled_write_never_runs() {
-        let dir = TempDir::new("writer-cancel");
-        let a = asset_at(&dir.copy("IMG_4002.JPG"));
-        let b = asset_at(&dir.copy("IMG_4095.DNG"));
-        let (tx, rx) = mpsc::channel();
-        let writer = SidecarWriter::new(Duration::from_secs(60), move |w| tx.send(w).unwrap());
-        writer.submit(a.id(), a.clone(), rate(2), 1);
-        writer.submit(b.id(), b.clone(), rate(3), 2);
-        writer.cancel(&[a.id()]);
-        drop(writer);
-        let ids: Vec<AssetId> = rx.into_iter().map(|w| w.id).collect();
-        assert_eq!(ids, [b.id()]);
-        assert!(
-            !a.sidecar_path().exists(),
-            "no sidecar for the cancelled write"
-        );
-        assert_eq!(xmp::read(&b).unwrap().rating, Rating::new(3).unwrap());
-    }
-
-    #[test]
     fn a_write_that_panics_fails_its_jobs_and_frees_its_folder() {
         use std::sync::atomic::{AtomicBool, Ordering};
         static PANICKED: AtomicBool = AtomicBool::new(false);
@@ -581,7 +557,7 @@ mod tests {
         );
     }
 
-    const NEWER_EDITS: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:crema="https://crema.photo/ns/1.0/" xmp:Rating="1" crema:Version="2" crema:Edits="{}"/></rdf:RDF></x:xmpmeta>"#;
+    const NEWER_EDITS: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:crema="https://crema.photo/ns/1.0/" xmp:Rating="1" crema:Version="3" crema:Edits="{}"/></rdf:RDF></x:xmpmeta>"#;
 
     fn failure_of(asset: &Asset, change: SidecarChange) -> WriteFailure {
         let (tx, rx) = mpsc::channel();
@@ -604,7 +580,7 @@ mod tests {
         assert_eq!(failure.cause, Cause::EditsLocked);
         assert_eq!(
             failure.reason,
-            "the sidecar's edits were written by a newer Crema (version 2) and can only be read"
+            "the sidecar's edits were written by a newer Crema (version 3) and can only be read"
         );
 
         fs::write(asset.sidecar_path(), "").unwrap();
@@ -674,5 +650,80 @@ mod tests {
         writer.submit(asset.id(), asset.clone(), rate(2), 1);
         drop(writer);
         assert_eq!(xmp::read(&asset).unwrap().rating, Rating::new(2).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod readiness_tests {
+    use super::*;
+    use crate::testing::{TempDir, asset_at};
+    use crema_core::Rating;
+    use std::sync::mpsc;
+
+    #[test]
+    fn a_folders_write_acknowledgements_arrive_in_write_order() {
+        let dir = TempDir::new("writer-order");
+        let path = dir.path().join("A.JPG");
+        image::RgbImage::from_pixel(8, 8, image::Rgb([80, 90, 100]))
+            .save(&path)
+            .unwrap();
+        let asset = asset_at(&path);
+        let (entered, blocked) = mpsc::channel();
+        let (go, wait) = mpsc::channel();
+        let wait = Mutex::new(wait);
+        let (tx, rx) = mpsc::channel();
+        let writer = SidecarWriter::new(Duration::ZERO, move |written| {
+            if written.seq == 1 {
+                entered.send(()).unwrap();
+                wait.lock().unwrap().recv().unwrap();
+            }
+            tx.send(written).unwrap();
+        });
+        let rate = |n| SidecarChange {
+            rating: Rating::new(n),
+            ..Default::default()
+        };
+        writer.submit(asset.id(), asset.clone(), rate(1), 1);
+        blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+        writer.submit(asset.id(), asset.clone(), rate(2), 2);
+        let early = rx.recv_timeout(Duration::from_millis(200)).ok();
+        go.send(()).unwrap();
+        drop(writer);
+        let order: Vec<u64> = early.into_iter().chain(rx).map(|w| w.seq).collect();
+        assert_eq!(
+            order,
+            [1, 2],
+            "a newer save must not be acknowledged before an older one"
+        );
+        assert_eq!(xmp::read(&asset).unwrap().rating.stars(), 2);
+    }
+
+    #[test]
+    fn a_panicked_acknowledgement_does_not_leave_the_folder_busy() {
+        let dir = TempDir::new("writer-ack-panic");
+        let path = dir.path().join("A.JPG");
+        image::RgbImage::from_pixel(8, 8, image::Rgb([80, 90, 100]))
+            .save(&path)
+            .unwrap();
+        let asset = asset_at(&path);
+        let (entered, failed) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        let writer = SidecarWriter::new(Duration::ZERO, move |written| {
+            if written.seq == 1 {
+                entered.send(()).unwrap();
+                panic!("the consumer panicked");
+            }
+            tx.send(written).unwrap();
+        });
+        let rate = |n| SidecarChange {
+            rating: Rating::new(n),
+            ..Default::default()
+        };
+        writer.submit(asset.id(), asset.clone(), rate(1), 1);
+        failed.recv_timeout(Duration::from_secs(5)).unwrap();
+        writer.submit(asset.id(), asset.clone(), rate(2), 2);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap().seq, 2);
+        assert_eq!(xmp::read(&asset).unwrap().rating.stars(), 2);
+        drop(writer);
     }
 }

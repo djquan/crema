@@ -969,7 +969,10 @@ fn undoing_album_removal_restores_real_files_and_persists_through_the_settings_w
     );
     assert!(!h.dir.path().join("b/two.xmp").exists());
     let config = h.dir.path().join("writer/config.toml");
-    let writer = crate::config_writer::ConfigWriter::new(config.clone(), |_| {});
+    let writer = crate::config_writer::ConfigWriter::new(
+        crema_library::ConfigLease::acquire(&config).unwrap(),
+        |_| {},
+    );
     for snapshot in &h.saved {
         writer.submit(Box::new(snapshot.clone()));
     }
@@ -1239,10 +1242,11 @@ fn retry_after_a_failed_removal_save_writes_the_current_restored_membership() {
     h.click(0, Mods::NONE);
     h.send(Message::RemoveFromAlbum);
     let parent = h.dir.path().join("blocked-settings");
-    fs::write(&parent, "blocks config directory").unwrap();
     let path = parent.join("config.toml");
+    let lease = crema_library::ConfigLease::acquire(&path).unwrap();
+    fs::create_dir(&path).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
-    let writer = crate::config_writer::ConfigWriter::new(path.clone(), move |result| {
+    let writer = crate::config_writer::ConfigWriter::new(lease, move |result| {
         tx.send(result).unwrap();
     });
     writer.submit(Box::new(h.app.config.clone()));
@@ -1254,7 +1258,7 @@ fn retry_after_a_failed_removal_save_writes_the_current_restored_membership() {
     assert_eq!(members(&h, id), before);
     assert!(h.app.removed_album_members.is_none());
     assert!(h.app.settings_error.is_some());
-    fs::remove_file(&parent).unwrap();
+    fs::remove_dir(&path).unwrap();
     let effects = h.app.update(Message::RetrySettings);
     for effect in effects {
         match effect {

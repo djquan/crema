@@ -640,3 +640,347 @@ fn stems_differing_only_by_unicode_normalization_never_share_a_sidecar() {
     dir.write("Cafe\u{301}.png", b"not decoded here");
     assert_independent_sidecars(&dir, &["Caf\u{e9}.JPG", "Cafe\u{301}.png"]);
 }
+
+#[test]
+fn a_raws_full_name_sidecar_survives_adding_and_removing_a_raw_sibling() {
+    let dir = TempDir::new("stable-raw-sidecar");
+    let raw = dir.copy_fixture("P8020007.ORF", "A.ORF");
+    dir.copy_fixture("IMG_4095.DNG", "A.DNG");
+    let asset = crema_library::asset_of(&raw).unwrap().unwrap();
+    let mut edits = EditParams::default();
+    edits.tone.enabled = true;
+    edits.tone.params.exposure_ev = 1.25;
+    xmp::write(
+        &asset,
+        &SidecarChange {
+            rating: Rating::new(4),
+            flag: Some(Flag::Picked),
+            edits: Some(edits.clone()),
+            ..SidecarChange::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(asset.sidecar_path(), dir.path().join("A.ORF.xmp"));
+    fs::remove_file(dir.path().join("A.DNG")).unwrap();
+    let alone = crema_library::asset_of(&raw).unwrap().unwrap();
+    assert_eq!(alone.sidecar_path(), asset.sidecar_path());
+    assert_eq!(xmp::read(&alone).unwrap().rating, Rating::new(4).unwrap());
+    dir.copy_fixture("IMG_4095.DNG", "A.DNG");
+    let again = crema_library::asset_of(&raw).unwrap().unwrap();
+    assert_eq!(again.sidecar_path(), asset.sidecar_path());
+    assert_eq!(xmp::read(&again).unwrap().flag, Flag::Picked);
+    assert_eq!(xmp::read(&again).unwrap().edits.unwrap(), edits);
+}
+
+#[test]
+fn an_edited_jpeg_keeps_its_identity_when_a_raw_appears() {
+    let dir = TempDir::new("stable-jpeg-pair");
+    let jpeg = dir.copy_fixture("IMG_4002.JPG", "A.JPG");
+    let before = crema_library::asset_of(&jpeg).unwrap().unwrap();
+    let mut edits = EditParams::default();
+    edits.tone.enabled = true;
+    edits.tone.params.exposure_ev = -0.75;
+    xmp::write(
+        &before,
+        &SidecarChange {
+            rating: Rating::new(5),
+            edits: Some(edits.clone()),
+            ..SidecarChange::default()
+        },
+    )
+    .unwrap();
+    let raw = dir.copy_fixture("P8020007.ORF", "A.ORF");
+    let after = crema_library::asset_of(&jpeg).unwrap().unwrap();
+    assert_eq!(after.id(), before.id());
+    assert_eq!(after.sidecar_path(), before.sidecar_path());
+    assert!(matches!(after, Asset::Single { .. }));
+    assert_eq!(xmp::read(&after).unwrap().rating, Rating::new(5).unwrap());
+    assert_eq!(xmp::read(&after).unwrap().edits.unwrap(), edits);
+    let raw_asset = crema_library::asset_of(&raw).unwrap().unwrap();
+    assert_eq!(
+        xmp::read(&raw_asset).unwrap().edits.unwrap(),
+        EditParams::default()
+    );
+    assert!(matches!(raw_asset, Asset::Single { .. }));
+    assert_eq!(raw_asset.sidecar_path(), dir.path().join("A.ORF.xmp"));
+    xmp::write(
+        &raw_asset,
+        &SidecarChange {
+            rating: Rating::new(2),
+            ..SidecarChange::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(xmp::read(&after).unwrap().rating, Rating::new(5).unwrap());
+    fs::remove_file(raw).unwrap();
+    assert_eq!(
+        xmp::read(&crema_library::asset_of(&jpeg).unwrap().unwrap())
+            .unwrap()
+            .rating,
+        Rating::new(5).unwrap()
+    );
+}
+
+#[test]
+fn a_shared_legacy_sidecar_is_refused_even_when_it_appears_after_grouping() {
+    let dir = TempDir::new("ambiguous-legacy");
+    let raw = dir.copy_fixture("P8020007.ORF", "A.ORF");
+    dir.copy_fixture("IMG_4095.DNG", "A.DNG");
+    let asset = crema_library::asset_of(&raw).unwrap().unwrap();
+    assert_eq!(xmp::read(&asset).unwrap().rating, Rating::UNRATED);
+    let legacy = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="5"/></rdf:RDF></x:xmpmeta>"#;
+    dir.write("A.xmp", legacy);
+    assert!(
+        xmp::read(&asset)
+            .unwrap_err()
+            .to_string()
+            .contains("ambiguous")
+    );
+    assert!(
+        xmp::write(
+            &asset,
+            &SidecarChange {
+                rating: Rating::new(2),
+                ..SidecarChange::default()
+            }
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("ambiguous")
+    );
+    assert_eq!(fs::read(dir.path().join("A.xmp")).unwrap(), legacy);
+    assert!(!dir.path().join("A.ORF.xmp").exists());
+    let batches = scan_all(&[root(dir.path(), false)]);
+    assert!(
+        batches
+            .iter()
+            .flat_map(|batch| &batch.warnings)
+            .any(|warning| warning.to_string().contains("ambiguous"))
+    );
+    fs::rename(dir.path().join("A.xmp"), dir.path().join("A.ORF.xmp")).unwrap();
+    assert_eq!(xmp::read(&asset).unwrap().rating, Rating::new(5).unwrap());
+}
+
+#[test]
+fn a_split_raw_never_imports_the_jpegs_legacy_sidecar() {
+    let dir = TempDir::new("split-legacy-owner");
+    let jpeg = dir.copy_fixture("IMG_4002.JPG", "A.JPG");
+    let raw = dir.copy_fixture("P8020007.ORF", "A.ORF");
+    let legacy = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="5"/></rdf:RDF></x:xmpmeta>"#;
+    dir.write("A.JPG.xmp", legacy);
+    dir.write("A.xmp", legacy);
+    let raw_asset = crema_library::asset_of(&raw).unwrap().unwrap();
+    assert!(xmp::read(&raw_asset).is_err());
+    assert!(
+        xmp::write(
+            &raw_asset,
+            &SidecarChange {
+                rating: Rating::new(2),
+                ..SidecarChange::default()
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(
+        xmp::read(&crema_library::asset_of(&jpeg).unwrap().unwrap())
+            .unwrap()
+            .rating,
+        Rating::new(5).unwrap()
+    );
+    assert_eq!(fs::read(dir.path().join("A.xmp")).unwrap(), legacy);
+}
+
+#[test]
+fn adding_a_raw_sibling_refuses_to_fork_a_legacy_edit() {
+    let dir = TempDir::new("legacy-raw-transition");
+    let raw = dir.copy_fixture("P8020007.ORF", "A.ORF");
+    let original = crema_library::asset_of(&raw).unwrap().unwrap();
+    xmp::write(
+        &original,
+        &SidecarChange {
+            rating: Rating::new(5),
+            ..SidecarChange::default()
+        },
+    )
+    .unwrap();
+    let before = fs::read(original.sidecar_path()).unwrap();
+    let sibling = dir.copy_fixture("IMG_4095.DNG", "A.DNG");
+    let ambiguous = crema_library::asset_of(&raw).unwrap().unwrap();
+    assert!(xmp::read(&ambiguous).is_err());
+    assert!(
+        xmp::write(
+            &ambiguous,
+            &SidecarChange {
+                rating: Rating::new(2),
+                ..SidecarChange::default()
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read(original.sidecar_path()).unwrap(), before);
+    assert!(!ambiguous.sidecar_path().exists());
+    fs::remove_file(sibling).unwrap();
+    let restored = crema_library::asset_of(&raw).unwrap().unwrap();
+    assert_eq!(
+        xmp::read(&restored).unwrap().rating,
+        Rating::new(5).unwrap()
+    );
+}
+
+#[test]
+fn legacy_jpeg_edits_are_never_applied_to_a_raw_that_arrives_later() {
+    let dir = TempDir::new("legacy-jpeg-raw-owner");
+    dir.copy_fixture("IMG_4002.JPG", "A.JPG");
+    let legacy = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:crema="https://crema.photo/ns/1.0/" crema:Edits="[tone]&#xA;enabled = true&#xA;[tone.params]&#xA;exposure_ev = 1.0&#xA;"/></rdf:RDF></x:xmpmeta>"#;
+    dir.write("A.xmp", legacy);
+    let raw = dir.copy_fixture("P8020007.ORF", "A.ORF");
+    let asset = crema_library::asset_of(&raw).unwrap().unwrap();
+    assert!(xmp::read(&asset).is_err());
+    assert!(
+        xmp::write(
+            &asset,
+            &SidecarChange {
+                edits: Some(EditParams::default()),
+                ..SidecarChange::default()
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read(dir.path().join("A.xmp")).unwrap(), legacy);
+}
+
+#[test]
+fn new_pair_edits_record_their_owner_and_reopen_without_assignment() {
+    let dir = TempDir::new("pair-edits-owner");
+    dir.copy_fixture("IMG_4002.JPG", "A.JPG");
+    let raw = dir.copy_fixture("P8020007.ORF", "A.ORF");
+    let asset = crema_library::asset_of(&raw).unwrap().unwrap();
+    let mut edits = EditParams::default();
+    edits.tone.enabled = true;
+    edits.tone.params.exposure_ev = 1.5;
+    xmp::write(
+        &asset,
+        &SidecarChange {
+            edits: Some(edits.clone()),
+            ..SidecarChange::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        fs::read_to_string(asset.sidecar_path())
+            .unwrap()
+            .contains("SourceFile")
+    );
+    assert_eq!(
+        xmp::read(&crema_library::asset_of(&raw).unwrap().unwrap())
+            .unwrap()
+            .edits
+            .unwrap(),
+        edits
+    );
+    edits.tone.params.exposure_ev = 2.0;
+    xmp::write(
+        &asset,
+        &SidecarChange {
+            edits: Some(edits.clone()),
+            ..SidecarChange::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(xmp::read(&asset).unwrap().edits.unwrap(), edits);
+}
+
+#[test]
+fn a_source_bound_stem_never_moves_to_the_raw_sibling_left_behind() {
+    let dir = TempDir::new("removed-raw-owner");
+    let raw = dir.copy_fixture("P8020007.ORF", "A.ORF");
+    let asset = crema_library::asset_of(&raw).unwrap().unwrap();
+    let mut edits = EditParams::default();
+    edits.tone.enabled = true;
+    edits.tone.params.exposure_ev = 1.5;
+    xmp::write(
+        &asset,
+        &SidecarChange {
+            edits: Some(edits),
+            ..SidecarChange::default()
+        },
+    )
+    .unwrap();
+    let stem = fs::read(asset.sidecar_path()).unwrap();
+    let sibling = dir.copy_fixture("IMG_4095.DNG", "A.DNG");
+    fs::remove_file(raw).unwrap();
+    let survivor = crema_library::asset_of(&sibling).unwrap().unwrap();
+    assert!(xmp::read(&survivor).is_err());
+    assert!(
+        xmp::write(
+            &survivor,
+            &SidecarChange {
+                rating: Rating::new(2),
+                ..SidecarChange::default()
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read(asset.sidecar_path()).unwrap(), stem);
+}
+
+#[test]
+fn old_unbound_crema_edits_require_a_file_specific_assignment() {
+    let dir = TempDir::new("legacy-raw-owner");
+    let raw = dir.copy_fixture("P8020007.ORF", "A.ORF");
+    let legacy = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:crema="https://crema.photo/ns/1.0/" crema:Edits="[tone]&#xA;enabled = true&#xA;[tone.params]&#xA;exposure_ev = 1.0&#xA;"/></rdf:RDF></x:xmpmeta>"#;
+    dir.write("A.xmp", legacy);
+    let asset = crema_library::asset_of(&raw).unwrap().unwrap();
+    assert!(xmp::read(&asset).is_err());
+    assert!(
+        xmp::write(
+            &asset,
+            &SidecarChange {
+                rating: Rating::new(2),
+                ..SidecarChange::default()
+            }
+        )
+        .is_err()
+    );
+    fs::rename(dir.path().join("A.xmp"), dir.path().join("A.ORF.xmp")).unwrap();
+    let assigned = crema_library::asset_of(&raw).unwrap().unwrap();
+    assert_eq!(
+        xmp::read(&assigned)
+            .unwrap()
+            .edits
+            .unwrap()
+            .tone
+            .params
+            .exposure_ev,
+        1.0
+    );
+    xmp::write(
+        &assigned,
+        &SidecarChange {
+            rating: Rating::new(2),
+            ..SidecarChange::default()
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn legacy_crema_culling_without_edits_still_requires_its_owner() {
+    let dir = TempDir::new("legacy-culling-owner");
+    let raw = dir.copy_fixture("P8020007.ORF", "A.ORF");
+    let legacy = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:crema="https://crema.photo/ns/1.0/" xmlns:xmp="http://ns.adobe.com/xap/1.0/" crema:Version="1" crema:Flag="picked" xmp:Rating="5"/></rdf:RDF></x:xmpmeta>"#;
+    dir.write("A.xmp", legacy);
+    let asset = crema_library::asset_of(&raw).unwrap().unwrap();
+    assert!(xmp::read(&asset).is_err());
+    assert!(
+        xmp::write(
+            &asset,
+            &SidecarChange {
+                rating: Rating::new(2),
+                ..SidecarChange::default()
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read(asset.sidecar_path()).unwrap(), legacy);
+}

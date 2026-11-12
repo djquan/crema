@@ -31,6 +31,7 @@ pub(super) enum Prop {
     Version,
     Flag,
     Edits,
+    SourceFile,
     /// `dc:subject`, a bag of flat keywords.
     Subject,
     /// `lr:hierarchicalSubject`, a bag of `Parent|Child` keyword paths.
@@ -40,11 +41,12 @@ pub(super) enum Prop {
 impl Prop {
     /// Insertion order: attributes first, bags last, and `dc:subject` before the hierarchy
     /// that elaborates it.
-    pub(super) const ALL: [Prop; 6] = [
+    pub(super) const ALL: [Prop; 7] = [
         Prop::Rating,
         Prop::Version,
         Prop::Flag,
         Prop::Edits,
+        Prop::SourceFile,
         Prop::Subject,
         Prop::HierarchicalSubject,
     ];
@@ -52,7 +54,7 @@ impl Prop {
     pub(super) fn namespace(self) -> &'static str {
         match self {
             Prop::Rating => XMP_NS,
-            Prop::Version | Prop::Flag | Prop::Edits => CREMA_NS,
+            Prop::Version | Prop::Flag | Prop::Edits | Prop::SourceFile => CREMA_NS,
             Prop::Subject => DC_NS,
             Prop::HierarchicalSubject => LR_NS,
         }
@@ -64,6 +66,7 @@ impl Prop {
             Prop::Version => "Version",
             Prop::Flag => "Flag",
             Prop::Edits => "Edits",
+            Prop::SourceFile => "SourceFile",
             Prop::Subject => "subject",
             Prop::HierarchicalSubject => "hierarchicalSubject",
         }

@@ -53,6 +53,20 @@ impl App {
             (None, Some(Quit::Saving | Quit::StoppingExport)) => {
                 stack![body, self.saving_card()].into()
             }
+            (None, _) if self.trash_progress().is_some() => {
+                let mut card_body =
+                    column![text(self.trash_progress().unwrap()).size(15)].spacing(12);
+                if self.can_cancel_trash() {
+                    card_body = card_body.push(
+                        button(text("Cancel").size(13)).on_press(Message::Action(Action::Cancel)),
+                    );
+                }
+                let card = container(card_body)
+                    .padding(20)
+                    .width(420)
+                    .style(style::dialog);
+                stack![body, opaque(center(card).style(style::backdrop))].into()
+            }
             (None, _) => stack![body].into(),
         };
         album_pointer(

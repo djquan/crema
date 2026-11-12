@@ -6,11 +6,20 @@ Crema stores a picture's ratings, flags, keywords, and edits in an XMP file besi
 
 | Asset | Sidecar |
 | --- | --- |
-| A single RAW | `STEM.xmp` |
-| A RAW and JPEG pair | `STEM.xmp` |
+| A single RAW without a file-specific sidecar | `STEM.xmp` |
+| A RAW and JPEG pair without file-specific sidecars | `STEM.xmp` |
+| An existing file-specific sidecar | `NAME.EXT.xmp`, even when siblings disappear |
 | Any other file | `NAME.EXT.xmp` |
 
 A non-RAW file reads an older `STEM.xmp` when no other asset could own it, and writes `NAME.EXT.xmp` from then on. The old file is never deleted. Names compare case-insensitively after NFC normalization.
+
+A JPEG with its own `NAME.EXT.xmp` stays a separate asset when a matching RAW appears.
+Its edit parameters belong to the JPEG and never transfer to the RAW.
+
+If several images could own an old `STEM.xmp`, Crema reports ambiguous ownership and
+refuses to create replacement metadata for an image without a file-specific sidecar.
+The old sidecar stays untouched. To assign it, rename it to its owner's `NAME.EXT.xmp`.
+An existing file-specific sidecar takes precedence over the ambiguous stem sidecar.
 
 ## Properties
 
@@ -19,7 +28,8 @@ A non-RAW file reads an older `STEM.xmp` when no other asset could own it, and w
 | `xmp:Rating` | Stars, 0 to 5 |
 | `crema:Flag` | Pick or reject state |
 | `crema:Edits` | `EditParams` as TOML |
-| `crema:Version` | The edit format version |
+| `crema:Version` | The edit format version, currently 2 |
+| `crema:SourceFile` | The primary file's normalized name, prefixed with `name:`. Non-UTF-8 names and names with control characters use `bytes:` followed by hex bytes |
 | `dc:subject` | Keyword leaf names |
 | `lr:hierarchicalSubject` | Full keyword paths, with levels joined by `\|` |
 
@@ -33,3 +43,25 @@ The `crema` namespace is `https://crema.photo/ns/1.0/`.
 - A read-only sidecar is refused, not replaced.
 - Writes go to a temp file and rename over the sidecar, under a per-folder lock.
 - A corrupt `crema:Edits` value is kept, not discarded.
+- A changed sidecar records its primary file in `crema:SourceFile`. Another source cannot inherit its stem sidecar after a sibling disappears. A full filename sidecar explicitly assigns ownership.
+- A stem sidecar containing Crema edits, flags, or a version without a source owner is refused. External Lightroom metadata without Crema properties keeps the normal RAW sidecar convention.
+- Legacy rating-only or keyword-only sidecars without Crema markers are indistinguishable from external Lightroom metadata. Their original owner cannot be recovered automatically.
+
+## Assign edits from an older Crema
+
+Version 1 stem sidecars do not identify whether their edits and culling metadata belong to a RAW or a JPEG.
+Crema refuses to guess. To retain those edits, close Crema and assign the sidecar explicitly.
+
+1. Back up the sidecar.
+2. Identify the original image the edits were made for.
+3. Rename `STEM.xmp` to that image's complete filename plus `.xmp`. For example, assign edits made for `A.ORF` to `A.ORF.xmp`.
+4. Reopen the folder. The next changed write records the owner and upgrades the sidecar to version 2.
+
+A stem sidecar whose source name does not match the image is refused. A full filename sidecar is an explicit ownership assignment.
+
+If you rename `A.ORF` and `A.xmp` to `B.ORF` and `B.xmp`, the recorded source still names `A.ORF`.
+To confirm the renamed image owns those edits, rename `B.xmp` to `B.ORF.xmp` and reopen the folder.
+The next changed write records `B.ORF` as the source.
+
+Do not assign a JPEG's edits to a RAW sidecar. Their parameters describe different decoded pixels.
+Older Crema builds treat version 2 edits as read-only.

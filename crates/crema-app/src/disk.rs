@@ -206,6 +206,7 @@ pub fn recheck(entries: Vec<Recheck>) -> Rechecked {
         if mtime == entry.known {
             continue;
         }
+        read.revisions.insert(entry.id, entry.revision);
         match xmp::read(&entry.asset) {
             Ok(sidecar) => read.rereads.push(Reread {
                 id: entry.id,
@@ -578,11 +579,13 @@ mod tests {
             vec![
                 Recheck {
                     id: a.id(),
+                    revision: 0,
                     asset: a.clone(),
                     known: known_a,
                 },
                 Recheck {
                     id: b.id(),
+                    revision: 0,
                     asset: b.clone(),
                     known: known_b,
                 },

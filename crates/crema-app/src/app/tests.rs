@@ -136,9 +136,6 @@ impl Harness {
                 }),
                 Effect::Write { .. } => self.writes.push(effect),
                 Effect::Thumbs { .. } => self.thumbs.push(effect),
-                Effect::DropWrites(ids) => self
-                    .writes
-                    .retain(|write| !matches!(write, Effect::Write { id, .. } if ids.contains(id))),
                 Effect::Trash(assets) => self.trash.push(assets),
                 Effect::SaveConfig(config) => self.saved.push(*config),
                 Effect::ScrollTo(y) => self.scrolls.push(y),
@@ -893,8 +890,6 @@ fn a_focused_text_field_keeps_the_keys_it_passes_on() {
     assert_eq!(h.viewing().as_deref(), Some(FIXTURES[2]));
 }
 
-/// Rates `name` and trashes it before the rating's write lands, then lets the trash take
-/// the files and runs whatever writes are left.
 fn rate_then_trash(h: &mut Harness, name: &str, sidecar: &str) {
     let other = h.id("IMG_4095.DNG");
     h.send(Message::CellPressed(other));
@@ -904,16 +899,29 @@ fn rate_then_trash(h: &mut Harness, name: &str, sidecar: &str) {
     assert_eq!(h.app.writes_pending(), 2);
     h.key("Delete");
     h.key("Enter");
-    assert_eq!(h.trash.len(), 1);
-    assert_eq!(
-        h.app.writes_pending(),
-        1,
-        "only the other asset's write is left"
-    );
-    fs::remove_file(h.path(name)).unwrap();
+    assert!(h.trash.is_empty(), "the move waits for the write");
+    assert_eq!(h.app.writes_pending(), 2, "both changes stay tracked");
     h.flush_writes();
-    assert_eq!(h.app.notice, None, "no error for a file the trash took");
-    assert!(!h.path(sidecar).exists(), "no sidecar left behind");
+    assert_eq!(h.trash.len(), 1);
+    let batches = std::mem::take(&mut h.trash);
+    for batch in batches {
+        for (id, asset) in batch {
+            assert_eq!(xmp::read(&asset).unwrap().rating, Rating::MAX);
+            let result = disk::trash_paths(&asset)
+                .into_iter()
+                .try_for_each(fs::remove_file)
+                .map_err(|e| TrashFailure {
+                    reason: e.to_string(),
+                    partial: true,
+                });
+            h.send(Message::Trashed(vec![(id, result)]));
+        }
+    }
+    h.flush_writes();
+    assert!(
+        !h.path(sidecar).exists(),
+        "no sidecar recreated after the move"
+    );
     assert_eq!(
         xmp::read(h.app.library.asset(other).unwrap())
             .unwrap()
@@ -925,19 +933,19 @@ fn rate_then_trash(h: &mut Harness, name: &str, sidecar: &str) {
 }
 
 #[test]
-fn trashing_an_asset_drops_its_pending_jpeg_write() {
+fn trashing_an_asset_waits_for_its_pending_jpeg_write() {
     let mut h = Harness::fixtures();
     rate_then_trash(&mut h, "IMG_4002.JPG", "IMG_4002.JPG.xmp");
 }
 
 #[test]
-fn trashing_an_asset_drops_its_pending_raw_write() {
+fn trashing_an_asset_waits_for_its_pending_raw_write() {
     let mut h = Harness::fixtures();
     rate_then_trash(&mut h, "P8020007.ORF", "P8020007.xmp");
 }
 
 #[test]
-fn a_write_asked_for_while_the_trash_runs_is_forgotten_with_the_asset() {
+fn changes_are_blocked_while_the_trash_runs() {
     let mut h = Harness::fixtures();
     let id = h.id("IMG_4002.JPG");
     h.send(Message::CellPressed(id));
@@ -946,13 +954,13 @@ fn a_write_asked_for_while_the_trash_runs_is_forgotten_with_the_asset() {
     h.key("4");
     h.send(Message::CellPressed(h.id("IMG_4095.DNG")));
     h.key("3");
-    assert_eq!(h.app.writes_pending(), 2);
-    h.send(Message::Trashed(vec![(id, Ok(()))]));
-    assert_eq!(
-        h.app.writes_pending(),
-        1,
-        "only the other asset's write is tracked"
+    assert_eq!(h.app.writes_pending(), 0);
+    assert!(
+        h.writes.is_empty(),
+        "no write can recreate a sidecar after the move"
     );
+    h.send(Message::Trashed(vec![(id, Ok(()))]));
+    assert_eq!(h.app.writes_pending(), 0);
 }
 
 #[test]
@@ -1242,6 +1250,7 @@ fn a_malformed_sidecar_names_its_file_and_marks_its_tile_until_it_is_fixed() {
         generation: h.app.scan_generation,
         read: disk::recheck(vec![Recheck {
             id,
+            revision: h.app.library.revision(id).unwrap(),
             asset: h.app.library.asset(id).unwrap().clone(),
             known: None,
         }]),
@@ -1710,9 +1719,9 @@ fn thousands_groups_digits() {
     assert_eq!(thousands(1_234_567), "1,234,567");
 }
 
-fn strip_crema_and_rating(doc: &str) -> String {
+fn strip_attributes(doc: &str, properties: &[&str]) -> String {
     let mut out = doc.to_string();
-    for prop in ["xmlns:crema", "crema:Version", "crema:Flag", "xmp:Rating"] {
+    for prop in properties {
         while let Some(start) = out.find(&format!("{prop}=\"")) {
             let value = start + prop.len() + 2;
             let end = value + out[value..].find('"').unwrap() + 1;
@@ -1757,8 +1766,26 @@ fn culling_changes_only_the_rating_and_crema_properties() {
         let after = fs::read_to_string(h.path(sidecar)).unwrap();
         assert_ne!(&after, before, "{sidecar} changed");
         assert_eq!(
-            strip_crema_and_rating(&after),
-            strip_crema_and_rating(before),
+            strip_attributes(
+                &after,
+                &[
+                    "xmlns:crema",
+                    "crema:Version",
+                    "crema:Flag",
+                    "crema:SourceFile",
+                    "xmp:Rating"
+                ]
+            ),
+            strip_attributes(
+                before,
+                &[
+                    "xmlns:crema",
+                    "crema:Version",
+                    "crema:Flag",
+                    "crema:SourceFile",
+                    "xmp:Rating"
+                ]
+            ),
             "{sidecar}: only xmp:Rating and crema: properties differ"
         );
     }

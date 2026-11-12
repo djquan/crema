@@ -195,9 +195,8 @@ impl From<NamePattern> for String {
 
 /// Writes `bytes` to `dir/stem.ext`, or to `stem-1.ext`, `stem-2.ext`, and so on when that
 /// name is taken. Never replaces a file, even one that appears while this runs: a name is
-/// claimed by creating it exclusively (`O_EXCL`), which every filesystem honors, then the
-/// bytes, written and synced to a temporary file, are renamed over the empty claim. The final
-/// name holds either nothing or every byte, never a prefix. Leading dots are dropped from
+/// published with a hard link or streamed into an exclusively created file on filesystems
+/// without hard links. An interrupted stream can leave a partial new export. Leading dots are dropped from
 /// `stem` so the file is never hidden, and a name too long for the filesystem is cut short.
 /// Temporary files an export killed mid-write left in `dir` are removed first.
 pub fn write_new(dir: &Path, stem: &str, ext: &str, bytes: &[u8]) -> io::Result<PathBuf> {
@@ -216,13 +215,22 @@ impl Temp {
     fn new(dir: &Path) -> io::Result<(Temp, fs::File)> {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         remove_stale_temps(dir);
-        let path = dir.join(format!(
-            "{TEMP_PREFIX}{}.{}.tmp",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        let file = fs::File::create(&path)?;
-        Ok((Temp { path }, file))
+        loop {
+            let path = dir.join(format!(
+                "{TEMP_PREFIX}{}.{}.tmp",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(file) => return Ok((Temp { path }, file)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// Moves the file to a name of its own, as [`write_new`] describes.
@@ -231,13 +239,7 @@ impl Temp {
             "" => "export",
             stem => stem,
         };
-        let dest = claim(dir, stem, ext)?;
-        if let Err(e) = fs::rename(&self.path, &dest) {
-            let _ = fs::remove_file(&dest);
-            return Err(e);
-        }
-        fs::File::open(dir)?.sync_all()?;
-        Ok(dest)
+        place_new(&self.path, dir, stem, ext)
     }
 }
 
@@ -275,7 +277,7 @@ fn remove_stale_temps(dir: &Path) {
 /// The longest file name, in bytes, that APFS, HFS+, and exFAT all take.
 const NAME_MAX: usize = 255;
 
-fn claim(dir: &Path, stem: &str, ext: &str) -> io::Result<PathBuf> {
+fn place_new(temp: &Path, dir: &Path, stem: &str, ext: &str) -> io::Result<PathBuf> {
     for n in 0u32.. {
         let suffix = match n {
             0 => format!(".{ext}"),
@@ -286,12 +288,8 @@ fn claim(dir: &Path, stem: &str, ext: &str) -> io::Result<PathBuf> {
             end -= 1;
         }
         let dest = dir.join(format!("{}{suffix}", &stem[..end]));
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&dest)
-        {
-            Ok(_) => return Ok(dest),
+        match crema_io::publish_new(temp, &dest) {
+            Ok(()) => return Ok(dest),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }

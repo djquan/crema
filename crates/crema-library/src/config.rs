@@ -45,8 +45,66 @@ impl Dirs {
 pub enum ConfigError {
     #[error("{}: {source}", path.display())]
     Io { path: PathBuf, source: io::Error },
+    #[error("{}: another Crema is using this configuration; close it before opening another window", path.display())]
+    InUse { path: PathBuf },
     #[error("could not encode the config: {0}")]
     Encode(#[from] toml::ser::Error),
+}
+
+/// Exclusive ownership of the configuration until the last writer stops.
+#[derive(Debug)]
+pub struct ConfigLease {
+    path: PathBuf,
+    _lock: fs::File,
+}
+
+impl ConfigLease {
+    /// Acquires ownership before loading. The lock file stays in place because replacing
+    /// or removing its inode would let a second process acquire a different lock.
+    pub fn acquire(path: &Path) -> Result<Self, ConfigError> {
+        let io_error = |source| ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        };
+        let path = match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_symlink() => {
+                let target = fs::canonicalize(path).map_err(io_error)?;
+                let text = fs::read_to_string(&target).map_err(io_error)?;
+                toml::from_str::<Config>(&text).map_err(|error| io_error(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("the configuration symlink does not point to a valid Crema config; its target was left unchanged: {error}"),
+                )))?;
+                target
+            }
+            Ok(_) => path.to_path_buf(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => path.to_path_buf(),
+            Err(error) => return Err(io_error(error)),
+        };
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        fs::create_dir_all(dir).map_err(io_error)?;
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(".crema-config.lock"))
+            .map_err(io_error)?;
+        match lock.try_lock() {
+            Ok(()) => Ok(Self {
+                path: path.clone(),
+                _lock: lock,
+            }),
+            Err(fs::TryLockError::WouldBlock) => Err(ConfigError::InUse { path }),
+            Err(fs::TryLockError::Error(source)) => Err(io_error(source)),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
 }
 
 /// `config.toml`. Every field has a default, so a missing file or a partial one loads.

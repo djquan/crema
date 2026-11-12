@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use crema_core::{Asset, AssetId, EditParams};
 use crema_library::{
-    Config, JobPanicked, PriorityPool, ThumbCache, ThumbError, Thumbnail, Work, export_batch,
-    panic_message, thumb_workers,
+    Config, ConfigLease, JobPanicked, PriorityPool, ThumbCache, ThumbError, Thumbnail, Work,
+    export_batch, panic_message, thumb_workers,
 };
 use iced::futures::channel::{mpsc, oneshot};
 use iced::widget::operation::{AbsoluteOffset, focus, scroll_to};
@@ -36,7 +36,7 @@ const WRITE_DEBOUNCE: Duration = Duration::from_millis(120);
 
 pub struct Options {
     pub open: Vec<PathBuf>,
-    pub config_file: Option<PathBuf>,
+    pub config_lease: Option<ConfigLease>,
     pub thumbs: PathBuf,
     pub window: Size,
     pub script: Option<Script>,
@@ -156,8 +156,8 @@ impl Shell {
         });
         let (write_tx, write_rx) = mpsc::unbounded();
         let config_tx = write_tx.clone();
-        let config_writer = options.config_file.map(|path| {
-            crate::config_writer::ConfigWriter::new(path, move |result| {
+        let config_writer = options.config_lease.map(|lease| {
+            crate::config_writer::ConfigWriter::new(lease, move |result| {
                 let _ = config_tx.unbounded_send(Message::SettingsSaved(result));
             })
         });
@@ -380,12 +380,6 @@ impl Shell {
                     read: disk::recheck(entries),
                 }))
             }),
-            Effect::DropWrites(ids) => {
-                if let Some(writer) = &self.writer {
-                    writer.cancel(&ids);
-                }
-                Task::none()
-            }
             Effect::FlushWrites => {
                 if let Some(writer) = &self.writer {
                     writer.flush();
@@ -449,9 +443,13 @@ impl Shell {
                 thread::sleep(after);
                 Some(Event::App(Message::NoticeExpired(serial)))
             }),
-            Effect::Trash(assets) => background("moving to the Trash", move || {
-                Some(Event::App(Message::Trashed(disk::trash(assets))))
-            }),
+            Effect::Trash(assets) => {
+                let ids = assets.iter().map(|(id, _)| *id).collect();
+                background("moving to the Trash", move || {
+                    let result = panic::catch_unwind(AssertUnwindSafe(|| disk::trash(assets)));
+                    Some(Event::App(trash_end(ids, result)))
+                })
+            }
             Effect::SaveConfig(config) => {
                 if let Some(writer) = &self.config_writer {
                     writer.submit(config);
@@ -636,6 +634,29 @@ fn export_end(batch: u64, ran: thread::Result<bool>) -> Vec<Message> {
     }
 }
 
+pub(crate) fn trash_end(
+    ids: Vec<AssetId>,
+    result: thread::Result<Vec<(AssetId, Result<(), disk::TrashFailure>)>>,
+) -> Message {
+    Message::Trashed(result.unwrap_or_else(|payload| {
+        let reason = format!(
+            "moving to the Trash crashed: {}",
+            panic_message(payload.as_ref())
+        );
+        ids.into_iter()
+            .map(|id| {
+                (
+                    id,
+                    Err(disk::TrashFailure {
+                        reason: reason.clone(),
+                        partial: true,
+                    }),
+                )
+            })
+            .collect()
+    }))
+}
+
 /// Runs `work` on a thread of its own and delivers what it returns. A panic arrives as a
 /// notice that `what` failed, so a message the app waits for is never silently lost.
 fn background(
@@ -749,7 +770,7 @@ mod tests {
         let dir = TempDir::new("shell-exports");
         let options = Options {
             open: Vec::new(),
-            config_file: None,
+            config_lease: None,
             thumbs: dir.path().join("thumbs"),
             window: Size::new(800.0, 600.0),
             script: None,

@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use crema_app::{Options, Script, Shell, parse_script};
-use crema_library::{Config, Dirs, Loaded};
+use crema_library::{Config, ConfigLease, Dirs, Loaded};
 use iced::window::Position;
 use iced::{Point, Size};
 
@@ -72,8 +72,13 @@ fn run() -> Result<(), String> {
         }
         .config_file()
     });
-    let Loaded { config, notice } = match &config_file {
-        Some(path) => Config::load(path),
+    let config_lease = config_file
+        .as_deref()
+        .map(ConfigLease::acquire)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let Loaded { config, notice } = match &config_lease {
+        Some(lease) => Config::load(lease.path()),
         None => Loaded {
             config: Config::default(),
             notice: None,
@@ -108,7 +113,7 @@ fn run() -> Result<(), String> {
 
     let options = Options {
         open,
-        config_file,
+        config_lease,
         thumbs: Dirs {
             config: PathBuf::new(),
             cache: cache_dir,

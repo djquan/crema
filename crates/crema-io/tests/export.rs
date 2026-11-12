@@ -91,13 +91,80 @@ fn jpeg_quality_controls_fidelity_and_size() {
 }
 
 #[test]
-fn export_replaces_an_existing_file_and_leaves_no_temp_files() {
+fn export_refuses_an_existing_file_and_leaves_its_bytes_alone() {
     let dir = TempDir::new("replace");
     let dest = dir.path().join("out.png");
     std::fs::write(&dest, b"old").unwrap();
-    export(&gradient(), ExportFormat::Png, &Tags::default(), &dest).unwrap();
-    assert_eq!(image::open(&dest).unwrap().width(), 7);
+    let error = export(&gradient(), ExportFormat::Png, &Tags::default(), &dest).unwrap_err();
+    assert!(matches!(error, crema_io::ExportError::Io { source, .. }
+        if source.kind() == std::io::ErrorKind::AlreadyExists));
+    assert_eq!(std::fs::read(&dest).unwrap(), b"old");
     assert_eq!(dir.entries(), ["out.png"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn export_refuses_existing_and_dangling_symlinks() {
+    let dir = TempDir::new("export-links");
+    let original = dir.path().join("original.png");
+    std::fs::write(&original, b"original").unwrap();
+    for (name, target) in [
+        ("link.png", &original),
+        ("dangling.png", &dir.path().join("missing.png")),
+    ] {
+        let dest = dir.path().join(name);
+        std::os::unix::fs::symlink(target, &dest).unwrap();
+        assert!(export(&gradient(), ExportFormat::Png, &Tags::default(), &dest).is_err());
+        assert!(std::fs::symlink_metadata(dest).unwrap().is_symlink());
+    }
+    assert_eq!(std::fs::read(original).unwrap(), b"original");
+    assert!(!dir.path().join("missing.png").exists());
+}
+
+#[test]
+fn publishing_a_complete_file_preserves_occupied_destinations() {
+    let dir = TempDir::new("publish-new");
+    let source = dir.path().join("complete.tmp");
+    let occupied = dir.path().join("occupied.jpg");
+    std::fs::write(&source, b"completed render").unwrap();
+    std::fs::write(&occupied, b"original photo").unwrap();
+    let error = crema_io::publish_new(&source, &occupied).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(&occupied).unwrap(), b"original photo");
+    assert_eq!(std::fs::read(&source).unwrap(), b"completed render");
+    let output = dir.path().join("new.jpg");
+    crema_io::publish_new(&source, &output).unwrap();
+    assert_eq!(std::fs::read(output).unwrap(), b"completed render");
+    assert_eq!(std::fs::read(source).unwrap(), b"completed render");
+}
+
+#[test]
+fn competing_publishers_leave_exactly_one_complete_output() {
+    let dir = TempDir::new("publish-race");
+    let dest = dir.path().join("output.jpg");
+    let barrier = std::sync::Barrier::new(2);
+    let first = dir.path().join("one.tmp");
+    let second = dir.path().join("two.tmp");
+    std::fs::write(&first, b"first render").unwrap();
+    std::fs::write(&second, b"second render").unwrap();
+    let results = std::thread::scope(|scope| {
+        let a = scope.spawn(|| {
+            barrier.wait();
+            crema_io::publish_new(&first, &dest)
+        });
+        let b = scope.spawn(|| {
+            barrier.wait();
+            crema_io::publish_new(&second, &dest)
+        });
+        [a.join().unwrap(), b.join().unwrap()]
+    });
+    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+    assert_eq!(
+        results.into_iter().find_map(Result::err).unwrap().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    let bytes = std::fs::read(dest).unwrap();
+    assert!(bytes == b"first render" || bytes == b"second render");
 }
 
 fn kept() -> KeptMetadata {

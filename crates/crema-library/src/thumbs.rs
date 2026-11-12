@@ -6,10 +6,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::UNIX_EPOCH;
 
 use crema_core::{Asset, EditParams, File, Format, Orientation};
-use crema_io::{DecodeError, Extent, decode_extent, embedded_preview, write_atomically};
+use crema_io::{
+    DecodeError, Extent, decode_extent, embedded_preview, encoded_preview, write_atomically,
+};
 use crema_pipeline::{OutputSpec, orient, render};
 use image::codecs::jpeg::JpegEncoder;
-use image::{DynamicImage, ImageReader, RgbImage, RgbaImage, metadata};
+use image::{DynamicImage, RgbImage, RgbaImage, metadata};
 
 use crate::pool::Work;
 
@@ -17,7 +19,7 @@ use crate::pool::Work;
 pub const THUMB_EDGE: u32 = 512;
 const JPEG_QUALITY: u8 = 85;
 /// Bumped whenever thumbnail rendering changes, so old cache entries stop matching.
-const KEY_VERSION: &str = "crema-thumb-3";
+const KEY_VERSION: &str = "crema-thumb-4";
 
 /// Where a thumbnail's pixels came from, cheapest first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -110,9 +112,9 @@ impl ThumbCache {
         edits: &EditParams,
     ) -> Result<Option<Thumbnail>, ThumbError> {
         let path = self.path_for(asset, edits)?;
-        if let Ok(image) = image::open(&path) {
+        if let Ok(image) = encoded(&path) {
             return Ok(Some(Thumbnail {
-                image: image.into_rgb8(),
+                image,
                 source: ThumbSource::Cache,
                 not_cached: None,
             }));
@@ -226,24 +228,11 @@ fn make(asset: &Asset, edits: &EditParams) -> Result<Option<Thumbnail>, ThumbErr
 
 /// A JPEG, PNG, or TIFF decoded with its own EXIF orientation applied.
 fn encoded(path: &Path) -> Result<RgbImage, ThumbError> {
-    let image_error = |source| ThumbError::Image {
-        path: path.to_path_buf(),
-        source,
-    };
-    let io_error = |source| ThumbError::Io {
-        path: path.to_path_buf(),
-        source,
-    };
-    let mut decoder = ImageReader::open(path)
-        .map_err(io_error)?
-        .with_guessed_format()
-        .map_err(io_error)?
-        .into_decoder()
-        .map_err(image_error)?;
-    let orientation = image::ImageDecoder::orientation(&mut decoder).map_err(image_error)?;
-    let mut image = shrink(DynamicImage::from_decoder(decoder).map_err(image_error)?);
-    image.apply_orientation(orientation);
-    Ok(image.into_rgb8())
+    let preview = encoded_preview(path, THUMB_EDGE)?;
+    Ok(upright(
+        DynamicImage::ImageRgb8(preview.image),
+        preview.orientation,
+    ))
 }
 
 fn develop(file: &File, edits: &EditParams) -> Result<Thumbnail, ThumbError> {

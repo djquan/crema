@@ -14,7 +14,7 @@ pub mod xmp;
 
 pub use decode::{
     DecodeError, Decoded, Extent, Preview, Region, decode, decode_extent, embedded_preview,
-    raw_cut_short, silence_contained_panics,
+    encoded_preview, raw_cut_short, silence_contained_panics,
 };
 pub use embedded::embedded_xmp;
 pub use exif::{
@@ -23,7 +23,7 @@ pub use exif::{
 };
 pub use export::{
     Copyright, CopyrightError, Dpi, ExportError, ExportFormat, JpegQuality, KeptMetadata,
-    Rgb16Image, Tags, encode, encode_to, export,
+    Rgb16Image, Tags, encode, encode_to, export, publish_new,
 };
 pub use image::RgbImage;
 pub use xmp::write_atomically;

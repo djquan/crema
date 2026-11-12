@@ -362,6 +362,10 @@ impl App {
     /// The window was asked to close: saves what is left, then quits, or asks first if
     /// something cannot be saved.
     pub(super) fn request_quit(&mut self) -> Vec<Effect> {
+        if let Some(trash) = &mut self.trashing {
+            trash.quit_after = true;
+            return Vec::new();
+        }
         if self.quit.is_some() {
             return Vec::new();
         }

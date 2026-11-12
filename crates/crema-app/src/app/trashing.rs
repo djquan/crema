@@ -1,0 +1,120 @@
+use crema_core::{Asset, AssetId};
+
+use super::{App, Effect, Message, Severity};
+
+pub(super) struct Trashing {
+    assets: Vec<(AssetId, Asset)>,
+    phase: Phase,
+    pub quit_after: bool,
+}
+
+enum Phase {
+    Saving,
+    Moving,
+}
+
+impl App {
+    pub(super) fn begin_trash(&mut self, ids: Vec<AssetId>) -> Vec<Effect> {
+        let mut effects = self.close_viewer();
+        let assets = ids
+            .into_iter()
+            .filter_map(|id| self.library.asset(id).cloned().map(|asset| (id, asset)))
+            .collect();
+        self.trashing = Some(Trashing {
+            assets,
+            phase: Phase::Saving,
+            quit_after: false,
+        });
+        effects.push(Effect::FlushWrites);
+        effects
+    }
+
+    pub(super) fn continue_trash(&mut self) -> Vec<Effect> {
+        let Some(trash) = &self.trashing else {
+            return Vec::new();
+        };
+        if matches!(trash.phase, Phase::Moving) {
+            return Vec::new();
+        }
+        if let Some(reason) = trash
+            .assets
+            .iter()
+            .find_map(|(id, _)| self.saves.failure(*id))
+            .map(str::to_owned)
+        {
+            let quit_after = trash.quit_after;
+            self.trashing = None;
+            self.tell(
+                Severity::Error,
+                format!("Not moved to the Trash because changes could not be saved: {reason}"),
+            );
+            return if quit_after {
+                self.request_quit()
+            } else {
+                Vec::new()
+            };
+        }
+        if trash.assets.iter().any(|(id, _)| self.saves.contains(*id)) {
+            return Vec::new();
+        }
+        let trash = self.trashing.as_mut().unwrap();
+        trash.phase = Phase::Moving;
+        vec![Effect::Trash(trash.assets.clone())]
+    }
+
+    pub(crate) fn can_cancel_trash(&self) -> bool {
+        self.trashing
+            .as_ref()
+            .is_some_and(|trash| matches!(trash.phase, Phase::Saving))
+    }
+
+    pub(super) fn cancel_trash(&mut self) {
+        if self.can_cancel_trash() {
+            self.trashing = None;
+        }
+    }
+
+    pub(crate) fn trash_progress(&self) -> Option<&'static str> {
+        self.trashing.as_ref().map(|trash| match trash.phase {
+            Phase::Saving => "Saving changes before moving to the Trash…",
+            Phase::Moving => "Moving photos to the Trash…",
+        })
+    }
+}
+
+pub(super) fn background(message: &Message) -> bool {
+    matches!(
+        message,
+        Message::Scanned { .. }
+            | Message::ScanFailed { .. }
+            | Message::ScanFinished { .. }
+            | Message::SettingsSaved(_)
+            | Message::FolderPicked(_)
+            | Message::FolderProbed { .. }
+            | Message::Thumb { .. }
+            | Message::Written(_)
+            | Message::NotCached(_)
+            | Message::RetryWrites(_)
+            | Message::Reread { .. }
+            | Message::Trashed(_)
+            | Message::Failed(_)
+            | Message::RootChecked { .. }
+            | Message::WindowResized(_)
+            | Message::WindowMoved(_)
+            | Message::WindowFocused
+            | Message::WindowUnfocused
+            | Message::ScaleFactor(_)
+            | Message::Previewed { .. }
+            | Message::Decoded { .. }
+            | Message::Info { .. }
+            | Message::Detailed { .. }
+            | Message::Rendered { .. }
+            | Message::Presented { .. }
+            | Message::Sampled { .. }
+            | Message::AutoAdjusted { .. }
+            | Message::Exported { .. }
+            | Message::ExportDone { .. }
+            | Message::NoticeExpired(_)
+            | Message::Closing
+    )
+}
