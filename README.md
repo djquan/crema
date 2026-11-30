@@ -6,6 +6,8 @@ The workflow follows Nitro, the Mac photo editor from Gentlemen Coders: cull in 
 
 **Status:** Crema is young, and no release exists yet. CI builds and tests it on Linux and macOS. Native app workflows have also been checked on macOS, including adding selected photos to albums by drag and drop. Linux desktop behavior still needs hands-on verification.
 
+Use Crema on a library whose originals, sidecars, and settings are backed up. Crema writes sidecar format version 2, which earlier builds treat as read-only for edits. [Production readiness](docs/production-readiness.md) lists the known limits, and [Sidecars](docs/sidecars.md) covers migrating existing sidecars.
+
 ## What it does
 
 - **Browse.** Scans folder roots and shows a thumbnail grid. Sort by name, capture date, or modified date. Filter by rating, flag, keyword, and file name.
@@ -52,10 +54,12 @@ Click **+ Album** under **Albums** to create an album. Return to a folder or **A
 
 Crema keeps its files here, using your platform's standard directories:
 
-| File | macOS location |
-| --- | --- |
-| Settings and albums | `~/Library/Application Support/crema/config.toml` |
-| Thumbnail cache | `~/Library/Caches/crema/thumbs/` |
+| File | macOS | Linux |
+| --- | --- | --- |
+| Settings and albums | `~/Library/Application Support/crema/config.toml` | `$XDG_CONFIG_HOME/crema/config.toml`, usually `~/.config/crema/` |
+| Thumbnail cache | `~/Library/Caches/crema/thumbs/` | `$XDG_CACHE_HOME/crema/thumbs/`, usually `~/.cache/crema/` |
+
+Set `CREMA_CONFIG_DIR` or `CREMA_CACHE_DIR` to use other folders. Albums live only in the settings file, not in sidecars, so back it up with your photos. Only one Crema window can use a settings file at a time. A second one refuses to start and says so. Run `crema-app --help` for the full list of environment variables, including the ones the test scripts use.
 
 ## Keys
 
@@ -73,20 +77,31 @@ Press `?` in the app for the full list. `Cmd` means Ctrl outside macOS.
 | Anywhere | `Alt+Shift+Cmd+V` | Paste Special |
 | Anywhere | `Shift+Cmd+R` | Paste the most recent edit |
 | Anywhere | `Shift+Cmd+K` | Edit keywords on the selection |
+| Anywhere | `Alt+Cmd+C`, `Alt+Cmd+V` | Copy keywords, paste keywords |
+| Anywhere | `Alt+Cmd+S` | Show or hide the sidebar |
 | Grid | Arrows, `Shift`+arrows | Move, extend the selection |
 | Grid | `Enter` | Open in the viewer |
+| Grid | `Cmd+A`, `Shift+Cmd+A` | Select all, deselect all |
 | Grid | `Cmd+F` | Search file names |
+| Grid | `Cmd+L` | Clear the filter |
+| Grid | `Cmd+=`, `Cmd+-` | Larger, smaller thumbnails |
 | Grid | `Cmd+Option+A` | Add the selection to an album |
 | Grid | `O`, `Shift+O` | Next sort, reverse sort |
 | Viewer | `Enter`, `Esc` | Back to the grid |
-| Viewer | `C` | Crop tool |
+| Viewer | `C` | Crop tool. `Enter` or `C` finishes, `Esc` cancels, `X` swaps orientation |
 | Viewer | `[`, `]` | Rotate a quarter turn |
 | Viewer | `\` | Show the original while held |
 | Viewer | `J` | Show clipping |
+| Viewer | `I` | Switch between the Info and Edit panels |
+| Viewer | `Cmd+K` | Add a keyword |
+| Viewer | `R` | Switch between the RAW and JPEG of a pair |
 | Viewer | `Cmd+U` | Auto adjust tone and color |
 | Viewer | `Cmd+Z`, `Shift+Cmd+Z` | Undo, redo |
 | Viewer | `Cmd+0`, `Cmd+1`, `Cmd+2` | Fit, 100%, 200% |
 | Compare | `Tab`, `S` | Switch side, toggle synchronized pan |
+| Compare | `Esc` | Leave compare |
+
+## Auto
 
 Click **Auto** above the edit sections for a starting edit of the current photo. Auto replaces the Tone and Enhance settings and leaves their sliders editable. It uses the current crop and white balance, preserving all other edits. Use **Auto WB** separately to change white balance. Undo reverses Auto in one step. Applying Auto again with the same crop, white balance, and other edits gives the same result.
 
@@ -108,11 +123,37 @@ crema lookcheck <dir> [--limit N] [--cache <dir>] [--look none|ev,contrast,skew,
 
 `crema render` writes the same pixels as the app's export of the same sidecar, and a script checks that byte for byte. `crema lookcheck` measures the default RAW look against each file's embedded preview.
 
+## Develop
+
+[AGENTS.md](AGENTS.md) has the commands and the rules for changing the code. The short version:
+
+```bash
+scripts/fetch-fixtures.sh   # once; copies the test photos, which are not in git
+cargo test --workspace
+cargo clippy --workspace --all-targets
+cargo fmt --all
+```
+
+Most tests need the photos in `fixtures/raw/` and `fixtures/heic/`. The fetch script copies them by name from the owner's library, so on another machine edit its list or supply files with the same names. The tests also need `exiftool` and `xmllint`. [Testing](docs/testing.md) explains what CI runs, the scripts that drive the real window, and `scripts/readiness-check.sh`, the full gate before a release.
+
+The workspace has six crates:
+
+| Crate | Holds |
+| --- | --- |
+| `crema-core` | Assets, ratings, flags, keywords, edits, and queries, with no other crema dependency |
+| `crema-pipeline` | The image math, with no I/O |
+| `crema-io` | Decoders, sidecars, metadata, and export encoding |
+| `crema-library` | Folder scans, thumbnails, organization, settings, and batch export |
+| `crema-app` | The Iced desktop app |
+| `crema-cli` | The `crema` command |
+
 ## Limits
 
 - **HEIC.** Crema shows the standard picture and ignores HDR gain maps and alpha. It refuses 4:2:2 and 4:4:4 pictures (many Canon `.hif` files), PQ and HLG HDR, AV1 or JPEG inside HEIF, and image sequences, and it says which one applies.
 - **iPhone ProRAW.** Apple tone-maps each frame, so Crema's develop can differ from Apple's preview.
-- **Color.** Output is sRGB only. A P3 export is not available.
+- **Color.** Output is sRGB only. A P3 export is not available. JPEG, PNG, and TIFF files are read as sRGB, so wide-gamut files can show and export with wrong colors.
+- **Albums.** Membership is stored by absolute path. Moving or renaming photos outside Crema breaks it, and there is no relocation tool yet.
+- **Crashes.** Changes that could not be saved yet, such as to an unavailable drive, live only in memory. A normal quit waits or asks, but a crash loses them.
 - **Not built.** Masks, spot removal, presets, LUTs, lens correction, a native menu bar, and compare beyond two pictures.
 
 ## Documentation
