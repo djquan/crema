@@ -808,17 +808,19 @@ fn has_tonal_range(raw: &RawImage) -> bool {
     highest_black < lowest_white
 }
 
-/// rawler's default develop minus its final sRGB gamma: rescale to the white level, demosaic,
-/// crop, as-shot white balance, camera matrix to linear sRGB primaries, default crop.
-const LINEAR_DEVELOP: &[ProcessingStep] = &[
+/// The first half of rawler's default develop, to three colors a pixel as the sensor saw
+/// them: rescale to the white level, demosaic, crop.
+const SENSOR_COLORS: &[ProcessingStep] = &[
     ProcessingStep::Rescale,
     ProcessingStep::Demosaic,
     ProcessingStep::FujiRotate,
     ProcessingStep::CropActiveArea,
-    ProcessingStep::WhiteBalance,
-    ProcessingStep::Calibrate,
     ProcessingStep::CropDefault,
 ];
+
+/// The second half, less its sRGB gamma: as-shot white balance and the camera matrix to
+/// linear sRGB primaries.
+const TRUE_COLORS: &[ProcessingStep] = &[ProcessingStep::WhiteBalance, ProcessingStep::Calibrate];
 
 fn decode_raw(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
     let source = open_raw(path)?;
@@ -976,7 +978,75 @@ fn develop(mut raw: RawImage, full: Rect, extent: Extent) -> rawler::Result<Inte
     } else if let Some(half) = HalfSize::of(&raw, extent, full) {
         return half.develop(raw);
     }
-    RawDevelop::new_with(LINEAR_DEVELOP).develop_intermediate(&raw)
+    let sensor = RawDevelop::new_with(SENSOR_COLORS).develop_intermediate(&raw)?;
+    true_colors(sensor, raw)
+}
+
+/// White balances `sensor`, developed from `raw`, and turns it to linear sRGB, with blown
+/// highlights restored in between. A strip at a time and in place, so that it holds no
+/// second copy.
+fn true_colors(sensor: Intermediate, mut raw: RawImage) -> rawler::Result<Intermediate> {
+    raw.photometric = RawPhotometricInterpretation::LinearRaw;
+    raw.active_area = None;
+    raw.crop_area = None;
+    raw.data = RawImageData::Float(Vec::new());
+    let develop = RawDevelop::new_with(TRUE_COLORS);
+    let strip = |samples: Vec<f32>, cpp: usize| {
+        let mut strip = raw.clone();
+        (strip.width, strip.height, strip.cpp) = (samples.len() / cpp, 1, cpp);
+        strip.data = RawImageData::Float(samples);
+        develop.develop_intermediate(&strip)
+    };
+    let mut rgb = match sensor {
+        Intermediate::Monochrome(_) => return Ok(sensor),
+        Intermediate::FourColor(pixels) => {
+            let (width, height) = (pixels.width, pixels.height);
+            let mut developed = strip(pixels.data.into_flattened(), 4)?;
+            if let Intermediate::ThreeColor(rgb) = &mut developed {
+                (rgb.width, rgb.height) = (width, height);
+            }
+            return Ok(developed);
+        }
+        Intermediate::ThreeColor(rgb) => rgb,
+    };
+    let gains = match raw.wb_coeffs {
+        [r, g, b, _] if [r, g, b].iter().all(|v| *v > 0.0) => [r, g, b],
+        _ => [1.0; 3],
+    };
+    rgb.data
+        .par_chunks_mut(STRIP_BYTES / size_of::<[f32; 3]>())
+        .try_for_each(|part| {
+            part.iter_mut().for_each(|p| *p = restore_blown(*p, gains));
+            let Intermediate::ThreeColor(done) = strip(part.as_flattened().to_vec(), 3)? else {
+                unreachable!("three colors stay three");
+            };
+            part.copy_from_slice(&done.data);
+            Ok::<_, rawler::RawlerError>(())
+        })?;
+    Ok(Intermediate::ThreeColor(rgb))
+}
+
+/// Raises the channels of a sensor pixel that hit white, whose true values are unknown but
+/// no lower, to what the others suggest. White balance `gains` would otherwise turn a full
+/// sensor's 1, 1, 1 into pink. A pixel blown in every channel comes out neutral.
+fn restore_blown(pixel: [f32; 3], gains: [f32; 3]) -> [f32; 3] {
+    /// Where a sample starts to count as blown, and where it fully does.
+    const BLOWN: (f32, f32) = (0.95, 0.99);
+    let blown = pixel.map(|v| ((v - BLOWN.0) / (BLOWN.1 - BLOWN.0)).clamp(0.0, 1.0));
+    if blown == [0.0; 3] {
+        return pixel;
+    }
+    let seen: [f32; 3] = std::array::from_fn(|i| pixel[i] * gains[i]);
+    let brightest = seen[0].max(seen[1]).max(seen[2]);
+    let all_blown = blown[0].min(blown[1]).min(blown[2]);
+    std::array::from_fn(|i| {
+        let (a, b) = ((i + 1) % 3, (i + 2) % 3);
+        let (sure_a, sure_b) = (1.0 - blown[a], 1.0 - blown[b]);
+        let sure = (seen[a] * sure_a + seen[b] * sure_b) / (sure_a + sure_b).max(1.0);
+        let guess = sure.max((seen[a] + seen[b]) / 2.0);
+        let raised = seen[i] + blown[i] * (guess - seen[i]).max(0.0);
+        (raised + all_blown * (brightest - raised)) / gains[i]
+    })
 }
 
 /// Bytes of floats a linear RAW develops at a time. macOS's allocator keeps up to 64 freed
@@ -984,15 +1054,18 @@ fn develop(mut raw: RawImage, full: Rect, extent: Extent) -> rawler::Result<Inte
 /// megabytes left it holding 3 GB of a 202 MP panorama after the decode was done.
 const STRIP_BYTES: usize = 2 << 20;
 
-/// `LINEAR_DEVELOP` of a linear RAW, a strip of rows at a time. Every step it takes on a
-/// linear RAW works pixel by pixel, so the strips join into exactly the whole develop,
+/// The develop of a linear RAW, a strip of rows at a time. Every step it takes on a linear
+/// RAW works pixel by pixel, so the strips join into exactly the whole develop,
 /// while rawler's three working copies of the image shrink to copies of one strip.
 fn develop_in_strips(mut raw: RawImage) -> rawler::Result<Intermediate> {
-    let develop = RawDevelop::new_with(LINEAR_DEVELOP);
+    let develop = |raw: RawImage| {
+        let sensor = RawDevelop::new_with(SENSOR_COLORS).develop_intermediate(&raw)?;
+        true_colors(sensor, raw)
+    };
     let row = raw.width * raw.cpp;
     let strip_rows = (STRIP_BYTES / (row * size_of::<f32>()).max(1)).max(1);
     if raw.height <= strip_rows {
-        return develop.develop_intermediate(&raw);
+        return develop(raw);
     }
     let data = std::mem::replace(&mut raw.data, RawImageData::Float(Vec::new()));
     let (width, height) = (raw.width, raw.height);
@@ -1008,7 +1081,7 @@ fn develop_in_strips(mut raw: RawImage) -> rawler::Result<Intermediate> {
             RawImageData::Integer(d) => RawImageData::Integer(d[span].to_vec()),
             RawImageData::Float(d) => RawImageData::Float(d[span].to_vec()),
         };
-        match develop.develop_intermediate(&strip)? {
+        match develop(strip)? {
             Intermediate::ThreeColor(part) => rgb.extend(part.into_inner()),
             Intermediate::Monochrome(part) => gray.extend(part.into_inner()),
             Intermediate::FourColor(_) => unreachable!("Calibrate maps four colors to three"),
@@ -1111,8 +1184,8 @@ fn halves(extent: Extent, width: u32, height: u32) -> bool {
 }
 
 /// A Bayer RAW developed at half size: each 2×2 block of the default crop becomes one pixel
-/// (rawler's superpixel demosaic), and rawler's own white balance and camera matrix follow.
-/// `LINEAR_DEVELOP` minus its demosaic, on a quarter of the pixels.
+/// (rawler's superpixel demosaic), and the same white balance and camera matrix follow on a
+/// quarter of the pixels.
 #[derive(Clone, Copy)]
 struct HalfSize {
     crop: Rect,
@@ -1141,15 +1214,7 @@ impl HalfSize {
         let rgb =
             Superpixel3Channel::new().demosaic(&mosaic, &config.cfa, &config.colors, self.crop);
         drop(mosaic);
-        raw.width = rgb.width;
-        raw.height = rgb.height;
-        raw.cpp = 3;
-        raw.photometric = RawPhotometricInterpretation::LinearRaw;
-        raw.active_area = None;
-        raw.crop_area = None;
-        raw.data = RawImageData::Float(rgb.data.into_flattened());
-        RawDevelop::new_with(&[ProcessingStep::WhiteBalance, ProcessingStep::Calibrate])
-            .develop_intermediate(&raw)
+        true_colors(Intermediate::ThreeColor(rgb), raw)
     }
 }
 
@@ -2000,9 +2065,10 @@ mod tests {
         let data = (0..w * h * 3).map(|i| (i * 7919 % 60_000) as u16).collect();
         raw.data = RawImageData::Integer(data);
         raw.height = h;
-        let whole = RawDevelop::new_with(LINEAR_DEVELOP)
+        let sensor = RawDevelop::new_with(SENSOR_COLORS)
             .develop_intermediate(&raw)
             .unwrap();
+        let whole = true_colors(sensor, raw.clone()).unwrap();
         let strips = develop_in_strips(raw).unwrap();
         let (Intermediate::ThreeColor(whole), Intermediate::ThreeColor(strips)) = (whole, strips)
         else {

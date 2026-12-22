@@ -27,6 +27,49 @@ fn a_gray_dng_built_here_decodes_to_that_gray() {
     }
 }
 
+/// White balance multiplies a full sensor's 1, 1, 1 into pink, which shows as soon as the
+/// photo is darkened.
+#[test]
+fn a_blown_highlight_has_no_color_of_its_own() {
+    const NEUTRAL: [f32; 3] = [0.5, 1.0, 0.7];
+    let dir = TempDir::new("blown");
+    let develop = |light: f32, extent| -> Vec<[f32; 3]> {
+        let mut seen = Vec::new();
+        for (photometric, samples) in [(Photometric::Linear, 3), (Photometric::Bayer, 1)] {
+            let sensor: Vec<u16> = (0..64 * 48 * samples)
+                .map(|i| {
+                    let color = match photometric {
+                        Photometric::Linear => i % 3,
+                        Photometric::Bayer => i % 64 % 2 + i / 64 % 2,
+                    };
+                    (light * NEUTRAL[color] * 65535.0).min(65535.0) as u16
+                })
+                .collect();
+            let neutral = NEUTRAL.map(|v| (v * 10_000.0) as i32);
+            let tags = with(tags(64, 48, photometric), fractions(50728, &neutral));
+            let path = dir.path().join("x.dng");
+            fs::write(&path, file(tags, &sensor)).unwrap();
+            seen.push(decode_extent(&path, extent).unwrap().image.pixels[4]);
+        }
+        seen
+    };
+    for extent in [Extent::Full, Extent::LongEdge(20)] {
+        let mut darker = [0.0; 2];
+        for light in [0.5, 0.9, 1.0, 1.2, 1.5, 1.9, 2.5, 10.0] {
+            for (pixel, darker) in develop(light, extent).into_iter().zip(&mut darker) {
+                let [r, g, b] = pixel;
+                let spread = r.max(g).max(b) - r.min(g).min(b);
+                assert!(spread < 0.02, "{extent:?} at {light}: {pixel:?}");
+                assert!(
+                    g > *darker - 0.001,
+                    "{extent:?} at {light}: {g} after {darker}"
+                );
+                *darker = g;
+            }
+        }
+    }
+}
+
 /// Adobe's converter writes the black level of many Canon files this way, with `BlackLevel` 0.
 /// Left in, it lifts every shadow, and white balance turns the lift pink.
 #[test]
