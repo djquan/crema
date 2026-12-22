@@ -404,3 +404,20 @@ fn a_trashed_picture_takes_its_undo_with_it() {
         assert!(h.app.histories.0.is_empty());
     }
 }
+
+#[test]
+fn the_zoom_and_the_clipping_overlay_carry_from_picture_to_picture() {
+    let mut h = Harness::generated(&["a.jpg", "b.jpg"]);
+    h.view("a.jpg");
+    h.send(Message::Zoom(ZoomTo::Scale(2.0)));
+    h.send(Message::ToggleClipping);
+    let zoom = h.viewer().zoom;
+    assert_ne!(zoom, Zoom::Fit);
+    h.key("Right");
+    assert_eq!(h.viewer().asset, h.id("b.jpg"));
+    assert_eq!(h.viewer().zoom, zoom);
+    assert!(h.viewer().clipping);
+    h.key("Escape");
+    h.view("a.jpg");
+    assert_eq!(h.viewer().zoom, Zoom::Fit, "the grid opens a picture whole");
+}

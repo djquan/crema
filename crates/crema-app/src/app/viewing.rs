@@ -387,10 +387,15 @@ impl App {
         self.open_side(id, Side::Raw)
     }
 
+    /// Opens `id` in place of whatever the viewer shows, zoomed and marked as that was.
     fn open_side(&mut self, id: AssetId, side: Side) -> Vec<Effect> {
+        let shown_as = self.viewer().map(|v| (v.zoom, v.clipping));
         let mut effects = self.close_viewer();
         let next = (side == Side::Raw).then(|| self.likely_next(id)).flatten();
-        if let Some((viewer, open)) = self.new_viewer(id, side, next) {
+        if let Some((mut viewer, open)) = self.new_viewer(id, side, next) {
+            if let Some((zoom, clipping)) = shown_as {
+                (viewer.zoom, viewer.clipping) = (zoom, clipping);
+            }
             effects.push(open);
             self.route = Route::Viewer(Box::new(viewer));
         }
