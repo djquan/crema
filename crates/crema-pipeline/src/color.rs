@@ -127,7 +127,8 @@ fn blue_response(s: f64) -> f64 {
 }
 
 /// Bradford adaptation from the illuminant the slider names to the neutral illuminant,
-/// expressed on linear Rec.709. The neutral setting yields the identity.
+/// expressed on linear Rec.709 and scaled so a grey keeps its luminance: the sliders change
+/// color, not exposure. The neutral setting yields the identity.
 pub fn white_balance_matrix(temperature_k: f64, tint: f64) -> Mat3 {
     let mut src = mul_vec(&BRADFORD, illuminant_xyz(temperature_k, tint));
     src[2] = blue_response(src[2]);
@@ -136,7 +137,10 @@ pub fn white_balance_matrix(temperature_k: f64, tint: f64) -> Mat3 {
         std::array::from_fn(|j| if i == j { dst[i] / src[i] } else { 0.0 })
     });
     let to_lms = mul(&BRADFORD, &REC709_TO_XYZ);
-    mul(&inverse(&to_lms), &mul(&scale, &to_lms))
+    let adapt = mul(&inverse(&to_lms), &mul(&scale, &to_lms));
+    let grey = mul_vec(&adapt, [1.0; 3]);
+    let luminance: f64 = grey.iter().zip(LUMA).map(|(v, w)| v * f64::from(w)).sum();
+    adapt.map(|row| row.map(|v| v / luminance))
 }
 
 #[cfg(test)]

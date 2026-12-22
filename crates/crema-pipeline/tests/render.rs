@@ -1054,6 +1054,26 @@ fn a_raw_highlight_the_look_still_holds_is_not_called_clipped() {
 }
 
 #[test]
+fn white_balance_changes_color_but_not_the_brightness_of_a_grey() {
+    for temperature_k in [2000.0, 3000.0, 5000.0, 9000.0, 25000.0] {
+        for tint in [-1.0, 0.0, 1.0] {
+            let edits = EditParams {
+                white_balance: on(WhiteBalance {
+                    temperature_k,
+                    tint,
+                }),
+                ..EditParams::default()
+            };
+            let y = luma(one([0.18; 3], &edits));
+            assert!(
+                (y - 0.18).abs() < 1e-4,
+                "{temperature_k} K, tint {tint}: {y}"
+            );
+        }
+    }
+}
+
+#[test]
 fn eight_and_sixteen_bit_renders_agree() {
     let mut rng = Rng::new(11);
     let src = noise_image(&mut rng, 50, 40);
