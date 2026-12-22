@@ -492,6 +492,9 @@ pub(crate) fn raw_decoder(
 const SUB_IFD_TAGS: [u16; 4] = [0x014A, 0x8769, 0x8825, 0x8773];
 /// Sub-IFDs one LONG pointer may name. Cameras write a handful; DNG previews add a few more.
 const MAX_SUB_IFDS: u32 = 64;
+/// IFDs one file may have in all. An IFD can lie across others, so a small file has room for
+/// any number of large ones.
+const MOST_IFDS: usize = 256;
 
 /// The header numbers of the TIFF-shaped RAWs: TIFF, Panasonic, and Olympus's two.
 const TIFF_MAGICS: [u16; 4] = [42, 85, 0x4f52, 0x5352];
@@ -519,8 +522,12 @@ pub(crate) fn tiff_damage(reader: impl Read + Seek) -> Option<&'static str> {
         Some(())
     };
     let mut seen = HashSet::new();
+    let mut ifds = 0;
     let mut next = tiff.ifd0();
     while next != 0 {
+        if ifds == MOST_IFDS {
+            return Some("it has more IFDs than any camera writes");
+        }
         if !seen.insert(next) {
             return Some("its IFD chain loops back on itself");
         }
@@ -528,11 +535,16 @@ pub(crate) fn tiff_damage(reader: impl Read + Seek) -> Option<&'static str> {
         if entries.is_empty() {
             return None;
         }
+        ifds += 1;
         if claim(entries.iter().map(rawler_value_size).sum()).is_none() {
             return Some("its IFDs claim more data than the file holds");
         }
         if let Some(reason) = picture_too_large(&mut tiff, &entries).ok()? {
             return Some(reason);
+        }
+        let last_read = where_rawler_gives_up(&entries, file).map(|i| &entries[i]);
+        if last_read.is_some_and(|entry| entry.value_field() == u64::from(u32::MAX)) {
+            return Some("its IFDs hold entries that point nowhere");
         }
         for pointer in entries.iter().filter(|e| SUB_IFD_TAGS.contains(&e.tag)) {
             let offsets = match pointer.kind {
@@ -545,6 +557,10 @@ pub(crate) fn tiff_damage(reader: impl Read + Seek) -> Option<&'static str> {
                 _ => Vec::new(),
             };
             for offset in offsets {
+                ifds += 1;
+                if ifds > MOST_IFDS {
+                    return Some("it has more IFDs than any camera writes");
+                }
                 let (sub, _) = tiff.entries(offset).ok()?;
                 let claimed = match pointer.kind {
                     7 => bytes_kept_of_a_blob(&sub, file),
@@ -599,21 +615,27 @@ fn picture_too_large(
 /// profile. Its "counts" are table data, so most run past the file: rawler drops each of those
 /// entries, and gives up on the IFD after five in a row.
 fn bytes_kept_of_a_blob(entries: &[tiff::Entry], file: u64) -> u64 {
-    let mut kept = 0;
-    let mut misses = 0;
-    for entry in entries {
-        let size = rawler_value_size(entry);
-        if size <= 4 || entry.value_field() + size <= file {
-            misses = 0;
-            kept += size;
-        } else {
-            misses += 1;
-            if misses == 5 {
-                break;
-            }
-        }
-    }
-    kept
+    let read = where_rawler_gives_up(entries, file).unwrap_or(entries.len());
+    entries[..read]
+        .iter()
+        .filter(|entry| lies_inside(entry, file))
+        .map(rawler_value_size)
+        .sum()
+}
+
+fn lies_inside(entry: &tiff::Entry, file: u64) -> bool {
+    let size = rawler_value_size(entry);
+    size <= 4 || entry.value_field() + size <= file
+}
+
+/// The entry rawler stops reading an IFD at: the fifth in a row whose value is not in the
+/// file. When that one's offset is all ones rawler has not moved to it, and takes the entry
+/// after it for the offset of the next IFD, which is then whatever the file says.
+fn where_rawler_gives_up(entries: &[tiff::Entry], file: u64) -> Option<usize> {
+    entries
+        .windows(5)
+        .position(|run| run.iter().all(|entry| !lies_inside(entry, file)))
+        .map(|start| start + 4)
 }
 
 /// Why the picture data of the RAW at `path` is not all in the file, for a scan that shows
@@ -625,7 +647,8 @@ pub fn raw_cut_short(path: &Path) -> Option<&'static str> {
     picture_cut_short(open_regular(path).ok()?)
 }
 
-/// The strip and tile tables of the IFD chain and its SubIFDs against the file's length.
+/// The strip and tile tables of the IFD chain and its SubIFDs against the file's length. A
+/// file whose tables [`tiff_damage`] refuses for their number or size is left to it.
 fn picture_cut_short(reader: impl Read + Seek) -> Option<&'static str> {
     const DATA_TABLES: [(u16, u16); 2] = [(0x0111, 0x0117), (0x0144, 0x0145)];
     let mut tiff = Tiff::open_with_magics(reader, &TIFF_MAGICS).ok()??;
@@ -634,14 +657,25 @@ fn picture_cut_short(reader: impl Read + Seek) -> Option<&'static str> {
     if u64::from(tiff.ifd0()) >= file {
         return Some(CUT_SHORT);
     }
+    let mut budget = file.saturating_mul(2);
     let mut pending = vec![tiff.ifd0()];
     let mut seen = HashSet::new();
     while let Some(ifd) = pending.pop() {
         if ifd == 0 || !seen.insert(ifd) {
             continue;
         }
+        if seen.len() > MOST_IFDS {
+            return None;
+        }
         let (entries, next) = tiff.entries(ifd).ok()?;
         pending.extend(next);
+        let tables = [0x014A, 0x0111, 0x0117, 0x0144, 0x0145];
+        let claimed: u64 = entries
+            .iter()
+            .filter(|e| tables.contains(&e.tag) && lies_inside(e, file))
+            .map(rawler_value_size)
+            .sum();
+        budget = budget.checked_sub(claimed)?;
         for entry in entries.iter().filter(|e| e.tag == 0x014A) {
             let subs = tiff.numbers(entry).ok()?;
             if subs.iter().any(|&sub| u64::from(sub) >= file) {
@@ -2259,6 +2293,67 @@ mod tests {
         out.extend([0, 1, 3, 0, 1, 0, 0, 0, 64, 0, 0, 0]);
         out.extend(0u32.to_le_bytes());
         out
+    }
+
+    /// rawler would take the last entry, tag 8 of type 0, for the offset of the next IFD: 8,
+    /// which is this one, for ever.
+    #[test]
+    fn a_chain_that_loops_through_an_entry_is_damage() {
+        let entry = |tag: u16, kind: u16, count: u32, value: u32| {
+            let mut out = [tag.to_le_bytes(), kind.to_le_bytes()].concat();
+            out.extend([count.to_le_bytes(), value.to_le_bytes()].concat());
+            out
+        };
+        let nowhere = entry(0x9000, 4, 2, u32::MAX);
+        let past_the_end = entry(0x9000, 4, 2, 1 << 20);
+        for unreadable in [
+            [&nowhere; 5],
+            [
+                &past_the_end,
+                &past_the_end,
+                &nowhere,
+                &past_the_end,
+                &nowhere,
+            ],
+        ] {
+            let mut file = b"II*\0\x08\0\0\0\x07\0".to_vec();
+            file.extend(entry(0x0100, 4, 1, 64));
+            unreadable.into_iter().for_each(|entry| file.extend(entry));
+            file.extend(entry(8, 0, 0, 0));
+            file.resize(4096, 0);
+            assert_eq!(
+                tiff_damage(Cursor::new(file)),
+                Some("its IFDs hold entries that point nowhere")
+            );
+        }
+    }
+
+    #[test]
+    fn a_small_file_cannot_ask_for_endless_ifds() {
+        let chain = |ifds: u32| {
+            let next: Vec<u32> = (1..ifds).map(|i| 8 + 18 * i).chain([0]).collect();
+            chained(false, 42, &next)
+        };
+        let most = MOST_IFDS as u32;
+        assert_eq!(tiff_damage(Cursor::new(chain(most))), None);
+        assert_eq!(
+            tiff_damage(Cursor::new(chain(most + 1))),
+            Some("it has more IFDs than any camera writes")
+        );
+        // Four IFDs in the chain that each name 64 more, all of them the same one.
+        let mut crowded = b"II*\0\x08\0\0\0".to_vec();
+        let (chain_end, small) = (80_u32, 80_u32 + 256);
+        for i in 1..=4_u32 {
+            crowded.extend([1, 0, 0x4A, 0x01, 4, 0, 64, 0, 0, 0]);
+            crowded.extend(chain_end.to_le_bytes());
+            crowded.extend(if i < 4 { 8 + 18 * i } else { 0 }.to_le_bytes());
+        }
+        (0..64).for_each(|_| crowded.extend(small.to_le_bytes()));
+        crowded.resize(4096, 0);
+        assert_eq!(
+            tiff_damage(Cursor::new(crowded)),
+            Some("it has more IFDs than any camera writes")
+        );
     }
 
     #[test]

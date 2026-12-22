@@ -3,6 +3,10 @@
 
 use std::io::{self, Read, Seek, SeekFrom};
 
+/// The entries read of one IFD. rawler stops at as many, and takes what follows them for the
+/// offset of the next IFD.
+const MOST_ENTRIES: usize = 4096;
+
 /// The pointers from IFD0 to the EXIF IFD and the GPS IFD.
 const CHILD_IFD_TAGS: [u16; 2] = [0x8769, 0x8825];
 const INTEROP_IFD_TAG: u16 = 0xA005;
@@ -96,7 +100,7 @@ impl<R: Read + Seek> Tiff<R> {
         let Some(count) = self.read(u64::from(offset), 2)? else {
             return Ok((Vec::new(), None));
         };
-        let count = usize::from(self.u16(&count));
+        let count = usize::from(self.u16(&count)).min(MOST_ENTRIES);
         let first = u64::from(offset) + 2;
         let table_len = (12 * count + 4) as u64;
         let table = self.read_clipped(first, table_len)?;
@@ -219,10 +223,9 @@ impl<R: Read + Seek> Tiff<R> {
         children: &[(u16, u32)],
     ) -> io::Result<u32> {
         const MOST_VALUE_BYTES: u64 = 4 << 10;
-        const MOST_ENTRIES: usize = 512;
         const LONG: u16 = 4;
         let mut kept = Vec::new();
-        for entry in entries.iter().take(MOST_ENTRIES) {
+        for entry in entries {
             if entry.value_len <= MOST_VALUE_BYTES
                 && !CHILD_IFD_TAGS.contains(&entry.tag)
                 && entry.tag != INTEROP_IFD_TAG
@@ -299,5 +302,26 @@ fn value_size(kind: u16) -> u64 {
         4 | 9 | 11 | 13 => 4,
         5 | 10 | 12 | 16 | 17 | 18 => 8,
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn an_ifd_is_read_to_as_many_entries_as_rawler_reads() {
+        let mut file = b"II*\0\x08\0\0\0\xFF\xFF".to_vec();
+        for i in 0..=u16::MAX {
+            file.extend(i.to_le_bytes());
+            file.extend([1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        }
+        let mut tiff = Tiff::open(Cursor::new(file)).unwrap().unwrap();
+        let (entries, next) = tiff.entries(8).unwrap();
+        assert_eq!(entries.len(), 4096);
+        assert_eq!(entries[4095].tag, 4095);
+        // Entry 4096 begins with its tag and type.
+        assert_eq!(next, Some(4096 | 1 << 16));
     }
 }
