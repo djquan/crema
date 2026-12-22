@@ -773,7 +773,7 @@ fn decode_raw(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
     let make = summary.camera.as_ref().map(|c| c.make.as_str());
     let look = BaseLook::default()
         .plus_exposure(baseline_exposure_ev(decoder.as_ref()) + maker_rendering_ev(make));
-    let image = match developed {
+    let mut image = match developed {
         Intermediate::ThreeColor(rgb) => {
             LinearImage::new(dim_u32(rgb.width), dim_u32(rgb.height), rgb.into_inner())
         }
@@ -786,6 +786,7 @@ fn decode_raw(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
     }
     .expect("rawler's develop holds width × height pixels")
     .with_referred(Referred::Scene(look));
+    make_finite(image.pixels.as_flattened_mut());
     let dimensions = match extent {
         Extent::Full => Some((image.width, image.height)),
         _ => summary.dimensions,
@@ -1297,7 +1298,12 @@ fn with_encoded<T>(
         + u64::from(width) * u64::from(height) * ENCODED_BYTES_PER_PIXEL
         + fs::metadata(path).map_or(0, |m| m.len());
     let _permit = GATE.admit(cost, DECODE_BUDGET);
-    let image = DynamicImage::from_decoder(decoder).map_err(|e| image_error(path, e))?;
+    let mut image = DynamicImage::from_decoder(decoder).map_err(|e| image_error(path, e))?;
+    match &mut image {
+        DynamicImage::ImageRgb32F(floats) => make_finite(floats),
+        DynamicImage::ImageRgba32F(floats) => make_finite(floats),
+        _ => {}
+    }
     use_image(image, colour)
 }
 
@@ -1320,6 +1326,19 @@ fn sized_decoder<'a>(
         .set_limits(encoded_limits(decoded))
         .map_err(|e| image_error(path, e))?;
     Ok(decoder)
+}
+
+/// Floating-point files can hold samples that no light has, and one that is not a number, or
+/// whose square is infinite, takes every pixel a blur mixes it with along.
+fn make_finite(samples: &mut [f32]) {
+    const BRIGHTEST: f32 = 65_536.0;
+    samples.par_iter_mut().for_each(|v| {
+        *v = if v.is_nan() {
+            0.0
+        } else {
+            v.clamp(-BRIGHTEST, BRIGHTEST)
+        };
+    });
 }
 
 fn image_error(path: &Path, source: image::ImageError) -> DecodeError {
