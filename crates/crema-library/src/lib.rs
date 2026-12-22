@@ -6,6 +6,7 @@ mod config;
 mod export;
 mod organization;
 mod pool;
+mod private_dir;
 mod scan;
 mod stored_path;
 mod thumb_files;

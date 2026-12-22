@@ -12,7 +12,7 @@ use crate::Organization;
 use crate::border::Border;
 use crate::export::NamePattern;
 use crate::scan::Root;
-use crate::stored_path;
+use crate::{private_dir, stored_path};
 
 /// Where Crema keeps its own files: `<config>/config.toml` and `<cache>/thumbs/`. Production
 /// uses the platform directories; tests pass their own.
@@ -85,7 +85,7 @@ impl ConfigLease {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        fs::create_dir_all(dir).map_err(io_error)?;
+        private_dir::create(dir).map_err(io_error)?;
         let lock = fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -351,7 +351,7 @@ impl Config {
             source,
         };
         if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir).map_err(io_error)?;
+            private_dir::create(dir).map_err(io_error)?;
         }
         write_atomically(path, text.as_bytes()).map_err(io_error)
     }

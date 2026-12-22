@@ -12,7 +12,7 @@ use image::codecs::jpeg::JpegEncoder;
 use image::{DynamicImage, RgbImage, RgbaImage, metadata};
 
 use crate::pool::Work;
-use crate::thumb_files;
+use crate::{private_dir, thumb_files};
 
 /// Long edge of a cached thumbnail, in pixels.
 pub const THUMB_EDGE: u32 = 512;
@@ -184,7 +184,7 @@ impl ThumbCache {
             path: path.to_path_buf(),
             source,
         };
-        fs::create_dir_all(&self.dir).map_err(io_error)?;
+        private_dir::create(&self.dir).map_err(io_error)?;
         thumb_files::write(path, &encoded).map_err(io_error)
     }
 }

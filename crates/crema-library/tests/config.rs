@@ -4,15 +4,16 @@ use std::ffi::OsString;
 use std::fs;
 use std::num::NonZeroU32;
 use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use common::TempDir;
 use crema_core::{Direction, Flag, KeywordPath, Query, Rating, RatingFilter, SortKey};
 use crema_io::{Copyright, Dpi, ExportFormat, JpegQuality};
 use crema_library::{
-    ActiveSource, AfterExport, AlbumKind, Border, BorderWidth, Config, Dirs, ExportDefaults,
-    ExportKind, MetadataPolicy, NamePattern, Root, Srgb8, UnknownSettings, WindowPlacement,
-    default_export_folder,
+    ActiveSource, AfterExport, AlbumKind, Border, BorderWidth, Config, ConfigLease, Dirs,
+    ExportDefaults, ExportKind, MetadataPolicy, NamePattern, Root, Srgb8, UnknownSettings,
+    WindowPlacement, default_export_folder,
 };
 
 fn dirs(base: &TempDir) -> Dirs {
@@ -131,6 +132,20 @@ fn defaults_are_what_the_app_starts_with() {
         "{}",
         folder.display()
     );
+}
+
+/// The settings list the folders someone keeps photos in.
+#[test]
+fn the_settings_folder_is_private_whichever_way_it_is_created() {
+    let base = TempDir::new("config-private");
+    let saved = base.path().join("saved/crema");
+    Config::default().save(&saved.join("config.toml")).unwrap();
+    let leased = base.path().join("leased/crema");
+    let _lease = ConfigLease::acquire(&leased.join("config.toml")).unwrap();
+    for dir in [saved, leased] {
+        let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "{}", dir.display());
+    }
 }
 
 #[test]

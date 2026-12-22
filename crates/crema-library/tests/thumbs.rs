@@ -1,6 +1,7 @@
 mod common;
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -461,6 +462,27 @@ fn a_damaged_entry_marked_read_only_is_replaced_and_no_other_file_is_left() {
     assert_eq!((made.source, made.not_cached), (ThumbSource::Encoded, None));
     assert_eq!(make(&cache, &asset, &edits).source, ThumbSource::Cache);
     assert_eq!(setup.cached_files(), [path]);
+}
+
+/// Photos in a private folder must not be readable as thumbnails.
+#[test]
+fn the_cache_folder_is_private_and_an_existing_one_keeps_its_mode() {
+    let setup = Setup::new();
+    let photo = setup.files.path().join("photo.png");
+    RgbImage::new(30, 20).save(&photo).unwrap();
+    let asset = group_into_assets([photo]).remove(0);
+    let mode = |dir: &Path| fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+    let made = setup.cache_dir.path().join("crema");
+    let shared = setup.cache_dir.path().join("shared");
+    fs::create_dir(&shared).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o750)).unwrap();
+    for dir in [made.join("thumbs"), shared.clone()] {
+        let made = make(&ThumbCache::new(dir), &asset, &EditParams::default());
+        assert_eq!(made.not_cached, None);
+    }
+    assert_eq!(mode(&made), 0o700);
+    assert_eq!(mode(&made.join("thumbs")), 0o700);
+    assert_eq!(mode(&shared), 0o750);
 }
 
 #[cfg(unix)]
