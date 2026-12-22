@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs;
-use std::io::{BufReader, Read, Seek};
+use std::io::{self, BufReader, Read, Seek};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,7 +9,7 @@ use crema_core::{BaseLook, Format, LinearImage, Orientation, Referred};
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbImage};
 use rawler::RawImage;
 use rawler::decoders::{Decoder, RawDecodeParams, WellKnownIFD};
-use rawler::formats::tiff::{Rational, Value};
+use rawler::formats::tiff::{IFD, Rational, Value};
 use rawler::imgop::develop::{Intermediate, ProcessingStep, RawDevelop};
 use rawler::imgop::sensor::bayer::superpixel::Superpixel3Channel;
 use rawler::imgop::sensor::{Demosaic, SensorType};
@@ -17,7 +17,7 @@ use rawler::imgop::{Point, Rect};
 use rawler::pixarray::PixF32;
 use rawler::rawimage::{RawImageData, RawPhotometricInterpretation};
 use rawler::rawsource::RawSource;
-use rawler::tags::DngTag;
+use rawler::tags::{DngTag, TiffCommonTag};
 use rayon::prelude::*;
 
 use crate::embedded;
@@ -32,10 +32,7 @@ pub enum DecodeError {
     #[error("{}: not an image Crema reads", .0.display())]
     UnknownFormat(PathBuf),
     #[error("{}: {source}", path.display())]
-    Io {
-        path: PathBuf,
-        source: std::io::Error,
-    },
+    Io { path: PathBuf, source: io::Error },
     #[error("{}: {source}", path.display())]
     Raw {
         path: PathBuf,
@@ -222,11 +219,96 @@ impl Drop for Permit {
     }
 }
 
-/// What a decode of `path` holds at its peak, from the file's size: the file itself, and
-/// the sensor data it unpacks to, which compressed RAWs hold in about twice their size.
-fn raw_decode_cost(path: &Path) -> u64 {
-    let len = fs::metadata(path).map_or(0, |m| m.len());
-    len.saturating_mul(3)
+/// A linear RAW holds three samples a pixel, a four-colour one or a picture with alpha four.
+const MOST_SAMPLES_PER_PIXEL: u64 = 4;
+
+/// What a RAW's sensor data unpacks to, read from the file's tables before it is unpacked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Sensor {
+    pixels: u64,
+    samples_per_pixel: u64,
+    kind: SensorKind,
+    /// The size of the picture it shows, as stored.
+    picture: (u32, u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SensorKind {
+    Linear,
+    Bayer,
+    /// A mosaic with no half-size develop, such as X-Trans.
+    OtherMosaic,
+}
+
+impl Sensor {
+    fn read(decoder: &dyn Decoder, source: &RawSource) -> rawler::Result<Sensor> {
+        // Only a DNG has this IFD, and only a DNG would unpack its picture for a dummy.
+        if let Some(ifd) = decoder.ifd(WellKnownIFD::Raw)? {
+            return Ok(Sensor::of_dng(&ifd, exif::dng_dimensions(&ifd)));
+        }
+        let raw = decoder.raw_image(source, &RawDecodeParams::default(), true)?;
+        let picture = picture_rect(&raw).d;
+        Ok(Sensor {
+            pixels: raw.width as u64 * raw.height as u64,
+            samples_per_pixel: raw.cpp as u64,
+            kind: match &raw.photometric {
+                RawPhotometricInterpretation::Cfa(_) if is_plain_bayer(&raw) => SensorKind::Bayer,
+                RawPhotometricInterpretation::Cfa(_) => SensorKind::OtherMosaic,
+                _ => SensorKind::Linear,
+            },
+            picture: (dim_u32(picture.w), dim_u32(picture.h)),
+        })
+    }
+
+    fn of_dng(ifd: &IFD, picture: (usize, usize)) -> Sensor {
+        const CFA: usize = 32803;
+        let number = |tag: u16, index| ifd.get_entry(tag).map(|entry| entry.force_usize(index));
+        let size = |tag: TiffCommonTag| number(tag as u16, 0).unwrap_or(0) as u64;
+        let repeat = |index| number(TiffCommonTag::CFARepeatPatternDim as u16, index);
+        Sensor {
+            pixels: size(TiffCommonTag::ImageWidth)
+                .saturating_mul(size(TiffCommonTag::ImageLength)),
+            samples_per_pixel: size(TiffCommonTag::SamplesPerPixel),
+            kind: match number(TiffCommonTag::PhotometricInt as u16, 0) {
+                Some(CFA) if (repeat(0), repeat(1)) == (Some(2), Some(2)) => SensorKind::Bayer,
+                Some(CFA) => SensorKind::OtherMosaic,
+                _ => SensorKind::Linear,
+            },
+            picture: (dim_u32(picture.0), dim_u32(picture.1)),
+        }
+    }
+
+    /// The bytes a develop of `extent` holds at its peak besides the file: the samples in 16
+    /// bits and in floats, rawler's own working copies, and the picture in floats. The peak
+    /// resident size, less the file and the 20 MB a process starts at, came to these bytes a
+    /// sensor pixel:
+    ///
+    /// ```text
+    ///                       full   shrunk to 512   a 512 pixel square
+    ///   24 MP ARW             30              15                   10
+    ///   16 MP ORF             32              17                   12
+    ///   12 MP linear DNG      17               6                    6
+    /// ```
+    ///
+    /// None of those files has a lens shading map, which adds another copy in floats.
+    fn develop_cost(&self, extent: Extent) -> u64 {
+        let (width, height) = self.picture;
+        let pixels = self.pixels;
+        let samples = pixels * self.samples_per_pixel;
+        let region = match extent {
+            Extent::Region(r) => Some((u64::from(r.width) * u64::from(r.height)).min(pixels)),
+            _ => None,
+        };
+        let factor = u64::from(extent.factor(width, height));
+        match (self.kind, region) {
+            (SensorKind::Linear, None) if factor == 1 => samples * 4 + pixels * 12,
+            (SensorKind::Linear, None) => samples * 6 + pixels / (factor * factor) * 16,
+            (SensorKind::Linear, Some(shown)) => samples * 6 + shown * 16,
+            (_, Some(shown)) => pixels * 14 + shown * 28,
+            (SensorKind::Bayer, None) if halves(extent, width, height) => pixels * 18,
+            _ => pixels * 34,
+        }
+    }
 }
 
 /// The camera-made JPEG inside a RAW. It is stored as the sensor saw it, so it carries the
@@ -252,7 +334,8 @@ fn embedded_preview_with_head(path: &Path, head: u64) -> Result<Option<Preview>,
     if !classify(path)?.is_raw() {
         return Ok(None);
     }
-    let _permit = GATE.admit(raw_decode_cost(path), DECODE_BUDGET);
+    let file = fs::metadata(path).map_or(0, |m| m.len());
+    let _permit = GATE.admit(file.saturating_mul(3), DECODE_BUDGET);
     if let Ok(Some(preview)) = contain(path, || Ok(preview_from_head(path, head))) {
         return Ok(Some(preview));
     }
@@ -427,6 +510,7 @@ const TIFF_MAGICS: [u16; 4] = [42, 85, 0x4f52, 0x5352];
 ///   IFD0 -> IFD1 -> ... -> 0          the chain: each IFD once
 ///    |- SubIFDs / Exif / GPS / ICC    at most MAX_SUB_IFDS per LONG pointer, one level deep
 ///   every entry's count x size, summed over all of them, within twice the file
+///   every picture's width x height x samples, in whole tiles, within Crema's ceiling
 /// ```
 pub(crate) fn tiff_damage(reader: impl Read + Seek) -> Option<&'static str> {
     let mut tiff = Tiff::open_with_magics(reader, &TIFF_MAGICS).ok()??;
@@ -449,6 +533,9 @@ pub(crate) fn tiff_damage(reader: impl Read + Seek) -> Option<&'static str> {
         if claim(entries.iter().map(rawler_value_size).sum()).is_none() {
             return Some("its IFDs claim more data than the file holds");
         }
+        if let Some(reason) = picture_too_large(&mut tiff, &entries).ok()? {
+            return Some(reason);
+        }
         for pointer in entries.iter().filter(|e| SUB_IFD_TAGS.contains(&e.tag)) {
             let offsets = match pointer.kind {
                 4 | 13 if pointer.count > MAX_SUB_IFDS => {
@@ -468,11 +555,46 @@ pub(crate) fn tiff_damage(reader: impl Read + Seek) -> Option<&'static str> {
                 if claim(claimed).is_none() {
                     return Some("its IFDs claim more data than the file holds");
                 }
+                if pointer.kind != 7
+                    && let Some(reason) = picture_too_large(&mut tiff, &sub).ok()?
+                {
+                    return Some(reason);
+                }
             }
         }
         next = following.unwrap_or(0);
     }
     None
+}
+
+/// Why rawler must not unpack the picture an IFD describes. It allocates every sample of the
+/// size the IFD gives, in whole tiles, before it reads any of them, and an allocation the
+/// system refuses ends the process, which [`contain`] cannot stop.
+fn picture_too_large(
+    tiff: &mut Tiff<impl Read + Seek>,
+    entries: &[tiff::Entry],
+) -> io::Result<Option<&'static str>> {
+    /// ImageWidth, ImageLength, SamplesPerPixel, TileWidth, and TileLength.
+    const TAGS: [u16; 5] = [0x0100, 0x0101, 0x0115, 0x0142, 0x0143];
+
+    // rawler keeps the last of repeated entries, and reads a number stored as any type.
+    let mut largest = [0_u64; 5];
+    for (most, tag) in largest.iter_mut().zip(TAGS) {
+        for entry in entries.iter().filter(|e| e.tag == tag) {
+            if !matches!(entry.kind, 3 | 4) {
+                return Ok(Some(
+                    "it does not give its picture's size as a whole number",
+                ));
+            }
+            *most = u64::from(tiff.number(entry)?.unwrap_or(0)).max(*most);
+        }
+    }
+    let [width, height, samples, tile_width, tile_height] = largest;
+    let pixels = width
+        .next_multiple_of(tile_width.max(1))
+        .saturating_mul(height.next_multiple_of(tile_height.max(1)));
+    let too_large = pixels > MOST_PIXELS || samples > MOST_SAMPLES_PER_PIXEL;
+    Ok(too_large.then_some(TOO_LARGE))
 }
 
 /// What rawler keeps of a value it reads as an IFD though it is not one, such as an ICC
@@ -610,7 +732,6 @@ const LINEAR_DEVELOP: &[ProcessingStep] = &[
 ];
 
 fn decode_raw(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
-    let _permit = GATE.admit(raw_decode_cost(path), DECODE_BUDGET);
     let source = open_raw(path)?;
     if let Some(reason) = picture_cut_short(source.reader()) {
         return Err(DecodeError::Damaged {
@@ -619,6 +740,15 @@ fn decode_raw(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
         });
     }
     let decoder = raw_decoder(path, &source)?;
+    let sensor = Sensor::read(decoder.as_ref(), &source).map_err(|e| raw_error(path, e))?;
+    if sensor.pixels > MOST_PIXELS || sensor.samples_per_pixel > MOST_SAMPLES_PER_PIXEL {
+        return Err(DecodeError::Damaged {
+            path: path.to_path_buf(),
+            reason: TOO_LARGE,
+        });
+    }
+    let cost = sensor.develop_cost(extent) + source.buf().len() as u64;
+    let _permit = GATE.admit(cost, DECODE_BUDGET);
     let params = RawDecodeParams::default();
     let mut raw = decoder
         .raw_image(&source, &params, false)
@@ -869,6 +999,24 @@ fn average<T: Copy + Into<f32> + Sync>(
     out
 }
 
+fn is_plain_bayer(raw: &RawImage) -> bool {
+    let RawPhotometricInterpretation::Cfa(config) = &raw.photometric else {
+        return false;
+    };
+    let bayer = config.cfa.is_rgb() && config.sensor == SensorType::Bayer;
+    bayer && raw.cpp == 1 && raw.fuji_rotation_width.is_none()
+}
+
+/// Whether a `width` by `height` picture shrunk to `extent` can come from half of its pixels
+/// each way.
+fn halves(extent: Extent, width: u32, height: u32) -> bool {
+    match extent {
+        Extent::Full | Extent::Region(_) => false,
+        Extent::LongEdge(edge) => width.max(height) / 2 >= edge,
+        Extent::Pixels { .. } => extent.factor(width, height) >= 2,
+    }
+}
+
 /// A Bayer RAW developed at half size: each 2×2 block of the default crop becomes one pixel
 /// (rawler's superpixel demosaic), and rawler's own white balance and camera matrix follow.
 /// `LINEAR_DEVELOP` minus its demosaic, on a quarter of the pixels.
@@ -882,20 +1030,8 @@ impl HalfSize {
     /// edge shrinks at half size only when half the picture still reaches it, so the
     /// result is as sharp as a full develop shrunk the same way.
     fn of(raw: &RawImage, extent: Extent, crop: Rect) -> Option<HalfSize> {
-        let RawPhotometricInterpretation::Cfa(config) = &raw.photometric else {
-            return None;
-        };
-        let bayer = config.cfa.is_rgb() && config.sensor == SensorType::Bayer;
-        if !bayer || raw.cpp != 1 || raw.fuji_rotation_width.is_some() {
-            return None;
-        }
         let (w, h) = (dim_u32(crop.d.w), dim_u32(crop.d.h));
-        let half = match extent {
-            Extent::Full | Extent::Region(_) => false,
-            Extent::LongEdge(edge) => w.max(h) / 2 >= edge,
-            Extent::Pixels { .. } => extent.factor(w, h) >= 2,
-        };
-        half.then_some(HalfSize { crop })
+        (is_plain_bayer(raw) && halves(extent, w, h)).then_some(HalfSize { crop })
     }
 
     fn develop(self, mut raw: RawImage) -> rawler::Result<Intermediate> {
@@ -1339,7 +1475,7 @@ fn box_downsample(src: &LinearImage, factor: u32) -> LinearImage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixture;
+    use crate::{dng, fixture};
     use std::io::Cursor;
 
     #[test]
@@ -1711,6 +1847,99 @@ mod tests {
                 height: 0
             }
         );
+    }
+
+    #[test]
+    fn a_dngs_sensor_is_known_before_it_is_unpacked() {
+        use dng::{Photometric, long, short};
+        let dir = std::env::temp_dir().join(format!("crema-io-sensor-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("x.dng");
+        for (photometric, samples, pattern, kind) in [
+            (Photometric::Bayer, 1, [2, 2], SensorKind::Bayer),
+            (Photometric::Bayer, 1, [6, 6], SensorKind::OtherMosaic),
+            (Photometric::Linear, 3, [2, 2], SensorKind::Linear),
+        ] {
+            let mut tags = dng::tags(64, 48, photometric);
+            tags.retain(|t| t.0 != 33421);
+            tags.extend([
+                short(33421, &pattern),
+                long(50719, &[2, 4]),
+                long(50720, &[60, 40]),
+            ]);
+            fs::write(&path, dng::file(tags, &[0; 16])).unwrap();
+            let source = open_raw(&path).unwrap();
+            let decoder = raw_decoder(&path, &source).unwrap();
+            assert_eq!(
+                Sensor::read(decoder.as_ref(), &source).unwrap(),
+                Sensor {
+                    pixels: 64 * 48,
+                    samples_per_pixel: samples,
+                    kind,
+                    picture: (60, 40),
+                }
+            );
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The peaks measured over camera files, in bytes a sensor pixel.
+    #[test]
+    fn a_develop_is_priced_over_its_measured_peak_and_under_four_times_it() {
+        let sensor = |pixels, samples_per_pixel, kind, picture| Sensor {
+            pixels,
+            samples_per_pixel,
+            kind,
+            picture,
+        };
+        let square = Extent::Region(Region {
+            x: 1000,
+            y: 1000,
+            width: 512,
+            height: 512,
+        });
+        for (sensor, peaks) in [
+            (
+                sensor(24_337_152, 1, SensorKind::Bayer, (6000, 4000)),
+                [30, 15, 10],
+            ),
+            (
+                sensor(16_110_080, 1, SensorKind::Bayer, (4608, 3456)),
+                [32, 17, 12],
+            ),
+            (
+                sensor(12_192_768, 3, SensorKind::Linear, (4032, 3024)),
+                [17, 6, 6],
+            ),
+        ] {
+            for (extent, peak) in [Extent::Full, Extent::LongEdge(512), square]
+                .into_iter()
+                .zip(peaks)
+            {
+                let cost = sensor.develop_cost(extent);
+                let measured = sensor.pixels * peak;
+                assert!(
+                    (measured..measured * 4).contains(&cost),
+                    "{sensor:?} {extent:?}: {cost} against {measured}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_mosaic_that_cannot_be_halved_is_priced_as_a_full_develop() {
+        let sensor = |kind| Sensor {
+            pixels: 6000 * 4000,
+            samples_per_pixel: 1,
+            kind,
+            picture: (6000, 4000),
+        };
+        let full = sensor(SensorKind::Bayer).develop_cost(Extent::Full);
+        let edge = Extent::LongEdge(512);
+        assert_eq!(sensor(SensorKind::OtherMosaic).develop_cost(edge), full);
+        let nearly_whole = Extent::LongEdge(4000);
+        assert_eq!(sensor(SensorKind::Bayer).develop_cost(nearly_whole), full);
+        assert!(sensor(SensorKind::Bayer).develop_cost(edge) < full);
     }
 
     #[test]

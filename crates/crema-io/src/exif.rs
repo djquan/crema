@@ -10,7 +10,7 @@ use rawler::RawImage;
 use rawler::decoders::dng::DngDecoder;
 use rawler::decoders::{Decoder, RawDecodeParams, RawMetadata, WellKnownIFD};
 use rawler::formats::tiff::reader::TiffReader;
-use rawler::formats::tiff::{GenericTiffReader, Rational, SRational};
+use rawler::formats::tiff::{GenericTiffReader, IFD, Rational, SRational};
 use rawler::rawsource::RawSource;
 use rawler::tags::{DngTag, TiffCommonTag};
 
@@ -381,17 +381,23 @@ impl Frame {
 }
 
 /// rawler's DNG decoder decompresses the whole image even when asked for a dummy, which
-/// costs 400 ms on a 60 MP Leica file, so DNG frames come from the tags: DefaultCropSize,
-/// else ActiveArea, else the raw IFD's size, and the root IFD's Orientation.
+/// costs 400 ms on a 60 MP Leica file, so DNG frames come from the tags.
 fn dng_frame(decoder: &dyn Decoder) -> rawler::Result<Frame> {
     let raw = decoder.ifd(WellKnownIFD::Raw)?;
-    let entry = |ifd: &Option<std::rc::Rc<rawler::formats::tiff::IFD>>, tag: u16| {
-        ifd.as_ref().and_then(|ifd| ifd.get_entry(tag).cloned())
-    };
-    let crop = entry(&raw, DngTag::DefaultCropOrigin as u16)
-        .and(entry(&raw, DngTag::DefaultCropSize as u16))
+    Ok(Frame {
+        dimensions: raw.map(|ifd| dng_dimensions(&ifd)).unwrap_or_default(),
+        orientation: dng_orientation(decoder)?,
+    })
+}
+
+/// The size of the picture a DNG's raw IFD shows: DefaultCropSize, else ActiveArea, else the
+/// IFD's own size.
+pub(crate) fn dng_dimensions(raw: &IFD) -> (usize, usize) {
+    let entry = |tag: u16| raw.get_entry(tag);
+    let crop = entry(DngTag::DefaultCropOrigin as u16)
+        .and(entry(DngTag::DefaultCropSize as u16))
         .map(|size| (size.force_usize(0), size.force_usize(1)));
-    let active = entry(&raw, DngTag::ActiveArea as u16).map(|a| {
+    let active = entry(DngTag::ActiveArea as u16).map(|a| {
         let (top, left, bottom, right) = (
             a.force_usize(0),
             a.force_usize(1),
@@ -400,13 +406,10 @@ fn dng_frame(decoder: &dyn Decoder) -> rawler::Result<Frame> {
         );
         (right.saturating_sub(left), bottom.saturating_sub(top))
     });
-    let full = entry(&raw, TiffCommonTag::ImageWidth as u16)
-        .zip(entry(&raw, TiffCommonTag::ImageLength as u16))
+    let full = entry(TiffCommonTag::ImageWidth as u16)
+        .zip(entry(TiffCommonTag::ImageLength as u16))
         .map(|(w, h)| (w.force_usize(0), h.force_usize(0)));
-    Ok(Frame {
-        dimensions: crop.or(active).or(full).unwrap_or_default(),
-        orientation: dng_orientation(decoder)?,
-    })
+    crop.or(active).or(full).unwrap_or_default()
 }
 
 fn dng_orientation(decoder: &dyn Decoder) -> rawler::Result<Orientation> {

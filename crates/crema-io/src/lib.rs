@@ -30,6 +30,10 @@ pub use image::RgbImage;
 pub use untrusted::{open_regular, read_regular};
 pub use xmp::write_atomically;
 
+#[cfg(test)]
+#[path = "../tests/common/dng.rs"]
+mod dng;
+
 /// A file in `fixtures/raw/`, which `scripts/fetch-fixtures.sh` copies from the photo library.
 #[cfg(test)]
 pub(crate) fn fixture(name: &str) -> std::path::PathBuf {
