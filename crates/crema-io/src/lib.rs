@@ -33,6 +33,9 @@ pub use xmp::write_atomically;
 #[cfg(test)]
 #[path = "../tests/common/dng.rs"]
 mod dng;
+#[cfg(test)]
+#[path = "../tests/common/icc.rs"]
+mod test_profile;
 
 /// A file in `fixtures/raw/`, which `scripts/fetch-fixtures.sh` copies from the photo library.
 #[cfg(test)]

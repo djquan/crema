@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs;
-use std::io::{self, BufReader, Read, Seek};
+use std::io::{self, BufRead, BufReader, Read, Seek};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,6 +23,7 @@ use rayon::prelude::*;
 use crate::embedded;
 use crate::exif::{self, ExifSummary};
 use crate::heic;
+use crate::icc::{self, Conversion};
 use crate::opcode::{Shading, Target, shading};
 use crate::tiff::{self, Tiff};
 use crate::untrusted::{self, open_regular, read_regular};
@@ -131,8 +132,8 @@ impl Extent {
 
 /// Decodes a RAW, JPEG, PNG, TIFF, or HEIC to linear Rec.709. RAWs get the camera's as-shot
 /// white balance and color matrix and come back scene-referred; everything else has its
-/// transfer curve inverted and comes back display-referred, assumed sRGB unless it is a HEIC
-/// with a profile of its own.
+/// transfer curve inverted and comes back display-referred, by its ICC profile when that is a
+/// matrix and curves, else as sRGB.
 pub fn decode(path: &Path) -> Result<Decoded, DecodeError> {
     decode_extent(path, Extent::Full)
 }
@@ -368,15 +369,12 @@ fn ifd0_preview(path: &Path) -> Result<Option<Preview>, DecodeError> {
     let Some((jpeg, orientation)) = embedded::ifd0_jpeg(path).map_err(io_error)? else {
         return Ok(None);
     };
-    let image =
-        image::load_from_memory_with_format(&jpeg, ImageFormat::Jpeg).map_err(|source| {
-            DecodeError::Image {
-                path: path.to_path_buf(),
-                source,
-            }
-        })?;
+    let reader = ImageReader::with_format(io::Cursor::new(jpeg), ImageFormat::Jpeg);
+    let mut decoder = sized_decoder(path, reader)?;
+    let colour = conversion(own_profile(&mut decoder));
+    let image = DynamicImage::from_decoder(decoder).map_err(|e| image_error(path, e))?;
     Ok(Some(Preview {
-        image: image.into_rgb8(),
+        image: to_srgb8(image, &colour),
         orientation: Orientation::from_exif(orientation),
     }))
 }
@@ -1167,14 +1165,14 @@ fn dim_u32(n: usize) -> u32 {
 }
 
 fn decode_encoded(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
-    with_encoded(path, |decoded| {
+    with_encoded(path, |decoded, colour| {
         let dimensions = (decoded.width(), decoded.height());
         let summary = exif::read_exif(path).unwrap_or_default();
         let decoded = match stored_extent(extent, summary.orientation, dimensions) {
             Extent::Region(r) => decoded.crop_imm(r.x, r.y, r.width, r.height),
             _ => decoded,
         };
-        let image = srgb_to_linear_image(decoded);
+        let image = to_linear_image(decoded, &colour);
         Ok(Decoded {
             exif: ExifSummary {
                 dimensions: Some(dimensions),
@@ -1190,7 +1188,7 @@ fn decode_encoded(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
 /// the viewer's memory budget, and incomplete JPEGs are refused rather than cached.
 pub fn encoded_preview(path: &Path, edge: u32) -> Result<Preview, DecodeError> {
     contain(path, || {
-        with_encoded(path, |decoded| {
+        with_encoded(path, |decoded, colour| {
             if let Some(reason) = encoded_damage(path)? {
                 return Err(DecodeError::Damaged {
                     path: path.to_path_buf(),
@@ -1205,7 +1203,7 @@ pub fn encoded_preview(path: &Path, edge: u32) -> Result<Preview, DecodeError> {
                 decoded
             };
             Ok(Preview {
-                image: image.into_rgb8(),
+                image: to_srgb8(image, &colour),
                 orientation,
             })
         })
@@ -1242,7 +1240,7 @@ fn encoded_reader(path: &Path) -> Result<ImageReader<BufReader<fs::File>>, Decod
     };
     let file = open_regular(path).map_err(io_error)?;
     let len = file.metadata().map_err(io_error)?.len();
-    let mut reader = ImageReader::new(BufReader::new(file))
+    let reader = ImageReader::new(BufReader::new(file))
         .with_guessed_format()
         .map_err(io_error)?;
     match reader.format() {
@@ -1264,18 +1262,12 @@ fn encoded_reader(path: &Path) -> Result<ImageReader<BufReader<fs::File>>, Decod
             });
         }
     }
-    reader.limits(encoded_limits(0));
     Ok(reader)
 }
 
 /// The size of the picture at `path`, from its header.
 pub(crate) fn encoded_dimensions(path: &Path) -> Result<(u32, u32), DecodeError> {
-    encoded_reader(path)?
-        .into_dimensions()
-        .map_err(|source| DecodeError::Image {
-            path: path.to_path_buf(),
-            source,
-        })
+    Ok(sized_decoder(path, encoded_reader(path)?)?.dimensions())
 }
 
 /// What an encoded picture holds a pixel beyond its decoded samples: at first a strip as large
@@ -1284,29 +1276,86 @@ const ENCODED_BYTES_PER_PIXEL: u64 = 18;
 
 fn with_encoded<T>(
     path: &Path,
-    use_image: impl FnOnce(DynamicImage) -> Result<T, DecodeError>,
+    use_image: impl FnOnce(DynamicImage, Conversion) -> Result<T, DecodeError>,
 ) -> Result<T, DecodeError> {
-    let image_error = |source| DecodeError::Image {
-        path: path.to_path_buf(),
-        source,
-    };
-    let mut decoder = encoded_reader(path)?.into_decoder().map_err(image_error)?;
+    let mut reader = encoded_reader(path)?;
+    let mut tagged = None;
+    if reader.format() == Some(ImageFormat::Tiff) {
+        let mut file = reader.into_inner();
+        tagged = tiff_profile(&mut file)
+            .and_then(|profile| file.rewind().map(|()| profile))
+            .map_err(|source| DecodeError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        reader = ImageReader::with_format(file, ImageFormat::Tiff);
+    }
+    let mut decoder = sized_decoder(path, reader)?;
+    let colour = conversion(tagged.or_else(|| own_profile(&mut decoder)));
     let (width, height) = decoder.dimensions();
-    let pixels = u64::from(width) * u64::from(height);
-    if pixels > MOST_PIXELS || decoder.total_bytes() > MOST_DECODED_BYTES {
+    let cost = decoder.total_bytes()
+        + u64::from(width) * u64::from(height) * ENCODED_BYTES_PER_PIXEL
+        + fs::metadata(path).map_or(0, |m| m.len());
+    let _permit = GATE.admit(cost, DECODE_BUDGET);
+    let image = DynamicImage::from_decoder(decoder).map_err(|e| image_error(path, e))?;
+    use_image(image, colour)
+}
+
+/// `reader`'s decoder with room for its picture, unless that is larger than Crema opens.
+fn sized_decoder<'a>(
+    path: &Path,
+    mut reader: ImageReader<impl BufRead + Seek + 'a>,
+) -> Result<impl ImageDecoder + 'a, DecodeError> {
+    reader.limits(encoded_limits(0));
+    let mut decoder = reader.into_decoder().map_err(|e| image_error(path, e))?;
+    let (width, height) = decoder.dimensions();
+    let decoded = decoder.total_bytes();
+    if u64::from(width) * u64::from(height) > MOST_PIXELS || decoded > MOST_DECODED_BYTES {
         return Err(DecodeError::Damaged {
             path: path.to_path_buf(),
             reason: TOO_LARGE,
         });
     }
     decoder
-        .set_limits(encoded_limits(decoder.total_bytes()))
-        .map_err(image_error)?;
-    let cost = decoder.total_bytes()
-        + pixels * ENCODED_BYTES_PER_PIXEL
-        + fs::metadata(path).map_or(0, |m| m.len());
-    let _permit = GATE.admit(cost, DECODE_BUDGET);
-    use_image(DynamicImage::from_decoder(decoder).map_err(image_error)?)
+        .set_limits(encoded_limits(decoded))
+        .map_err(|e| image_error(path, e))?;
+    Ok(decoder)
+}
+
+fn image_error(path: &Path, source: image::ImageError) -> DecodeError {
+    DecodeError::Image {
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+/// The ICC profile in IFD0 of a TIFF. The `image` crate drops one that is large beside the
+/// picture, as a small picture's is.
+fn tiff_profile(file: &mut (impl Read + Seek)) -> io::Result<Option<Vec<u8>>> {
+    const ICC_TAG: u16 = 34675;
+    let Some(mut tiff) = Tiff::open(file)? else {
+        return Ok(None);
+    };
+    let ifd0 = tiff.ifd0();
+    let (entries, _) = tiff.entries(ifd0)?;
+    let profile = entries.iter().find(|entry| {
+        entry.tag == ICC_TAG
+            && matches!(entry.kind, 1 | 7)
+            && u64::from(entry.count) <= METADATA_ROOM
+    });
+    profile.map_or(Ok(None), |entry| tiff.value(entry))
+}
+
+fn own_profile(decoder: &mut impl ImageDecoder) -> Option<Vec<u8>> {
+    decoder.icc_profile().ok().flatten()
+}
+
+/// What a picture's profile says of its colour. A picture without one, or with one Crema
+/// cannot use, is taken for sRGB.
+fn conversion(profile: Option<Vec<u8>>) -> Conversion {
+    profile
+        .and_then(|profile| icc::read(&profile).ok())
+        .unwrap_or_default()
 }
 
 fn encoded_damage(path: &Path) -> Result<Option<&'static str>, DecodeError> {
@@ -1369,16 +1418,7 @@ fn decode_heic(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
         Extent::Region(r) => picture.image.crop_imm(r.x, r.y, r.width, r.height),
         _ => picture.image,
     };
-    let mut image = match picture.to_linear {
-        Some(table) => through_table(cropped, &table),
-        None => srgb_to_linear_image(cropped),
-    };
-    if let Some(m) = picture.to_rec709 {
-        let m = m.map(|row| row.map(|v| v as f32));
-        image.pixels.par_iter_mut().for_each(|p| {
-            *p = m.map(|row| (row[0] * p[0] + row[1] * p[1] + row[2] * p[2]).max(0.0));
-        });
-    }
+    let image = to_linear_image(cropped, &picture.colour);
     Ok(Decoded {
         exif: ExifSummary {
             dimensions: Some(dimensions),
@@ -1389,12 +1429,42 @@ fn decode_heic(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
     })
 }
 
-fn through_table(image: DynamicImage, table: &[f32]) -> LinearImage {
+/// `image` in linear Rec.709, from the space its file says it is in.
+fn to_linear_image(image: DynamicImage, colour: &Conversion) -> LinearImage {
+    let mut linear = match &colour.to_linear {
+        Some(tables) => through_tables(image, tables),
+        None => srgb_to_linear_image(image),
+    };
+    if let Some(m) = colour.to_rec709 {
+        let m = m.map(|row| row.map(|v| v as f32));
+        linear.pixels.par_iter_mut().for_each(|p| {
+            *p = m.map(|row| (row[0] * p[0] + row[1] * p[1] + row[2] * p[2]).max(0.0));
+        });
+    }
+    linear
+}
+
+/// `image` as 8-bit sRGB, from the space its file says it is in.
+fn to_srgb8(image: DynamicImage, colour: &Conversion) -> RgbImage {
+    if *colour == Conversion::default() {
+        return image.into_rgb8();
+    }
+    let linear = to_linear_image(image, colour);
+    let bytes = linear
+        .pixels
+        .iter()
+        .flatten()
+        .map(|&v| (srgb_oetf(v) * 255.0).round() as u8)
+        .collect();
+    RgbImage::from_raw(linear.width, linear.height, bytes).expect("three bytes a pixel")
+}
+
+fn through_tables(image: DynamicImage, tables: &[Vec<f32>; 3]) -> LinearImage {
     let (width, height) = (image.width(), image.height());
     let pixels = image
         .into_rgb16()
         .par_chunks_exact(3)
-        .map(|p| [0, 1, 2].map(|c| table[usize::from(p[c])]))
+        .map(|p| [0, 1, 2].map(|c| tables[c][usize::from(p[c])]))
         .collect();
     LinearImage::new(width, height, pixels).expect("one pixel for each of the image's")
 }
@@ -1440,6 +1510,16 @@ fn srgb_eotf(encoded: f32) -> f32 {
         encoded / 12.92
     } else {
         ((encoded + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// The other way, for light in 0..=1; what lies outside is brought to its nearest end.
+fn srgb_oetf(linear: f32) -> f32 {
+    let linear = linear.clamp(0.0, 1.0);
+    if linear <= 0.003_130_8 {
+        linear * 12.92
+    } else {
+        1.055 * linear.powf(1.0 / 2.4) - 0.055
     }
 }
 
@@ -2638,14 +2718,16 @@ mod tests {
 
     #[test]
     fn linear_tables_read_every_pixel_in_place_and_in_order() {
-        let table: Vec<f32> = (0..=u16::MAX).map(f32::from).collect();
+        let tables =
+            [1.0, 2.0, 3.0].map(|scale| (0..=u16::MAX).map(|v| f32::from(v) * scale).collect());
         let pixels: Vec<u16> = (0..3_000).collect();
         let image = image::ImageBuffer::from_raw(10, 100, pixels.clone()).unwrap();
         let image = DynamicImage::ImageRgb16(image);
-        let linear = through_table(image, &table);
+        let linear = through_tables(image, &tables);
         assert_eq!((linear.width, linear.height), (10, 100));
-        for (seen, wanted) in linear.pixels.iter().flatten().zip(&pixels) {
-            assert_eq!(*seen, f32::from(*wanted));
+        for (seen, wanted) in linear.pixels.iter().zip(pixels.chunks(3)) {
+            let scaled = [0, 1, 2].map(|c| f32::from(wanted[c]) * (c + 1) as f32);
+            assert_eq!(*seen, scaled);
         }
     }
 }

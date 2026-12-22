@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 pub mod dng;
+pub mod icc;
 
 use std::fs;
 use std::path::{Path, PathBuf};

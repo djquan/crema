@@ -17,7 +17,9 @@ use heic_rs::{Error, grid, hevc, transform};
 use image::{DynamicImage, ImageBuffer};
 use rayon::prelude::*;
 
-use crate::icc::SRGB_PRIMARIES;
+use crate::icc::{
+    self, Conversion, Matrix, invert, multiply, multiply_vector, transpose, unless_identity,
+};
 use crate::sps::{self, Signal, Sps};
 
 /// The most pixels a file's coded pictures may hold together, however many tiles it has.
@@ -35,13 +37,8 @@ const HDR_TRANSFERS: [u16; 2] = [16, 18];
 /// A primary picture, upright, with its colours still in the file's own space.
 pub(crate) struct Picture {
     pub image: DynamicImage,
-    /// Linear light for each 16-bit sample, when the file's curve is not sRGB's.
-    pub to_linear: Option<Vec<f32>>,
-    /// Multiplies a linear pixel of `image` into linear Rec.709, when its primaries differ.
-    pub to_rec709: Option<Matrix>,
+    pub colour: Conversion,
 }
-
-pub(crate) type Matrix = [[f64; 3]; 3];
 
 /// What a primary picture will cost, read without decoding it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,15 +182,14 @@ pub(crate) fn decode(bytes: &[u8], plan: &Plan) -> Result<Picture, Error> {
     let image = ImageBuffer::from_raw(rgb.width, rgb.height, samples)
         .map(DynamicImage::ImageRgb16)
         .ok_or(Error::Malformed("a picture smaller than its size"))?;
-    let (to_linear, to_rec709) = match p.icc.or(first.icc) {
-        Some(profile) => (linear_table(profile), icc_to_rec709(profile)),
-        None => (None, nclx_to_rec709(nclx.primaries)),
+    let colour = match p.icc.or(first.icc) {
+        Some(profile) => icc::read(profile).unwrap_or_default(),
+        None => Conversion {
+            to_rec709: nclx_to_rec709(nclx.primaries),
+            to_linear: None,
+        },
     };
-    Ok(Picture {
-        image,
-        to_linear,
-        to_rec709,
-    })
+    Ok(Picture { image, colour })
 }
 
 /// heic-rs reads `imir` axis 0 as left and right; Apple and libheif flip top and bottom.
@@ -255,18 +251,6 @@ fn colour(nclx: Option<Nclx>, signal: Option<Signal>) -> Nclx {
     }
 }
 
-/// The matrix from a profile's primaries to Rec.709, from the colorants it stores. `None` for
-/// a profile with no usable colorants, or with sRGB's.
-fn icc_to_rec709(profile: &[u8]) -> Option<Matrix> {
-    let colorants = [b"rXYZ", b"gXYZ", b"bXYZ"].map(|tag| colorant(profile, tag));
-    let [Some(red), Some(green), Some(blue)] = colorants else {
-        return None;
-    };
-    let source = transpose([red, green, blue]);
-    invert(source)?;
-    unless_identity(multiply(invert(transpose(SRGB_PRIMARIES))?, source))
-}
-
 const D65: [f64; 2] = [0.3127, 0.3290];
 const REC709_XY: [[f64; 2]; 3] = [[0.64, 0.33], [0.30, 0.60], [0.15, 0.06]];
 const REC2020_XY: [[f64; 2]; 3] = [[0.708, 0.292], [0.170, 0.797], [0.131, 0.046]];
@@ -288,214 +272,9 @@ fn nclx_to_rec709(primaries: u16) -> Option<Matrix> {
     unless_identity(multiply(invert(to_xyz(REC709_XY)?)?, to_xyz(source)?))
 }
 
-fn unless_identity(matrix: Matrix) -> Option<Matrix> {
-    let identity =
-        (0..3).all(|r| (0..3).all(|c| (matrix[r][c] - f64::from(u8::from(r == c))).abs() < 1e-3));
-    (!identity).then_some(matrix)
-}
-
-/// A table of linear light for 16-bit samples from a profile's red curve, the one all three
-/// share in any display profile. `None` when the curve is sRGB's or cannot be read.
-fn linear_table(profile: &[u8]) -> Option<Vec<f32>> {
-    let curve = curve(profile)?;
-    let close = (0..=64).all(|i| {
-        let v = f64::from(i) / 64.0;
-        (curve(v) - srgb_to_linear(v)).abs() < 2e-3
-    });
-    (!close).then(|| {
-        (0..=u16::MAX)
-            .map(|v| finite(curve(f64::from(v) / 65535.0)))
-            .collect()
-    })
-}
-
-/// A profile's curve, which may be nonsense, as a light level the pipeline can hold.
-fn finite(light: f64) -> f32 {
-    if light.is_finite() {
-        light.clamp(0.0, 1.0) as f32
-    } else {
-        0.0
-    }
-}
-
-fn srgb_to_linear(v: f64) -> f64 {
-    if v <= 0.040_45 {
-        v / 12.92
-    } else {
-        ((v + 0.055) / 1.055).powf(2.4)
-    }
-}
-
-/// The ICC `rTRC` tag, as `curveType` or the two `parametricCurveType` forms profiles use.
-fn curve(profile: &[u8]) -> Option<Box<dyn Fn(f64) -> f64>> {
-    let at = tag(profile, b"rTRC")?;
-    let kind = profile.get(at..at.checked_add(4)?)?;
-    if kind == b"curv" {
-        let count = usize::try_from(be32(profile, at + 8)?).ok()?;
-        return match count {
-            0 => Some(Box::new(|v| v)),
-            1 => {
-                let gamma = f64::from(be16(profile, at + 12)?) / 256.0;
-                Some(Box::new(move |v| v.powf(gamma)))
-            }
-            _ => {
-                let table = (0..count.min(1 << 16))
-                    .map(|i| be16(profile, at + 12 + i * 2).map(|p| f64::from(p) / 65535.0))
-                    .collect::<Option<Vec<f64>>>()?;
-                Some(Box::new(move |v| {
-                    let place = v * (table.len() - 1) as f64;
-                    let low = place.floor() as usize;
-                    let high = (low + 1).min(table.len() - 1);
-                    table[low] + (table[high] - table[low]) * (place - low as f64)
-                }))
-            }
-        };
-    }
-    if kind != b"para" {
-        return None;
-    }
-    let number = |i: usize| s15_fixed16(profile, at + 12 + i * 4);
-    match be16(profile, at + 8)? {
-        0 => {
-            let gamma = number(0)?;
-            Some(Box::new(move |v| v.powf(gamma)))
-        }
-        3 => {
-            let [g, a, b, c, d] = [number(0)?, number(1)?, number(2)?, number(3)?, number(4)?];
-            Some(Box::new(
-                move |v| {
-                    if v >= d { (a * v + b).powf(g) } else { c * v }
-                },
-            ))
-        }
-        _ => None,
-    }
-}
-
-fn be16(bytes: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_be_bytes(
-        bytes.get(at..at.checked_add(2)?)?.try_into().ok()?,
-    ))
-}
-
-fn be32(bytes: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_be_bytes(
-        bytes.get(at..at.checked_add(4)?)?.try_into().ok()?,
-    ))
-}
-
-fn s15_fixed16(bytes: &[u8], at: usize) -> Option<f64> {
-    Some(f64::from(be32(bytes, at)?.cast_signed()) / 65536.0)
-}
-
-/// Where an ICC tag's data begins.
-fn tag(profile: &[u8], name: &[u8; 4]) -> Option<usize> {
-    const TABLE: usize = 128;
-    let count = usize::try_from(be32(profile, TABLE)?).ok()?.min(256);
-    let entry = (0..count)
-        .map(|i| TABLE + 4 + i * 12)
-        .find(|&at| profile.get(at..at + 4) == Some(name))?;
-    usize::try_from(be32(profile, entry + 4)?).ok()
-}
-
-/// An ICC `XYZType` tag's first value.
-fn colorant(profile: &[u8], name: &[u8; 4]) -> Option<[f64; 3]> {
-    let at = tag(profile, name)?;
-    if profile.get(at..at.checked_add(4)?) != Some(b"XYZ ") {
-        return None;
-    }
-    let fixed = |i: usize| s15_fixed16(profile, at + 8 + i * 4);
-    Some([fixed(0)?, fixed(1)?, fixed(2)?])
-}
-
-fn multiply_vector(m: Matrix, v: [f64; 3]) -> [f64; 3] {
-    m.map(|row| (0..3).map(|c| row[c] * v[c]).sum())
-}
-
-fn transpose(m: Matrix) -> Matrix {
-    [
-        [m[0][0], m[1][0], m[2][0]],
-        [m[0][1], m[1][1], m[2][1]],
-        [m[0][2], m[1][2], m[2][2]],
-    ]
-}
-
-fn multiply(a: Matrix, b: Matrix) -> Matrix {
-    std::array::from_fn(|r| std::array::from_fn(|c| (0..3).map(|k| a[r][k] * b[k][c]).sum()))
-}
-
-fn invert(m: Matrix) -> Option<Matrix> {
-    let cofactor = |r: usize, c: usize| {
-        let (r1, r2) = ((r + 1) % 3, (r + 2) % 3);
-        let (c1, c2) = ((c + 1) % 3, (c + 2) % 3);
-        m[r1][c1] * m[r2][c2] - m[r1][c2] * m[r2][c1]
-    };
-    let det: f64 = (0..3).map(|c| m[0][c] * cofactor(0, c)).sum();
-    (det.abs() > 1e-9)
-        .then(|| std::array::from_fn(|r| std::array::from_fn(|c| cofactor(c, r) / det)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn profile(colorants: [[f64; 3]; 3]) -> Vec<u8> {
-        let mut p = vec![0; 128];
-        p.extend(3_u32.to_be_bytes());
-        for (i, tag) in [b"rXYZ", b"gXYZ", b"bXYZ"].iter().enumerate() {
-            let offset = u32::try_from(128 + 4 + 36 + i * 20).unwrap();
-            p.extend(*tag);
-            p.extend(offset.to_be_bytes());
-            p.extend(20_u32.to_be_bytes());
-        }
-        for colorant in colorants {
-            p.extend(b"XYZ \0\0\0\0");
-            for v in colorant {
-                p.extend(((v * 65536.0).round() as i32).to_be_bytes());
-            }
-        }
-        p
-    }
-
-    /// Display P3's primaries under D50, as Apple's profile stores them.
-    const DISPLAY_P3: [[f64; 3]; 3] = [
-        [0.515_1, 0.241_2, -0.001_1],
-        [0.292_0, 0.692_2, 0.041_9],
-        [0.157_1, 0.066_6, 0.784_1],
-    ];
-
-    #[test]
-    fn display_p3_white_stays_white_and_its_red_leaves_rec709() {
-        let m = icc_to_rec709(&profile(DISPLAY_P3)).unwrap();
-        for row in m {
-            let sum: f64 = row.iter().sum();
-            assert!((sum - 1.0).abs() < 2e-3, "white stays white: {row:?}");
-        }
-        assert!(m[0][0] > 1.2, "P3 red is past Rec.709 red: {m:?}");
-        assert!(m[1][0] < -0.03, "and needs negative green: {m:?}");
-    }
-
-    #[test]
-    fn srgb_needs_no_matrix() {
-        assert_eq!(icc_to_rec709(&profile(SRGB_PRIMARIES)), None);
-    }
-
-    #[test]
-    fn a_profile_cut_short_or_without_colorants_needs_no_matrix() {
-        let whole = profile(DISPLAY_P3);
-        for len in 0..whole.len() {
-            let cut = icc_to_rec709(&whole[..len]);
-            assert_eq!(cut, None, "cut to {len} bytes");
-        }
-        assert_eq!(icc_to_rec709(&vec![0; 400]), None);
-    }
-
-    #[test]
-    fn a_colorant_offset_past_the_end_reads_nothing() {
-        let mut p = profile(DISPLAY_P3);
-        p[136..140].copy_from_slice(&u32::MAX.to_be_bytes());
-        assert_eq!(icc_to_rec709(&p), None);
-    }
 
     fn synthetic(name: &str) -> Vec<u8> {
         std::fs::read(
@@ -573,60 +352,6 @@ mod tests {
         assert_eq!(nclx_to_rec709(2), None);
     }
 
-    #[test]
-    fn colorants_that_cannot_be_inverted_are_no_profile() {
-        assert_eq!(icc_to_rec709(&profile([[0.0; 3]; 3])), None);
-    }
-
-    fn with_curve(curve: &[u8]) -> Vec<u8> {
-        let mut p = vec![0; 128];
-        p.extend(1_u32.to_be_bytes());
-        p.extend(b"rTRC");
-        p.extend(144_u32.to_be_bytes());
-        p.extend(u32::try_from(curve.len()).unwrap().to_be_bytes());
-        p.extend(curve);
-        p
-    }
-
-    #[test]
-    fn a_gamma_curve_gets_a_table_and_srgb_does_not() {
-        let mut gamma = b"curv\0\0\0\0".to_vec();
-        gamma.extend(1_u32.to_be_bytes());
-        gamma.extend(563_u16.to_be_bytes());
-        let table = linear_table(&with_curve(&gamma)).unwrap();
-        let mid = table[32768];
-        assert!(
-            (mid - 0.2178).abs() < 1e-3,
-            "half of Adobe RGB's range: {mid}"
-        );
-
-        let mut para = b"para\0\0\0\0\0\x03\0\0".to_vec();
-        for v in [2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.040_45] {
-            para.extend(((v * 65536.0_f64).round() as i32).to_be_bytes());
-        }
-        assert!(linear_table(&with_curve(&para)).is_none());
-
-        let mut sampled = b"curv\0\0\0\0".to_vec();
-        sampled.extend(1024_u32.to_be_bytes());
-        for i in 0..1024 {
-            let v = srgb_to_linear(f64::from(i) / 1023.0);
-            sampled.extend(((v * 65535.0).round() as u16).to_be_bytes());
-        }
-        assert!(linear_table(&with_curve(&sampled)).is_none());
-    }
-
-    #[test]
-    fn a_curve_of_nonsense_gives_light_the_pipeline_can_hold() {
-        let mut para = b"para\0\0\0\0\0\x00\0\0".to_vec();
-        para.extend((-2 * 65536_i32).to_be_bytes());
-        let table = linear_table(&with_curve(&para)).unwrap();
-        assert!(
-            table.iter().all(|v| (0.0..=1.0).contains(v)),
-            "{}",
-            table[0]
-        );
-    }
-
     /// 25 tiles name one item, so the file would be unpacked 25 times.
     #[test]
     fn tiles_sharing_their_data_are_refused() {
@@ -642,13 +367,6 @@ mod tests {
         let plan = plan(&bytes).unwrap();
         assert!(matches!(decode(&bytes, &plan), Err(Error::Unsupported(_))));
         assert!(HDR_TRANSFERS.contains(&16) && HDR_TRANSFERS.contains(&18));
-    }
-
-    #[test]
-    fn a_curve_cut_short_is_no_curve() {
-        let mut gamma = b"curv\0\0\0\0".to_vec();
-        gamma.extend(4096_u32.to_be_bytes());
-        assert!(linear_table(&with_curve(&gamma)).is_none());
     }
 
     #[test]
