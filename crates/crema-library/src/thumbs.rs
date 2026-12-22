@@ -3,6 +3,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 use std::time::UNIX_EPOCH;
 
 use crema_core::{Asset, EditParams, File, Format, Orientation};
@@ -17,6 +18,9 @@ use crate::{private_dir, thumb_files};
 /// Long edge of a cached thumbnail, in pixels.
 pub const THUMB_EDGE: u32 = 512;
 const JPEG_QUALITY: u8 = 85;
+/// What the cache may take on disk: about 58,000 thumbnails at the 73 KB one of a detailed
+/// photo takes.
+const BUDGET_BYTES: u64 = 4 << 30;
 /// Bumped whenever thumbnail rendering changes, so old cache entries stop matching.
 const KEY_VERSION: &str = "crema-thumb-4";
 
@@ -58,11 +62,14 @@ pub enum ThumbError {
     Io { path: PathBuf, source: io::Error },
 }
 
-/// Thumbnails on disk, one JPEG per (files, sizes, mtimes, edits) under `dir`.
+/// Thumbnails on disk, one JPEG per (files, sizes, mtimes, edits) under `dir`. The first one
+/// stored starts a sweep on a thread of its own, which deletes those used longest ago when
+/// they no longer fit in 4 GiB.
 #[derive(Clone, Debug)]
 pub struct ThumbCache {
     dir: PathBuf,
     failing: Arc<AtomicBool>,
+    swept: Arc<AtomicBool>,
 }
 
 /// A thumbnail pool runs a develop as a heavy job, four at most: each holds a RAW's
@@ -86,6 +93,7 @@ impl ThumbCache {
         ThumbCache {
             dir,
             failing: Arc::new(AtomicBool::new(false)),
+            swept: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -133,13 +141,27 @@ impl ThumbCache {
     /// Stores `thumbnail` at `path`; a failure is noted on it, once until a store works.
     fn stored(&self, path: &Path, mut thumbnail: Thumbnail) -> Thumbnail {
         match self.store(path, &thumbnail.image) {
-            Ok(()) => self.failing.store(false, Ordering::Relaxed),
+            Ok(()) => {
+                self.failing.store(false, Ordering::Relaxed);
+                self.sweep_once();
+            }
             Err(e) if !self.failing.swap(true, Ordering::Relaxed) => {
                 thumbnail.not_cached = Some(e.to_string());
             }
             Err(_) => {}
         }
         thumbnail
+    }
+
+    fn sweep_once(&self) {
+        if self.swept.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let dir = self.dir.clone();
+        // Without a thread the cache waits for the next launch.
+        let _ = thread::Builder::new()
+            .name("thumbnail sweep".into())
+            .spawn(move || thumb_files::sweep(&dir, BUDGET_BYTES));
     }
 
     /// `dir/<blake3 of every file's path, size, and mtime, plus the edits>.jpg`.

@@ -485,6 +485,111 @@ fn the_cache_folder_is_private_and_an_existing_one_keeps_its_mode() {
     assert_eq!(mode(&shared), 0o750);
 }
 
+/// A file that claims `bytes` without using the drive, last used `days` ago.
+fn sparse(path: &Path, bytes: u64, days: u64) {
+    let file = fs::File::create(path).unwrap();
+    file.set_len(bytes).unwrap();
+    file.set_modified(SystemTime::now() - Duration::from_secs(days * 24 * 3600))
+        .unwrap();
+}
+
+fn small_photos(setup: &Setup, count: u8) -> Vec<Asset> {
+    group_into_assets((0..count).map(|n| {
+        let path = setup.files.path().join(format!("{n}.png"));
+        RgbImage::from_pixel(30, 20, image::Rgb([n, 90, 200]))
+            .save(&path)
+            .unwrap();
+        path
+    }))
+}
+
+fn wait_until_gone(path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while path.exists() {
+        assert!(Instant::now() < deadline, "{} stays", path.display());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The cache folder may hold what Crema did not put there, or be a folder of photos someone
+/// pointed `--cache` at, so only names the cache makes are ever deleted.
+#[test]
+fn a_cache_over_its_budget_drops_the_entries_used_longest_ago_and_nothing_else() {
+    const GIB: u64 = 1 << 30;
+    let setup = Setup::new();
+    let cache = setup.cache();
+    fs::create_dir(cache.dir()).unwrap();
+    let at = |name: &str| cache.dir().join(name);
+    let hash = |digit: &str| digit.repeat(64);
+
+    let oldest = at(&format!("{}.jpg", hash("a")));
+    let older = at(&format!("{}.jpg", hash("b")));
+    let recent = at(&format!("{}.jpg", hash("c")));
+    let dead_temp = at(&format!(".{}.jpg.crema-1-2.tmp", hash("a")));
+    sparse(&oldest, 3 * GIB, 30);
+    sparse(&older, 3 * GIB, 20);
+    sparse(&recent, 3 * GIB, 10);
+    sparse(&dead_temp, 1, 1);
+
+    let mut others = vec![
+        setup.files.path().join(format!("{}.jpg", hash("a"))),
+        at("holiday.jpg"),
+        at(&format!("{}.jpg", hash("A"))),
+        at(&format!("{}.jpg", "a".repeat(63))),
+        at(&format!("{}.jpeg", hash("a"))),
+        at(&format!("{}.xmp", hash("a"))),
+        at(".holiday.jpg.crema-1-2.tmp"),
+        at(&format!(".{}.jpg.crema-1.tmp", hash("a"))),
+    ];
+    for path in &others {
+        sparse(path, 5 * GIB, 99);
+    }
+    let live_temp = at(&format!(".{}.jpg.crema-1-3.tmp", hash("a")));
+    sparse(&live_temp, 1, 0);
+    let folder = at(&format!("{}.jpg", hash("d")));
+    fs::create_dir(&folder).unwrap();
+    let link = at(&format!("{}.jpg", hash("e")));
+    std::os::unix::fs::symlink(&others[0], &link).unwrap();
+    others.extend([live_temp, folder, link]);
+
+    let photo = &small_photos(&setup, 1)[0];
+    make(&cache, photo, &EditParams::default());
+    wait_until_gone(&older);
+    wait_until_gone(&dead_temp);
+    assert!(!oldest.exists());
+    assert!(recent.exists(), "what is left fits");
+    assert_eq!(
+        make(&cache, photo, &EditParams::default()).source,
+        ThumbSource::Cache
+    );
+    for path in others {
+        assert!(fs::symlink_metadata(&path).is_ok(), "{}", path.display());
+    }
+}
+
+#[test]
+fn a_thumbnail_still_in_use_counts_as_recent() {
+    let setup = Setup::new();
+    let cache = setup.cache();
+    let photo = &small_photos(&setup, 1)[0];
+    let edits = EditParams::default();
+    make(&cache, photo, &edits);
+    let path = cache.path_for(photo, &edits).unwrap();
+    let used = |ago: Duration| {
+        let then = SystemTime::now() - ago;
+        fs::File::open(&path).unwrap().set_modified(then).unwrap();
+        assert_eq!(make(&cache, photo, &edits).source, ThumbSource::Cache);
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        modified.duration_since(then).unwrap()
+    };
+    let hour = Duration::from_secs(3600);
+    assert!(used(48 * hour) > 47 * hour, "used now");
+    assert!(
+        used(hour) < Duration::from_secs(60),
+        "scrolling does not write to every file it shows"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn replacing_a_cache_symlink_never_changes_the_original_it_points_to() {
