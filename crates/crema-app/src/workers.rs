@@ -227,14 +227,19 @@ impl Decoder {
                 }
                 match request {
                     Request::Open(path, next) => {
+                        let now = stamp(&path);
+                        let taken = shelf.lock().unwrap().take(&path, now);
+                        wanted = next.filter(|_| !taken.keeps_guess);
                         // The preview and info are a tenth of the decode; they run beside
                         // it rather than before it, and the viewer ignores a preview that
-                        // lands after the decode.
+                        // lands after the decode. A held picture needs none.
+                        let previewed = taken.picture.is_none();
                         let (aside, send_aside) = (path.clone(), Arc::clone(&send));
                         let shown = Arc::clone(&sessions);
                         thread::spawn(move || {
                             let live = || shown.lock().unwrap().contains(&session);
-                            if let Some(preview) = disk::preview(&aside)
+                            if previewed
+                                && let Some(preview) = disk::preview(&aside)
                                 && live()
                             {
                                 send_aside(Message::Previewed { session, preview });
@@ -244,10 +249,7 @@ impl Decoder {
                                 send_aside(Message::Info { session, result });
                             }
                         });
-                        let now = stamp(&path);
-                        let taken = shelf.lock().unwrap().take(&path, now);
                         drop(taken.dropped);
-                        wanted = next.filter(|_| !taken.keeps_guess);
                         let opened = match taken.picture {
                             Some(held) => Ok((Arc::clone(&held.pyramid), Some(held))),
                             None => read(path),
@@ -495,6 +497,24 @@ mod tests {
         fs::write(path, vec![0; length as usize]).unwrap();
         let file = fs::File::options().write(true).open(path).unwrap();
         file.set_modified(modified).unwrap();
+    }
+
+    #[test]
+    fn a_held_picture_comes_without_a_preview() {
+        let next = fixture(JPEG);
+        let (decoder, held) = guessed(&next);
+        // The first open's own reports may still be on their way.
+        decoder.watch(&[2]);
+        decoder.open(2, next, None);
+        let (mut decoded, mut info) = (false, false);
+        while !(decoded && info) {
+            match held.next() {
+                Message::Decoded { session: 2, .. } => decoded = true,
+                Message::Info { session: 2, .. } => info = true,
+                Message::Previewed { session: 1, .. } | Message::Info { session: 1, .. } => {}
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     #[test]
