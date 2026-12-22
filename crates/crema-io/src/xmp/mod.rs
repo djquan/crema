@@ -429,14 +429,14 @@ fn patch_with_source(
                     range.clone(),
                     bag_content(texts, raw, indent_at(doc, range.start), rdf, &layout),
                 ),
-                (Site::EmptyElement { range, qname }, value) => {
+                (Site::EmptyElement { range, open, qname }, value) => {
                     let content = match value {
                         NewValue::Text(text) => escape_text(text),
                         NewValue::Items { texts, raw } => {
                             bag_content(texts, raw, indent_at(doc, range.start), rdf, &layout)
                         }
                     };
-                    (range.clone(), format!("<{qname}>{content}</{qname}>"))
+                    (range.clone(), format!("{open}{content}</{qname}>"))
                 }
             };
             splices.push((range, replacement));

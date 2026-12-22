@@ -104,8 +104,12 @@ pub(super) enum Site {
     },
     /// The bytes between `<p:Name>` and `</p:Name>`.
     ElementContent(Range<usize>),
-    /// A whole `<p:Name/>`, to be replaced with an element that has content.
-    EmptyElement { range: Range<usize>, qname: String },
+    /// A whole `<p:Name/>`, to be replaced with `open`, content, and `</qname>`.
+    EmptyElement {
+        range: Range<usize>,
+        open: String,
+        qname: String,
+    },
 }
 
 #[derive(Debug, PartialEq)]
@@ -290,6 +294,7 @@ pub(super) fn scan(doc: &str) -> Result<Scan, XmpError> {
                                     },
                                     site: Site::EmptyElement {
                                         range: start..end,
+                                        open: opened(doc, start..end, &tag, &bindings),
                                         qname: tag.name.to_string(),
                                     },
                                     rdf_prefix: prefix_for(&bindings, RDF_NS).map(str::to_string),
@@ -404,6 +409,23 @@ pub(super) fn scan(doc: &str) -> Result<Scan, XmpError> {
         return Err(XmpError::Xml("unclosed element".into()));
     }
     Ok(scan)
+}
+
+/// The empty element `tag` as a start tag. RDF's own attributes, such as `rdf:resource`,
+/// stand for a value, so they give way to the content; the rest are not Crema's to drop.
+fn opened(doc: &str, range: Range<usize>, tag: &Tag<'_>, bindings: &[(String, String)]) -> String {
+    let mut open = String::new();
+    let mut at = range.start;
+    for attr in &tag.attrs {
+        let prefix = attr.name.split_once(':').map(|(prefix, _)| prefix);
+        if prefix.and_then(|prefix| lookup(bindings, prefix)) == Some(RDF_NS) {
+            open.push_str(&doc[at..attr.whole.start]);
+            at = attr.whole.end;
+        }
+    }
+    open.push_str(doc[at..range.end].trim_end_matches("/>").trim_end());
+    open.push('>');
+    open
 }
 
 fn push_item(stack: &mut [Frame], item: Item) {

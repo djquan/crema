@@ -451,6 +451,36 @@ fn empty_property_elements_gain_content() {
     assert_eq!(changed_run(&doc, &patched), ("/", ">3</xap:Rating"));
 }
 
+#[test]
+fn an_empty_property_keeps_the_namespace_and_attributes_it_carries() {
+    let change = SidecarChange {
+        rating: Some(rating(3)),
+        keywords: KeywordChange {
+            add: BTreeSet::from([KeywordPath::parse("Dog").unwrap()]),
+            ..KeywordChange::default()
+        },
+        ..SidecarChange::default()
+    };
+    let rating_tag = r#"<q:Rating xmlns:q="http://ns.adobe.com/xap/1.0/" xml:lang='en' />"#;
+    let subject_tag = r#"<s:subject xmlns:s="http://purl.org/dc/elements/1.1/"/>"#;
+    let resource = r#"<xap:Rating rdf:resource="urn:none" xml:lang="en"/>"#;
+    let doc = ELEMENT_FORM.replace(
+        "<xap:Rating>2</xap:Rating>",
+        &format!("{rating_tag}{subject_tag}{resource}"),
+    );
+    let patched = xmp::patch(&doc, &change).unwrap();
+    for kept in [
+        r#"<q:Rating xmlns:q="http://ns.adobe.com/xap/1.0/" xml:lang='en'>3</q:Rating>"#,
+        r#"<s:subject xmlns:s="http://purl.org/dc/elements/1.1/">"#,
+        r#"<xap:Rating xml:lang="en">3</xap:Rating>"#,
+    ] {
+        assert!(patched.contains(kept), "{kept} in {patched}");
+    }
+    let sidecar = xmp::parse(&patched).unwrap();
+    assert_eq!(sidecar.rating, rating(3));
+    assert_eq!(sidecar.keywords, change.keywords.add);
+}
+
 /// A description that binds the xmp namespace as its default namespace. Attributes never take
 /// the default namespace, so an inserted `xmp:Rating` needs a prefix of its own.
 const DEFAULT_NAMESPACE: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
