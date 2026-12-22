@@ -40,7 +40,7 @@ pub enum XmpError {
     Empty(PathBuf),
     #[error("{}: not an image Crema reads", .0.display())]
     UnknownFormat(PathBuf),
-    #[error("{}: sidecar ownership is ambiguous; rename it to its owner's full image name plus .xmp", .0.display())]
+    #[error("{}: sidecar ownership is ambiguous; keep one sidecar, named as its owner's full image name plus .xmp", .0.display())]
     AmbiguousOwner(PathBuf),
     #[error("{}: the sidecar belongs to a different source file", .0.display())]
     SourceMismatch(PathBuf),
@@ -870,7 +870,7 @@ fn parent_dir(path: &Path) -> &Path {
 }
 
 fn current_document(asset: &Asset) -> Result<Option<String>, XmpError> {
-    let path = asset.sidecar_path();
+    let path = one_sidecar_path(asset)?;
     if let Some(doc) = read_sidecar(&path)?.text() {
         return Ok(Some(owned_document(asset, &path, doc)?));
     }
@@ -888,7 +888,7 @@ fn current_document(asset: &Asset) -> Result<Option<String>, XmpError> {
 /// over it would lose everything that app was about to write back. The write waits
 /// [`EMPTY_WAIT`] for the document to appear, then refuses.
 fn current_document_for_write(asset: &Asset) -> Result<Option<String>, XmpError> {
-    let path = asset.sidecar_path();
+    let path = one_sidecar_path(asset)?;
     let deadline = Instant::now() + EMPTY_WAIT;
     loop {
         match read_sidecar(&path)? {
@@ -959,6 +959,16 @@ fn owned_document(asset: &Asset, path: &Path, doc: String) -> Result<String, Xmp
         return Err(XmpError::AmbiguousOwner(path.to_path_buf()));
     }
     Ok(doc)
+}
+
+/// The asset's sidecar, unless its own name is the ambiguous one: a disk that tells cases
+/// apart can hold two spellings of it, and reading either would lose the other's work.
+fn one_sidecar_path(asset: &Asset) -> Result<PathBuf, XmpError> {
+    let path = asset.sidecar_path();
+    if asset.ambiguous_sidecar_path().as_ref() == Some(&path) {
+        return Err(XmpError::AmbiguousOwner(path));
+    }
+    Ok(path)
 }
 
 fn refuse_ambiguous_sidecar(asset: &Asset) -> Result<(), XmpError> {
