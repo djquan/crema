@@ -893,6 +893,11 @@ impl App {
                 self.cancel_trash();
                 return Vec::new();
             }
+            if let Message::Key(key, mods) = message
+                && self.bound(key, mods) == Some(Action::Quit)
+            {
+                return self.request_quit();
+            }
             if !trashing::background(&message) {
                 return Vec::new();
             }

@@ -776,31 +776,35 @@ fn trash_waits_for_writes_and_blocks_new_changes_until_it_finishes() {
 
 #[test]
 fn closing_during_trash_waits_for_the_move_and_quits_after_success() {
-    let mut h = trash_harness();
-    rate(&mut h, &[A], "4");
-    h.key("Delete");
-    h.key("Enter");
-    h.send(Message::Closing);
-    assert_eq!(h.exits, 0);
-    h.flush_writes();
-    assert_eq!(h.exits, 0, "the writer finishing does not finish the move");
-    let path = h.path(A);
-    let sidecar = sidecar(&h, A);
-    let batches = std::mem::take(&mut h.trash);
-    assert_eq!(batches.len(), 1);
-    for assets in batches {
-        let results = disk::trash(assets);
-        assert!(results.iter().all(|(_, r)| r.is_ok()), "{results:?}");
-        h.send(Message::Trashed(results));
+    let by_button = |h: &mut Harness| h.send(Message::Closing);
+    let by_key = |h: &mut Harness| h.key("cmd+q");
+    for ask in [by_button as fn(&mut Harness), by_key] {
+        let mut h = trash_harness();
+        rate(&mut h, &[A], "4");
+        h.key("Delete");
+        h.key("Enter");
+        ask(&mut h);
+        assert_eq!(h.exits, 0);
+        h.flush_writes();
+        assert_eq!(h.exits, 0, "the writer finishing does not finish the move");
+        let path = h.path(A);
+        let sidecar = sidecar(&h, A);
+        let batches = std::mem::take(&mut h.trash);
+        assert_eq!(batches.len(), 1);
+        for assets in batches {
+            let results = disk::trash(assets);
+            assert!(results.iter().all(|(_, r)| r.is_ok()), "{results:?}");
+            h.send(Message::Trashed(results));
+        }
+        assert_eq!(h.exits, 1);
+        assert!(!path.exists());
+        assert!(
+            !sidecar.exists(),
+            "the writer cannot recreate the sidecar after the move"
+        );
+        h.flush_writes();
+        assert!(!sidecar.exists());
     }
-    assert_eq!(h.exits, 1);
-    assert!(!path.exists());
-    assert!(
-        !sidecar.exists(),
-        "the writer cannot recreate the sidecar after the move"
-    );
-    h.flush_writes();
-    assert!(!sidecar.exists());
 }
 
 fn trash_harness() -> Harness {
