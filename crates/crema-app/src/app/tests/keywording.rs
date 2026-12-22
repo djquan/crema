@@ -17,8 +17,8 @@ fn set(texts: &[&str]) -> BTreeSet<KeywordPath> {
     texts.iter().map(|t| path(t)).collect()
 }
 
-fn shown(keywords: &BTreeSet<KeywordPath>) -> Vec<String> {
-    keywords.iter().map(ToString::to_string).collect()
+fn shown<'a>(keywords: impl IntoIterator<Item = &'a KeywordPath>) -> Vec<String> {
+    keywords.into_iter().map(ToString::to_string).collect()
 }
 
 fn keywords_of(h: &Harness, name: &str) -> Vec<String> {
@@ -97,6 +97,10 @@ fn select(h: &mut Harness, indices: &[usize]) {
         h.click(i, Mods::COMMAND);
     }
     h.app.selection.refocus(h.app.library.shown()[indices[0]]);
+}
+
+fn knows(h: &Harness, keyword: &str) -> bool {
+    h.app.library.keywords().any(|k| *k == path(keyword))
 }
 
 #[test]
@@ -246,10 +250,7 @@ fn removing_a_keyword_removes_it_from_every_target() {
         2,
         "IMG_4103.DNG had no Beach to remove"
     );
-    assert!(
-        !h.app.library.keywords().contains(&path("Beach")),
-        "no asset has it any more"
-    );
+    assert!(!knows(&h, "Beach"), "no asset has it any more");
     h.flush_writes();
     assert_eq!(on_disk(&h, "IMG_4002.JPG"), ["Animals > Cat", "Sunset"]);
 }
@@ -421,7 +422,7 @@ fn cancelling_the_sheet_puts_every_keyword_back() {
         on_disk(&h, "IMG_4002.JPG"),
         ["Animals > Cat", "Beach", "Sunset"]
     );
-    assert!(!h.app.library.keywords().contains(&path("Rome")));
+    assert!(!knows(&h, "Rome"));
 }
 
 #[test]
@@ -531,12 +532,7 @@ fn keywords_another_app_writes_are_read_when_the_window_regains_focus() {
         ["Mine"],
         "an asset with a write in flight keeps the app's keywords"
     );
-    assert!(
-        h.app
-            .library
-            .keywords()
-            .contains(&path("Elsewhere > Added"))
-    );
+    assert!(knows(&h, "Elsewhere > Added"));
     type_keyword(&mut h, "added");
     assert_eq!(suggestions(&h), ["Elsewhere > Added"]);
 }

@@ -22,10 +22,11 @@ use iced::widget::operation::{AbsoluteOffset, focus, scroll_to};
 use iced::window::{self, Screenshot};
 use iced::{Element, Point, Size, Subscription, Task, Theme, event, keyboard};
 
-use crate::app::{App, Effect, Message, Quit, Severity, ThumbImage};
+use crate::app::{App, Effect, Message, Quit, ScanNote, Severity, ThumbImage};
 use crate::disk;
 use crate::export::failure_text;
 use crate::keymap::{self, KeySpec, Mods};
+use crate::library::Arrival;
 use crate::script::{Op, Script};
 use crate::style;
 use crate::view::GRID;
@@ -631,19 +632,28 @@ fn scan_batches(
     wanted: &AtomicU64,
     tx: &mpsc::UnboundedSender<Message>,
 ) {
-    crema_library::scan(roots, |batch| {
-        let (arrivals, warnings) = disk::arrivals(batch);
+    let send = |(arrivals, warnings)| {
         let _ = tx.unbounded_send(Message::Scanned {
             generation,
             arrivals,
             warnings,
         });
+    };
+    let mut found = Found::default();
+    crema_library::scan(roots, |batch| {
+        found.add(disk::arrivals(batch));
+        if let Some(due) = found.due(Instant::now()) {
+            send(due);
+        }
         if wanted.load(Ordering::Relaxed) == generation {
             ControlFlow::Continue(())
         } else {
             ControlFlow::Break(())
         }
     });
+    if !(found.rest.0.is_empty() && found.rest.1.is_empty()) {
+        send(found.rest);
+    }
 }
 
 /// Runs `work` on a thread of its own and delivers what it returns. A panic arrives as a
@@ -677,6 +687,36 @@ fn save_png(path: &Path, shot: &Screenshot) -> Result<PathBuf, String> {
         .ok_or("screenshot size does not match its pixels")?;
     image.save(path).map_err(|e| e.to_string())?;
     Ok(path.to_path_buf())
+}
+
+/// What a scan found, held back so that the app takes it in a few times a second. Each
+/// time costs it a pass over the whole library, however little is new.
+#[derive(Default)]
+struct Found {
+    rest: (Vec<Arrival>, Vec<ScanNote>),
+    sent: Option<Instant>,
+}
+
+impl Found {
+    const EVERY: Duration = Duration::from_millis(100);
+
+    fn add(&mut self, (arrivals, warnings): (Vec<Arrival>, Vec<ScanNote>)) {
+        self.rest.0.extend(arrivals);
+        self.rest.1.extend(warnings);
+    }
+
+    /// Everything held, when it is time to send it: the first at once, so that a folder
+    /// shows its pictures right away.
+    fn due(&mut self, now: Instant) -> Option<(Vec<Arrival>, Vec<ScanNote>)> {
+        if self
+            .sent
+            .is_some_and(|sent| now.duration_since(sent) < Self::EVERY)
+        {
+            return None;
+        }
+        self.sent = Some(now);
+        Some(std::mem::take(&mut self.rest))
+    }
 }
 
 async fn pick_folder() -> Result<Option<PathBuf>, String> {
@@ -777,6 +817,29 @@ mod tests {
     }
 
     #[test]
+    fn a_scan_reports_its_first_batch_at_once_and_gathers_the_ones_that_follow() {
+        let note = |name: &str| {
+            let note = ScanNote {
+                path: name.into(),
+                text: name.into(),
+            };
+            (Vec::new(), vec![note])
+        };
+        let start = Instant::now();
+        let mut found = Found::default();
+        let mut sent = |name: &str, at: Instant| {
+            found.add(note(name));
+            let due = found.due(at)?;
+            Some(due.1.into_iter().map(|note| note.text).collect::<String>())
+        };
+        assert_eq!(sent("a", start).as_deref(), Some("a"));
+        assert_eq!(sent("b", start + Found::EVERY / 2), None);
+        assert_eq!(sent("c", start + Found::EVERY).as_deref(), Some("bc"));
+        assert_eq!(sent("d", start + Found::EVERY), None);
+        assert_eq!(found.rest.1, note("d").1, "sent when the scan ends");
+    }
+
+    #[test]
     fn shift_and_slash_arrive_as_the_question_mark_that_opens_the_help() {
         let press = keyboard::Event::KeyPressed {
             key: keyboard::Key::Character("/".into()),
@@ -840,19 +903,26 @@ mod tests {
             ..Config::default()
         };
         let (mut shell, _) = Shell::new(options, config);
-        let batches = |shell: &Shell, generation| {
+        let found = |shell: &Shell, generation| {
             let (tx, rx) = mpsc::unbounded();
             scan_batches(&[root(dir.path())], generation, &shell.wanted_scan, &tx);
             drop(tx);
-            iced::futures::executor::block_on(rx.count())
+            let messages: Vec<Message> = iced::futures::executor::block_on(rx.collect());
+            messages
+                .iter()
+                .map(|message| match message {
+                    Message::Scanned { arrivals, .. } => arrivals.len(),
+                    other => panic!("{other:?}"),
+                })
+                .sum::<usize>()
         };
         let first = shell.app.scan_generation;
-        assert_eq!(batches(&shell, first), 3);
+        assert_eq!(found(&shell, first), 3);
         let folder = ActiveSource::Folder(dir.path().join("c"));
         let _ = shell.update(Event::App(Message::SelectSource(folder)));
         assert_ne!(shell.app.scan_generation, first);
-        assert_eq!(batches(&shell, first), 1);
-        assert_eq!(batches(&shell, shell.app.scan_generation), 3);
+        assert_eq!(found(&shell, first), 1);
+        assert_eq!(found(&shell, shell.app.scan_generation), 3);
     }
 
     #[test]

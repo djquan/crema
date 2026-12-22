@@ -185,7 +185,6 @@ impl App {
         let choices: Vec<Choice> = self
             .library
             .keywords()
-            .iter()
             .filter(|path| !active.contains(*path))
             .cloned()
             .map(Choice)

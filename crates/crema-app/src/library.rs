@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::SystemTime;
 
 use crema_core::{Asset, AssetId, AssetMeta, KeywordPath, Metadata, Query, select};
@@ -24,13 +24,18 @@ pub struct Library {
     by_id: HashMap<AssetId, usize>,
     shown: Vec<AssetId>,
     position: HashMap<AssetId, usize>,
-    keywords: BTreeSet<KeywordPath>,
+    /// How many assets have each keyword. Collecting them all again would take longer than
+    /// the rest of a requery.
+    keywords: BTreeMap<KeywordPath, usize>,
+    /// The counted keywords of assets whose metadata was handed out to change since.
+    touched: HashMap<AssetId, BTreeSet<KeywordPath>>,
     source_total: usize,
 }
 
 impl Library {
     /// Adds or replaces assets. The shown list is stale until `requery`.
     pub fn add(&mut self, arrivals: impl IntoIterator<Item = Arrival>) {
+        self.recount_touched();
         for Arrival {
             scanned,
             sidecar_mtime,
@@ -38,7 +43,10 @@ impl Library {
         {
             let id = scanned.asset.id();
             self.revise(id);
-            self.meta.insert(id, scanned.meta);
+            count(&mut self.keywords, &scanned.meta.keywords);
+            if let Some(old) = self.meta.insert(id, scanned.meta) {
+                uncount(&mut self.keywords, &old.keywords);
+            }
             self.sidecar_mtimes.insert(id, sidecar_mtime);
             match self.by_id.get(&id) {
                 Some(&i) => self.assets[i] = scanned.asset,
@@ -51,8 +59,11 @@ impl Library {
     }
 
     pub fn remove(&mut self, ids: &[AssetId]) {
+        self.recount_touched();
         for id in ids {
-            self.meta.remove(id);
+            if let Some(old) = self.meta.remove(id) {
+                uncount(&mut self.keywords, &old.keywords);
+            }
             self.revisions.remove(id);
             self.sidecar_mtimes.remove(id);
         }
@@ -65,29 +76,28 @@ impl Library {
             .collect();
     }
 
-    pub fn requery_source(
+    /// Shows the assets `query` finds among those of the open source, which are the ones
+    /// `belongs` accepts and, in a smart album, its `rules` find.
+    pub fn requery(
         &mut self,
         query: &Query,
         rules: Option<&Query>,
-        allowed: &BTreeSet<AssetId>,
+        belongs: impl Fn(&Asset) -> bool,
     ) {
-        self.keywords = self
-            .meta
-            .values()
-            .flat_map(|meta| meta.keywords.iter().cloned())
-            .collect();
-        let mut assets: Vec<_> = self
+        self.recount_touched();
+        let rules = rules.map(Query::filter);
+        let source: Vec<&Asset> = self
             .assets
             .iter()
-            .filter(|a| allowed.contains(&a.id()))
-            .cloned()
+            .filter(|asset| belongs(asset))
+            .filter(|asset| {
+                rules
+                    .as_ref()
+                    .is_none_or(|keep| keep(asset, self.meta.get(&asset.id())))
+            })
             .collect();
-        if let Some(rules) = rules {
-            let matches: BTreeSet<_> = select(&assets, &self.meta, rules).into_iter().collect();
-            assets.retain(|a| matches.contains(&a.id()));
-        }
-        self.source_total = assets.len();
-        self.shown = select(&assets, &self.meta, query);
+        self.source_total = source.len();
+        self.shown = select(source, &self.meta, query);
         self.position = self
             .shown
             .iter()
@@ -97,8 +107,19 @@ impl Library {
     }
 
     /// Every keyword of every asset, shown or not, as of the last `requery`.
-    pub fn keywords(&self) -> &BTreeSet<KeywordPath> {
-        &self.keywords
+    pub fn keywords(&self) -> impl Iterator<Item = &KeywordPath> {
+        self.keywords.keys()
+    }
+
+    fn recount_touched(&mut self) {
+        for (id, counted) in std::mem::take(&mut self.touched) {
+            if let Some(meta) = self.meta.get(&id)
+                && meta.keywords != counted
+            {
+                uncount(&mut self.keywords, &counted);
+                count(&mut self.keywords, &meta.keywords);
+            }
+        }
     }
 
     pub fn shown(&self) -> &[AssetId] {
@@ -125,7 +146,11 @@ impl Library {
         if self.meta.contains_key(&id) {
             self.revise(id);
         }
-        self.meta.get_mut(&id)
+        let meta = self.meta.get_mut(&id)?;
+        self.touched
+            .entry(id)
+            .or_insert_with(|| meta.keywords.clone());
+        Some(meta)
     }
 
     pub fn revision(&self, id: AssetId) -> Option<u64> {
@@ -149,5 +174,88 @@ impl Library {
 
     pub fn total(&self) -> usize {
         self.source_total
+    }
+}
+
+fn count(counts: &mut BTreeMap<KeywordPath, usize>, keywords: &BTreeSet<KeywordPath>) {
+    for keyword in keywords {
+        match counts.get_mut(keyword) {
+            Some(assets) => *assets += 1,
+            None => {
+                counts.insert(keyword.clone(), 1);
+            }
+        }
+    }
+}
+
+fn uncount(counts: &mut BTreeMap<KeywordPath, usize>, keywords: &BTreeSet<KeywordPath>) {
+    for keyword in keywords {
+        if let Some(assets) = counts.get_mut(keyword) {
+            *assets -= 1;
+            if *assets == 0 {
+                counts.remove(keyword);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use crema_core::{EditParams, Flag, Rating, group_into_assets};
+
+    use super::*;
+
+    fn arrival(name: &str, keywords: &[&str]) -> Arrival {
+        let path = PathBuf::from("/p").join(name);
+        Arrival {
+            scanned: Scanned {
+                asset: group_into_assets([path]).remove(0),
+                meta: AssetMeta {
+                    rating: Rating::UNRATED,
+                    flag: Flag::None,
+                    keywords: keywords
+                        .iter()
+                        .map(|k| KeywordPath::parse(k).unwrap())
+                        .collect(),
+                    edits: EditParams::default(),
+                    captured: None,
+                    modified: SystemTime::UNIX_EPOCH,
+                    camera: None,
+                    exposure: None,
+                },
+                sidecar_mtime: None,
+                metadata_readable: true,
+                edits_lock: None,
+            },
+            sidecar_mtime: None,
+        }
+    }
+
+    #[test]
+    fn a_keyword_is_known_for_as_long_as_an_asset_has_it() {
+        let mut library = Library::default();
+        let known = |library: &mut Library| -> Vec<String> {
+            library.requery(&Query::default(), None, |_| true);
+            library.keywords().map(ToString::to_string).collect()
+        };
+        library.add([
+            arrival("a.jpg", &["Cat", "Dog"]),
+            arrival("b.jpg", &["Dog"]),
+        ]);
+        assert_eq!(known(&mut library), ["Cat", "Dog"]);
+
+        let (a, b) = (library.assets()[0].id(), library.assets()[1].id());
+        library.meta_mut(a).unwrap().keywords.clear();
+        library.meta_mut(a).unwrap().keywords = [KeywordPath::parse("Bird").unwrap()].into();
+        assert_eq!(known(&mut library), ["Bird", "Dog"]);
+
+        library.add([arrival("a.jpg", &["Fish"])]);
+        assert_eq!(known(&mut library), ["Dog", "Fish"], "a rescan replaces it");
+
+        library.meta_mut(b).unwrap().keywords.clear();
+        library.remove(&[b]);
+        assert_eq!(known(&mut library), ["Fish"]);
     }
 }

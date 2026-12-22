@@ -5,7 +5,7 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Asset, AssetId, CaptureTime, Flag, KeywordPath, Metadata, Rating};
+use crate::{Asset, AssetId, AssetMeta, CaptureTime, File, Flag, KeywordPath, Metadata, Rating};
 
 /// The rating half of the filter menu. "Unrated or Better" is `AtLeast(Rating::UNRATED)`,
 /// which keeps everything, and "★★★★★" is `AtLeast(Rating::MAX)`.
@@ -73,6 +73,31 @@ pub struct Query {
     pub dir: Direction,
 }
 
+impl Query {
+    /// A test of whether an asset passes the filters. One with no metadata counts as
+    /// unrated, unflagged and without keywords.
+    pub fn filter(&self) -> impl Fn(&Asset, Option<&AssetMeta>) -> bool {
+        let prefix = self.name_prefix.to_lowercase();
+        move |asset, meta| {
+            let rating = meta.map_or(Rating::UNRATED, |m| m.rating);
+            let flag = meta.map_or(Flag::None, |m| m.flag);
+            self.rating.matches(rating)
+                && self.flag.is_none_or(|wanted| wanted == flag)
+                && (prefix.is_empty()
+                    || asset
+                        .files()
+                        .any(|file| lowercase_name(file).starts_with(&prefix)))
+                && self.keywords.iter().all(|wanted| {
+                    meta.is_some_and(|m| m.keywords.iter().any(|k| k.is_within(wanted)))
+                })
+        }
+    }
+}
+
+fn lowercase_name(file: &File) -> String {
+    file.name().to_string_lossy().to_lowercase()
+}
+
 struct Row<'a> {
     id: AssetId,
     name: String,
@@ -81,35 +106,23 @@ struct Row<'a> {
     modified: Option<SystemTime>,
 }
 
-/// Filters and sorts `assets`. An asset with no entry in `metadata` counts as unrated,
-/// unflagged, without keywords, and undated. Undated assets sort last in either direction. Ties fall back to
-/// name, then path, both ascending, so the order is total.
-pub fn select(assets: &[Asset], metadata: &Metadata, query: &Query) -> Vec<AssetId> {
-    let prefix = query.name_prefix.to_lowercase();
+/// Filters and sorts `assets`. An asset with no entry in `metadata` is undated. Undated
+/// assets sort last in either direction. Ties fall back to name, then path, both ascending,
+/// so the order is total.
+pub fn select<'a>(
+    assets: impl IntoIterator<Item = &'a Asset>,
+    metadata: &Metadata,
+    query: &Query,
+) -> Vec<AssetId> {
+    let keep = query.filter();
     let mut rows: Vec<Row> = assets
-        .iter()
+        .into_iter()
         .filter_map(|asset| {
             let id = asset.id();
             let meta = metadata.get(&id);
-            let rating = meta.map_or(Rating::UNRATED, |m| m.rating);
-            let flag = meta.map_or(Flag::None, |m| m.flag);
-            let named = asset.files().any(|f| {
-                f.name()
-                    .to_string_lossy()
-                    .to_lowercase()
-                    .starts_with(&prefix)
-            });
-            let tagged = query
-                .keywords
-                .iter()
-                .all(|wanted| meta.is_some_and(|m| m.keywords.iter().any(|k| k.is_within(wanted))));
-            let keep = query.rating.matches(rating)
-                && query.flag.is_none_or(|wanted| wanted == flag)
-                && named
-                && tagged;
-            keep.then(|| Row {
+            keep(asset, meta).then(|| Row {
                 id,
-                name: asset.primary().name().to_string_lossy().to_lowercase(),
+                name: lowercase_name(asset.primary()),
                 path: asset.primary().path(),
                 captured: meta.and_then(|m| m.captured),
                 modified: meta.map(|m| m.modified),
@@ -145,7 +158,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::{AssetMeta, EditParams, File, SidecarName};
+    use crate::{EditParams, SidecarName};
 
     struct Library {
         assets: Vec<Asset>,

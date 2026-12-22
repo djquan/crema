@@ -77,7 +77,6 @@ impl App {
         };
         self.library
             .keywords()
-            .iter()
             .filter(|path| completes(path, &typed) && !everywhere(path))
             .take(SUGGESTIONS)
             .collect()

@@ -1842,23 +1842,17 @@ impl App {
                 AlbumKind::Smart { rules } => Some(rules.query()),
                 _ => None,
             });
-        let allowed: BTreeSet<_> = self
-            .library
-            .assets()
-            .iter()
-            .filter(|a| source.is_none_or(|s| self.config.organization.contains(s, a)))
-            .filter(|a| {
-                rules.as_ref().is_none_or(|q| {
-                    (q.rating == RatingFilter::default()
-                        && q.flag.is_none()
-                        && q.keywords.is_empty())
-                        || !self.unknown_metadata.contains(&a.id())
-                })
-            })
-            .map(Asset::id)
-            .collect();
+        // A smart album leaves out what its rules cannot judge.
+        let reads_metadata = rules.as_ref().is_some_and(|rules| {
+            rules.rating != RatingFilter::default()
+                || rules.flag.is_some()
+                || !rules.keywords.is_empty()
+        });
         self.library
-            .requery_source(&self.config.last_query, rules.as_ref(), &allowed);
+            .requery(&self.config.last_query, rules.as_ref(), |asset| {
+                source.is_none_or(|s| self.config.organization.contains(s, asset))
+                    && !(reads_metadata && self.unknown_metadata.contains(&asset.id()))
+            });
         let shown = self.library.shown();
         let fallback = old.and_then(|i| shown.get(i.min(shown.len().saturating_sub(1))).copied());
         self.selection.retain(shown, fallback);

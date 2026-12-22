@@ -1,3 +1,4 @@
+use std::iter;
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 
@@ -9,6 +10,8 @@ enum Command {
     Flush(oneshot::Sender<Result<(), String>>),
 }
 
+/// Saves the settings on its own thread. Snapshots that queue up during one save become a
+/// single save of the newest.
 pub struct ConfigWriter {
     tx: Sender<Command>,
 }
@@ -19,23 +22,26 @@ impl ConfigWriter {
         thread::spawn(move || {
             let mut latest: Option<Box<Config>> = None;
             let mut result = Ok(());
-            for command in rx {
-                match command {
-                    Command::Save(config) => {
-                        latest = Some(config);
-                        result = latest
-                            .as_ref()
-                            .unwrap()
-                            .save(lease.path())
-                            .map_err(|e| e.to_string());
-                        saved(result.clone());
-                    }
-                    Command::Flush(reply) => {
-                        if let Some(config) = &latest {
-                            result = config.save(lease.path()).map_err(|e| e.to_string());
+            while let Ok(first) = rx.recv() {
+                let mut waiting = Vec::new();
+                let mut submitted = false;
+                for command in iter::once(first).chain(rx.try_iter()) {
+                    match command {
+                        Command::Save(config) => {
+                            latest = Some(config);
+                            submitted = true;
                         }
-                        let _ = reply.send(result.clone());
+                        Command::Flush(reply) => waiting.push(reply),
                     }
+                }
+                if let Some(config) = &latest {
+                    result = config.save(lease.path()).map_err(|e| e.to_string());
+                }
+                if submitted {
+                    saved(result.clone());
+                }
+                for reply in waiting {
+                    let _ = reply.send(result.clone());
                 }
             }
         });
@@ -82,6 +88,34 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(Config::load(&path).config, config);
+    }
+
+    #[test]
+    fn snapshots_that_queue_up_during_a_save_are_saved_once() {
+        let dir = TempDir::new("queued-settings");
+        let path = dir.path().join("config.toml");
+        let (saved, observed) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let writer = ConfigWriter::new(ConfigLease::acquire(&path).unwrap(), move |result| {
+            saved.send(result).unwrap();
+            released.recv().unwrap();
+        });
+        let mut config = Config::default();
+        writer.submit(Box::new(config.clone()));
+        observed.recv().unwrap().unwrap();
+        for size in 100..140 {
+            config.thumbnail_size = size;
+            writer.submit(Box::new(config.clone()));
+        }
+        release.send(()).unwrap();
+        observed.recv().unwrap().unwrap();
+        assert_eq!(Config::load(&path).config, config);
+        release.send(()).unwrap();
+        drop(release);
+        iced::futures::executor::block_on(writer.flush())
+            .unwrap()
+            .unwrap();
+        assert!(observed.try_recv().is_err(), "one save for all of them");
     }
 
     #[test]
