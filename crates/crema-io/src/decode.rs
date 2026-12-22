@@ -25,6 +25,7 @@ use crate::exif::{self, ExifSummary};
 use crate::heic;
 use crate::opcode::{Shading, Target, shading};
 use crate::tiff::{self, Tiff};
+use crate::untrusted::{self, open_regular, read_regular};
 
 #[derive(Debug, thiserror::Error)]
 pub enum DecodeError {
@@ -366,7 +367,7 @@ pub(crate) fn contain<T>(
 /// The first `len` bytes of `path` as a rawler source.
 pub(crate) fn head_source(path: &Path, len: u64) -> Option<RawSource> {
     let mut head = Vec::new();
-    fs::File::open(path)
+    open_regular(path)
         .ok()?
         .take(len)
         .read_to_end(&mut head)
@@ -381,10 +382,13 @@ pub(crate) fn classify(path: &Path) -> Result<Format, DecodeError> {
 }
 
 pub(crate) fn open_raw(path: &Path) -> Result<RawSource, DecodeError> {
-    RawSource::new(path).map_err(|source| DecodeError::Io {
-        path: path.to_path_buf(),
-        source,
-    })
+    // rawler maps the file by its name, so a name swapped after the check is opened as it is.
+    open_regular(path)
+        .and_then(|_| RawSource::new(path))
+        .map_err(|source| DecodeError::Io {
+            path: path.to_path_buf(),
+            source,
+        })
 }
 
 /// rawler's decoder for `source`, once its IFDs are known to be safe to parse (see
@@ -498,7 +502,7 @@ pub fn raw_cut_short(path: &Path) -> Option<&'static str> {
     if !classify(path).ok()?.is_raw() {
         return None;
     }
-    picture_cut_short(fs::File::open(path).ok()?)
+    picture_cut_short(open_regular(path).ok()?)
 }
 
 /// The strip and tile tables of the IFD chain and its SubIFDs against the file's length.
@@ -1096,18 +1100,31 @@ fn encoded_limits(decoded: u64) -> image::Limits {
 /// The picture at `path` by what its bytes are, whatever its extension says. The `image` crate
 /// carries decoders for formats Crema does not read, and the app's build turns them all on.
 fn encoded_reader(path: &Path) -> Result<ImageReader<BufReader<fs::File>>, DecodeError> {
-    let mut reader = ImageReader::open(path)
-        .and_then(ImageReader::with_guessed_format)
-        .map_err(|source| DecodeError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
+    let io_error = |source| DecodeError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let file = open_regular(path).map_err(io_error)?;
+    let len = file.metadata().map_err(io_error)?.len();
+    let mut reader = ImageReader::new(BufReader::new(file))
+        .with_guessed_format()
+        .map_err(io_error)?;
     match reader.format() {
+        // The JPEG decoder reads the whole file before it says how large the picture is.
+        Some(ImageFormat::Jpeg) if len > MOST_WHOLE_BYTES => {
+            return Err(io_error(untrusted::too_large(MOST_WHOLE_BYTES)));
+        }
         Some(ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::Tiff) => {}
-        other => {
+        Some(other) => {
             return Err(DecodeError::Unimplemented {
                 path: path.to_path_buf(),
-                message: other.map_or("an unknown format".to_owned(), |f| format!("{f:?}")),
+                message: format!("{other:?}"),
+            });
+        }
+        None => {
+            return Err(DecodeError::Damaged {
+                path: path.to_path_buf(),
+                reason: "it does not begin as a JPEG, PNG, or TIFF does",
             });
         }
     }
@@ -1158,11 +1175,7 @@ fn with_encoded<T>(
 
 fn encoded_damage(path: &Path) -> Result<Option<&'static str>, DecodeError> {
     let is_jpeg = matches!(classify(path)?, Format::Jpeg);
-    let cut_short = is_jpeg
-        && jpeg_ends_early(&fs::read(path).map_err(|source| DecodeError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?);
+    let cut_short = is_jpeg && jpeg_ends_early(&read_whole(path)?);
     Ok(cut_short.then_some("the file ends before its picture data does"))
 }
 
@@ -1174,22 +1187,16 @@ const HEIC_BYTES_PER_PIXEL: u64 = 36;
 /// every escape, which at worst is one in three bytes.
 const HEIC_BYTES_PER_FILE_BYTE: u64 = 4;
 
-/// No camera writes a HEIC this large; the whole file is read before it can be priced.
-const HEIC_MOST_BYTES: u64 = 1 << 30;
+/// No camera writes a JPEG or a HEIC this large; the whole file is read before its decode can
+/// be priced.
+const MOST_WHOLE_BYTES: u64 = 1 << 30;
 
-/// A HEIC's bytes, unless it is far too large to be one.
-pub(crate) fn read_heic(path: &Path) -> Result<Vec<u8>, DecodeError> {
-    let io_error = |source| DecodeError::Io {
+/// The bytes of a JPEG or a HEIC, unless it is far too large to be one.
+pub(crate) fn read_whole(path: &Path) -> Result<Vec<u8>, DecodeError> {
+    read_regular(path, MOST_WHOLE_BYTES).map_err(|source| DecodeError::Io {
         path: path.to_path_buf(),
         source,
-    };
-    if fs::metadata(path).map_err(io_error)?.len() > HEIC_MOST_BYTES {
-        return Err(DecodeError::Damaged {
-            path: path.to_path_buf(),
-            reason: "the file is far too large to be a HEIC",
-        });
-    }
-    fs::read(path).map_err(io_error)
+    })
 }
 
 /// A heic-rs failure, naming what Crema does not read apart from what is damaged.
@@ -1212,7 +1219,7 @@ pub(crate) fn heic_error(path: &Path, source: heic_rs::Error) -> DecodeError {
 }
 
 fn decode_heic(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
-    let bytes = read_heic(path)?;
+    let bytes = read_whole(path)?;
     let plan = heic::plan(&bytes).map_err(|e| heic_error(path, e))?;
     let cost = plan
         .coded_pixels

@@ -6,7 +6,8 @@ use crema_core::Format;
 
 use crate::decode::classify;
 use crate::tiff::Tiff;
-use crate::xmp::XmpError;
+use crate::untrusted::{self, open_regular};
+use crate::xmp::{MOST_XMP_BYTES, XmpError};
 
 pub(crate) const JPEG_XMP_SIGNATURE: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
 const TIFF_XMP_TAG: u16 = 700;
@@ -25,7 +26,7 @@ pub fn embedded_xmp(path: &Path) -> Result<Option<String>, XmpError> {
         Format::Tiff | Format::Raw(_) => tiff_xmp,
         Format::Png | Format::Heic => return Ok(None),
     };
-    let mut reader = BufReader::new(fs::File::open(path).map_err(io_error)?);
+    let mut reader = BufReader::new(open_regular(path).map_err(io_error)?);
     let packet = match find(&mut reader) {
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => None,
         found => found.map_err(io_error)?,
@@ -85,7 +86,7 @@ pub(crate) fn ifd0_jpeg(path: &Path) -> io::Result<Option<(Vec<u8>, u32)>> {
     const OLD_JPEG: u32 = 6;
     const JPEG: u32 = 7;
 
-    let Some(mut tiff) = Tiff::open(BufReader::new(fs::File::open(path)?))? else {
+    let Some(mut tiff) = Tiff::open(BufReader::new(open_regular(path)?))? else {
         return Ok(None);
     };
     let ifd0 = tiff.ifd0();
@@ -126,6 +127,10 @@ fn tiff_xmp(reader: &mut (impl Read + Seek)) -> io::Result<Option<Vec<u8>>> {
     // BYTE (1) and UNDEFINED (7) are one byte per count, as the XMP spec requires.
     if entry.kind != 1 && entry.kind != 7 {
         return Ok(None);
+    }
+    let len = u64::from(entry.count);
+    if len > MOST_XMP_BYTES && entry.value_field() + len <= tiff.len() {
+        return Err(untrusted::too_large(MOST_XMP_BYTES));
     }
     Ok(tiff.value(entry)?.filter(|packet| !packet.is_empty()))
 }

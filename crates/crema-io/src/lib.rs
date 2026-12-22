@@ -10,6 +10,7 @@ mod icc;
 mod opcode;
 mod sps;
 mod tiff;
+mod untrusted;
 pub mod xmp;
 
 pub use decode::{
@@ -26,6 +27,7 @@ pub use export::{
     Rgb16Image, Tags, encode, encode_to, export, publish_new,
 };
 pub use image::RgbImage;
+pub use untrusted::{open_regular, read_regular};
 pub use xmp::write_atomically;
 
 /// A file in `fixtures/raw/`, which `scripts/fetch-fixtures.sh` copies from the photo library.

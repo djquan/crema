@@ -61,7 +61,7 @@ fn failed_writes_stay_unsaved_on_screen_with_one_notice_for_all() {
     assert_eq!(h.app.writes_pending(), 0, "nothing is on its way");
     let notice = h.app.unsaved_notice().expect("the status bar says so");
     assert!(
-        notice.starts_with("2 changes not saved: Is a directory"),
+        notice.starts_with("2 changes not saved: not a regular file"),
         "one cause, named once, without a path: {notice}"
     );
     assert_eq!(h.app.saves().reasons().len(), 1);

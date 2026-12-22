@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::fs;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -17,9 +16,10 @@ use rawler::tags::{DngTag, TiffCommonTag};
 
 use crate::decode::{
     DecodeError, HEAD, classify, contain, encoded_dimensions, heic_error, open_raw, raw_decoder,
-    raw_error, read_heic, tiff_damage,
+    raw_error, read_whole, tiff_damage,
 };
 use crate::heic;
+use crate::untrusted::open_regular;
 
 /// The info-panel facts about a file. Every field is optional because cameras and editors
 /// omit them freely.
@@ -137,7 +137,7 @@ pub fn read_exif(path: &Path) -> Result<ExifSummary, ExifError> {
     }
     if classify(path)? == Format::Heic {
         let upright = contain(path, || {
-            let bytes = read_heic(path)?;
+            let bytes = read_whole(path)?;
             Ok(heic::plan(&bytes).map_err(|e| heic_error(path, e))?.upright)
         });
         let summary = read_container(path);
@@ -177,7 +177,7 @@ pub fn read_shot_info(path: &Path) -> Result<ShotInfo, ExifError> {
 fn partial_shot_info(path: &Path, kind: RawKind) -> Option<ShotInfo> {
     match kind {
         RawKind::Arw | RawKind::Orf => head_shot_info(path),
-        RawKind::Dng => dng_shot_info(path, Blocks::new(fs::File::open(path).ok()?).ok()?),
+        RawKind::Dng => dng_shot_info(path, Blocks::new(open_regular(path).ok()?).ok()?),
         _ => None,
     }
 }
@@ -190,7 +190,7 @@ const FIRST_HEAD: u64 = 256 << 10;
 /// until rawler can read it. Across a whole library, a head too short made rawler fail rather
 /// than leave fields out, and the first head that succeeded matched the full read.
 fn head_shot_info(path: &Path) -> Option<ShotInfo> {
-    let mut file = fs::File::open(path).ok()?;
+    let mut file = open_regular(path).ok()?;
     let mut head = Vec::new();
     let mut len = FIRST_HEAD;
     loop {
@@ -327,7 +327,7 @@ fn read_container(path: &Path) -> Result<ExifSummary, ExifError> {
         path: path.to_path_buf(),
         source,
     };
-    let file = fs::File::open(path).map_err(|e| exif_error(exif::Error::Io(e)))?;
+    let file = open_regular(path).map_err(|e| exif_error(exif::Error::Io(e)))?;
     let summary = match exif::Reader::new().read_from_container(&mut BufReader::new(file)) {
         Ok(exif) => from_kamadak(&exif),
         Err(exif::Error::NotFound(_)) => ExifSummary::default(),
@@ -682,6 +682,7 @@ mod tests {
     use super::*;
     use crate::decode::head_source;
     use crate::fixture;
+    use std::fs;
     use std::io::Cursor;
 
     /// Where the Exif IFD of `path` starts and where the last of its values ends.

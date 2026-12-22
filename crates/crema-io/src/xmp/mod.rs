@@ -24,6 +24,11 @@ pub use scan::CREMA_NS;
 use scan::{Children, InsertionPoint, Item, Prop, RDF_NS, Site, Value, indent_at};
 
 use crate::embedded::embedded_xmp;
+use crate::untrusted::{O_NONBLOCK, read_regular};
+
+/// The most bytes of XMP Crema reads from a sidecar or a photo. The largest real packets,
+/// with masks painted in another editor, take a few megabytes.
+pub(crate) const MOST_XMP_BYTES: u64 = 64 << 20;
 
 #[derive(Debug, thiserror::Error)]
 pub enum XmpError {
@@ -984,7 +989,7 @@ impl SidecarFile {
 }
 
 fn read_sidecar(path: &Path) -> Result<SidecarFile, XmpError> {
-    match fs::read(path) {
+    match read_regular(path, MOST_XMP_BYTES) {
         Ok(bytes) if bytes.iter().all(u8::is_ascii_whitespace) => Ok(SidecarFile::Empty),
         Ok(bytes) => String::from_utf8(bytes)
             .map(SidecarFile::Text)
@@ -1052,7 +1057,11 @@ const O_SYNC: i32 = 0x80;
 pub(crate) fn write_temp(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let dir = parent_dir(path);
-    let existing = match fs::OpenOptions::new().write(true).open(path) {
+    let existing = match fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(O_NONBLOCK)
+        .open(path)
+    {
         Ok(_) => Some(fs::metadata(path)?),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
