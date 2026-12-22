@@ -676,6 +676,25 @@ fn thumbs_fills_a_cold_cache_then_reads_it_back() {
     assert_eq!(photos.entries().len(), 6, "the photo folder is only read");
 }
 
+#[test]
+fn thumbs_counts_what_it_made_and_what_it_could_not() {
+    let photos = TempDir::new("thumbs-counts");
+    let cache = TempDir::new("thumbs-counts-cache");
+    for n in 0..6 {
+        image::RgbImage::from_pixel(700, 500, image::Rgb([n * 40, 90, 90]))
+            .save(photos.path().join(format!("{n}.jpg")))
+            .unwrap();
+    }
+    fs::write(photos.path().join("empty.jpg"), b"").unwrap();
+    let run = || ok(&["thumbs", s(photos.path()), "--cache", s(cache.path())]);
+    let cold = run();
+    assert!(cold.contains("7 assets (0 edited)"), "{cold}");
+    assert_eq!(source_counts(&cold), [("Encoded".to_string(), 6)], "{cold}");
+    assert!(cold.contains("failures 1\n"), "{cold}");
+    let warm = run();
+    assert_eq!(source_counts(&warm), [("Cache".to_string(), 6)], "{warm}");
+}
+
 /// Two `crema` processes tagging one asset at once both land, as the app's writer and the CLI
 /// would when run against the same folder.
 #[test]

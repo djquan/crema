@@ -9,24 +9,37 @@ use crema_library::{
     thumb_workers,
 };
 
-/// The thumbnail cache's work, timing the run that made each thumbnail.
+/// The thumbnail cache's work, timing the run that made each thumbnail. The pixels are dropped
+/// at once: results wait until the pool is done, and a library's worth would fill memory.
 struct Timed(ThumbCache);
+
+struct Made {
+    source: ThumbSource,
+    not_cached: Option<String>,
+}
+
+fn without_pixels(made: Result<Thumbnail, ThumbError>) -> Result<Made, ThumbError> {
+    made.map(|thumb| Made {
+        source: thumb.source,
+        not_cached: thumb.not_cached,
+    })
+}
 
 type Job = (Asset, EditParams);
 
 impl Work<Job> for Timed {
-    type Output = (Result<Thumbnail, ThumbError>, Duration);
+    type Output = (Result<Made, ThumbError>, Duration);
     const HEAVY: usize = <ThumbCache as Work<Job>>::HEAVY;
 
     fn light(&self, job: &Job) -> Option<Self::Output> {
         let started = Instant::now();
-        let made = self.0.light(job)?;
+        let made = without_pixels(self.0.light(job)?);
         Some((made, started.elapsed()))
     }
 
     fn heavy(&self, job: &Job) -> Self::Output {
         let started = Instant::now();
-        (self.0.heavy(job), started.elapsed())
+        (without_pixels(self.0.heavy(job)), started.elapsed())
     }
 }
 
