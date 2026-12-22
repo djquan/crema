@@ -27,6 +27,17 @@ impl KeySpec {
         }
     }
 
+    /// The key of a press. iced names a key as it is without Shift, so a symbol that Shift
+    /// types, such as `?`, is only in `modified`.
+    pub fn pressed(key: &Key, modified: &Key, mods: Mods) -> Option<KeySpec> {
+        match KeySpec::from_iced(modified) {
+            Some(symbol @ KeySpec::Char(c)) if mods.shift && c.is_ascii_punctuation() => {
+                Some(symbol)
+            }
+            _ => KeySpec::from_iced(key),
+        }
+    }
+
     /// `3`, `p`, `Right`, `Enter`, `Backspace`, as scripts and help text spell them.
     pub fn parse(text: &str) -> Option<KeySpec> {
         let mut chars = text.chars();

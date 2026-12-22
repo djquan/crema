@@ -264,43 +264,7 @@ impl Shell {
     }
 
     pub fn subscription(&self) -> Subscription<Event> {
-        let input = event::listen_with(|event, status, id| match event {
-            // A focused text field takes Escape to let go of the focus; a sheet still
-            // hears it, as Cancel.
-            iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
-                if status == event::Status::Ignored
-                    || key == keyboard::Key::Named(keyboard::key::Named::Escape) =>
-            {
-                KeySpec::from_iced(&key)
-                    .map(|key| Event::App(Message::Key(key, Mods::from_iced(modifiers))))
-            }
-            iced::Event::Keyboard(keyboard::Event::KeyReleased { key, .. }) => {
-                KeySpec::from_iced(&key)
-                    .filter(|&key| keymap::held(key))
-                    .map(|key| Event::App(Message::KeyReleased(key)))
-            }
-            iced::Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
-                Some(Event::App(Message::Modifiers(Mods::from_iced(modifiers))))
-            }
-            iced::Event::Window(window::Event::Opened { position, size }) => {
-                Some(Event::Opened(id, position, size))
-            }
-            iced::Event::Window(window::Event::Moved(position)) => {
-                Some(Event::App(Message::WindowMoved(position)))
-            }
-            iced::Event::Window(window::Event::Resized(size)) => {
-                Some(Event::App(Message::WindowResized(size)))
-            }
-            iced::Event::Window(window::Event::Focused) => Some(Event::App(Message::WindowFocused)),
-            iced::Event::Window(window::Event::Unfocused) => {
-                Some(Event::App(Message::WindowUnfocused))
-            }
-            iced::Event::Window(window::Event::Rescaled(factor)) => {
-                Some(Event::App(Message::ScaleFactor(factor)))
-            }
-            iced::Event::Window(window::Event::CloseRequested) => Some(Event::CloseRequested(id)),
-            _ => None,
-        });
+        let input = event::listen_with(heard);
         let frames = match self.script {
             Some(_) => window::frames().map(Event::Frame),
             None => Subscription::none(),
@@ -722,6 +686,48 @@ fn save_png(path: &Path, shot: &Screenshot) -> Result<PathBuf, String> {
     Ok(path.to_path_buf())
 }
 
+/// What the app hears of the window's events, after the widgets.
+fn heard(event: iced::Event, status: event::Status, id: window::Id) -> Option<Event> {
+    match event {
+        // A focused text field takes Escape to let go of the focus; a sheet still
+        // hears it, as Cancel.
+        iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key,
+            modified_key,
+            modifiers,
+            ..
+        }) if status == event::Status::Ignored
+            || key == keyboard::Key::Named(keyboard::key::Named::Escape) =>
+        {
+            let mods = Mods::from_iced(modifiers);
+            KeySpec::pressed(&key, &modified_key, mods)
+                .map(|key| Event::App(Message::Key(key, mods)))
+        }
+        iced::Event::Keyboard(keyboard::Event::KeyReleased { key, .. }) => KeySpec::from_iced(&key)
+            .filter(|&key| keymap::held(key))
+            .map(|key| Event::App(Message::KeyReleased(key))),
+        iced::Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
+            Some(Event::App(Message::Modifiers(Mods::from_iced(modifiers))))
+        }
+        iced::Event::Window(window::Event::Opened { position, size }) => {
+            Some(Event::Opened(id, position, size))
+        }
+        iced::Event::Window(window::Event::Moved(position)) => {
+            Some(Event::App(Message::WindowMoved(position)))
+        }
+        iced::Event::Window(window::Event::Resized(size)) => {
+            Some(Event::App(Message::WindowResized(size)))
+        }
+        iced::Event::Window(window::Event::Focused) => Some(Event::App(Message::WindowFocused)),
+        iced::Event::Window(window::Event::Unfocused) => Some(Event::App(Message::WindowUnfocused)),
+        iced::Event::Window(window::Event::Rescaled(factor)) => {
+            Some(Event::App(Message::ScaleFactor(factor)))
+        }
+        iced::Event::Window(window::Event::CloseRequested) => Some(Event::CloseRequested(id)),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crema_io::{ExportFormat, JpegQuality};
@@ -757,6 +763,28 @@ mod tests {
         assert!(
             matches!(second.as_slice(), [Message::Thumb { result: Ok(_), .. }]),
             "said once: {second:?}"
+        );
+    }
+
+    #[test]
+    fn shift_and_slash_arrive_as_the_question_mark_that_opens_the_help() {
+        let press = keyboard::Event::KeyPressed {
+            key: keyboard::Key::Character("/".into()),
+            modified_key: keyboard::Key::Character("?".into()),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Slash),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::SHIFT,
+            text: Some("?".into()),
+            repeat: false,
+        };
+        let event = iced::Event::Keyboard(press);
+        let heard = heard(event, event::Status::Ignored, window::Id::unique());
+        let Some(Event::App(Message::Key(key, mods))) = heard else {
+            panic!("{heard:?}");
+        };
+        assert_eq!(
+            keymap::lookup(key, mods, keymap::Scope::Grid),
+            Some(keymap::Action::Help)
         );
     }
 
