@@ -214,7 +214,7 @@ impl Harness {
                     by: RootCheck::Focus,
                 } => self.send(Message::RootsChecked {
                     generation,
-                    folders: disk::present(folders),
+                    folders: disk::FolderChecks::default().present(folders),
                     by: RootCheck::Focus,
                 }),
                 Effect::CheckRoots {
@@ -263,7 +263,7 @@ impl Harness {
         for (generation, folders) in std::mem::take(&mut self.root_timers) {
             self.send(Message::RootsChecked {
                 generation,
-                folders: disk::present(folders),
+                folders: disk::FolderChecks::default().present(folders),
                 by: RootCheck::Timer,
             });
         }

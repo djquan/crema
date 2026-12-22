@@ -1,9 +1,11 @@
 //! The disk work behind each `Effect`, as plain functions the shell runs off the UI thread
 //! and tests call directly.
 
-use std::fs;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant, SystemTime};
+use std::{fs, iter, thread};
 
 use crema_core::{Asset, AssetId, EditParams, LinearImage, WhiteBalance};
 use crema_io::{Extent, Region, decode_extent, embedded_preview, read_exif, xmp};
@@ -27,15 +29,35 @@ pub fn canonical_folder(path: &Path) -> Result<PathBuf, String> {
     Ok(canonical)
 }
 
-/// Each folder with whether it is there now.
-pub fn present(folders: Vec<PathBuf>) -> Vec<(PathBuf, bool)> {
-    folders
-        .into_iter()
-        .map(|folder| {
-            let present = folder.is_dir();
-            (folder, present)
-        })
-        .collect()
+/// Asks whether folders are there. A dead network share may never answer, so each folder is
+/// asked on a thread of its own, and not again until that thread is done.
+#[derive(Clone, Default)]
+pub struct FolderChecks {
+    unanswered: Arc<Mutex<HashSet<PathBuf>>>,
+}
+
+impl FolderChecks {
+    const PATIENCE: Duration = Duration::from_secs(2);
+
+    /// Each folder that answers in time, with whether it is there now.
+    pub fn present(&self, folders: Vec<PathBuf>) -> Vec<(PathBuf, bool)> {
+        let (tx, rx) = mpsc::channel();
+        for folder in folders {
+            if !self.unanswered.lock().unwrap().insert(folder.clone()) {
+                continue;
+            }
+            let (tx, unanswered) = (tx.clone(), Arc::clone(&self.unanswered));
+            thread::spawn(move || {
+                let present = folder.is_dir();
+                unanswered.lock().unwrap().remove(&folder);
+                let _ = tx.send((folder, present));
+            });
+        }
+        drop(tx);
+        let deadline = Instant::now() + Self::PATIENCE;
+        let left = || deadline.saturating_duration_since(Instant::now());
+        iter::from_fn(|| rx.recv_timeout(left()).ok()).collect()
+    }
 }
 
 pub fn sidecar_mtime(asset: &Asset) -> Option<SystemTime> {
@@ -266,7 +288,7 @@ pub fn reveal(paths: &[PathBuf]) -> Result<(), String> {
 /// has one, and goes too, migrated or not, so a later file of that stem never reads it. So
 /// does Camera Raw's `STEM.acr`.
 pub fn trash_paths(asset: &Asset) -> Vec<PathBuf> {
-    std::iter::once(asset.sidecar_path())
+    iter::once(asset.sidecar_path())
         .chain(asset.old_sidecar_path())
         .chain(asset.camera_raw_path())
         .filter(|sidecar| sidecar.is_file())
@@ -368,6 +390,20 @@ mod tests {
     use crate::testing::{TempDir, asset_at};
     use crema_core::{Flag, Rating};
     use crema_io::xmp::SidecarChange;
+
+    #[test]
+    fn a_folder_still_waited_for_does_not_hold_up_the_others() {
+        let dir = TempDir::new("folder-checks");
+        let (here, gone) = (dir.path().to_path_buf(), dir.path().join("gone"));
+        let stuck = dir.path().join("stuck");
+        let checks = FolderChecks::default();
+        checks.unanswered.lock().unwrap().insert(stuck.clone());
+        for _ in 0..2 {
+            let mut answers = checks.present(vec![stuck.clone(), here.clone(), gone.clone()]);
+            answers.sort();
+            assert_eq!(answers, [(here.clone(), true), (gone.clone(), false)]);
+        }
+    }
 
     #[test]
     fn a_pair_trashes_both_files_and_its_sidecar() {

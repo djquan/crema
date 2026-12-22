@@ -121,6 +121,7 @@ pub struct Shell {
     exports: HashMap<u64, Arc<AtomicBool>>,
     /// The generation `App` still wants batches of; a scan of another one stops.
     wanted_scan: Arc<AtomicU64>,
+    folder_checks: disk::FolderChecks,
     /// Counts the exits asked for. One called off may still be answered later.
     exits: u64,
 }
@@ -189,6 +190,7 @@ impl Shell {
             view_time: Cell::new(Duration::ZERO),
             exports: HashMap::new(),
             wanted_scan,
+            folder_checks: disk::FolderChecks::default(),
             exits: 0,
         };
         let mut tasks = vec![
@@ -363,14 +365,17 @@ impl Shell {
                 generation,
                 folders,
                 by,
-            } => background("checking the folders", move || {
-                thread::sleep(by.delay());
-                Some(Event::App(Message::RootsChecked {
-                    generation,
-                    folders: disk::present(folders),
-                    by,
-                }))
-            }),
+            } => {
+                let checks = self.folder_checks.clone();
+                background("checking the folders", move || {
+                    thread::sleep(by.delay());
+                    Some(Event::App(Message::RootsChecked {
+                        generation,
+                        folders: checks.present(folders),
+                        by,
+                    }))
+                })
+            }
             Effect::RetryWrites { round, after } => background("the retry timer", move || {
                 thread::sleep(after);
                 Some(Event::App(Message::RetryWrites(round)))
