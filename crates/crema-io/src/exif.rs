@@ -922,6 +922,34 @@ mod tests {
     }
 
     #[test]
+    fn a_tiff_whose_entries_share_their_bytes_grows_no_larger_than_itself() {
+        let entry = |tag: u16, kind: u16, count: u32, value: u32| {
+            [
+                &tag.to_le_bytes()[..],
+                &kind.to_le_bytes(),
+                &count.to_le_bytes(),
+                &value.to_le_bytes(),
+            ]
+            .concat()
+        };
+        let (pointers, fields) = (512_u16, 4000_u16);
+        let child = 8 + 2 + 12 * u32::from(pointers) + 4;
+        let shared = child + 2 + 12 * u32::from(fields) + 4;
+        let mut bytes = b"II*\0\x08\0\0\0".to_vec();
+        bytes.extend(pointers.to_le_bytes());
+        (0..pointers).for_each(|_| bytes.extend(entry(0x8769, 4, 1, child)));
+        bytes.extend([0; 4]);
+        bytes.extend(fields.to_le_bytes());
+        (0..fields).for_each(|i| bytes.extend(entry(0x9000 + i, 7, 4096, shared)));
+        bytes.extend([0; 4]);
+        bytes.resize(shared as usize + 4096, 7);
+
+        let mut tiff = Tiff::open(Cursor::new(&bytes)).unwrap().unwrap();
+        let copied = tiff.metadata().unwrap().len();
+        assert!(copied <= 2 * bytes.len(), "{} to {copied}", bytes.len());
+    }
+
+    #[test]
     fn a_pngs_exif_is_found_past_its_picture_and_only_up_to_a_size() {
         let chunk = |kind: &[u8], data: &[u8]| {
             [&(data.len() as u32).to_be_bytes(), kind, data, &[0; 4]].concat()

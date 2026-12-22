@@ -195,7 +195,8 @@ impl<R: Read + Seek> Tiff<R> {
 
     /// IFD0 and its EXIF and GPS IFDs as a small TIFF of their own, for a parser that takes
     /// the whole file in memory. Only values of up to 4 KB come along, which leaves out the
-    /// picture's strip tables and the packets other readers ask for by name.
+    /// picture's strip tables and the packets other readers ask for by name. Entries that
+    /// share their bytes, or their child IFD, cannot make it larger than the file.
     pub(crate) fn metadata(&mut self) -> io::Result<Vec<u8>> {
         const HEADER: usize = 8;
         let mut out = vec![0; HEADER];
@@ -203,34 +204,40 @@ impl<R: Read + Seek> Tiff<R> {
         out[..4].copy_from_slice(magic);
         let (ifd0, _) = self.entries(self.ifd0)?;
         let mut children = Vec::new();
-        for pointer in ifd0.iter().filter(|e| CHILD_IFD_TAGS.contains(&e.tag)) {
-            if let Some(offset) = self.number(pointer)? {
+        let mut room = self.len;
+        for tag in CHILD_IFD_TAGS {
+            if let Some(pointer) = ifd0.iter().find(|e| e.tag == tag)
+                && let Some(offset) = self.number(pointer)?
+            {
                 let (child, _) = self.entries(offset)?;
-                children.push((pointer.tag, self.append_ifd(&mut out, &child, &[])?));
+                children.push((tag, self.append_ifd(&mut out, &child, &[], &mut room)?));
             }
         }
-        let at = self.append_ifd(&mut out, &ifd0, &children)?;
+        let at = self.append_ifd(&mut out, &ifd0, &children, &mut room)?;
         out[4..HEADER].copy_from_slice(&self.u32_bytes(at));
         Ok(out)
     }
 
     /// Writes an IFD of `entries` and their values at the end of `out`, with pointers to
-    /// `children` in place of its own, and returns where it starts.
+    /// `children` in place of its own, and returns where it starts. Values past `room` bytes
+    /// are left out.
     fn append_ifd(
         &mut self,
         out: &mut Vec<u8>,
         entries: &[Entry],
         children: &[(u16, u32)],
+        room: &mut u64,
     ) -> io::Result<u32> {
         const MOST_VALUE_BYTES: u64 = 4 << 10;
         const LONG: u16 = 4;
         let mut kept = Vec::new();
         for entry in entries {
-            if entry.value_len <= MOST_VALUE_BYTES
+            if entry.value_len <= MOST_VALUE_BYTES.min(*room)
                 && !CHILD_IFD_TAGS.contains(&entry.tag)
                 && entry.tag != INTEROP_IFD_TAG
                 && let Some(value) = self.value(entry)?
             {
+                *room -= entry.value_len;
                 kept.push((entry.tag, entry.kind, entry.count, value));
             }
         }
