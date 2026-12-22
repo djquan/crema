@@ -664,6 +664,66 @@ fn write_starts_from_a_minimal_document_without_any_packet() {
     assert_eq!(sidecar.edits.unwrap(), sample_edits());
 }
 
+/// A JPEG of nothing but an XMP packet.
+fn jpeg_with_packet(packet: &[u8]) -> Vec<u8> {
+    let payload = [&b"http://ns.adobe.com/xap/1.0/\0"[..], packet].concat();
+    let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+    jpeg.extend(u16::try_from(payload.len() + 2).unwrap().to_be_bytes());
+    jpeg.extend(payload);
+    jpeg.extend([0xFF, 0xD9]);
+    jpeg
+}
+
+#[test]
+fn a_photo_whose_own_packet_is_unreadable_still_takes_a_rating() {
+    let dir = TempDir::new("bad-packets");
+    let utf_16: Vec<u8> = ELEMENT_FORM
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let no_description = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"/></x:xmpmeta>"#;
+    let undeclared = ELEMENT_FORM.replace("xmlns:xap=", "xmlns:other=");
+    for (name, packet) in [
+        ("utf-16.jpg", &utf_16[..]),
+        ("undeclared.jpg", undeclared.as_bytes()),
+        ("no-description.jpg", no_description.as_bytes()),
+        ("not-xml.jpg", b"<x:xmpmeta"),
+    ] {
+        let path = dir.path().join(name);
+        let jpeg = jpeg_with_packet(packet);
+        fs::write(&path, &jpeg).unwrap();
+        let asset = single(path.clone());
+        let rated = SidecarChange {
+            rating: Some(rating(4)),
+            ..SidecarChange::default()
+        };
+        let written = xmp::write(&asset, &rated).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(written.rating, rating(4), "{name}");
+        assert_eq!(xmp::read(&asset).unwrap(), written, "{name}");
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            jpeg,
+            "{name}: the photo is as it was"
+        );
+    }
+}
+
+#[test]
+fn an_unreadable_sidecar_is_refused_and_not_started_again() {
+    let dir = TempDir::new("bad-sidecar");
+    let path = dir.path().join("a.jpg");
+    fs::write(&path, jpeg_with_packet(ELEMENT_FORM.as_bytes())).unwrap();
+    let asset = single(path);
+    fs::write(asset.sidecar_path(), "<x:xmpmeta").unwrap();
+    let rated = SidecarChange {
+        rating: Some(rating(4)),
+        ..SidecarChange::default()
+    };
+    assert!(xmp::write(&asset, &rated).is_err());
+    let kept = fs::read_to_string(asset.sidecar_path()).unwrap();
+    assert_eq!(kept, "<x:xmpmeta");
+}
+
 #[test]
 fn a_damaged_original_still_takes_a_flag() {
     let dir = TempDir::new("damaged");

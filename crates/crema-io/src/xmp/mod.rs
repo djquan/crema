@@ -654,7 +654,8 @@ const LOCK_WAIT: Duration = Duration::from_secs(10);
 const EMPTY_WAIT: Duration = Duration::from_secs(1);
 
 /// Patches each job's change into its asset's sidecar, starting from a minimal document when
-/// there is none; an old sidecar under another name seeds the new one and stays as it was.
+/// there is none; an old sidecar under another name, or else an embedded packet that can be
+/// read, seeds the new one and stays as it was.
 /// Results come back in job order, and one job's failure never fails another.
 ///
 /// Each write is atomic and skipped when the document would not change. Writers take turns
@@ -906,7 +907,7 @@ fn current_document_for_write(asset: &Asset) -> Result<Option<String>, XmpError>
     {
         return Ok(Some(owned_document(asset, &old, doc)?));
     }
-    embedded_document(asset)
+    embedded_seed(asset)
 }
 
 fn source_file(asset: &Asset) -> String {
@@ -1016,6 +1017,23 @@ fn embedded_document(asset: &Asset) -> Result<Option<String>, XmpError> {
     for file in asset.files() {
         if let Some(packet) = embedded_xmp(file.path())? {
             return Ok(Some(packet));
+        }
+    }
+    Ok(None)
+}
+
+/// The embedded packet a first sidecar starts from: one that properties can be written into.
+/// Any other is left out, as the original keeps it whatever the sidecar says, and refusing
+/// would leave the photo without a sidecar for good.
+fn embedded_seed(asset: &Asset) -> Result<Option<String>, XmpError> {
+    let takes_properties =
+        |packet: &str| scan::scan(packet).is_ok_and(|scan| scan.insertion.is_some());
+    for file in asset.files() {
+        match embedded_xmp(file.path()) {
+            Ok(Some(packet)) if takes_properties(&packet) => return Ok(Some(packet)),
+            Ok(_) | Err(XmpError::NotUtf8(_)) => {}
+            Err(XmpError::Io { source, .. }) if source.kind() == io::ErrorKind::FileTooLarge => {}
+            Err(e) => return Err(e),
         }
     }
     Ok(None)
