@@ -1017,3 +1017,23 @@ fn a_settings_save_that_fails_in_the_background_does_not_cancel_a_quit() {
     h.flush_writes();
     assert_eq!(h.exits, 1);
 }
+
+#[test]
+fn a_quit_waiting_for_a_write_that_never_ends_can_be_called_off_or_forced() {
+    let mut h = trash_harness();
+    rate(&mut h, &[A], "4");
+    h.send(Message::Closing);
+    assert_eq!(h.app.quit(), Some(Quit::Saving));
+    h.key("2");
+    assert_eq!(h.meta(A).rating.stars(), 4, "the card has the keyboard");
+
+    h.key("Escape");
+    assert_eq!(h.app.quit(), None);
+    assert_eq!(h.app.writes_pending(), 1, "the write goes on");
+
+    h.send(Message::Closing);
+    h.key("cmd+d");
+    assert_eq!(h.exits, 1, "the changes are left, the settings still save");
+    h.key("cmd+d");
+    assert_eq!(h.exits_now, 1, "and those can be left too");
+}

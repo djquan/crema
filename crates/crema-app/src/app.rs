@@ -1470,6 +1470,7 @@ impl App {
     pub fn scope(&self) -> Scope {
         match (&self.dialog, &self.route) {
             (Some(_), _) => Scope::Dialog,
+            (None, _) if self.quit_card() => Scope::Dialog,
             (None, Route::Grid) => Scope::Grid,
             (None, Route::Viewer(viewer)) if viewer.crop.is_some() => Scope::Crop,
             (None, Route::Viewer(_)) => Scope::Viewer,
@@ -2137,8 +2138,9 @@ impl App {
                     | Dialog::AddToAlbum { .. }
                     | Dialog::PhotoContext { .. }
                     | Dialog::DeleteAlbum(_),
-                )
-                | None => Vec::new(),
+                ) => Vec::new(),
+                None if self.quit_card() => self.stay(),
+                None => Vec::new(),
             },
             Action::Export => self.open_export(),
             Action::FocusKeywords => self.focus_keywords(),

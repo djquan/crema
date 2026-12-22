@@ -48,12 +48,10 @@ impl App {
         } else {
             main.into()
         };
-        let page: Element<'_, Message> = match (&self.dialog, self.quit()) {
-            (Some(dialog), _) => stack![body, self.dialog(dialog)].into(),
-            (None, Some(Quit::Saving | Quit::StoppingExport | Quit::Settings)) => {
-                stack![body, self.saving_card()].into()
-            }
-            (None, _) if self.trash_progress().is_some() => {
+        let page: Element<'_, Message> = match &self.dialog {
+            Some(dialog) => stack![body, self.dialog(dialog)].into(),
+            None if self.quit_card() => stack![body, self.saving_card()].into(),
+            None if self.trash_progress().is_some() => {
                 let mut card_body =
                     column![text(self.trash_progress().unwrap()).size(15)].spacing(12);
                 if self.can_cancel_trash() {
@@ -67,7 +65,7 @@ impl App {
                     .style(style::dialog);
                 stack![body, opaque(center(card).style(style::backdrop))].into()
             }
-            (None, _) => stack![body].into(),
+            None => stack![body].into(),
         };
         album_pointer(
             context_press(
@@ -788,9 +786,14 @@ impl App {
         .into()
     }
 
-    /// While quitting: what is still being written.
+    /// While quitting: what the window waits for, and the ways not to. An export stopping
+    /// is deleting its unfinished files, so it cannot be left.
     fn saving_card(&self) -> Element<'_, Message> {
         let (doing, until) = match self.quit() {
+            Some(Quit::StoppingExport) => (
+                "Stopping the export…".to_owned(),
+                "Crema closes once the files in progress are cleaned up.",
+            ),
             Some(Quit::Settings) => (
                 "Saving albums and settings…".to_owned(),
                 "Crema closes once they are saved.",
@@ -800,10 +803,16 @@ impl App {
                 "Crema closes once they are in their sidecars.",
             ),
         };
+        let mut buttons = row![Space::new().width(Fill)].spacing(8);
+        if self.quit() != Some(Quit::StoppingExport) {
+            buttons = buttons.push(quit_anyway_button());
+        }
+        buttons = buttons.push(plain_button("Don't Quit", Message::Action(Action::Cancel)));
         let card = container(
             column![
                 text(doing).size(15),
                 text(until).size(12).color(style::MUTED),
+                buttons,
             ]
             .spacing(8),
         )

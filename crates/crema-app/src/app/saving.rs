@@ -298,6 +298,15 @@ impl App {
         self.quit
     }
 
+    /// Whether a card covers the window because a quit is waiting for something to finish.
+    pub(crate) fn quit_card(&self) -> bool {
+        self.dialog.is_none()
+            && matches!(
+                self.quit,
+                Some(Quit::Saving | Quit::StoppingExport | Quit::Settings)
+            )
+    }
+
     /// A sidecar write, tracked until it lands so a reread cannot undo it and a failure
     /// stays on screen.
     pub(super) fn write(
@@ -389,8 +398,8 @@ impl App {
         self.retry_now()
     }
 
-    /// Closes the Unsaved dialog. While quitting, stays open instead: the failed changes
-    /// keep retrying in the background.
+    /// Closes the Unsaved dialog. While quitting, stays open instead: what is still being
+    /// written goes on, and the failed changes keep retrying in the background.
     pub(super) fn stay(&mut self) -> Vec<Effect> {
         self.quit = None;
         self.saves.arm().into_iter().collect()
