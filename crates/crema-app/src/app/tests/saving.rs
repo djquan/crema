@@ -900,6 +900,7 @@ fn a_delayed_sidecar_reread_cannot_undo_newer_saved_edits() {
     let asset = h.app.library.asset(h.id(A)).unwrap().clone();
     let mut external = xmp::read(&asset).unwrap().edits.unwrap();
     external.tone.params.exposure_ev = 2.0;
+    next_mtime();
     xmp::write(
         &asset,
         &SidecarChange {

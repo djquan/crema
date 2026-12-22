@@ -1455,6 +1455,12 @@ fn thumbnail_size_steps_and_clamps() {
     assert_eq!(h.saved.last().unwrap().thumbnail_size, grid::MIN_THUMB);
 }
 
+/// Waits until a write gets a later modification time than the last one. Linux stamps files
+/// from a clock that ticks every 1 to 10 ms.
+fn next_mtime() {
+    std::thread::sleep(Duration::from_millis(20));
+}
+
 /// A large folder built from real `Asset`s with default metadata; no files are needed
 /// because nothing here reads them.
 fn big_library(count: usize) -> App {

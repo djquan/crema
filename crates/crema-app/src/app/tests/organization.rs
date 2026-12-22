@@ -432,6 +432,7 @@ fn smart_membership_updates_when_flags_and_keywords_are_changed_or_reread() {
     h.send(Message::Keyword(KeywordEdit::Remove(wanted.clone())));
     assert!(h.app.library.shown().is_empty());
     h.flush_writes();
+    next_mtime();
     xmp::write(
         &photo,
         &SidecarChange {
