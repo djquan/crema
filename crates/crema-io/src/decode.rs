@@ -1072,6 +1072,31 @@ pub fn encoded_preview(path: &Path, edge: u32) -> Result<Preview, DecodeError> {
     })
 }
 
+/// The largest picture Crema decodes. The largest that cameras make are the 400 MP composites
+/// of medium format multi-shot backs.
+const MOST_PIXELS: u64 = 500_000_000;
+
+/// The most bytes an encoded picture may decode to: `MOST_PIXELS` of 16-bit RGB.
+const MOST_DECODED_BYTES: u64 = MOST_PIXELS * 6;
+
+const TOO_LARGE: &str = "the picture is larger than Crema opens";
+
+/// What a decoder may allocate for a file's profile, text, and other metadata.
+const METADATA_ROOM: u64 = 64 << 20;
+
+/// What a decoder may allocate for a picture of `decoded` bytes: all of it, and a strip that
+/// may also hold all of it. A CMYK TIFF's samples are a third larger than the RGB they become.
+fn encoded_limits(decoded: u64) -> image::Limits {
+    let samples = decoded.div_ceil(3).saturating_mul(4);
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(samples.saturating_mul(2).saturating_add(METADATA_ROOM));
+    limits
+}
+
+/// What an encoded picture holds a pixel beyond its decoded samples: at first a strip as large
+/// again, then those samples in 16 bits and the floats they become.
+const ENCODED_BYTES_PER_PIXEL: u64 = 18;
+
 fn with_encoded<T>(
     path: &Path,
     use_image: impl FnOnce(DynamicImage) -> Result<T, DecodeError>,
@@ -1080,7 +1105,7 @@ fn with_encoded<T>(
         path: path.to_path_buf(),
         source,
     };
-    let mut decoder = ImageReader::open(path)
+    let mut reader = ImageReader::open(path)
         .map_err(|source| DecodeError::Io {
             path: path.to_path_buf(),
             source,
@@ -1089,16 +1114,23 @@ fn with_encoded<T>(
         .map_err(|source| DecodeError::Io {
             path: path.to_path_buf(),
             source,
-        })?
-        .into_decoder()
-        .map_err(image_error)?;
-    let mut limits = image::Limits::default();
-    limits.reserve(decoder.total_bytes()).map_err(image_error)?;
-    decoder.set_limits(limits).map_err(image_error)?;
+        })?;
+    reader.limits(encoded_limits(0));
+    let mut decoder = reader.into_decoder().map_err(image_error)?;
     let (width, height) = decoder.dimensions();
-    let cost = (u64::from(width) * u64::from(height))
-        .saturating_mul(32)
-        .saturating_add(fs::metadata(path).map_or(0, |m| m.len()));
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels > MOST_PIXELS || decoder.total_bytes() > MOST_DECODED_BYTES {
+        return Err(DecodeError::Damaged {
+            path: path.to_path_buf(),
+            reason: TOO_LARGE,
+        });
+    }
+    decoder
+        .set_limits(encoded_limits(decoder.total_bytes()))
+        .map_err(image_error)?;
+    let cost = decoder.total_bytes()
+        + pixels * ENCODED_BYTES_PER_PIXEL
+        + fs::metadata(path).map_or(0, |m| m.len());
     let _permit = GATE.admit(cost, DECODE_BUDGET);
     use_image(DynamicImage::from_decoder(decoder).map_err(image_error)?)
 }
@@ -1207,7 +1239,7 @@ fn srgb_to_linear_image(decoded: DynamicImage) -> LinearImage {
     let (width, height) = (decoded.width(), decoded.height());
     let pixels: Vec<[f32; 3]> = match decoded {
         DynamicImage::ImageRgb32F(_) | DynamicImage::ImageRgba32F(_) => decoded
-            .to_rgb32f()
+            .into_rgb32f()
             .pixels()
             .map(|p| p.0.map(srgb_eotf))
             .collect(),
