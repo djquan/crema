@@ -3,6 +3,10 @@
 
 use std::io::{self, Read, Seek, SeekFrom};
 
+/// The pointers from IFD0 to the EXIF IFD and the GPS IFD.
+const CHILD_IFD_TAGS: [u16; 2] = [0x8769, 0x8825];
+const INTEROP_IFD_TAG: u16 = 0xA005;
+
 /// One IFD entry. Its value sits in `inline` when it fits in four bytes, else at `value_at`.
 pub(crate) struct Entry {
     pub tag: u16,
@@ -183,6 +187,89 @@ impl<R: Read + Seek> Tiff<R> {
         self.reader.seek(SeekFrom::Start(offset))?;
         self.reader.read_exact(&mut bytes)?;
         Ok(bytes)
+    }
+
+    /// IFD0 and its EXIF and GPS IFDs as a small TIFF of their own, for a parser that takes
+    /// the whole file in memory. Only values of up to 4 KB come along, which leaves out the
+    /// picture's strip tables and the packets other readers ask for by name.
+    pub(crate) fn metadata(&mut self) -> io::Result<Vec<u8>> {
+        const HEADER: usize = 8;
+        let mut out = vec![0; HEADER];
+        let magic: &[u8] = if self.little { b"II*\0" } else { b"MM\0*" };
+        out[..4].copy_from_slice(magic);
+        let (ifd0, _) = self.entries(self.ifd0)?;
+        let mut children = Vec::new();
+        for pointer in ifd0.iter().filter(|e| CHILD_IFD_TAGS.contains(&e.tag)) {
+            if let Some(offset) = self.number(pointer)? {
+                let (child, _) = self.entries(offset)?;
+                children.push((pointer.tag, self.append_ifd(&mut out, &child, &[])?));
+            }
+        }
+        let at = self.append_ifd(&mut out, &ifd0, &children)?;
+        out[4..HEADER].copy_from_slice(&self.u32_bytes(at));
+        Ok(out)
+    }
+
+    /// Writes an IFD of `entries` and their values at the end of `out`, with pointers to
+    /// `children` in place of its own, and returns where it starts.
+    fn append_ifd(
+        &mut self,
+        out: &mut Vec<u8>,
+        entries: &[Entry],
+        children: &[(u16, u32)],
+    ) -> io::Result<u32> {
+        const MOST_VALUE_BYTES: u64 = 4 << 10;
+        const MOST_ENTRIES: usize = 512;
+        const LONG: u16 = 4;
+        let mut kept = Vec::new();
+        for entry in entries.iter().take(MOST_ENTRIES) {
+            if entry.value_len <= MOST_VALUE_BYTES
+                && !CHILD_IFD_TAGS.contains(&entry.tag)
+                && entry.tag != INTEROP_IFD_TAG
+                && let Some(value) = self.value(entry)?
+            {
+                kept.push((entry.tag, entry.kind, entry.count, value));
+            }
+        }
+        for &(tag, offset) in children {
+            kept.push((tag, LONG, 1, self.u32_bytes(offset).to_vec()));
+        }
+        let at = out.len();
+        let mut value_at = at + 2 + 12 * kept.len() + 4;
+        let mut values = Vec::new();
+        out.extend(self.u16_bytes(kept.len() as u16));
+        for (tag, kind, count, mut value) in kept {
+            out.extend(self.u16_bytes(tag));
+            out.extend(self.u16_bytes(kind));
+            out.extend(self.u32_bytes(count));
+            if value.len() <= 4 {
+                value.resize(4, 0);
+                out.extend(value);
+            } else {
+                out.extend(self.u32_bytes(value_at as u32));
+                value_at += value.len();
+                values.extend(value);
+            }
+        }
+        out.extend([0; 4]);
+        out.extend(values);
+        Ok(at as u32)
+    }
+
+    fn u16_bytes(&self, v: u16) -> [u8; 2] {
+        if self.little {
+            v.to_le_bytes()
+        } else {
+            v.to_be_bytes()
+        }
+    }
+
+    fn u32_bytes(&self, v: u32) -> [u8; 4] {
+        if self.little {
+            v.to_le_bytes()
+        } else {
+            v.to_be_bytes()
+        }
     }
 
     fn u16(&self, b: &[u8]) -> u16 {

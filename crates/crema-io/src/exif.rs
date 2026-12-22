@@ -19,6 +19,7 @@ use crate::decode::{
     raw_error, read_whole, tiff_damage,
 };
 use crate::heic;
+use crate::tiff::Tiff;
 use crate::untrusted::open_regular;
 
 /// The info-panel facts about a file. Every field is optional because cameras and editors
@@ -321,14 +322,32 @@ impl<R> Seek for Blocks<R> {
     }
 }
 
-/// kamadak-exif's reading of a JPEG, PNG, TIFF, or HEIC. No EXIF at all is an empty summary.
+/// kamadak-exif's reading of a file that is not a RAW. It loads a TIFF whole, so a TIFF's
+/// metadata is cut out for it first.
+fn parse_container(mut file: impl Read + Seek) -> Result<exif::Exif, exif::Error> {
+    let mut magic = [0; 4];
+    let is_tiff = match file.read_exact(&mut magic) {
+        Ok(()) => matches!(&magic, b"II*\0" | b"MM\0*"),
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => false,
+        Err(e) => return Err(e.into()),
+    };
+    if is_tiff {
+        let mut tiff = Tiff::open(Blocks::new(file)?)?
+            .ok_or(exif::Error::InvalidFormat("Truncated TIFF header"))?;
+        return exif::Reader::new().read_raw(tiff.metadata()?);
+    }
+    file.seek(SeekFrom::Start(0))?;
+    exif::Reader::new().read_from_container(&mut BufReader::new(file))
+}
+
+/// The summary of a JPEG, PNG, TIFF, or HEIC. No EXIF at all is an empty summary.
 fn read_container(path: &Path) -> Result<ExifSummary, ExifError> {
     let exif_error = |source| ExifError::Exif {
         path: path.to_path_buf(),
         source,
     };
     let file = open_regular(path).map_err(|e| exif_error(exif::Error::Io(e)))?;
-    let summary = match exif::Reader::new().read_from_container(&mut BufReader::new(file)) {
+    let summary = match contain(path, || Ok(parse_container(file)))? {
         Ok(exif) => from_kamadak(&exif),
         Err(exif::Error::NotFound(_)) => ExifSummary::default(),
         Err(e) => return Err(exif_error(e)),
@@ -690,9 +709,7 @@ mod tests {
 
     /// Where the Exif IFD of `path` starts and where the last of its values ends.
     fn exif_ifd_span(path: &Path) -> (u64, u64) {
-        let mut tiff = crate::tiff::Tiff::open(fs::File::open(path).unwrap())
-            .unwrap()
-            .unwrap();
+        let mut tiff = Tiff::open(fs::File::open(path).unwrap()).unwrap().unwrap();
         let (ifd0, _) = tiff.entries(tiff.ifd0()).unwrap();
         let pointer = ifd0.iter().find(|e| e.tag == 0x8769).unwrap();
         let at = u32::from_le_bytes(tiff.value(pointer).unwrap().unwrap().try_into().unwrap());
@@ -831,6 +848,77 @@ mod tests {
                 .seek(SeekFrom::Current(-(bytes.len() as i64) - 1))
                 .is_err()
         );
+    }
+
+    /// A TIFF of `fields` with 32 MB of picture after them.
+    fn tiff_of(fields: &[exif::Field], little: bool) -> Vec<u8> {
+        let mut writer = exif::experimental::Writer::new();
+        fields.iter().for_each(|f| writer.push_field(f));
+        let mut out = Cursor::new(Vec::new());
+        writer.write(&mut out, little).unwrap();
+        let mut bytes = out.into_inner();
+        bytes.resize(32 << 20, 7);
+        bytes
+    }
+
+    #[test]
+    fn a_tiff_reads_as_it_does_whole_from_few_of_its_bytes() {
+        let field = |tag, value| exif::Field {
+            tag,
+            ifd_num: In::PRIMARY,
+            value,
+        };
+        let ascii = |text: &str| Value::Ascii(vec![text.as_bytes().to_vec()]);
+        let fractions =
+            |parts: &[(u32, u32)]| Value::Rational(parts.iter().map(|&part| part.into()).collect());
+        let fields = [
+            field(Tag::ImageWidth, Value::Long(vec![6000])),
+            field(Tag::ImageLength, Value::Short(vec![4000])),
+            field(Tag::Make, ascii("Crema")),
+            field(Tag::Model, ascii("X")),
+            field(Tag::Orientation, Value::Short(vec![6])),
+            field(Tag::ImageDescription, ascii(&"long ".repeat(2000))),
+            field(Tag::LensModel, ascii("A lens of more than four bytes")),
+            field(Tag::ExposureTime, fractions(&[(1, 250)])),
+            field(Tag::FNumber, fractions(&[(28, 10)])),
+            field(Tag::PhotographicSensitivity, Value::Short(vec![400])),
+            field(Tag::DateTimeOriginal, ascii("2026:08:05 15:36:02")),
+            field(Tag::OffsetTimeOriginal, ascii("+05:30")),
+            field(Tag::GPSLatitudeRef, ascii("N")),
+            field(Tag::GPSLatitude, fractions(&[(37, 1), (46, 1), (30, 1)])),
+            field(Tag::GPSLongitudeRef, ascii("W")),
+            field(Tag::GPSLongitude, fractions(&[(122, 1), (25, 1), (6, 1)])),
+        ];
+        for little in [true, false] {
+            let bytes = tiff_of(&fields, little);
+            let mut file = Counting {
+                inner: Cursor::new(&bytes),
+                read: 0,
+            };
+            let summary = from_kamadak(&parse_container(&mut file).unwrap());
+            let whole = from_kamadak(&exif::Reader::new().read_raw(bytes.clone()).unwrap());
+            assert_eq!(summary, whole, "little endian: {little}");
+            assert_eq!(summary.dimensions, Some((6000, 4000)));
+            assert_eq!(summary.orientation, Orientation::Rotate90);
+            assert!(summary.exposure.is_some() && summary.gps.is_some());
+            assert!(file.read < 200_000, "read {} bytes", file.read);
+        }
+    }
+
+    #[test]
+    fn a_tiff_header_with_no_ifd_is_refused_without_reading_on() {
+        for ifd0 in [0_u32, 4, u32::MAX] {
+            let mut bytes = b"II*\0".to_vec();
+            bytes.extend(ifd0.to_le_bytes());
+            bytes.resize(1 << 20, 0);
+            let mut file = Counting {
+                inner: Cursor::new(&bytes),
+                read: 0,
+            };
+            let fields = parse_container(&mut file).map(|exif| exif.fields().len());
+            assert!(!matches!(fields, Ok(1..)), "{ifd0}");
+            assert!(file.read < 200_000, "read {} bytes", file.read);
+        }
     }
 
     #[test]
