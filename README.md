@@ -117,7 +117,7 @@ Press `?` in the app for the full list. `Cmd` means Ctrl outside macOS.
 
 ## Auto
 
-Click **Auto** above the edit sections for a starting edit of the current photo. Auto replaces the Tone and Enhance settings and leaves their sliders editable. It uses the current crop and white balance, preserving all other edits. Use **Auto WB** separately to change white balance. Undo reverses Auto in one step. Applying Auto again with the same crop, white balance, and other edits gives the same result.
+Click **Auto** above the edit sections for a starting edit of the current photo. Auto replaces the Tone and Enhance settings and leaves their sliders editable. It uses the current crop and white balance, preserving all other edits. Use **Auto WB** separately to take out a color cast. It judges the light by the edges in the photo, so a large lawn or sky does not mislead it, but it cannot tell a sunset from a cast. Undo reverses Auto in one step. Applying Auto again with the same crop, white balance, and other edits gives the same result.
 
 Auto runs locally. It uses bounded image statistics and trial renders, with conservative treatment of bright and dark scenes. It does not detect faces or subjects, and it cannot reconstruct detail missing from a clipped original.
 

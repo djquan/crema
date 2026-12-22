@@ -1,6 +1,7 @@
-use crema_core::{LinearImage, WhiteBalance};
+use crema_core::{EditParams, LinearImage, WhiteBalance};
 
 use crate::color::{NEUTRAL_TEMPERATURE_K, TEMPERATURE_RANGE_K, mul_vec, white_balance_matrix};
+use crate::{OutputSpec, render_linear};
 
 /// The White Balance setting under which `color`, a working-space value as decoded, comes
 /// out grey. A black or non-finite color gives the neutral setting.
@@ -40,17 +41,33 @@ pub fn neutral_white_balance(color: [f32; 3]) -> WhiteBalance {
     }
 }
 
-/// Grey world: the setting that makes the average of the unclipped, not-black pixels grey.
+/// Grey edge (van de Weijer, Gevers and Gijsenij, 2007): the setting that makes the average
+/// step between neighbouring pixels grey. Unlike the average color, it does not mistake a
+/// large plain area, such as a lawn or a blue sky, for a cast. Clipped and black pixels are
+/// left out. A picture without edges gives the neutral setting.
 pub fn auto_white_balance(image: &LinearImage) -> WhiteBalance {
-    let (sum, n) = image
-        .pixels
-        .iter()
-        .filter(|p| p.iter().all(|v| v.is_finite() && *v > 0.002 && *v < 0.98))
-        .fold(([0.0f64; 3], 0usize), |(sum, n), p| {
-            (std::array::from_fn(|c| sum[c] + f64::from(p[c])), n + 1)
-        });
-    if n == 0 {
+    let small = render_linear(image, &EditParams::default(), OutputSpec::LongEdge(128));
+    let width = small.width as usize;
+    if width == 0 {
         return WhiteBalance::default();
     }
-    neutral_white_balance(sum.map(|v| (v / n as f64) as f32))
+    let usable =
+        |p: &[f32; 3]| p.iter().all(|v| v.is_finite() && *v < 0.98) && p.iter().any(|v| *v > 0.002);
+    let mut steps = [0.0f64; 3];
+    for (upper, lower) in small
+        .pixels
+        .chunks_exact(width)
+        .zip(small.pixels.chunks_exact(width).skip(1))
+    {
+        for (pair, below) in upper.windows(2).zip(lower) {
+            let (here, right) = (&pair[0], &pair[1]);
+            if [here, right, below].into_iter().all(usable) {
+                for c in 0..3 {
+                    steps[c] += f64::from((right[c] - here[c]).hypot(below[c] - here[c]));
+                }
+            }
+        }
+    }
+    let brightest = steps.into_iter().fold(0.0, f64::max);
+    neutral_white_balance(steps.map(|v| (v / brightest) as f32))
 }

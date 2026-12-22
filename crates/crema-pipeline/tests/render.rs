@@ -1479,17 +1479,69 @@ fn neutral_white_balance_of_grey_is_the_default() {
     }
 }
 
+/// `scene` lit by `light`, 64 by 64.
+fn lit(light: [f32; 3], scene: impl Fn(u32, u32) -> [f32; 3]) -> LinearImage {
+    let pixels = (0..64 * 64)
+        .map(|i| {
+            let color = scene(i % 64, i / 64);
+            std::array::from_fn(|c| color[c] * light[c])
+        })
+        .collect();
+    LinearImage::new(64, 64, pixels).unwrap()
+}
+
+fn grey_checks(x: u32, y: u32) -> [f32; 3] {
+    [if (x / 8 + y / 8).is_multiple_of(2) {
+        0.2
+    } else {
+        0.6
+    }; 3]
+}
+
 #[test]
-fn auto_white_balance_greys_the_average_and_ignores_clipped_pixels() {
-    let mut pixels = vec![[0.5, 0.4, 0.25]; 90];
-    pixels.extend(vec![[4.0, 0.1, 0.1]; 10]);
-    let image = LinearImage::new(10, 10, pixels).unwrap();
-    let wb = auto_white_balance(&image);
-    assert!(spread(balanced([0.5, 0.4, 0.25], wb)) < 0.01, "{wb:?}");
-    assert_eq!(
-        auto_white_balance(&flat(4, 4, [0.0; 3])),
-        WhiteBalance::default()
-    );
+fn auto_white_balance_takes_the_cast_of_the_light_out() {
+    for light in [[1.0, 0.8, 0.5], [0.7, 0.85, 1.0], [1.0, 1.0, 1.0]] {
+        let wb = auto_white_balance(&lit(light, grey_checks));
+        let grey = balanced(light.map(|v| v * 0.4), wb);
+        assert!(spread(grey) < 0.01, "{light:?}: {wb:?} gives {grey:?}");
+    }
+}
+
+#[test]
+fn auto_white_balance_does_not_take_a_plain_lawn_for_a_cast() {
+    let scene = |x, y| {
+        if y < 40 {
+            [0.1, 0.4, 0.05]
+        } else {
+            grey_checks(x, y)
+        }
+    };
+    let grey = balanced([0.4; 3], auto_white_balance(&lit([1.0; 3], scene)));
+    assert!(spread(grey) < 0.08, "{grey:?}");
+}
+
+#[test]
+fn auto_white_balance_ignores_clipped_pixels() {
+    let light = [0.5, 0.4, 0.25];
+    let scene = |x, y| match (x, y) {
+        (20..30, 20..30) => [8.0, 0.1, 0.1],
+        _ => grey_checks(x, y),
+    };
+    let grey = balanced(light, auto_white_balance(&lit(light, scene)));
+    assert!(spread(grey) < 0.01, "{grey:?}");
+}
+
+#[test]
+fn auto_white_balance_of_a_picture_without_edges_is_the_default() {
+    for image in [
+        flat(4, 4, [0.0; 3]),
+        flat(4, 4, [0.5, 0.4, 0.25]),
+        flat(1, 1, [0.5, 0.4, 0.25]),
+        flat(4, 4, [f32::NAN; 3]),
+        LinearImage::new(0, 0, vec![]).unwrap(),
+    ] {
+        assert_eq!(auto_white_balance(&image), WhiteBalance::default());
+    }
 }
 
 #[test]

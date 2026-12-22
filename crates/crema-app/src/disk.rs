@@ -619,8 +619,9 @@ mod tests {
 
     #[test]
     fn sampling_a_grey_card_and_auto_neutralize_a_cast() {
-        let cast = LinearImage::new(16, 16, vec![[0.5, 0.4, 0.25]; 256]).unwrap();
-        let pyramid = Pyramid::build(cast);
+        let mut card = vec![[0.5, 0.4, 0.25]; 256];
+        card[..64].fill([0.1, 0.08, 0.05]);
+        let pyramid = Pyramid::build(LinearImage::new(16, 16, card).unwrap());
         for wb in [
             sample_white(&pyramid, &EditParams::default(), Some([0.5, 0.5])),
             sample_white(&pyramid, &EditParams::default(), None),
