@@ -16,6 +16,12 @@ impl Selection {
         self.focus
     }
 
+    /// Where an arrow moves from: the focus, or the cell a click just took out of the
+    /// selection.
+    pub fn cursor(&self) -> Option<AssetId> {
+        self.focus.or(self.anchor)
+    }
+
     pub fn contains(&self, id: AssetId) -> bool {
         self.set.contains(&id)
     }

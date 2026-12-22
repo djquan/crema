@@ -6,7 +6,7 @@ use super::*;
 use crate::app::viewing::HISTORIES_KEPT;
 use crate::crop::Preset;
 use crate::panel::Knob;
-use crate::viewer::Drag;
+use crate::viewer::{Drag, Zoom, ZoomTo};
 
 const JPEG: &str = "IMG_4002.JPG";
 

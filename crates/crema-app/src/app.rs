@@ -2286,7 +2286,7 @@ impl App {
         let last = count - 1;
         let current = self
             .selection
-            .focus()
+            .cursor()
             .and_then(|id| self.library.position(id));
         let target = match (current, step) {
             (_, Step::First) => 0,

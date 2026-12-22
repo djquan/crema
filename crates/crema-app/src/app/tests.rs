@@ -1207,6 +1207,16 @@ fn stale_scan_batches_and_thumbnails_are_ignored() {
 }
 
 #[test]
+fn an_arrow_goes_on_from_a_cell_ctrl_click_took_out_of_the_selection() {
+    let mut h = Harness::generated(&["a.jpg", "b.jpg", "c.jpg", "d.jpg"]);
+    h.click(1, Mods::NONE);
+    h.click(2, Mods::COMMAND);
+    h.click(2, Mods::COMMAND);
+    h.key("Right");
+    assert_eq!(h.app.selection.focus(), Some(h.id("d.jpg")));
+}
+
+#[test]
 fn deselect_all_clears_the_selection_from_either_key() {
     let mut h = Harness::fixtures();
     for key in ["shift+cmd+a", "Escape"] {
