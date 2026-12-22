@@ -243,7 +243,7 @@ impl App {
         query.rating = Default::default();
         query.flag = None;
         query.keywords.clear();
-        query.name_prefix.clear();
+        query.name_contains.clear();
         self.query_changed()
     }
 }

@@ -224,7 +224,7 @@ fn the_last_query_filters_and_sorts_at_launch() {
     config.last_folder = Some(config.roots[1].path.clone());
     config.last_query.sort = SortKey::Name;
     config.last_query.dir = Direction::Descending;
-    config.last_query.name_prefix = "P8".into();
+    config.last_query.name_contains = "P8".into();
     let mut h = Harness::open(TempDir::new("settings-unused"));
     let (app, effects) = App::new(config.clone(), Vec::new(), WINDOW);
     h.app = app;
@@ -311,7 +311,7 @@ fn a_filter_that_matches_nothing_says_so_and_clearing_it_brings_the_pictures_bac
         None,
         "Clear Filter clears the search too"
     );
-    assert_eq!(h.app.config.last_query.name_prefix, "");
+    assert_eq!(h.app.config.last_query.name_contains, "");
     assert!(!h.app.library.shown().is_empty());
     h.send(Message::Filter(FilterItem::Five));
     assert_eq!(h.app.empty_grid(), Some(EmptyGrid::Filtered));

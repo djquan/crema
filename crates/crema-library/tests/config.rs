@@ -40,7 +40,8 @@ fn customized() -> Config {
         last_query: Query {
             rating: RatingFilter::AtLeast(Rating::new(2).unwrap()),
             flag: Some(Flag::Rejected),
-            name_prefix: "P9".into(),
+            name_contains: "P9".into(),
+            name_prefix: String::new(),
             keywords: [KeywordPath::parse("Animals > Dog").unwrap()].into(),
             sort: SortKey::Captured,
             dir: Direction::Descending,

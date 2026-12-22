@@ -640,7 +640,7 @@ fn rating_under_a_filter_moves_the_focus_to_the_next_asset() {
 }
 
 #[test]
-fn file_name_search_matches_the_start_of_either_file() {
+fn file_name_search_matches_any_part_of_either_file() {
     let mut h = Harness::fixtures();
     h.send(Message::Search("img_40".into()));
     assert_eq!(h.names(), ["IMG_4002.JPG", "IMG_4095.DNG"]);
@@ -651,6 +651,8 @@ fn file_name_search_matches_the_start_of_either_file() {
         "the JPEG half of the pair matches"
     );
     h.send(Message::Search("4002".into()));
+    assert_eq!(h.names(), ["IMG_4002.JPG"]);
+    h.send(Message::Search("4002x".into()));
     assert!(h.names().is_empty());
     assert_eq!(h.app.status(), "0 Items; 0 Selected; Sort: Name ↑");
     h.send(Message::Search(String::new()));

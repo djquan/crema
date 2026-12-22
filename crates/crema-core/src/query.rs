@@ -63,7 +63,12 @@ pub struct Query {
     pub rating: RatingFilter,
     /// `None` keeps every flag state.
     pub flag: Option<Flag>,
-    /// Matches the start of a file name, ignoring case. Empty keeps everything.
+    /// Matches anywhere in a file name, ignoring case. Empty keeps everything.
+    #[serde(alias = "name_prefix")]
+    pub name_contains: String,
+    /// Matches the start of a file name, ignoring case. Empty keeps everything. Only
+    /// smart albums ask for it, and they keep it among their own rules.
+    #[serde(skip)]
     pub name_prefix: String,
     /// Keeps assets that have every one of these keywords or a keyword below it. Empty
     /// keeps everything.
@@ -77,16 +82,18 @@ impl Query {
     /// A test of whether an asset passes the filters. One with no metadata counts as
     /// unrated, unflagged and without keywords.
     pub fn filter(&self) -> impl Fn(&Asset, Option<&AssetMeta>) -> bool {
+        let part = self.name_contains.to_lowercase();
         let prefix = self.name_prefix.to_lowercase();
         move |asset, meta| {
             let rating = meta.map_or(Rating::UNRATED, |m| m.rating);
             let flag = meta.map_or(Flag::None, |m| m.flag);
             self.rating.matches(rating)
                 && self.flag.is_none_or(|wanted| wanted == flag)
-                && (prefix.is_empty()
-                    || asset
-                        .files()
-                        .any(|file| lowercase_name(file).starts_with(&prefix)))
+                && (part.is_empty() && prefix.is_empty()
+                    || asset.files().any(|file| {
+                        let name = lowercase_name(file);
+                        name.contains(&part) && name.starts_with(&prefix)
+                    }))
                 && self.keywords.iter().all(|wanted| {
                     meta.is_some_and(|m| m.keywords.iter().any(|k| k.is_within(wanted)))
                 })
@@ -354,6 +361,32 @@ mod tests {
     }
 
     #[test]
+    fn a_name_search_matches_anywhere_ignoring_case() {
+        let mut library = Library::new();
+        for name in ["DSC00294.ARW", "dsc_2940.jpg", "IMG_1.jpg"] {
+            library.add(single(name), None);
+        }
+        let by_name = |part: &str| {
+            library.names(&Query {
+                name_contains: part.to_string(),
+                ..Query::default()
+            })
+        };
+        assert_eq!(by_name("294"), ["DSC00294.ARW", "dsc_2940.jpg"]);
+        assert_eq!(by_name("dSc"), ["DSC00294.ARW", "dsc_2940.jpg"]);
+        assert_eq!(by_name(".jpg"), ["dsc_2940.jpg", "IMG_1.jpg"]);
+        assert!(by_name("295").is_empty());
+        assert_eq!(by_name("").len(), 3);
+    }
+
+    #[test]
+    fn a_search_saved_as_a_prefix_loads_as_a_search() {
+        let query: Query = toml::from_str("name_prefix = \"P90\"").unwrap();
+        assert_eq!(query.name_contains, "P90");
+        assert_eq!(query.name_prefix, "");
+    }
+
+    #[test]
     fn name_prefix_matches_either_file_of_a_pair() {
         let mut library = Library::new();
         let pair = Asset::Pair {
@@ -521,7 +554,8 @@ mod tests {
         let query = Query {
             rating: RatingFilter::AtLeast(Rating::new(3).unwrap()),
             flag: Some(Flag::Picked),
-            name_prefix: "P90".into(),
+            name_contains: "P90".into(),
+            name_prefix: String::new(),
             keywords: [path("Animals > Dog"), path("Sunset")].into(),
             sort: SortKey::Captured,
             dir: Direction::Descending,

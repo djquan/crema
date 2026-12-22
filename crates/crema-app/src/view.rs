@@ -386,12 +386,14 @@ impl App {
     fn filter_bar(&self) -> Element<'_, Message> {
         let query = &self.config.last_query;
         let current = FilterItem::of(query);
-        let clear: Element<'_, Message> =
-            if current == Some(FilterItem::UnratedOrBetter) && query.keywords.is_empty() {
-                Space::new().width(0).into()
-            } else {
-                tool("Clear Filter", Message::ClearFilter)
-            };
+        let shows_all = current == Some(FilterItem::UnratedOrBetter)
+            && query.keywords.is_empty()
+            && query.name_contains.is_empty();
+        let clear: Element<'_, Message> = if shows_all {
+            Space::new().width(0).into()
+        } else {
+            tool("Clear Filter", Message::ClearFilter)
+        };
         container(
             row![
                 Space::new().width(Fill),
@@ -401,7 +403,7 @@ impl App {
                     .placeholder("Quick Filter")
                     .text_size(12)
                     .padding([3, 8]),
-                text_input("File Name", &query.name_prefix)
+                text_input("File Name", &query.name_contains)
                     .id(SEARCH)
                     .on_input(Message::Search)
                     .size(12)

@@ -335,7 +335,8 @@ impl App {
         let rules = SmartRules {
             rating: query.rating,
             flag: query.flag,
-            name_prefix: query.name_prefix.clone(),
+            // A search matches anywhere, so it says nothing about how names start.
+            name_prefix: String::new(),
             keywords: query.keywords.clone(),
         };
         let kind = if smart {

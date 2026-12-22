@@ -295,3 +295,12 @@ fn moving_the_pointer_over_the_window_asks_nothing_of_the_app() {
         assert!(messages.is_empty(), "at {position:?}: {messages:?}");
     }
 }
+
+#[test]
+fn a_search_shows_the_button_that_clears_it() {
+    let mut screen = Screen::new(big_library(20));
+    let clear = || "Clear Filter".to_string();
+    assert!(!screen.texts().contains(&clear()));
+    screen.send(Message::Search("0001".into()));
+    assert!(screen.texts().contains(&clear()));
+}

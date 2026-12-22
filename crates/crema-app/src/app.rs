@@ -1315,8 +1315,8 @@ impl App {
                 self.toggle_paste_section(section);
                 Vec::new()
             }
-            Message::Search(prefix) => {
-                self.config.last_query.name_prefix = prefix;
+            Message::Search(part) => {
+                self.config.last_query.name_contains = part;
                 self.query_changed()
             }
             Message::ThumbSize(size) => self.set_thumb_size(size),
