@@ -35,21 +35,21 @@ Four tests are ignored by default. Two measure render or Auto timing, and two co
 
 ## What CI runs
 
-GitHub Actions runs `.github/workflows/ci.yml` on pushes and pull requests unless a commit uses GitHub's skip-CI instruction.
+GitHub Actions runs `.github/workflows/ci.yml` on pushes to main, on pull requests, and by hand, unless a commit uses GitHub's skip-CI instruction.
 
 | Job | Checks |
 | --- | --- |
 | `lint` | `cargo fmt --check`, and clippy with warnings as errors |
 | `test` | `scripts/ci-test.sh` and `scripts/ci-smoke.sh`, on Linux and macOS |
 | `msrv` | `cargo check` on Rust 1.89 |
-| `dependencies` | `cargo deny` for licenses and security advisories |
+| `dependencies` | `cargo deny` for licenses, advisories, banned crates, and sources |
 
 `deny.toml` lists six maintenance advisory exceptions for transitive dependencies
 of Iced and image that their current releases still require. Each exception names
 its dependency path. Vulnerability checks remain enabled; remove the exceptions
 when upstream releases stop using those crates.
 
-The photo fixtures stay off GitHub because they are personal and many carry GPS positions. `scripts/ci-test.sh` therefore treats a test that stops at "missing fixture" as skipped, and fails on anything else or if fewer than 590 tests pass. This floor is `MIN_PASSED` in the script, not the full suite's expected count. Run `cargo test --workspace` with fixtures locally before you trust a change to decoding or the app.
+The photo fixtures stay off GitHub because they are personal and many carry GPS positions. `scripts/ci-test.sh` therefore treats a test that stops at "missing fixture" as skipped, and fails on anything else or if fewer than 700 tests pass. It also fails when a test binary dies or never reports its result. This floor is `MIN_PASSED` in the script, not the full suite's expected count. Run `cargo test --workspace` with fixtures locally before you trust a change to decoding or the app.
 
 `scripts/ci-smoke.sh` covers part of that gap. It downloads three public RAW samples from raw.pixls.us, checks their hashes, and drives `crema` through render, rate, flag, scan, and thumbnails. It also confirms that hostile HEICs are refused. The app window and the frame-rate scripts do not run on CI.
 

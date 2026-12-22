@@ -47,7 +47,7 @@ The HEIC path shows why the third layer needs the second. A file's boxes can cla
 
 ## Why HEIC decoding is not one call
 
-`heic_rs::decode` assumes BT.709 limited range for a file with no `nclx` box, and iPhone photos are BT.601 full range and say so only in the HEVC stream. So `heic.rs` calls the crate's lower-level steps with the right color. It also swaps `imir` mirror axes to match Apple and libheif, and handles profiles itself, because Crema's working space is Rec.709 and nearly all iPhone photos are Display P3. The `heic` crate was the other option. It is AGPL or commercial, which does not suit an MIT project.
+`heic_rs::decode` assumes BT.709 limited range for a file with no `nclx` box, and iPhone photos are BT.601 full range and say so only in the HEVC stream. So `heic.rs` calls the crate's lower-level steps with the right color. It also swaps `imir` mirror axes to match Apple and libheif, and leaves profiles to `icc.rs`, which JPEG, PNG, and TIFF share, because Crema's working space is Rec.709 and nearly all iPhone photos are Display P3. The `heic` crate was the other option. It is AGPL or commercial, which does not suit an MIT project.
 
 ## How work moves off the UI thread
 
@@ -58,7 +58,7 @@ Each kind of work has its own policy, because each has a different idea of what 
 | Viewer decode and render | Newest wins, older requests are dropped. While nothing waits, the decoder holds one picture ahead and serves it only if the file's size and date still match | `mailbox.rs`, `workers.rs` |
 | Thumbnails | Priority pool, visible cells first, with light and heavy classes | `crema-library/src/pool.rs` |
 | Sidecar writes | Never dropped, batched by folder, retried on failure | `writer.rs` |
-| Settings writes | Ordered snapshots through one writer, with the latest snapshot retained for retry and flushed before normal exit | `config_writer.rs` |
+| Settings writes | One writer that saves the newest queued snapshot, retains it for retry, and flushes it before normal exit | `config_writer.rs` |
 | Auto adjustment | Background analysis with bounded image statistics and trial renders; results apply only to the matching viewer session and request | `shell.rs`, `disk.rs`, `crema-pipeline/src/auto.rs` |
 | Export | A cancellable batch that publishes completed temps without replacing files, with exclusive streaming on filesystems without hard links | `crema-library/src/export.rs` |
 
@@ -88,7 +88,7 @@ Iced 0.14 can deliver several pointer events with the final cursor position atta
 
 The `AlbumPointer` wrapper in `widget.rs` keeps chronological mouse positions in widget tree state and supplies the event-time cursor before dispatching to children. In `App::view`, it wraps `ContextPress`, which wraps `TextFocus`. This ordering keeps both photo selection and right-click targeting consistent within a batch.
 
-The wrapper preserves unavailable and levitating cursor masks and scroll viewport clipping. Touch events clear mouse history and use their own positions. Window focus and pointer entry or exit reset history. Drawing and mouse interaction still use the current cursor. Reducer tests alone cannot verify this boundary, so widget event tests and native group-drag checks cover it separately.
+The wrapper preserves unavailable and levitating cursor masks and scroll viewport clipping. Touch events clear mouse history and use their own positions. Window focus and pointer entry or exit reset history. Drawing and mouse interaction still use the current cursor. The wrapper reports movement to the app only while the left button is held. Reducer tests alone cannot verify this boundary, so widget event tests and native group-drag checks cover it separately.
 
 ## How the app gets its icon
 

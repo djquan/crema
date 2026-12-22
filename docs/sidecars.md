@@ -11,7 +11,7 @@ Crema stores a picture's ratings, flags, keywords, and edits in an XMP file besi
 | An existing file-specific sidecar | `NAME.EXT.xmp`, even when siblings disappear |
 | Any other file | `NAME.EXT.xmp` |
 
-A non-RAW file reads an older `STEM.xmp` when no other asset could own it, and writes `NAME.EXT.xmp` from then on. The old file is never deleted. Names compare case-insensitively after NFC normalization.
+A non-RAW file reads an older `STEM.xmp` when no other asset could own it, and writes `NAME.EXT.xmp` from then on. The old file is never deleted. Names compare case-insensitively after NFC normalization. A sidecar found under another spelling is read and written there.
 
 A JPEG with its own `NAME.EXT.xmp` stays a separate asset when a matching RAW appears.
 Its edit parameters belong to the JPEG and never transfer to the RAW.

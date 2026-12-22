@@ -22,7 +22,7 @@ Folders passed on the command line also become roots. Launch without folder argu
 
 An album can contain photos from several folders. Adding the same photo again does not create a duplicate membership.
 
-To use the keyboard or search a long album list, press **Cmd+Option+A** in the grid. You can also right-click a photo and choose **Add to Album…**. Search by album name, then click a result. Enter adds the selection when exactly one album matches. Duplicate names remain separate albums, so choose the intended result explicitly.
+To use the keyboard or search a long album list, press **Cmd+Option+A** in the grid. You can also right-click a photo and choose **Add to Album…**; the menu acts on the whole selection when the photo is part of it. Search by album name, then click a result. Enter adds the selection when exactly one album matches. Duplicate names remain separate albums, so choose the intended result explicitly.
 
 `Cmd` means Ctrl outside macOS, and Option means Alt.
 

@@ -10,10 +10,10 @@ Use Crema on a library whose originals, sidecars, and settings are backed up. Cr
 
 ## What it does
 
-- **Browse.** Scans folder roots and shows a thumbnail grid. Sort by name, capture date, or modified date. Filter by rating, flag, keyword, and file name.
+- **Browse.** Scans folder roots and shows a thumbnail grid. Sort by name, capture date, or modified date. Filter by rating, flag, and keyword, or search for any part of a file name.
 - **Organize.** Add folders through the native folder picker. Collect photos across folders in manual albums, or create smart albums with saved rules. Albums survive restarts without copying photos.
-- **Cull.** Rate 0 to 5 stars, flag, reject, and move to Trash. Every action applies to the whole selection.
-- **Edit.** One-click Auto adjusts tone, contrast, and vibrancy. Crop and rotate, white balance, tone, enhance, detail, levels, curves, HSL, black and white, split toning, and vignette remain available. Undo works per picture, and you can copy and paste edits across a selection.
+- **Cull.** Rate 0 to 5 stars, flag, reject, and move to Trash. Every action applies to the whole selection. In compare, ratings, flags, keywords, copying edits, and Trash apply to the focused side.
+- **Edit.** One-click Auto adjusts tone, contrast, and vibrancy. Crop and rotate, white balance, tone, enhance, detail, levels, curves, HSL, black and white, split toning, and vignette remain available. Undo works per picture, and you can copy and paste edits across a selection. Undo in the grid takes back the last paste.
 - **Compare.** Shows two pictures side by side with synchronized zoom and pan.
 - **Keyword.** Hierarchical keywords, written the way Lightroom reads them.
 - **Export.** JPEG, PNG, or 16-bit TIFF in sRGB, with resizing, a border, a copyright, a DPI tag, kept or stripped metadata, and file name patterns.
@@ -23,7 +23,7 @@ Use Crema on a library whose originals, sidecars, and settings are backed up. Cr
 | Kind | Extensions | Notes |
 | --- | --- | --- |
 | RAW | `arw`, `dng`, `orf`, and the other formats `rawler` reads | The full list is `EXTENSIONS` in `crates/crema-core/src/asset.rs`. |
-| Encoded | `jpg`, `jpeg`, `png`, `tif`, `tiff` | Treated as sRGB. Embedded profiles are ignored. |
+| Encoded | `jpg`, `jpeg`, `png`, `tif`, `tiff` | Embedded matrix-and-curve ICC profiles are applied. Anything else is read as sRGB. |
 | HEIC | `heic`, `heif`, `hif` | 4:2:0 and monochrome HEVC stills. See the limits below. |
 
 A RAW and a JPEG with the same name form one asset unless the JPEG already has its own file-specific sidecar. Edited JPEGs stay independent. The grid marks pairs with `R+J`; standalone RAW files have no format badge. Press `R` in the viewer to switch sides of a pair.
@@ -48,7 +48,17 @@ scripts/bundle-macos.sh target/release/crema-app target/Crema.app
 
 Choose a destination you can write to. The script refuses an existing app. You can use `target/debug/crema-app` for a development build. The bundle is unsigned and intended for local use.
 
-You can also launch without a folder to restore the last source. Each folder you name on the command line becomes a root. Inside the app, click **+ Add** beside **My Folders** to choose a folder in the native file manager. **All Photos** shows every configured folder, and **Refresh** rescans the current source.
+On Linux, add Crema to the application menu, with its icon, by installing three files:
+
+```bash
+install -Dm755 target/release/crema-app ~/.local/bin/crema-app
+install -Dm644 assets/photo.crema.app.desktop ~/.local/share/applications/photo.crema.app.desktop
+install -Dm644 assets/crema-256.png ~/.local/share/icons/hicolor/256x256/apps/photo.crema.app.png
+```
+
+The menu entry runs `crema-app`, so `~/.local/bin` must be on the `PATH` of your desktop session.
+
+You can also launch without a folder to restore the last source. Each folder you name on the command line becomes a root. Inside the app, click **Add Folder…** in the empty window, or **+ Add** beside **My Folders**, to choose a folder in the native file manager. **All Photos** shows every configured folder, and **Refresh** rescans the current source.
 
 Click **+ Album** under **Albums** to create an album. Return to a folder or **All Photos**, then select photos and drag them onto the album. Right-click a photo and choose **Add to Album…**, or press **Cmd+Option+A** in the grid, to open a searchable picker. **+ Smart** creates an album with saved rating, flag, filename prefix, and keyword rules. See [Organize your photos](docs/organization.md) for folder settings, removal recovery, and limits.
 
@@ -58,6 +68,8 @@ Crema keeps its files here, using your platform's standard directories:
 | --- | --- | --- |
 | Settings and albums | `~/Library/Application Support/crema/config.toml` | `$XDG_CONFIG_HOME/crema/config.toml`, usually `~/.config/crema/` |
 | Thumbnail cache | `~/Library/Caches/crema/thumbs/` | `$XDG_CACHE_HOME/crema/thumbs/`, usually `~/.cache/crema/` |
+
+Crema trims the thumbnail cache to 4 GiB once a run, dropping the thumbnails used longest ago.
 
 Set `CREMA_CONFIG_DIR` or `CREMA_CACHE_DIR` to use other folders. Albums live only in the settings file, not in sidecars, so back it up with your photos. Only one Crema window can use a settings file at a time. A second one refuses to start and says so. Run `crema-app --help` for the full list of environment variables, including the ones the test scripts use.
 
@@ -79,11 +91,13 @@ Press `?` in the app for the full list. `Cmd` means Ctrl outside macOS.
 | Anywhere | `Shift+Cmd+K` | Edit keywords on the selection |
 | Anywhere | `Alt+Cmd+C`, `Alt+Cmd+V` | Copy keywords, paste keywords |
 | Anywhere | `Alt+Cmd+S` | Show or hide the sidebar |
+| Anywhere | `Cmd+Q` | Quit |
 | Grid | Arrows, `Shift`+arrows | Move, extend the selection |
 | Grid | `Enter` | Open in the viewer |
 | Grid | `Cmd+A`, `Shift+Cmd+A` | Select all, deselect all |
 | Grid | `Cmd+F` | Search file names |
 | Grid | `Cmd+L` | Clear the filter |
+| Grid | `Cmd+Z` | Undo the last paste of edits |
 | Grid | `Cmd+=`, `Cmd+-` | Larger, smaller thumbnails |
 | Grid | `Cmd+Option+A` | Add the selection to an album |
 | Grid | `O`, `Shift+O` | Next sort, reverse sort |
@@ -96,7 +110,7 @@ Press `?` in the app for the full list. `Cmd` means Ctrl outside macOS.
 | Viewer | `Cmd+K` | Add a keyword |
 | Viewer | `R` | Switch between the RAW and JPEG of a pair |
 | Viewer | `Cmd+U` | Auto adjust tone and color |
-| Viewer | `Cmd+Z`, `Shift+Cmd+Z` | Undo, redo |
+| Viewer | `Cmd+Z`, `Shift+Cmd+Z` or `Cmd+Y` | Undo, redo |
 | Viewer | `Cmd+0`, `Cmd+1`, `Cmd+2` | Fit, 100%, 200% |
 | Compare | `Tab`, `S` | Switch side, toggle synchronized pan |
 | Compare | `Esc` | Leave compare |
@@ -115,13 +129,14 @@ The `crema` binary shares the app's decoder and pipeline.
 crema scan <dir>
 crema render <file> --out <x.jpg|x.png|x.tif> [--long-edge N] [--dpi N]
              [--copyright TEXT] [--border PERCENT [--border-color #rrggbb]]
+             [--ignore-edits]
 crema rate <file> <0-5>
 crema flag <file> <picked|rejected|none>
 crema thumbs <dir> [--cache <dir>]
 crema lookcheck <dir> [--limit N] [--cache <dir>] [--look none|ev,contrast,skew,white]
 ```
 
-`crema render` writes the same pixels as the app's export of the same sidecar, and a script checks that byte for byte. `crema lookcheck` measures the default RAW look against each file's embedded preview.
+`crema render` writes the same pixels as the app's export of the same sidecar, and a script checks that byte for byte. It fails when a sidecar's edits cannot be applied; `--ignore-edits` renders without them. `crema lookcheck` measures the default RAW look against each file's embedded preview.
 
 ## Develop
 
@@ -151,7 +166,7 @@ The workspace has six crates:
 
 - **HEIC.** Crema shows the standard picture and ignores HDR gain maps and alpha. It refuses 4:2:2 and 4:4:4 pictures (many Canon `.hif` files), PQ and HLG HDR, AV1 or JPEG inside HEIF, and image sequences, and it says which one applies.
 - **iPhone ProRAW.** Apple tone-maps each frame, so Crema's develop can differ from Apple's preview.
-- **Color.** Output is sRGB only. A P3 export is not available. JPEG, PNG, and TIFF files are read as sRGB, so wide-gamut files can show and export with wrong colors.
+- **Color.** Output is sRGB only. A P3 export is not available. A JPEG, PNG, or TIFF whose profile is not a matrix and curves is read as sRGB, so its colors can be wrong. So is an Adobe RGB file marked only in EXIF.
 - **Albums.** Membership is stored by absolute path. Moving or renaming photos outside Crema breaks it, and there is no relocation tool yet.
 - **Crashes.** Changes that could not be saved yet, such as to an unavailable drive, live only in memory. A normal quit waits or asks, but a crash loses them.
 - **Not built.** Masks, spot removal, presets, LUTs, lens correction, a native menu bar, and compare beyond two pictures.

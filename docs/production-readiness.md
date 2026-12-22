@@ -74,21 +74,19 @@ requested filename instead of silently choosing a suffix.
 - Albums live in the local configuration file, separately from sidecars. Back up
   that configuration with the library. Membership uses absolute paths. External
   moves and renames require repair, and no automatic relocation workflow exists.
-- JPEG, PNG, and TIFF decoding assumes sRGB and ignores embedded ICC profiles.
-  Wide-gamut encoded files can render and export with incorrect colors. HEIC has
-  separate profile handling. This remains a reason to limit the initial library
-  to formats and color spaces whose output you have checked.
-- Case-insensitive sidecar-name discovery does not preserve a differently cased
-  spelling on a case-sensitive filesystem. Such a transfer can strand metadata.
-  Current live verification covers the local macOS filesystem, not this case.
+- JPEG, PNG, and TIFF decoding applies matrix-and-curve ICC profiles. Files with
+  other profiles, or marked Adobe RGB only in EXIF, are read as sRGB without a
+  warning. Check such files before relying on their output.
+- Two sidecars whose names differ only by case or Unicode normalization are
+  refused until one is left.
 - Rating-only legacy sidecars without Crema markers are indistinguishable from
   external Lightroom metadata. Source ownership cannot be inferred retroactively.
   Inspect those associations before combining same-stem images.
 - Directory locks coordinate Crema writers. Other editors need not honor them.
   Simultaneous saves by another application to the same sidecar remain unsupported.
 - The decode budget is admission control, not a hard process memory limit.
-  RAW estimates, retained images, rendering, and export buffers need further
-  large-library stress work. Sidecar reads also have no explicit size cap.
+  Retained images, rendering, and export buffers need further large-library
+  stress work.
 - Power-loss recovery, actual full-disk interruption, network filesystems, and
   Linux runtime behavior were not established by this macOS pass.
 

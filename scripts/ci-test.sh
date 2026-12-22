@@ -7,7 +7,7 @@
 # usage: scripts/ci-test.sh
 set -uo pipefail
 
-MIN_PASSED=590
+MIN_PASSED=700
 
 log=$(mktemp "${TMPDIR:-/tmp}/crema-ci-test.XXXXXX")
 trap 'rm -f "$log"' EXIT
