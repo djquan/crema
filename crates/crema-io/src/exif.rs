@@ -19,6 +19,7 @@ use crate::decode::{
     raw_error, read_whole, tiff_damage,
 };
 use crate::heic;
+use crate::png::{self, find_chunk};
 use crate::tiff::Tiff;
 use crate::untrusted::open_regular;
 
@@ -322,22 +323,28 @@ impl<R> Seek for Blocks<R> {
     }
 }
 
-/// kamadak-exif's reading of a file that is not a RAW. It loads a TIFF whole, so a TIFF's
-/// metadata is cut out for it first.
+/// The most bytes of EXIF read from a PNG, whose chunks can be of any size.
+const MOST_EXIF_BYTES: u32 = 16 << 20;
+
+/// kamadak-exif's reading of a file that is not a RAW. It loads a TIFF whole, and reads all of
+/// a PNG in search of its metadata, so theirs is found for it.
 fn parse_container(mut file: impl Read + Seek) -> Result<exif::Exif, exif::Error> {
-    let mut magic = [0; 4];
-    let is_tiff = match file.read_exact(&mut magic) {
-        Ok(()) => matches!(&magic, b"II*\0" | b"MM\0*"),
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => false,
-        Err(e) => return Err(e.into()),
-    };
-    if is_tiff {
+    let mut magic = Vec::new();
+    file.by_ref().take(8).read_to_end(&mut magic)?;
+    if magic.starts_with(b"II*\0") || magic.starts_with(b"MM\0*") {
         let mut tiff = Tiff::open(Blocks::new(file)?)?
             .ok_or(exif::Error::InvalidFormat("Truncated TIFF header"))?;
         return exif::Reader::new().read_raw(tiff.metadata()?);
     }
-    file.seek(SeekFrom::Start(0))?;
-    exif::Reader::new().read_from_container(&mut BufReader::new(file))
+    file.rewind()?;
+    let mut reader = BufReader::new(file);
+    if magic == png::SIGNATURE {
+        let fields = find_chunk(&mut reader, b"eXIf", MOST_EXIF_BYTES, |chunk| {
+            Some(chunk.to_vec())
+        })?;
+        return exif::Reader::new().read_raw(fields.ok_or(exif::Error::NotFound("PNG"))?);
+    }
+    exif::Reader::new().read_from_container(&mut reader)
 }
 
 /// The summary of a JPEG, PNG, TIFF, or HEIC. No EXIF at all is an empty summary.
@@ -903,6 +910,42 @@ mod tests {
             assert!(summary.exposure.is_some() && summary.gps.is_some());
             assert!(file.read < 200_000, "read {} bytes", file.read);
         }
+    }
+
+    #[test]
+    fn a_pngs_exif_is_found_past_its_picture_and_only_up_to_a_size() {
+        let chunk = |kind: &[u8], data: &[u8]| {
+            [&(data.len() as u32).to_be_bytes(), kind, data, &[0; 4]].concat()
+        };
+        let turned = exif::Field {
+            tag: Tag::Orientation,
+            ifd_num: In::PRIMARY,
+            value: Value::Short(vec![6]),
+        };
+        let mut writer = exif::experimental::Writer::new();
+        writer.push_field(&turned);
+        let mut fields = Cursor::new(Vec::new());
+        writer.write(&mut fields, false).unwrap();
+        let mut fields = fields.into_inner();
+        let picture = [&png::SIGNATURE[..], &chunk(b"IDAT", &vec![7; 8 << 20])].concat();
+        let read = |png: Vec<u8>| {
+            let mut file = Counting {
+                inner: Cursor::new(png),
+                read: 0,
+            };
+            let exif = parse_container(&mut file);
+            assert!(file.read < 100_000, "read {} bytes", file.read);
+            exif.map(|exif| from_kamadak(&exif).orientation)
+        };
+        let tagged = [&picture[..], &chunk(b"eXIf", &fields)].concat();
+        assert_eq!(read(tagged).unwrap(), Orientation::Rotate90);
+        assert!(matches!(
+            read(picture.clone()),
+            Err(exif::Error::NotFound(_))
+        ));
+        fields.resize(MOST_EXIF_BYTES as usize + 1, 0);
+        let huge = [picture, chunk(b"eXIf", &fields)].concat();
+        assert!(matches!(read(huge), Err(exif::Error::NotFound(_))));
     }
 
     #[test]

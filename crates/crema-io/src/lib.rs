@@ -8,6 +8,7 @@ mod export;
 mod heic;
 mod icc;
 mod opcode;
+mod png;
 mod sps;
 mod tiff;
 mod untrusted;

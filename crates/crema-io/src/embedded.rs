@@ -5,6 +5,7 @@ use std::path::Path;
 use crema_core::Format;
 
 use crate::decode::classify;
+use crate::png::find_chunk;
 use crate::tiff::Tiff;
 use crate::untrusted::{self, open_regular};
 use crate::xmp::{MOST_XMP_BYTES, XmpError};
@@ -12,9 +13,13 @@ use crate::xmp::{MOST_XMP_BYTES, XmpError};
 pub(crate) const JPEG_XMP_SIGNATURE: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
 const TIFF_XMP_TAG: u16 = 700;
 
-/// The XMP packet a file carries inside itself: the APP1 segment of a JPEG, or TIFF tag 700
-/// in IFD0 of a TIFF, DNG, or other TIFF-based RAW. PNG, HEIC, and non-TIFF RAWs (ORF's
-/// header is not TIFF's) return `None`, and so does a file cut off before its packet ends.
+/// The `iTXt` keyword of a PNG's XMP packet.
+pub(crate) const PNG_XMP_KEYWORD: &[u8] = b"XML:com.adobe.xmp\0";
+
+/// The XMP packet a file carries inside itself: the APP1 segment of a JPEG, the `iTXt` chunk
+/// of a PNG, or TIFF tag 700 in IFD0 of a TIFF, DNG, or other TIFF-based RAW. HEIC and
+/// non-TIFF RAWs (ORF's header is not TIFF's) return `None`, and so does a file cut off
+/// before its packet ends.
 pub fn embedded_xmp(path: &Path) -> Result<Option<String>, XmpError> {
     let format = classify(path).map_err(|_| XmpError::UnknownFormat(path.to_path_buf()))?;
     let io_error = |source| XmpError::Io {
@@ -24,7 +29,8 @@ pub fn embedded_xmp(path: &Path) -> Result<Option<String>, XmpError> {
     let find: fn(&mut BufReader<fs::File>) -> io::Result<Option<Vec<u8>>> = match format {
         Format::Jpeg => jpeg_xmp,
         Format::Tiff | Format::Raw(_) => tiff_xmp,
-        Format::Png | Format::Heic => return Ok(None),
+        Format::Png => png_xmp,
+        Format::Heic => return Ok(None),
     };
     let mut reader = BufReader::new(open_regular(path).map_err(io_error)?);
     let packet = match find(&mut reader) {
@@ -72,6 +78,17 @@ fn jpeg_xmp(reader: &mut (impl Read + Seek)) -> io::Result<Option<Vec<u8>>> {
             reader.seek(SeekFrom::Current(payload_len as i64))?;
         }
     }
+}
+
+/// The text of a PNG's XMP chunk. XMP forbids compressing it, so a compressed one is `None`.
+fn png_xmp(reader: &mut BufReader<impl Read + Seek>) -> io::Result<Option<Vec<u8>>> {
+    find_chunk(reader, b"iTXt", MOST_XMP_BYTES as u32, |chunk| {
+        let [0, _method, text @ ..] = chunk.strip_prefix(PNG_XMP_KEYWORD)? else {
+            return None;
+        };
+        // A language and a translated keyword come first, each ending in a zero.
+        text.splitn(3, |&byte| byte == 0).nth(2).map(<[u8]>::to_vec)
+    })
 }
 
 /// A reduced-resolution JPEG stored as IFD0's one strip, with IFD0's EXIF orientation, as
@@ -138,7 +155,41 @@ fn tiff_xmp(reader: &mut (impl Read + Seek)) -> io::Result<Option<Vec<u8>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::png::SIGNATURE;
     use std::io::Cursor;
+
+    fn itxt(png: Vec<u8>, data: &[u8]) -> Vec<u8> {
+        let mut out = png;
+        out.extend((data.len() as u32).to_be_bytes());
+        out.extend(b"iTXt");
+        out.extend(data);
+        out.extend([0; 4]);
+        out
+    }
+
+    #[test]
+    fn a_pngs_packet_is_found_wherever_it_is_and_only_when_it_is_one() {
+        let found = |png: &[u8]| png_xmp(&mut BufReader::new(Cursor::new(png))).unwrap();
+        let picture = [&SIGNATURE[..], b"\0\0\x20\0IDAT", &[7; 0x2004]].concat();
+        let comment = itxt(picture, b"Comment\0\0\0\0\0XML:com.adobe.xmp\0");
+        assert_eq!(found(&comment), None);
+        let translated = b"XML:com.adobe.xmp\0\0\0en\0ein Paket\0<x:xmpmeta/>";
+        let png = itxt(comment.clone(), translated);
+        assert_eq!(found(&png).as_deref(), Some(&b"<x:xmpmeta/>"[..]));
+        for len in 0..png.len() - 4 {
+            assert_eq!(found(&png[..len]), None, "cut to {len} bytes");
+        }
+        for unusable in [
+            &b"XML:com.adobe.xmp\0\x01\0\0\0<x:xmpmeta/>"[..],
+            b"XML:com.adobe.xmp\0\0\0en",
+            b"XML:com.adobe.xmp\0",
+        ] {
+            assert_eq!(found(&itxt(comment.clone(), unusable)), None);
+        }
+        let mut endless = comment;
+        endless.extend(b"\xFF\xFF\xFF\xFFiTXtXML:com.adobe.xmp\0");
+        assert_eq!(found(&endless), None);
+    }
 
     fn segment(marker: u8, payload: &[u8]) -> Vec<u8> {
         let mut out = vec![0xFF, marker];

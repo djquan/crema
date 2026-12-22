@@ -13,14 +13,10 @@ use exif::{Context, Field, In, Rational, SRational, Tag, Value};
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 
-use crate::embedded::JPEG_XMP_SIGNATURE;
+use crate::embedded::{JPEG_XMP_SIGNATURE, PNG_XMP_KEYWORD};
 use crate::exif::{Coordinate, Fraction, Gps};
 use crate::icc::SRGB;
 use crate::xmp::{Descriptive, escape_text, keyword_bags, write_temp};
-
-/// The `iTXt` keyword, compression flag and method, and empty language and translated
-/// keyword that mark a PNG's XMP packet.
-const PNG_XMP_KEYWORD: &[u8] = b"XML:com.adobe.xmp\0";
 
 /// TIFF tag 700, which holds an XMP packet as bytes.
 const TIFF_XMP: Tag = Tag(Context::Tiff, 700);
@@ -332,6 +328,7 @@ pub fn encode_to(
         let phys = [&ppm[..], &ppm[..], &[1]].concat();
         encoded = insert_png_chunk(encoded, b"pHYs", &phys);
         if let Some(packet) = &packet {
+            // Compression flag and method, then an empty language and translated keyword.
             let itxt = [PNG_XMP_KEYWORD, &[0, 0, 0, 0], packet.as_bytes()].concat();
             encoded = insert_png_chunk(encoded, b"iTXt", &itxt);
         }

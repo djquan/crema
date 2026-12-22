@@ -312,6 +312,7 @@ fn a_kept_png_carries_exif_and_the_rating_in_valid_chunks() {
     let packet = png_xmp(&bytes).expect("an iTXt XMP chunk");
     assert_eq!(xmp::parse(&packet).unwrap().rating, Rating::new(4).unwrap());
     std::fs::write(&path, &bytes).unwrap();
+    assert_eq!(embedded_xmp(&path).unwrap(), Some(packet));
     let exif = read_exif(&path).unwrap();
     assert_eq!(exif.camera, kept().camera);
     assert_eq!(exif.captured, kept().captured);

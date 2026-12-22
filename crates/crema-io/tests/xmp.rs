@@ -1610,7 +1610,9 @@ fn read_prefers_the_sidecar_over_the_embedded_packet() {
 #[test]
 fn read_without_sidecar_or_packet_is_empty() {
     let dir = TempDir::new("empty");
-    let asset = single(dir.path().join("nothing.png"));
+    let path = dir.path().join("nothing.png");
+    fs::write(&path, []).unwrap();
+    let asset = single(path);
     let sidecar = xmp::read(&asset).unwrap();
     assert_eq!(
         (sidecar.rating, sidecar.flag),
@@ -2446,7 +2448,9 @@ fn exiftool_reads_back_the_keywords_crema_writes() {
         )
     );
 
-    let fresh = single(dir.path().join("fresh.png"));
+    let path = dir.path().join("fresh.png");
+    fs::write(&path, []).unwrap();
+    let fresh = single(path);
     xmp::write(&fresh, &keywords(&["Salt & Pepper"])).unwrap();
     assert_eq!(
         exiftool_keywords(&fresh.sidecar_path()),
