@@ -1168,3 +1168,18 @@ fn coming_back_to_the_window_reads_a_library_of_many_folders_once() {
     assert_eq!(h.rechecks, [4], "all three came back in one check");
     assert_eq!(h.root_timers.len(), 1, "one timer for all of them");
 }
+
+#[test]
+fn a_folder_picked_behind_a_dialog_opens_once_the_dialog_closes() {
+    let mut h = trash_harness();
+    let first = h.dir.path().to_path_buf();
+    let picked = TempDir::new("picked");
+    let path = picked.path().to_path_buf();
+    h.send(Message::PickFolder);
+    h.key("shift+?");
+    h.send(Message::FolderPicked(Ok(Some(path.clone()))));
+    assert_eq!(h.app.dialog, Some(Dialog::Help));
+    assert_eq!(h.app.source, Some(ActiveSource::Folder(first)));
+    h.key("Escape");
+    assert_eq!(h.app.source, Some(ActiveSource::Folder(path)));
+}

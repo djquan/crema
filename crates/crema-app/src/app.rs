@@ -691,6 +691,8 @@ pub struct App {
     text_focus: bool,
     pub(crate) sidebar: bool,
     pub(crate) folder_input: String,
+    /// A folder to add and open once nothing on screen waits for an answer.
+    found_folder: Option<PathBuf>,
     saves: Saves,
     trashing: Option<Trashing>,
     quit: Option<Quit>,
@@ -780,6 +782,7 @@ impl App {
             text_focus: false,
             sidebar: true,
             folder_input: String::new(),
+            found_folder: None,
             saves: Saves::default(),
             trashing: None,
             quit: None,
@@ -834,6 +837,13 @@ impl App {
     pub fn update(&mut self, message: Message) -> Vec<Effect> {
         let mut effects = self.handle(message);
         effects.extend(self.continue_trash());
+        if self.dialog.is_none()
+            && self.trashing.is_none()
+            && self.quit.is_none()
+            && let Some(path) = self.found_folder.take()
+        {
+            effects.extend(self.add_folder(path));
+        }
         if !matches!(self.route, Route::Grid) || self.picking_folder || self.quit.is_some() {
             self.dismiss_photo_context();
         }
@@ -1330,22 +1340,10 @@ impl App {
                         Severity::Warning,
                         format!("Not a folder: {}", path.display()),
                     );
-                    return Vec::new();
+                } else {
+                    self.found_folder = Some(path);
                 }
-                self.folder_input.clear();
-                let index = match self.config.roots.iter().position(|r| r.path == path) {
-                    Some(index) => index,
-                    None => {
-                        self.config.roots.push(Root {
-                            path,
-                            subfolders: true,
-                        });
-                        self.config.roots.len() - 1
-                    }
-                };
-                let mut effects = self.open_folder(index);
-                effects.push(self.save());
-                effects
+                Vec::new()
             }
             Message::ToggleSidebar => {
                 let mut effects = self.relayout(|app| {
@@ -1762,6 +1760,24 @@ impl App {
             self.root_timer = false;
             effects.extend(self.check_roots(RootCheck::Timer));
         }
+        effects
+    }
+
+    /// Adds the folder at `path` to the sidebar unless it is there, and opens it.
+    fn add_folder(&mut self, path: PathBuf) -> Vec<Effect> {
+        self.folder_input.clear();
+        let index = match self.config.roots.iter().position(|r| r.path == path) {
+            Some(index) => index,
+            None => {
+                self.config.roots.push(Root {
+                    path,
+                    subfolders: true,
+                });
+                self.config.roots.len() - 1
+            }
+        };
+        let mut effects = self.open_folder(index);
+        effects.push(self.save());
         effects
     }
 
@@ -2350,7 +2366,6 @@ fn acts_behind_a_dialog(message: &Message) -> bool {
             | Message::ToggleSubfolders(_)
             | Message::RemoveFolder(_)
             | Message::AddFolder
-            | Message::FolderProbed { .. }
             | Message::ToggleSidebar
             | Message::Keyword(KeywordEdit::Filter(_) | KeywordEdit::Unfilter(_))
     )

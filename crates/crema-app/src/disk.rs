@@ -340,6 +340,28 @@ fn trash_context() -> trash::TrashContext {
     context
 }
 
+/// Whether anything here can show a folder dialog. Only Linux may lack it: there the
+/// dialog comes from the desktop portal, or else from zenity.
+pub fn can_pick_folders() -> bool {
+    if !cfg!(target_os = "linux") {
+        return true;
+    }
+    let paths = |name: &str, usual: &str| -> Vec<PathBuf> {
+        let set = std::env::var_os(name).filter(|set| !set.is_empty());
+        std::env::split_paths(&set.unwrap_or_else(|| usual.into())).collect()
+    };
+    portal_or_zenity(
+        &paths("XDG_DATA_DIRS", "/usr/local/share:/usr/share"),
+        &paths("PATH", ""),
+    )
+}
+
+fn portal_or_zenity(data: &[PathBuf], programs: &[PathBuf]) -> bool {
+    const PORTAL: &str = "dbus-1/services/org.freedesktop.portal.Desktop.service";
+    data.iter().any(|dir| dir.join(PORTAL).is_file())
+        || programs.iter().any(|dir| dir.join("zenity").is_file())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -628,5 +650,21 @@ mod tests {
             recheck(entries(sidecar_mtime(&a), None)).rereads.is_empty(),
             "a known mtime is not read again"
         );
+    }
+
+    #[test]
+    fn a_folder_dialog_needs_the_portal_or_zenity() {
+        let dir = TempDir::new("pickers");
+        let (data, bin) = (dir.path().join("share"), dir.path().join("bin"));
+        let found = || portal_or_zenity(std::slice::from_ref(&data), std::slice::from_ref(&bin));
+        assert!(!found());
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("zenity"), b"").unwrap();
+        assert!(found());
+        fs::remove_file(bin.join("zenity")).unwrap();
+        let services = data.join("dbus-1/services");
+        fs::create_dir_all(&services).unwrap();
+        fs::write(services.join("org.freedesktop.portal.Desktop.service"), b"").unwrap();
+        assert!(found());
     }
 }

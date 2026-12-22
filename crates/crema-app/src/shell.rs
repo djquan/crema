@@ -384,16 +384,9 @@ impl Shell {
                 None => Task::done(Event::ExitReady(Ok(()))),
             },
             Effect::ExitNow => self.close(),
-            Effect::PickFolder => Task::perform(
-                async {
-                    Ok(rfd::AsyncFileDialog::new()
-                        .set_title("Add a photo folder")
-                        .pick_folder()
-                        .await
-                        .map(|handle| handle.path().to_path_buf()))
-                },
-                |result| Event::App(Message::FolderPicked(result)),
-            ),
+            Effect::PickFolder => Task::perform(pick_folder(), |result| {
+                Event::App(Message::FolderPicked(result))
+            }),
             Effect::ProbeFolder(path) => {
                 background(
                     "checking the folder",
@@ -684,6 +677,23 @@ fn save_png(path: &Path, shot: &Screenshot) -> Result<PathBuf, String> {
         .ok_or("screenshot size does not match its pixels")?;
     image.save(path).map_err(|e| e.to_string())?;
     Ok(path.to_path_buf())
+}
+
+async fn pick_folder() -> Result<Option<PathBuf>, String> {
+    let picked = rfd::AsyncFileDialog::new()
+        .set_title("Add a photo folder")
+        .pick_folder()
+        .await;
+    match picked {
+        Some(folder) => Ok(Some(folder.path().to_path_buf())),
+        // rfd answers the same when no dialog could open.
+        None if disk::can_pick_folders() => Ok(None),
+        None => Err(
+            "No folder window could open. Install xdg-desktop-portal or zenity, or start Crema \
+             with the folder's path."
+                .into(),
+        ),
+    }
 }
 
 /// What the app hears of the window's events, after the widgets.
