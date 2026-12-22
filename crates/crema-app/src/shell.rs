@@ -121,6 +121,8 @@ pub struct Shell {
     exports: HashMap<u64, Arc<AtomicBool>>,
     /// The generation `App` still wants batches of; a scan of another one stops.
     wanted_scan: Arc<AtomicU64>,
+    /// Counts the exits asked for. One called off may still be answered later.
+    exits: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -131,7 +133,8 @@ pub enum Event {
     Shot(PathBuf, Screenshot),
     ShotSaved(Result<PathBuf, String>),
     CloseRequested(window::Id),
-    ExitReady(Result<(), String>),
+    /// The settings are saved, or not, for the exit of this number.
+    ExitReady(u64, Result<(), String>),
 }
 
 impl Shell {
@@ -186,6 +189,7 @@ impl Shell {
             view_time: Cell::new(Duration::ZERO),
             exports: HashMap::new(),
             wanted_scan,
+            exits: 0,
         };
         let mut tasks = vec![
             Task::run(thumb_rx, Event::App),
@@ -224,9 +228,10 @@ impl Shell {
 
     pub fn update(&mut self, event: Event) -> Task<Event> {
         match event {
-            Event::ExitReady(Ok(())) if self.app.quit() == Some(Quit::Settings) => self.close(),
-            Event::ExitReady(Ok(())) => Task::none(),
-            Event::ExitReady(Err(reason)) => self.dispatch(Message::ExitFailed(reason)),
+            Event::ExitReady(exit, _) if exit != self.exits => Task::none(),
+            Event::ExitReady(_, Ok(())) if self.app.quit() == Some(Quit::Settings) => self.close(),
+            Event::ExitReady(_, Ok(())) => Task::none(),
+            Event::ExitReady(_, Err(reason)) => self.dispatch(Message::ExitFailed(reason)),
             Event::App(message) => {
                 if let Message::ExportDone { batch, .. } = message {
                     self.exports.remove(&batch);
@@ -370,20 +375,22 @@ impl Shell {
                 thread::sleep(after);
                 Some(Event::App(Message::RetryWrites(round)))
             }),
-            Effect::Exit => match &self.config_writer {
-                Some(writer) => {
-                    let result = writer.flush();
-                    Task::perform(
-                        async move {
-                            result
-                                .await
-                                .unwrap_or_else(|_| Err("Settings writer stopped".into()))
-                        },
-                        Event::ExitReady,
-                    )
-                }
-                None => Task::done(Event::ExitReady(Ok(()))),
-            },
+            Effect::Exit => {
+                self.exits += 1;
+                let exit = self.exits;
+                let Some(writer) = &self.config_writer else {
+                    return Task::done(Event::ExitReady(exit, Ok(())));
+                };
+                let saved = writer.flush();
+                Task::perform(
+                    async move {
+                        saved
+                            .await
+                            .unwrap_or_else(|_| Err("Settings writer stopped".into()))
+                    },
+                    move |result| Event::ExitReady(exit, result),
+                )
+            }
             Effect::ExitNow => self.close(),
             Effect::PickFolder => Task::perform(pick_folder(), |result| {
                 Event::App(Message::FolderPicked(result))
@@ -923,6 +930,36 @@ mod tests {
         assert_ne!(shell.app.scan_generation, first);
         assert_eq!(found(&shell, first), 1);
         assert_eq!(found(&shell, shell.app.scan_generation), 3);
+    }
+
+    #[test]
+    fn a_quit_called_off_does_not_answer_for_the_next_one() {
+        let dir = TempDir::new("shell-quit-twice");
+        let options = Options {
+            open: Vec::new(),
+            config_lease: None,
+            thumbs: dir.path().join("thumbs"),
+            window: Size::new(800.0, 600.0),
+            script: None,
+            notice: None,
+        };
+        let (mut shell, _) = Shell::new(options, Config::default());
+        let close = || Event::App(Message::Closing);
+        let _ = shell.update(close());
+        assert_eq!(shell.app.quit(), Some(Quit::Settings));
+        let called_off = shell.exits;
+        let _ = shell.update(Event::App(Message::Action(keymap::Action::Cancel)));
+        assert_eq!(shell.app.quit(), None);
+        let _ = shell.update(close());
+        assert_eq!(shell.app.quit(), Some(Quit::Settings));
+
+        let _ = shell.update(Event::ExitReady(called_off, Ok(())));
+        assert!(
+            shell.writer.is_some(),
+            "still open: newer settings may wait"
+        );
+        let _ = shell.update(Event::ExitReady(shell.exits, Ok(())));
+        assert!(shell.writer.is_none(), "closed");
     }
 
     #[test]
