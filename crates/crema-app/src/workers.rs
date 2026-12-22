@@ -14,7 +14,8 @@
 //! Beside the pyramids on screen, the decoder holds two more: the picture last left, for
 //! going back to it, and the one the viewer is likely to open next, read while nothing
 //! waits. Either is served only if its file has not changed since. The guess cannot be
-//! stopped either, so a request made during it waits, as above.
+//! stopped either, so a request made during it waits, as above. Someone going back and forth
+//! between two pictures would wait on a new guess at every turn, so the guess then stays.
 //!
 //! The renderer runs whatever waits as soon as the last render is done, without a round
 //! trip through the UI thread, so drafts pipeline at the display's frame rate.
@@ -112,20 +113,37 @@ struct Shelf {
     left: Vec<Picture>,
     /// The one decoded before anyone asked.
     ahead: Option<Picture>,
+    /// The last open went back to a picture that had been left.
+    went_back: bool,
+}
+
+/// What `Shelf::take` found for an open.
+struct Taken {
+    picture: Option<Picture>,
+    /// Those given up to make room for the next decode.
+    dropped: Vec<Picture>,
+    /// The guess held stays, so none is to be decoded.
+    keeps_guess: bool,
 }
 
 impl Shelf {
-    /// The held picture of `path` if its file still has `stamp`, and those given up to make
-    /// room for the next decode.
-    fn take(&mut self, path: &Path, stamp: Option<Stamp>) -> (Option<Picture>, Vec<Picture>) {
+    /// The held picture of `path` if its file still has `stamp`.
+    fn take(&mut self, path: &Path, stamp: Option<Stamp>) -> Taken {
         let asked = |p: &Picture| p.path == path && Some(p.stamp) == stamp;
-        let found = match self.left.iter().position(asked) {
+        let at = self.left.iter().position(asked);
+        let went_back = std::mem::replace(&mut self.went_back, at.is_some());
+        let picture = match at {
             Some(at) => Some(self.left.remove(at)),
             None => self.ahead.take_if(|p| asked(p)),
         };
+        let keeps_guess = went_back && at.is_some() && self.ahead.is_some();
+        let guess = self.ahead.take_if(|_| !keeps_guess);
         let extra = self.left.len().saturating_sub(1);
-        let dropped = self.left.drain(..extra).chain(self.ahead.take()).collect();
-        (found, dropped)
+        Taken {
+            picture,
+            dropped: self.left.drain(..extra).chain(guess).collect(),
+            keeps_guess,
+        }
     }
 
     /// Notes that `session` shows `picture`, unless it has left the screen meanwhile.
@@ -226,11 +244,11 @@ impl Decoder {
                                 send_aside(Message::Info { session, result });
                             }
                         });
-                        wanted = next;
                         let now = stamp(&path);
-                        let (held, dropped) = shelf.lock().unwrap().take(&path, now);
-                        drop(dropped);
-                        let opened = match held {
+                        let taken = shelf.lock().unwrap().take(&path, now);
+                        drop(taken.dropped);
+                        wanted = next.filter(|_| !taken.keeps_guess);
+                        let opened = match taken.picture {
                             Some(held) => Ok((Arc::clone(&held.pyramid), Some(held))),
                             None => read(path),
                         };
@@ -612,6 +630,46 @@ mod tests {
         spoil_unseen(&a);
         spoil_unseen(&b);
         assert_eq!(stepped(&decoder, &held, 3, &[&a, &b, &a]), [true; 3]);
+    }
+
+    #[test]
+    fn going_back_and_forth_keeps_the_guess_rather_than_decoding_a_new_one_each_time() {
+        let dir = TempDir::new("back");
+        let [before, a, b, after] = copies(&dir, ["before.jpg", "a.jpg", "b.jpg", "after.jpg"]);
+        let (decoder, mut held) = decoder();
+        held.release();
+        let guess = || {
+            let shelf = decoder.shelf.lock().unwrap();
+            shelf.ahead.as_ref().map(|p| p.path.clone())
+        };
+        let step = |session, to: &PathBuf, next: &PathBuf| {
+            decoder.watch(&[session]);
+            decoder.open(session, to.clone(), Some(next.clone()));
+            until_decoded(&held);
+        };
+        let guessed = |path: &PathBuf| {
+            let deadline = Instant::now() + PATIENCE;
+            while guess().as_ref() != Some(path) {
+                assert!(Instant::now() < deadline, "{} is guessed", path.display());
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        step(1, &a, &b);
+        guessed(&b);
+        step(2, &b, &after);
+        guessed(&after);
+        step(3, &a, &before);
+        guessed(&before);
+        for session in 4..8 {
+            let (to, next) = match session % 2 {
+                0 => (&b, &after),
+                _ => (&a, &before),
+            };
+            step(session, to, next);
+            assert_eq!(guess().as_ref(), Some(&before));
+        }
+        step(8, &after, &b);
+        guessed(&b);
     }
 
     #[test]
