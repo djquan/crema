@@ -1,0 +1,227 @@
+//! The real view laid out and fed events as iced does it, without a window, for what only
+//! the widgets know.
+
+use iced::advanced::renderer::Headless;
+use iced::advanced::widget::{Operation, Tree, operation};
+use iced::advanced::{self, Shell, clipboard, layout, mouse};
+use iced::{Element, Event, Font, Pixels, Rectangle, Theme, Vector};
+
+use super::*;
+use crate::view::GRID;
+
+type Root<'a> = Element<'a, Message, Theme, iced::Renderer>;
+
+/// Drives `App::view` and `App::update` in turn, keeping the widget tree between them.
+struct Screen {
+    app: App,
+    tree: Tree,
+    renderer: iced::Renderer,
+}
+
+impl Screen {
+    fn new(app: App) -> Screen {
+        let renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+            Font::DEFAULT,
+            Pixels(13.0),
+            Some("tiny-skia"),
+        ))
+        .expect("the software renderer needs no display");
+        let mut screen = Screen {
+            app,
+            tree: Tree::empty(),
+            renderer,
+        };
+        screen.draw();
+        screen
+    }
+
+    /// Lays the view out and runs `work` on it.
+    fn with<T>(
+        &mut self,
+        work: impl FnOnce(&mut Root<'_>, &mut Tree, advanced::Layout<'_>, &iced::Renderer) -> T,
+    ) -> T {
+        let mut root: Root<'_> = self.app.view();
+        self.tree.diff(&root);
+        let limits = layout::Limits::new(Size::ZERO, self.app.window);
+        let node = root
+            .as_widget_mut()
+            .layout(&mut self.tree, &self.renderer, &limits);
+        work(
+            &mut root,
+            &mut self.tree,
+            advanced::Layout::new(&node),
+            &self.renderer,
+        )
+    }
+
+    /// Delivers `event` to the widgets and what they say to the app, whose scrolls reach
+    /// the widgets.
+    fn event(&mut self, event: Event, cursor: mouse::Cursor) -> Vec<Message> {
+        let viewport = Rectangle::with_size(self.app.window);
+        let mut messages = Vec::new();
+        self.with(|root, tree, layout, renderer| {
+            root.as_widget_mut().update(
+                tree,
+                &event,
+                layout,
+                cursor,
+                renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+        });
+        for message in messages.clone() {
+            self.send(message);
+        }
+        messages
+    }
+
+    fn draw(&mut self) {
+        let frame = iced::window::Event::RedrawRequested(iced::time::Instant::now());
+        self.event(Event::Window(frame), mouse::Cursor::Unavailable);
+    }
+
+    fn send(&mut self, message: Message) {
+        for effect in self.app.update(message) {
+            if let Effect::ScrollTo(y) = effect {
+                let offset = operation::scrollable::AbsoluteOffset {
+                    x: None,
+                    y: Some(y),
+                };
+                let mut scroll = operation::scrollable::scroll_to::<()>(GRID.into(), offset);
+                self.with(|root, tree, layout, renderer| {
+                    root.as_widget_mut()
+                        .operate(tree, layout, renderer, &mut scroll);
+                });
+            }
+        }
+    }
+
+    fn act(&mut self, action: Action) {
+        self.send(Message::Action(action));
+        self.draw();
+    }
+
+    /// How far down the grid on screen is scrolled.
+    fn grid_offset(&mut self) -> f32 {
+        struct Offset(Option<f32>);
+        impl Operation for Offset {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn scrollable(
+                &mut self,
+                id: Option<&advanced::widget::Id>,
+                _bounds: Rectangle,
+                _content_bounds: Rectangle,
+                translation: Vector,
+                _state: &mut dyn operation::Scrollable,
+            ) {
+                if id == Some(&GRID.into()) {
+                    self.0 = Some(translation.y);
+                }
+            }
+        }
+        let mut offset = Offset(None);
+        self.with(|root, tree, layout, renderer| {
+            root.as_widget_mut()
+                .operate(tree, layout, renderer, &mut offset);
+        });
+        offset.0.expect("the grid is on screen")
+    }
+
+    /// Checks that the grid on screen is where the app believes it is.
+    fn assert_in_step(&mut self) {
+        let (shown, believed) = (self.grid_offset(), self.app.scroll_y);
+        assert!(
+            (shown - believed).abs() <= 1.0,
+            "on screen at {shown}, the app at {believed}"
+        );
+    }
+}
+
+/// A grid of 3,456 pictures scrolled to `row`, with the picture in it focused.
+fn scrolled_to(row: usize) -> Screen {
+    let mut screen = Screen::new(big_library(3456));
+    let layout = screen.app.layout();
+    let id = screen.app.library.shown()[row * layout.columns];
+    screen.send(Message::CellPressed(id));
+    screen.send(Message::ScrollTo(layout.row_top(row)));
+    screen.draw();
+    screen.assert_in_step();
+    screen
+}
+
+#[test]
+fn the_grid_is_where_it_was_after_the_viewer_and_after_compare() {
+    let mut screen = scrolled_to(300);
+    let y = screen.app.scroll_y;
+    assert!(y > 10_000.0);
+    screen.act(Action::Open);
+    assert!(screen.app.viewer().is_some());
+    screen.act(Action::Close);
+    assert!(screen.app.viewer().is_none());
+    assert_eq!(screen.app.scroll_y, y);
+    screen.assert_in_step();
+
+    screen.send(Message::Key(
+        KeySpec::Named(Named::ArrowRight),
+        Mods {
+            shift: true,
+            ..Mods::NONE
+        },
+    ));
+    screen.act(Action::ToggleCompare);
+    assert!(screen.app.compare().is_some());
+    screen.act(Action::ToggleCompare);
+    assert!(screen.app.compare().is_none());
+    assert_eq!(screen.app.scroll_y, y);
+    screen.assert_in_step();
+}
+
+#[test]
+fn hiding_the_sidebar_and_showing_it_again_keeps_the_pictures_in_view() {
+    let mut screen = scrolled_to(300);
+    let (columns, y) = (screen.app.layout().columns, screen.app.scroll_y);
+    let first = screen.app.library.shown()[300 * columns];
+    screen.act(Action::ToggleSidebar);
+    assert_ne!(screen.app.layout().columns, columns);
+    screen.assert_in_step();
+    let at = screen.app.library.position(first).unwrap();
+    assert!(screen.app.visible_range().contains(&at));
+    screen.act(Action::ToggleSidebar);
+    screen.assert_in_step();
+    assert!((screen.app.scroll_y - y).abs() < 1.0);
+}
+
+#[test]
+fn resizing_the_window_step_by_step_keeps_the_pictures_in_view() {
+    let mut screen = scrolled_to(300);
+    let y = screen.app.scroll_y;
+    let first = screen.app.library.shown()[300 * screen.app.layout().columns];
+    for width in (700..1280).rev().step_by(20).chain((700..=1280).step_by(20)) {
+        let size = Size::new(width as f32, WINDOW.height);
+        screen.send(Message::WindowResized(size));
+        screen.draw();
+        screen.assert_in_step();
+        let at = screen.app.library.position(first).unwrap();
+        assert!(screen.app.visible_range().contains(&at), "{width} wide");
+    }
+    let moved = (screen.app.scroll_y - y).abs();
+    assert!(moved < screen.app.layout().row_h, "moved by {moved}");
+}
+
+#[test]
+fn a_new_thumbnail_size_keeps_the_pictures_in_view_wherever_the_focus_is() {
+    let mut screen = scrolled_to(300);
+    let y = screen.app.layout().row_top(100);
+    screen.send(Message::ScrollTo(y));
+    screen.draw();
+    let first = screen.app.library.shown()[100 * screen.app.layout().columns];
+    screen.send(Message::ThumbSize(320));
+    screen.draw();
+    screen.assert_in_step();
+    let at = screen.app.library.position(first).unwrap();
+    assert!(screen.app.visible_range().contains(&at));
+}

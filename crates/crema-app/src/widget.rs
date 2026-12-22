@@ -1,12 +1,15 @@
-//! A wrapper that tells `App` what iced's own widgets keep to themselves.
+//! A wrapper that tells `App` what iced's own widgets keep to themselves, and sets what they
+//! only take from outside.
 
 use crema_core::AssetId;
 use crema_library::AlbumId;
 use iced::advanced::layout::{self, Layout};
-use iced::advanced::widget::operation::Focusable;
+use iced::advanced::widget::operation::{self, Focusable, scrollable::AbsoluteOffset};
 use iced::advanced::widget::{Id, Operation, Tree, tree};
 use iced::advanced::{Clipboard, Shell, Widget, mouse, overlay, renderer};
 use iced::{Element, Event, Length, Point, Rectangle, Size, Vector};
+
+use crate::grid;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum AlbumPointer {
@@ -55,7 +58,11 @@ impl CursorHistory {
     }
 }
 
-/// What a `Watched` widget reports.
+/// The grid layout a `ScrolledTo` widget last placed its scrollable for.
+#[derive(Default)]
+struct PlacedFor(Option<grid::Layout>);
+
+/// What a `Watched` widget reports, or keeps in place.
 enum Watch<Message> {
     /// iced's slider reports a change from the arrow keys or the wheel with `on_change`
     /// alone, never `on_release`, so such a change is followed by this message at once.
@@ -74,6 +81,13 @@ enum Watch<Message> {
         target: fn(&Message) -> Option<AlbumId>,
         dragging: bool,
         accepted: bool,
+    },
+    /// iced starts a scrollable that enters the tree at the top, and keeps the offset of one
+    /// whose cells were laid out anew. Either way this scrolls it to `y` before it is drawn.
+    ScrolledTo {
+        id: &'static str,
+        y: f32,
+        grid: grid::Layout,
     },
 }
 
@@ -144,6 +158,20 @@ pub fn context_press<'a, Message, Theme, Renderer>(
     }
 }
 
+/// The scrollable `id` in `content`, moved to `y` when it appears and whenever `grid` changes.
+/// Otherwise it scrolls on its own.
+pub fn scrolled_to<'a, Message, Theme, Renderer>(
+    content: impl Into<Element<'a, Message, Theme, Renderer>>,
+    id: &'static str,
+    y: f32,
+    grid: grid::Layout,
+) -> Watched<'a, Message, Theme, Renderer> {
+    Watched {
+        content: content.into(),
+        watch: Watch::ScrolledTo { id, y, grid },
+    }
+}
+
 /// Finds whether any focusable widget has the focus.
 struct AnyFocused(bool);
 
@@ -166,6 +194,7 @@ where
     fn tag(&self) -> tree::Tag {
         match self.watch {
             Watch::AlbumPointer { .. } => tree::Tag::of::<CursorHistory>(),
+            Watch::ScrolledTo { .. } => tree::Tag::of::<PlacedFor>(),
             _ => tree::Tag::of::<bool>(),
         }
     }
@@ -173,6 +202,7 @@ where
     fn state(&self) -> tree::State {
         match self.watch {
             Watch::AlbumPointer { .. } => tree::State::new(CursorHistory::default()),
+            Watch::ScrolledTo { .. } => tree::State::new(PlacedFor::default()),
             _ => tree::State::new(false),
         }
     }
@@ -199,9 +229,25 @@ where
         renderer: &Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
-        self.content
-            .as_widget_mut()
-            .layout(&mut tree.children[0], renderer, limits)
+        let content = self.content.as_widget_mut();
+        let node = content.layout(&mut tree.children[0], renderer, limits);
+        if let Watch::ScrolledTo { id, y, grid } = &self.watch {
+            let placed = tree.state.downcast_mut::<PlacedFor>();
+            if placed.0.replace(*grid) != Some(*grid) {
+                let offset = AbsoluteOffset {
+                    x: None,
+                    y: Some(*y),
+                };
+                let mut scroll = operation::scrollable::scroll_to::<()>(Id::new(id), offset);
+                content.operate(
+                    &mut tree.children[0],
+                    Layout::new(&node),
+                    renderer,
+                    &mut scroll,
+                );
+            }
+        }
+        node
     }
 
     fn operate(
@@ -313,6 +359,16 @@ where
                     );
                 }
             }
+            Watch::ScrolledTo { .. } => content.update(
+                &mut tree.children[0],
+                event,
+                layout,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            ),
             Watch::AlbumTarget(candidate) => {
                 content.update(
                     &mut tree.children[0],
@@ -1329,7 +1385,7 @@ mod tests {
             &mut h.tree,
             Layout::new(&h.node),
             &(),
-            &mut iced::advanced::widget::operation::focusable::unfocus::<()>(),
+            &mut operation::focusable::unfocus::<()>(),
         );
         let mut messages = Vec::new();
         let mut shell = Shell::new(&mut messages);
@@ -1363,7 +1419,7 @@ mod tests {
                 _bounds: Rectangle,
                 _content: Rectangle,
                 translation: Vector,
-                _state: &mut dyn iced::advanced::widget::operation::Scrollable,
+                _state: &mut dyn operation::Scrollable,
             ) {
                 self.0 = Some(translation);
             }

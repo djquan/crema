@@ -791,7 +791,7 @@ impl App {
             next_batch: 0,
             exporting: BTreeSet::new(),
         };
-        app.grid_size = app.grid_size_for(window);
+        app.grid_size = app.expected_grid_size();
         let source = first
             .map(|index| ActiveSource::Folder(app.config.roots[index].path.clone()))
             .or_else(|| {
@@ -1228,9 +1228,15 @@ impl App {
             }
             Message::PanePointer(pane, pointer) => self.pane_pointer(pane, pointer),
             Message::Scrolled { offset_y, viewport } => {
-                self.scroll_y = offset_y;
-                self.grid_size = viewport;
-                self.refresh_thumbs()
+                let mut effects = Vec::new();
+                if Layout::new(viewport.width, self.config.thumbnail_size) == self.layout() {
+                    self.scroll_y = offset_y;
+                    self.grid_size = viewport;
+                } else {
+                    effects = self.relayout(|app| app.grid_size = viewport);
+                }
+                effects.extend(self.refresh_thumbs());
+                effects
             }
             Message::ScrollTo(y) => {
                 self.scroll_y = y.clamp(0.0, self.scroll_end());
@@ -1239,10 +1245,11 @@ impl App {
                 effects
             }
             Message::WindowResized(size) => {
-                self.window = size;
-                self.grid_size = self.grid_size_for(size);
-                let mut effects = self.rerender();
-                effects.extend(self.keep_scroll_in_range());
+                let mut effects = self.relayout(|app| {
+                    app.window = size;
+                    app.grid_size = app.expected_grid_size();
+                });
+                effects.extend(self.rerender());
                 effects.extend(self.refresh_thumbs());
                 effects
             }
@@ -1332,10 +1339,11 @@ impl App {
                 effects
             }
             Message::ToggleSidebar => {
-                self.sidebar = !self.sidebar;
-                self.grid_size = self.grid_size_for(self.window);
-                let mut effects = self.rerender();
-                effects.extend(self.keep_scroll_in_range());
+                let mut effects = self.relayout(|app| {
+                    app.sidebar = !app.sidebar;
+                    app.grid_size = app.expected_grid_size();
+                });
+                effects.extend(self.rerender());
                 effects.extend(self.refresh_thumbs());
                 effects
             }
@@ -1611,11 +1619,11 @@ impl App {
         effects
     }
 
-    fn grid_size_for(&self, window: Size) -> Size {
-        let sidebar = if self.sidebar { SIDEBAR_W } else { 0.0 };
+    /// The grid's size in this window, until its scrollable reports the one it has.
+    fn expected_grid_size(&self) -> Size {
         Size::new(
-            (window.width - sidebar).max(0.0),
-            (window.height - TOOLBAR_H - FILTER_BAR_H - STATUS_H).max(0.0),
+            self.main_width(),
+            (self.window.height - TOOLBAR_H - FILTER_BAR_H - STATUS_H).max(0.0),
         )
     }
 
@@ -1824,6 +1832,29 @@ impl App {
         let stale = self.take_pending();
         self.requested_visible = None;
         effects.extend(self.refresh_with(stale));
+        effects
+    }
+
+    /// Makes a change that may lay the grid out anew, keeping the items at the top of the
+    /// view there, and the focused one in view if it was.
+    fn relayout(&mut self, change: impl FnOnce(&mut Self)) -> Vec<Effect> {
+        let before = self.layout();
+        let rows = before.visible_rows(
+            self.scroll_y,
+            self.grid_size.height,
+            self.library.shown().len(),
+        );
+        let focus = self
+            .selection
+            .focus()
+            .and_then(|id| self.library.position(id));
+        let focus_in_view = focus.is_some_and(|index| rows.contains(&(index / before.columns)));
+        change(self);
+        self.scroll_y = before.carry(self.scroll_y, &self.layout());
+        let mut effects = self.keep_scroll_in_range();
+        if focus_in_view {
+            effects.extend(self.reveal_focus());
+        }
         effects
     }
 
@@ -2268,10 +2299,8 @@ impl App {
         if size == self.config.thumbnail_size {
             return Vec::new();
         }
-        self.config.thumbnail_size = size;
-        let mut effects = vec![self.save()];
-        effects.extend(self.keep_scroll_in_range());
-        effects.extend(self.reveal_focus());
+        let mut effects = self.relayout(|app| app.config.thumbnail_size = size);
+        effects.push(self.save());
         effects.extend(self.refresh_thumbs());
         effects
     }

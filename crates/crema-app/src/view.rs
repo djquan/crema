@@ -16,7 +16,7 @@ use crate::keymap::Action;
 use crate::panel::Section;
 use crate::style;
 use crate::viewer::Side;
-use crate::widget::{album_pointer, album_target, context_press, watch_text_focus};
+use crate::widget::{album_pointer, album_target, context_press, scrolled_to, watch_text_focus};
 
 mod compare;
 mod editor;
@@ -455,16 +455,15 @@ impl App {
         }
         children.push(Space::new().height(below.max(0.0)).into());
 
-        container(
-            scrollable(Column::with_children(children).width(Fill))
-                .id(GRID)
-                .on_scroll(|viewport| Message::Scrolled {
-                    offset_y: viewport.absolute_offset().y,
-                    viewport: viewport.bounds().size(),
-                })
-                .width(Fill)
-                .height(Fill),
-        )
+        let cells = scrollable(Column::with_children(children).width(Fill))
+            .id(GRID)
+            .on_scroll(|viewport| Message::Scrolled {
+                offset_y: viewport.absolute_offset().y,
+                viewport: viewport.bounds().size(),
+            })
+            .width(Fill)
+            .height(Fill);
+        container(scrolled_to(cells, GRID, self.scroll_y, layout))
         .style(style::fill(style::GRID_BG))
         .into()
     }

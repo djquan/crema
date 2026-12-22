@@ -2642,6 +2642,7 @@ mod keywording;
 mod notices;
 mod pasting;
 mod saving;
+mod screen;
 mod settings;
 
 #[test]

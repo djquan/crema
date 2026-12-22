@@ -72,6 +72,13 @@ impl Layout {
         ((viewport_h / self.row_h).floor() as usize).max(1)
     }
 
+    /// The offset in `to` that keeps the items at the top of the view when the grid is laid
+    /// out as `to` instead. Coming back gives the same offset again.
+    pub fn carry(&self, scroll_y: f32, to: &Layout) -> f32 {
+        let height_per_item = |layout: &Layout| layout.row_h / layout.columns as f32;
+        scroll_y * height_per_item(to) / height_per_item(self)
+    }
+
     /// The scroll offset that brings the row of `index` into view, or `None` when it already
     /// is fully visible.
     pub fn reveal(&self, index: usize, scroll_y: f32, viewport_h: f32) -> Option<f32> {
@@ -175,5 +182,16 @@ mod tests {
         let height = layout.content_height(3456);
         let last = layout.row_top(layout.rows(3456) - 1) + layout.row_h - GAP;
         assert_eq!(height, last + PADDING);
+    }
+
+    #[test]
+    fn carrying_an_offset_keeps_the_top_items_and_comes_back() {
+        let (five, four) = (Layout::new(1100.0, 192), Layout::new(900.0, 192));
+        assert_eq!((five.columns, four.columns), (5, 4));
+        let y = five.row_top(80);
+        let carried = five.carry(y, &four);
+        assert_eq!(four.visible_rows(carried, 600.0, 3456).start, 100);
+        assert!((four.carry(carried, &five) - y).abs() < 0.01);
+        assert_eq!(five.carry(0.0, &four), 0.0);
     }
 }
