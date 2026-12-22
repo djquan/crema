@@ -90,8 +90,10 @@ The `AlbumPointer` wrapper in `widget.rs` keeps chronological mouse positions in
 
 The wrapper preserves unavailable and levitating cursor masks and scroll viewport clipping. Touch events clear mouse history and use their own positions. Window focus and pointer entry or exit reset history. Drawing and mouse interaction still use the current cursor. Reducer tests alone cannot verify this boundary, so widget event tests and native group-drag checks cover it separately.
 
-## How macOS gets the app icon
+## How the app gets its icon
 
 The macOS bundle owns the Finder and Dock icon. `assets/crema.png` is the 1024-pixel master, `assets/crema.icns` contains the macOS sizes, and `assets/crema.prompt.txt` records the generation prompt.
+
+On Linux the window itself carries `assets/crema-256.png`, which X11 desktops show. Wayland ignores window icons and looks up `photo.crema.app.desktop` by the window's application id instead, so the two names must match.
 
 `scripts/bundle-macos.sh` packages an existing executable without building it. The script validates a Mach-O executable, writes `Info.plist`, and copies the icon into `Contents/Resources`. It stages the bundle beside the destination and reserves the destination with `mkdir` before moving the contents. Existing destinations, including broken symlinks, are refused. Bundles are unsigned local builds; the script does not install or notarize them.

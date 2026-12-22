@@ -3,11 +3,13 @@ use std::process::ExitCode;
 
 use crema_app::{Options, Script, Shell, parse_script};
 use crema_library::{Config, ConfigLease, Dirs, Loaded};
-use iced::window::Position;
+use iced::window::{self, Position};
 use iced::{Point, Size};
 
-/// The smallest window a saved size restores to.
+/// The smallest the window gets.
 const MIN: Size = Size::new(640.0, 400.0);
+/// The window's icon on Linux. A macOS bundle brings its own.
+const ICON: &[u8] = include_bytes!("../../../assets/crema-256.png");
 
 const USAGE: &str = "usage: crema-app [folder...]
 
@@ -88,7 +90,7 @@ fn run() -> Result<(), String> {
         eprintln!("crema-app: {notice}");
     }
 
-    let (window, position) = match std::env::var("CREMA_WINDOW") {
+    let (size, position) = match std::env::var("CREMA_WINDOW") {
         Ok(text) => (
             parse_size(&text).ok_or_else(|| format!("CREMA_WINDOW: {text} is not WIDTHxHEIGHT"))?,
             Position::Default,
@@ -119,7 +121,7 @@ fn run() -> Result<(), String> {
             cache: cache_dir,
         }
         .thumbs(),
-        window,
+        window: size,
         script,
         notice,
     };
@@ -132,11 +134,30 @@ fn run() -> Result<(), String> {
     .title(Shell::title)
     .theme(Shell::theme)
     .subscription(Shell::subscription)
-    .window_size(window)
-    .position(position)
-    .exit_on_close_request(false)
+    .window(window::Settings {
+        size,
+        position,
+        min_size: Some(MIN),
+        icon: Some(icon()?),
+        #[cfg(target_os = "linux")]
+        platform_specific: window::settings::PlatformSpecific {
+            // The name of assets/photo.crema.app.desktop, which is how a desktop pairs them.
+            application_id: "photo.crema.app".into(),
+            ..Default::default()
+        },
+        exit_on_close_request: false,
+        ..window::Settings::default()
+    })
     .run()
     .map_err(|e| e.to_string())
+}
+
+fn icon() -> Result<window::Icon, String> {
+    let image = image::load_from_memory(ICON)
+        .map_err(|e| e.to_string())?
+        .into_rgba8();
+    let (width, height) = image.dimensions();
+    window::icon::from_rgba(image.into_raw(), width, height).map_err(|e| e.to_string())
 }
 
 fn parse_size(text: &str) -> Option<Size> {

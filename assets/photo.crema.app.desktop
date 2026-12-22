@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Crema
+GenericName=Photo Browser and Editor
+Comment=Browse, cull, and edit RAW photos in place
+Exec=crema-app
+Icon=photo.crema.app
+Terminal=false
+Categories=Graphics;Photography;
+Keywords=raw;photo;develop;cull;
+StartupWMClass=photo.crema.app
