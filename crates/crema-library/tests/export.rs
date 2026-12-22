@@ -142,6 +142,49 @@ fn write_new_clears_temp_files_a_killed_export_left() {
     assert!(unrelated.exists());
 }
 
+/// A laptop that sleeps in the middle of a batch wakes to its own temporary files looking
+/// hours old, and they still hold pictures waiting for their names.
+#[test]
+fn a_batch_clears_a_killed_exports_temp_files_but_never_its_own() {
+    let dir = TempDir::new("batch-stale");
+    let source = dir.path().join("photo.png");
+    image::RgbImage::new(8, 8).save(&source).unwrap();
+    let hour_old = |name: &str| {
+        let path = dir.write(&format!("out/{name}"), b"a picture");
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+            .unwrap();
+        path
+    };
+    let own = hour_old(&format!(".crema-export.{}.777.tmp", std::process::id()));
+    let killed = hour_old(".crema-export.0.777.tmp");
+    let item = ExportItem {
+        source,
+        edits: EditParams::default(),
+        stem: "photo".into(),
+        metadata: None,
+    };
+    let settings = ExportSettings {
+        format: ExportFormat::Png,
+        long_edge: None,
+        border: None,
+        dpi: Dpi::default(),
+        copyright: None,
+        folder: dir.path().join("out"),
+    };
+    let stopped = export_batch(&[item], &settings, &AtomicBool::new(false), |_, r| {
+        r.unwrap();
+    });
+    assert!(!stopped);
+    assert!(own.exists(), "it belongs to an export still running");
+    assert!(!killed.exists());
+    write_new(&settings.folder, "other", "jpg", b"x").unwrap();
+    assert!(own.exists());
+}
+
 /// A 20 MB exFAT RAM disk mounted on a temp dir, ejected on drop. exFAT has no hard links,
 /// like FAT32 and most SMB shares, which is what an SD card or USB stick export lands on.
 #[cfg(target_os = "macos")]

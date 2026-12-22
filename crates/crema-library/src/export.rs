@@ -200,6 +200,7 @@ impl From<NamePattern> for String {
 /// `stem` so the file is never hidden, and a name too long for the filesystem is cut short.
 /// Temporary files an export killed mid-write left in `dir` are removed first.
 pub fn write_new(dir: &Path, stem: &str, ext: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+    remove_stale_temps(dir);
     let (temp, mut file) = Temp::new(dir)?;
     file.write_all(bytes)?;
     file.sync_all()?;
@@ -214,11 +215,10 @@ struct Temp {
 impl Temp {
     fn new(dir: &Path) -> io::Result<(Temp, fs::File)> {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
-        remove_stale_temps(dir);
         loop {
             let path = dir.join(format!(
-                "{TEMP_PREFIX}{}.{}.tmp",
-                std::process::id(),
+                "{}{}.tmp",
+                own_temps(),
                 COUNTER.fetch_add(1, Ordering::Relaxed)
             ));
             match fs::OpenOptions::new()
@@ -251,24 +251,32 @@ impl Drop for Temp {
 
 const TEMP_PREFIX: &str = ".crema-export.";
 
+/// What the names of this process's temporary files start with.
+fn own_temps() -> String {
+    format!("{TEMP_PREFIX}{}.", std::process::id())
+}
+
 /// How long a temporary file goes untouched before it counts as a killed export's: a write
 /// in flight touches its file far more often than this.
 const STALE_TEMP: Duration = Duration::from_secs(10 * 60);
 
+/// Removes the temporary files a killed export left in `dir`. This process's own are never
+/// those, however old: a laptop may have slept in the middle of a batch.
 fn remove_stale_temps(dir: &Path) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
+    let own = own_temps();
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let ours = name
-            .to_str()
-            .is_some_and(|n| n.starts_with(TEMP_PREFIX) && n.ends_with(".tmp"));
+        let another_exports = name.to_str().is_some_and(|n| {
+            n.starts_with(TEMP_PREFIX) && n.ends_with(".tmp") && !n.starts_with(&own)
+        });
         let stale = || {
             let modified = entry.metadata().and_then(|m| m.modified()).ok()?;
             Some(modified.elapsed().ok()? > STALE_TEMP)
         };
-        if ours && stale() == Some(true) {
+        if another_exports && stale() == Some(true) {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -329,7 +337,8 @@ const ENCODERS: usize = 3;
 /// items want goes to the earlier. Stops before placing the next item once `cancel` is set,
 /// dropping whatever is in flight; returns whether that left any item undone. A panic fails
 /// only the item it happened in, and one outside any item ends the batch as a cancel would,
-/// so a caller waiting for the batch always hears the end of it.
+/// so a caller waiting for the batch always hears the end of it. Temporary files an export
+/// killed mid-write left in the folder are removed first.
 pub fn export_batch(
     items: &[ExportItem],
     settings: &ExportSettings,
@@ -337,6 +346,7 @@ pub fn export_batch(
     mut done: impl FnMut(usize, Result<PathBuf, String>),
 ) -> bool {
     let mut finished = 0;
+    remove_stale_temps(&settings.folder);
     let ran = panic::catch_unwind(AssertUnwindSafe(|| {
         run_batch(items, settings, cancel, &mut done, &mut finished)
     }));
