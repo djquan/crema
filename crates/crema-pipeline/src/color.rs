@@ -112,10 +112,25 @@ fn illuminant_xyz(temperature_k: f64, tint: f64) -> [f64; 3] {
     [x / y, 1.0, (1.0 - x - y) / y]
 }
 
+/// The blue-cone response below which `blue_response` starts to bend.
+const BLUE_KNEE: f64 = 0.1;
+
+/// A warm illuminant with a strong green tint lies past the edge of real colors, where its
+/// blue response reaches zero and then turns negative. Dividing by that sends blue to
+/// infinity and back in from the other side, so the response levels off at half the knee.
+fn blue_response(s: f64) -> f64 {
+    if s >= BLUE_KNEE {
+        s
+    } else {
+        BLUE_KNEE / 2.0 * (1.0 + (2.0 * (s - BLUE_KNEE) / BLUE_KNEE).exp())
+    }
+}
+
 /// Bradford adaptation from the illuminant the slider names to the neutral illuminant,
 /// expressed on linear Rec.709. The neutral setting yields the identity.
 pub fn white_balance_matrix(temperature_k: f64, tint: f64) -> Mat3 {
-    let src = mul_vec(&BRADFORD, illuminant_xyz(temperature_k, tint));
+    let mut src = mul_vec(&BRADFORD, illuminant_xyz(temperature_k, tint));
+    src[2] = blue_response(src[2]);
     let dst = mul_vec(&BRADFORD, illuminant_xyz(NEUTRAL_TEMPERATURE_K, 0.0));
     let scale: Mat3 = std::array::from_fn(|i| {
         std::array::from_fn(|j| if i == j { dst[i] / src[i] } else { 0.0 })
@@ -158,6 +173,23 @@ mod tests {
             (x - 0.3135).abs() < 0.002 && (y - 0.3237).abs() < 0.002,
             "{x} {y}"
         );
+    }
+
+    #[test]
+    fn more_green_tint_always_means_more_blue_gain_and_never_flips_a_channel() {
+        for kelvin in (2000..=25000).step_by(50) {
+            let mut last = 0.0;
+            for tint in -100..=100 {
+                let m = white_balance_matrix(f64::from(kelvin), f64::from(tint) / 100.0);
+                let [_, green, blue] = mul_vec(&m, [1.0; 3]);
+                assert!(green > 0.0, "{kelvin} K, tint {tint}: green gain {green}");
+                assert!(
+                    blue > last && blue < 40.0,
+                    "{kelvin} K, tint {tint}: blue gain {blue} after {last}"
+                );
+                last = blue;
+            }
+        }
     }
 
     #[test]
