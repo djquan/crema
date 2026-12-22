@@ -289,7 +289,7 @@ pub struct Rechecked {
     pub revisions: HashMap<AssetId, u64>,
 }
 
-/// What asked whether the open folder is still there.
+/// What asked whether the open folders are still there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RootCheck {
     /// The window came to the front: check now.
@@ -393,11 +393,10 @@ pub enum Message {
     ScrollTo(f32),
     WindowResized(Size),
     WindowFocused,
-    /// Whether `folder`, the open folder or the part of it found missing, is there.
-    RootChecked {
+    /// Whether each folder, an open one or a part of one found missing, is there.
+    RootsChecked {
         generation: u64,
-        folder: PathBuf,
-        present: bool,
+        folders: Vec<(PathBuf, bool)>,
         by: RootCheck,
     },
     /// The window lost focus, so a drag in progress can no longer be finished in it.
@@ -580,10 +579,10 @@ pub enum Effect {
     },
     /// Write what is waiting now instead of after the debounce, as when quitting.
     FlushWrites,
-    /// Send `Message::RootChecked` saying whether `folder` is there, after `by`'s delay.
-    CheckRoot {
+    /// Send `Message::RootsChecked` saying which of `folders` are there, after `by`'s delay.
+    CheckRoots {
         generation: u64,
-        folder: PathBuf,
+        folders: Vec<PathBuf>,
         by: RootCheck,
     },
     /// Send `Message::RetryWrites(round)` after `after`.
@@ -661,7 +660,8 @@ pub struct App {
     pub(crate) picking_folder: bool,
     pub(crate) settings_error: Option<String>,
     pub(crate) unknown_metadata: BTreeSet<AssetId>,
-    root_timers: BTreeSet<PathBuf>,
+    /// A timed check of the folders is under way.
+    root_timer: bool,
     pub(crate) library: Library,
     pub(crate) scan_generation: u64,
     pub(crate) scanning: bool,
@@ -755,7 +755,7 @@ impl App {
             picking_folder: false,
             settings_error: None,
             unknown_metadata: BTreeSet::new(),
-            root_timers: BTreeSet::new(),
+            root_timer: false,
             library: Library::default(),
             scan_generation: 0,
             scanning: false,
@@ -1259,13 +1259,12 @@ impl App {
                 effects.extend(self.refresh_thumbs());
                 effects
             }
-            Message::WindowFocused => self.check_root(RootCheck::Focus),
-            Message::RootChecked {
+            Message::WindowFocused => self.check_roots(RootCheck::Focus),
+            Message::RootsChecked {
                 generation,
-                folder,
-                present,
+                folders,
                 by,
-            } => self.root_checked(generation, folder, present, by),
+            } => self.roots_checked(generation, folders, by),
             Message::WindowUnfocused => {
                 self.album_drag = None;
                 self.album_pointer = None;
@@ -1696,60 +1695,68 @@ impl App {
             generation: self.scan_generation,
             roots,
         });
-        effects.extend(self.check_root(RootCheck::Timer));
+        effects.extend(self.check_roots(RootCheck::Timer));
         effects
     }
 
-    fn check_root(&mut self, by: RootCheck) -> Vec<Effect> {
-        let mut paths: BTreeSet<PathBuf> = self
-            .source
-            .as_ref()
-            .map(|s| {
-                self.config
-                    .organization
-                    .roots(s, &self.config.roots)
-                    .into_iter()
-                    .map(|r| r.path)
-                    .collect()
-            })
-            .unwrap_or_default();
-        paths.extend(self.saves.missing_folders.iter().cloned());
-        paths
-            .into_iter()
-            .filter(|folder| by != RootCheck::Timer || self.root_timers.insert(folder.clone()))
-            .map(|folder| Effect::CheckRoot {
-                generation: self.scan_generation,
-                folder,
-                by,
-            })
-            .collect()
+    /// Asks whether the open source's folders, and any found missing, are there: at once, or
+    /// on the timer, which has one check under way at a time.
+    fn check_roots(&mut self, by: RootCheck) -> Vec<Effect> {
+        if by == RootCheck::Timer && self.root_timer {
+            return Vec::new();
+        }
+        let mut folders = self.saves.missing_folders.clone();
+        if let Some(source) = &self.source {
+            let roots = self
+                .config
+                .organization
+                .roots(source, &self.config.roots)
+                .into_iter();
+            folders.extend(roots.map(|root| root.path));
+        }
+        if folders.is_empty() {
+            return Vec::new();
+        }
+        self.root_timer |= by == RootCheck::Timer;
+        vec![Effect::CheckRoots {
+            generation: self.scan_generation,
+            folders: folders.into_iter().collect(),
+            by,
+        }]
     }
 
-    fn root_checked(
+    /// Takes the answers of one check, sends the changes that waited for a folder now back,
+    /// and rereads the library at most once.
+    fn roots_checked(
         &mut self,
         generation: u64,
-        folder: PathBuf,
-        present: bool,
+        folders: Vec<(PathBuf, bool)>,
         by: RootCheck,
     ) -> Vec<Effect> {
         if generation != self.scan_generation {
             return Vec::new();
         }
         let mut effects = Vec::new();
-        if !present {
-            self.saves.missing_folders.insert(folder.clone());
-        } else if self.saves.missing_folders.remove(&folder) {
-            effects.extend(self.saves.retry_folder(&folder));
+        let mut returned = false;
+        for (folder, present) in folders {
+            if !present {
+                self.saves.missing_folders.insert(folder);
+            } else if self.saves.missing_folders.contains(&folder) {
+                returned = true;
+                effects.extend(self.saves.retry_folder(&folder));
+            }
+        }
+        if returned || by == RootCheck::Focus {
             effects.extend(self.recheck());
+        }
+        if returned {
             self.thumbs
                 .retain(|_, thumb| !matches!(thumb, Thumb::Failed { .. }));
             effects.extend(self.refresh_thumbs());
-        } else if by == RootCheck::Focus {
-            effects.extend(self.recheck());
         }
         if by == RootCheck::Timer {
-            self.root_timers.remove(&folder);
-            effects.extend(self.check_root(RootCheck::Timer));
+            self.root_timer = false;
+            effects.extend(self.check_roots(RootCheck::Timer));
         }
         effects
     }
@@ -1764,7 +1771,7 @@ impl App {
         self.scan_warnings.clear();
         self.warned.clear();
         self.unknown_metadata.clear();
-        self.root_timers.clear();
+        self.root_timer = false;
         self.saves.close_source();
         self.library = Library::default();
         self.thumbs.clear();

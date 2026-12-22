@@ -348,7 +348,7 @@ impl App {
                 edits: sidecar.edits.ok(),
             }]));
         }
-        effects.extend(self.check_root(RootCheck::Timer));
+        effects.extend(self.check_roots(RootCheck::Timer));
         let settled = self.saves.unsaved.values().all(|u| u.failure.is_some());
         match self.quit {
             Some(Quit::Saving) if self.saves.is_empty() => effects.extend(self.exit()),

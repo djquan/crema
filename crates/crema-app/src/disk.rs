@@ -27,6 +27,17 @@ pub fn canonical_folder(path: &Path) -> Result<PathBuf, String> {
     Ok(canonical)
 }
 
+/// Each folder with whether it is there now.
+pub fn present(folders: Vec<PathBuf>) -> Vec<(PathBuf, bool)> {
+    folders
+        .into_iter()
+        .map(|folder| {
+            let present = folder.is_dir();
+            (folder, present)
+        })
+        .collect()
+}
+
 pub fn sidecar_mtime(asset: &Asset) -> Option<SystemTime> {
     fs::metadata(asset.sidecar_path())
         .and_then(|m| m.modified())

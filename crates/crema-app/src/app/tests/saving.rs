@@ -2,6 +2,8 @@
 //! survive a missing folder, and keep the window open at quit until they land or the user
 //! drops them. Writes go through the real writer onto real files.
 
+use crema_library::ActiveSource;
+
 use super::*;
 use crate::writer::Written;
 
@@ -1074,4 +1076,52 @@ fn an_ejected_folder_is_forgotten_with_its_source_unless_a_change_waits_for_it()
     h.flush_writes();
     assert!(h.app.saves().is_empty());
     assert_eq!(h.app.unavailable_notice(), None);
+}
+
+#[test]
+fn coming_back_to_the_window_reads_a_library_of_many_folders_once() {
+    let mut h = trash_harness();
+    let folders: Vec<TempDir> = ["b.jpg", "c.jpg", "d.jpg"]
+        .into_iter()
+        .map(|name| {
+            let dir = TempDir::new("one-of-many");
+            let pixel = image::Rgb([80, 90, 100]);
+            image::RgbImage::from_pixel(8, 8, pixel)
+                .save(dir.path().join(name))
+                .unwrap();
+            h.send(Message::FolderProbed {
+                path: dir.path().to_path_buf(),
+                is_folder: true,
+            });
+            dir
+        })
+        .collect();
+    h.send(Message::SelectSource(ActiveSource::AllPhotos));
+    assert_eq!(h.names().len(), 4);
+
+    h.rechecks.clear();
+    h.send(Message::WindowFocused);
+    assert_eq!(h.rechecks, [4]);
+
+    let ejected: Vec<(PathBuf, PathBuf)> = folders
+        .iter()
+        .map(|dir| {
+            (
+                dir.path().to_path_buf(),
+                dir.path().with_extension("ejected"),
+            )
+        })
+        .collect();
+    for (here, away) in &ejected {
+        fs::rename(here, away).unwrap();
+    }
+    h.tick_root();
+    assert_eq!(h.app.saves.missing_folders.len(), 3);
+    for (here, away) in &ejected {
+        fs::rename(away, here).unwrap();
+    }
+    h.rechecks.clear();
+    h.tick_root();
+    assert_eq!(h.rechecks, [4], "all three came back in one check");
+    assert_eq!(h.root_timers.len(), 1, "one timer for all of them");
 }

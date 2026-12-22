@@ -51,8 +51,10 @@ struct Harness {
     exits: usize,
     /// Exits that wait for nothing.
     exits_now: usize,
-    /// Timed checks of the open folder, run by `tick_root`.
-    root_timers: Vec<(u64, PathBuf)>,
+    /// Timed checks of the open folders, run by `tick_root`.
+    root_timers: Vec<(u64, Vec<PathBuf>)>,
+    /// How many files each reread of the library covered.
+    rechecks: Vec<usize>,
     /// When the notices on screen go away.
     notice_timers: Vec<(u64, Duration)>,
 }
@@ -101,6 +103,7 @@ impl Harness {
             exits: 0,
             exits_now: 0,
             root_timers: Vec::new(),
+            rechecks: Vec::new(),
             notice_timers: Vec::new(),
         };
         harness.perform(effects);
@@ -146,10 +149,13 @@ impl Harness {
                 Effect::Recheck {
                     generation,
                     entries,
-                } => self.send(Message::Reread {
-                    generation,
-                    read: disk::recheck(entries),
-                }),
+                } => {
+                    self.rechecks.push(entries.len());
+                    self.send(Message::Reread {
+                        generation,
+                        read: disk::recheck(entries),
+                    });
+                }
                 Effect::Write { .. } => self.writes.push(effect),
                 Effect::Thumbs { .. } => self.thumbs.push(effect),
                 Effect::Trash(assets) => self.trash.push(assets),
@@ -202,21 +208,20 @@ impl Harness {
                 Effect::Unfocus => self.unfocuses += 1,
                 Effect::RetryWrites { round, after } => self.retries.push((round, after)),
                 Effect::FlushWrites => self.flushes += 1,
-                Effect::CheckRoot {
+                Effect::CheckRoots {
                     generation,
-                    folder,
+                    folders,
                     by: RootCheck::Focus,
-                } => self.send(Message::RootChecked {
+                } => self.send(Message::RootsChecked {
                     generation,
-                    present: folder.is_dir(),
-                    folder,
+                    folders: disk::present(folders),
                     by: RootCheck::Focus,
                 }),
-                Effect::CheckRoot {
+                Effect::CheckRoots {
                     generation,
-                    folder,
+                    folders,
                     by: RootCheck::Timer,
-                } => self.root_timers.push((generation, folder)),
+                } => self.root_timers.push((generation, folders)),
                 Effect::ExpireNotice { serial, after } => self.notice_timers.push((serial, after)),
                 Effect::PickFolder => {}
                 Effect::ProbeFolder(path) => match disk::canonical_folder(&path) {
@@ -255,11 +260,10 @@ impl Harness {
 
     /// Fires the timed folder checks waiting now.
     fn tick_root(&mut self) {
-        for (generation, folder) in std::mem::take(&mut self.root_timers) {
-            self.send(Message::RootChecked {
+        for (generation, folders) in std::mem::take(&mut self.root_timers) {
+            self.send(Message::RootsChecked {
                 generation,
-                present: folder.is_dir(),
-                folder,
+                folders: disk::present(folders),
                 by: RootCheck::Timer,
             });
         }

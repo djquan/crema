@@ -389,16 +389,15 @@ impl Shell {
                 }
                 Task::none()
             }
-            Effect::CheckRoot {
+            Effect::CheckRoots {
                 generation,
-                folder,
+                folders,
                 by,
-            } => background("checking the folder", move || {
+            } => background("checking the folders", move || {
                 thread::sleep(by.delay());
-                Some(Event::App(Message::RootChecked {
+                Some(Event::App(Message::RootsChecked {
                     generation,
-                    present: folder.is_dir(),
-                    folder,
+                    folders: disk::present(folders),
                     by,
                 }))
             }),

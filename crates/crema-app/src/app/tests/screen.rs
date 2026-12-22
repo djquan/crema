@@ -274,10 +274,9 @@ fn the_trash_dialog_names_the_files() {
 fn an_unavailable_folder_does_not_hide_an_error() {
     let mut app = big_library(20);
     let generation = app.scan_generation;
-    app.update(Message::RootChecked {
+    app.update(Message::RootsChecked {
         generation,
-        folder: "/big".into(),
-        present: false,
+        folders: vec![("/big".into(), false)],
         by: RootCheck::Focus,
     });
     let mut screen = Screen::new(app);

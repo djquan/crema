@@ -98,7 +98,7 @@ pub(super) fn background(message: &Message) -> bool {
             | Message::Reread { .. }
             | Message::Trashed(_)
             | Message::Failed(_)
-            | Message::RootChecked { .. }
+            | Message::RootsChecked { .. }
             | Message::WindowResized(_)
             | Message::WindowMoved(_)
             | Message::WindowFocused
