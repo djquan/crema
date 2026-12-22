@@ -25,7 +25,7 @@ fn listed() -> bool {
     true
 }
 
-/// The plain files of one directory, sorted. `dir` is canonical and every path is `dir`
+/// The regular files of one directory, sorted. `dir` is canonical and every path is `dir`
 /// joined with a file name, so an asset's id does not depend on how its root was spelled.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Listing {
@@ -132,6 +132,8 @@ impl Iterator for Walk {
     }
 }
 
+/// The regular files and the folders in `dir`, sorted, with symlinks followed. A pipe, socket,
+/// or device is neither, whatever its name, and opening one could wait forever.
 fn list(dir: &Path) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     let mut files = Vec::new();
     let mut subdirs = Vec::new();
@@ -141,13 +143,20 @@ fn list(dir: &Path) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
             continue;
         }
         let path = entry.path();
-        let is_dir = match entry.file_type()? {
-            t if t.is_symlink() => path.is_dir(),
-            t => t.is_dir(),
-        };
-        if is_dir {
+        let mut kind = entry.file_type()?;
+        if kind.is_symlink() {
+            match fs::metadata(&path) {
+                Ok(target) => kind = target.file_type(),
+                // Listed, so that the scan names the photo it cannot reach.
+                Err(_) => {
+                    files.push(path);
+                    continue;
+                }
+            }
+        }
+        if kind.is_dir() {
             subdirs.push(path);
-        } else {
+        } else if kind.is_file() {
             files.push(path);
         }
     }

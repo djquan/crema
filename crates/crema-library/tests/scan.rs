@@ -86,6 +86,41 @@ fn walks_depth_first_in_name_order_and_skips_hidden_entries() {
     );
 }
 
+/// Opening a named pipe waits for a writer that never comes, so one with a photo's name in an
+/// unpacked archive must not reach the reader.
+#[test]
+fn only_regular_files_are_listed() {
+    let dir = TempDir::new("special");
+    let real = dir.write("real/a.png", b"x");
+    let pipe = dir.path().join("pipe.jpg");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&pipe)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let _socket = std::os::unix::net::UnixListener::bind(dir.path().join("socket.png")).unwrap();
+    let link = |target: &Path, name| {
+        std::os::unix::fs::symlink(target, dir.path().join(name)).unwrap();
+    };
+    link(&pipe, "to-pipe.jpg");
+    link(Path::new("/dev/zero"), "to-device.tif");
+    link(&real, "to-photo.png");
+    link(&dir.path().join("gone.png"), "to-nothing.png");
+
+    let root = [root(dir.path(), false)];
+    assert_eq!(
+        walked(&root)[0].1,
+        ["to-nothing.png", "to-photo.png"],
+        "a dangling link stays, so the scan can name it"
+    );
+    let batches = scan_all(&root);
+    assert_eq!(by_name(&batches).len(), 1);
+    assert!(batches[0].warnings.iter().any(
+        |w| w.path.ends_with("to-nothing.png") && matches!(w.problem, Problem::Unstattable(_))
+    ));
+    assert!(crema_library::asset_of(&pipe).is_err());
+}
+
 #[test]
 fn subfolders_off_lists_only_the_root() {
     let dir = tree();
