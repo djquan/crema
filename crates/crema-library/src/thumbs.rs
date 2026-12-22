@@ -6,9 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::UNIX_EPOCH;
 
 use crema_core::{Asset, EditParams, File, Format, Orientation};
-use crema_io::{
-    DecodeError, Extent, decode_extent, embedded_preview, encoded_preview, write_atomically,
-};
+use crema_io::{DecodeError, Extent, decode_extent, embedded_preview, encoded_preview};
 use crema_pipeline::{OutputSpec, orient, render};
 use image::codecs::jpeg::JpegEncoder;
 use image::{DynamicImage, RgbImage, RgbaImage, metadata};
@@ -187,7 +185,7 @@ impl ThumbCache {
             source,
         };
         fs::create_dir_all(&self.dir).map_err(io_error)?;
-        write_atomically(path, &encoded).map_err(io_error)
+        thumb_files::write(path, &encoded).map_err(io_error)
     }
 }
 

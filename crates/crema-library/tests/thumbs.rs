@@ -442,6 +442,27 @@ fn a_cache_entry_that_is_cut_short_oversized_or_not_a_file_is_made_again() {
     assert_eq!(fs::read(&elsewhere).unwrap(), whole);
 }
 
+#[test]
+fn a_damaged_entry_marked_read_only_is_replaced_and_no_other_file_is_left() {
+    let setup = Setup::new();
+    let cache = setup.cache();
+    let photo = setup.files.path().join("photo.png");
+    RgbImage::new(30, 20).save(&photo).unwrap();
+    let asset = group_into_assets([photo]).remove(0);
+    let edits = EditParams::default();
+    make(&cache, &asset, &edits);
+    let path = cache.path_for(&asset, &edits).unwrap();
+    fs::write(&path, b"torn by a power cut").unwrap();
+    let mut permissions = fs::metadata(&path).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&path, permissions).unwrap();
+
+    let made = make(&cache, &asset, &edits);
+    assert_eq!((made.source, made.not_cached), (ThumbSource::Encoded, None));
+    assert_eq!(make(&cache, &asset, &edits).source, ThumbSource::Cache);
+    assert_eq!(setup.cached_files(), [path]);
+}
+
 #[cfg(unix)]
 #[test]
 fn replacing_a_cache_symlink_never_changes_the_original_it_points_to() {
