@@ -495,7 +495,7 @@ fn a_folder_that_vanishes_shows_unavailable_on_focus_and_recovers_on_the_timer()
     let away = eject(&h);
 
     h.send(Message::WindowFocused);
-    let notice = h.app.unsaved_notice().unwrap_or_default();
+    let notice = h.app.unavailable_notice().unwrap_or_default();
     assert!(
         notice.contains("is unavailable"),
         "known without a write: {notice:?}"
@@ -511,7 +511,7 @@ fn a_folder_that_vanishes_shows_unavailable_on_focus_and_recovers_on_the_timer()
     assert!(!h.root_timers.is_empty(), "the timer keeps checking");
     h.flush_writes();
     assert!(h.app.saves().is_empty(), "{:?}", h.app.unsaved_notice());
-    assert_eq!(h.app.unsaved_notice(), None);
+    assert_eq!(h.app.unavailable_notice(), None);
     assert_eq!(rating_on_disk(&h, A), 2, "the waiting change saved");
 }
 
@@ -520,11 +520,11 @@ fn the_timer_alone_finds_a_vanished_folder() {
     let mut h = Harness::fixtures();
     let away = eject(&h);
     h.tick_root();
-    let notice = h.app.unsaved_notice().unwrap_or_default();
+    let notice = h.app.unavailable_notice().unwrap_or_default();
     assert!(notice.contains("is unavailable"), "{notice:?}");
     fs::rename(&away, h.dir.path()).unwrap();
     h.send(Message::WindowFocused);
-    assert_eq!(h.app.unsaved_notice(), None, "focus finds it back too");
+    assert_eq!(h.app.unavailable_notice(), None, "focus finds it back too");
 }
 
 #[test]
@@ -1038,4 +1038,40 @@ fn a_quit_waiting_for_a_write_that_never_ends_can_be_called_off_or_forced() {
     assert_eq!(h.exits, 1, "the changes are left, the settings still save");
     h.key("cmd+d");
     assert_eq!(h.exits_now, 1, "and those can be left too");
+}
+
+/// The app with the folder of `h` and another one, `other`, that stays.
+fn with_another_folder(h: &mut Harness) -> TempDir {
+    let other = TempDir::new("other");
+    h.send(Message::FolderProbed {
+        path: other.path().to_path_buf(),
+        is_folder: true,
+    });
+    h.send(Message::SelectFolder(0));
+    other
+}
+
+#[test]
+fn an_ejected_folder_is_forgotten_with_its_source_unless_a_change_waits_for_it() {
+    let mut h = trash_harness();
+    let _other = with_another_folder(&mut h);
+    let away = eject(&h);
+    h.tick_root();
+    assert!(h.app.unavailable_notice().is_some());
+    h.send(Message::SelectFolder(1));
+    assert_eq!(h.app.unavailable_notice(), None);
+
+    fs::rename(&away, h.dir.path()).unwrap();
+    h.send(Message::SelectFolder(0));
+    let away = eject(&h);
+    h.tick_root();
+    rate(&mut h, &[A], "4");
+    h.send(Message::SelectFolder(1));
+    assert!(h.app.unsaved_notice().unwrap().contains("is unavailable"));
+
+    fs::rename(&away, h.dir.path()).unwrap();
+    h.tick_root();
+    h.flush_writes();
+    assert!(h.app.saves().is_empty());
+    assert_eq!(h.app.unavailable_notice(), None);
 }

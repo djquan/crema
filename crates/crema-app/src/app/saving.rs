@@ -174,8 +174,21 @@ impl Saves {
         self.retry_matching(Some(folder))
     }
 
-    pub(super) fn begin_scan(&mut self) {
+    /// Whether a change waits for `folder` to come back.
+    fn waits_for(&self, folder: &Path) -> bool {
+        self.failed()
+            .any(|unsaved| unsaved.asset.primary().path().starts_with(folder))
+    }
+
+    /// Forgets what belongs to the open source alone. A missing folder stays known only
+    /// for the changes that wait for it.
+    pub(super) fn close_source(&mut self) {
         self.saved.clear();
+        let missing = std::mem::take(&mut self.missing_folders);
+        self.missing_folders = missing
+            .into_iter()
+            .filter(|folder| self.waits_for(folder))
+            .collect();
     }
 
     pub(super) fn overlay(&self, arrival: &mut crate::library::Arrival) {
@@ -438,23 +451,26 @@ impl App {
         self.settings_error = Some(reason);
     }
 
-    /// `3 changes not saved: Read-only file system (os error 30)`, or the missing folder.
+    /// `3 changes not saved: Read-only file system (os error 30)`, or the missing folder
+    /// they wait for.
     pub fn unsaved_notice(&self) -> Option<String> {
         let failed = self.saves.failed().count();
+        if failed == 0 {
+            return None;
+        }
         let noun = if failed == 1 { "change" } else { "changes" };
         let count = super::thousands(failed);
-        if let Some(folder) = self.saves.missing_folders.first() {
-            if failed == 0 {
-                return Some(format!("{} is unavailable", folder.display()));
-            }
+        if let Some(folder) = self
+            .saves
+            .missing_folders
+            .iter()
+            .find(|folder| self.saves.waits_for(folder))
+        {
             let wait = if failed == 1 { "waits" } else { "wait" };
             return Some(format!(
                 "{} is unavailable; {count} {noun} {wait} to be saved",
                 folder.display()
             ));
-        }
-        if failed == 0 {
-            return None;
         }
         let reasons = self.saves.reasons();
         let (reason, _) = &reasons[0];
@@ -464,5 +480,11 @@ impl App {
             n => format!(" (and {} other errors)", n - 1),
         };
         Some(format!("{count} {noun} not saved: {reason}{more}"))
+    }
+
+    /// Names a folder that is gone while nothing waits for it.
+    pub fn unavailable_notice(&self) -> Option<String> {
+        let folder = self.saves.missing_folders.first()?;
+        Some(format!("{} is unavailable", folder.display()))
     }
 }

@@ -606,7 +606,7 @@ impl App {
         let warned = activity.is_empty() && !self.scan_warnings.is_empty();
         let status = self.status();
         let room = status_side_width(self.main_width(), &status);
-        let notice = |words: String, color: Color, press: Message| -> Element<'_, Message> {
+        let notice = |words: String, color: Color, press: Option<Message>| -> Element<'_, Message> {
             tooltip(
                 button(
                     text(clipped(&words, room))
@@ -614,7 +614,7 @@ impl App {
                         .color(color)
                         .wrapping(Wrapping::None),
                 )
-                .on_press(press)
+                .on_press_maybe(press)
                 .padding([2, 6])
                 .style(style::flat),
                 container(text(words).size(11))
@@ -626,13 +626,16 @@ impl App {
             .into()
         };
         let right: Element<'_, Message> = match (self.unsaved_notice(), &self.notice) {
-            (Some(unsaved), _) => notice(unsaved, style::REJECT, Message::ShowUnsaved),
+            (Some(unsaved), _) => notice(unsaved, style::REJECT, Some(Message::ShowUnsaved)),
             (None, Some(said)) => notice(
                 said.words.clone(),
                 style::severity(said.severity),
-                Message::DismissNotice,
+                Some(Message::DismissNotice),
             ),
-            (None, None) => Space::new().into(),
+            (None, None) => match self.unavailable_notice() {
+                Some(words) => notice(words, style::REJECT, None),
+                None => Space::new().into(),
+            },
         };
         container(
             row![

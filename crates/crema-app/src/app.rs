@@ -1765,7 +1765,7 @@ impl App {
         self.warned.clear();
         self.unknown_metadata.clear();
         self.root_timers.clear();
-        self.saves.begin_scan();
+        self.saves.close_source();
         self.library = Library::default();
         self.thumbs.clear();
         self.thumb_seen.clear();

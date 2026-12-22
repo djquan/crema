@@ -269,3 +269,19 @@ fn the_trash_dialog_names_the_files() {
     assert_eq!(texts[at + 5], "IMG_00004.jpg");
     assert_eq!(texts[at + 6], "and 15 more");
 }
+
+#[test]
+fn an_unavailable_folder_does_not_hide_an_error() {
+    let mut app = big_library(20);
+    let generation = app.scan_generation;
+    app.update(Message::RootChecked {
+        generation,
+        folder: "/big".into(),
+        present: false,
+        by: RootCheck::Focus,
+    });
+    let mut screen = Screen::new(app);
+    assert!(screen.texts().contains(&"/big is unavailable".into()));
+    screen.send(Message::Failed("the export crashed".into()));
+    assert!(screen.texts().contains(&"the export crashed".into()));
+}
