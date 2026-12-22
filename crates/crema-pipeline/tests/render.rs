@@ -999,44 +999,12 @@ fn histogram_counts_every_rendered_pixel() {
 }
 
 #[test]
-fn clip_mask_marks_exactly_pixels_at_or_above_white() {
-    let below = 1.0f32.next_down();
-    let above = 1.0f32.next_up();
-    let values = [0.0, 0.5, below, 1.0, above, 7.0];
+fn clip_mask_marks_exactly_the_pixels_that_come_out_white() {
+    let values = [0.0, 0.5, 0.99, 1.0, 1.5, 40.0];
     let pixels: Vec<[f32; 3]> = (0..values.len().pow(3))
         .map(|i| [values[i % 6], values[i / 6 % 6], values[i / 36]])
         .collect();
     let src = LinearImage::new(36, 6, pixels).unwrap();
-    let expect = |img: &LinearImage, mask: &crema_pipeline::ClipMask| {
-        assert_eq!((mask.width(), mask.height()), (img.width, img.height));
-        let mut count = 0;
-        for (i, p) in img.pixels.iter().enumerate() {
-            let want = p.iter().any(|v| *v >= 1.0);
-            count += usize::from(want);
-            assert_eq!(
-                mask.is_clipped(i as u32 % img.width, i as u32 / img.width),
-                want,
-                "{p:?}"
-            );
-        }
-        assert_eq!(mask.count(), count);
-    };
-    expect(
-        &src,
-        &render(&src, &EditParams::default(), OutputSpec::Full).clipped,
-    );
-    expect(
-        &src,
-        &render16(&src, &EditParams::default(), OutputSpec::Full).clipped,
-    );
-    for look in looks() {
-        let scene = src.clone().with_referred(Referred::Scene(look));
-        expect(
-            &scene,
-            &render(&scene, &EditParams::default(), OutputSpec::Full).clipped,
-        );
-    }
-
     let mut rng = Rng::new(10);
     let wide = noise_image(&mut rng, 131, 9);
     let edits = EditParams {
@@ -1050,10 +1018,39 @@ fn clip_mask_marks_exactly_pixels_at_or_above_white() {
         }),
         ..EditParams::default()
     };
-    expect(
-        &render_linear(&wide, &edits, OutputSpec::Full),
-        &render(&wide, &edits, OutputSpec::Full).clipped,
-    );
+    let expect = |image: &LinearImage, edits: &EditParams| {
+        let eight = render(image, edits, OutputSpec::Full);
+        let mut count = 0;
+        for (i, p) in eight.rgba8.as_chunks::<4>().0.iter().enumerate() {
+            let white = p[..3].contains(&255);
+            count += usize::from(white);
+            let (x, y) = (i as u32 % image.width, i as u32 / image.width);
+            assert_eq!(
+                eight.clipped.is_clipped(x, y),
+                white,
+                "{:?}",
+                image.pixels[i]
+            );
+        }
+        assert_eq!(eight.clipped.count(), count);
+        assert!(0 < count && count < image.pixels.len(), "{count}");
+        assert_eq!(
+            render16(image, edits, OutputSpec::Full).clipped,
+            eight.clipped
+        );
+    };
+    expect(&src, &EditParams::default());
+    expect(&wide, &edits);
+    let raw = Referred::Scene(BaseLook::default());
+    expect(&src.clone().with_referred(raw), &EditParams::default());
+}
+
+#[test]
+fn a_raw_highlight_the_look_still_holds_is_not_called_clipped() {
+    let scene = row(vec![[1.0; 3], [2.0; 3]]).with_referred(Referred::Scene(BaseLook::default()));
+    let out = render(&scene, &EditParams::default(), OutputSpec::Full);
+    assert!(out.rgba8[0] < out.rgba8[4] && out.rgba8[4] < 255);
+    assert_eq!(out.clipped.count(), 0);
 }
 
 #[test]

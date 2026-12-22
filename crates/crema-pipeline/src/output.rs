@@ -28,8 +28,7 @@ impl Histogram {
     }
 }
 
-/// One bit per pixel, set where any channel of the final linear value is at or above 1.0
-/// and so clips to white on output.
+/// One bit per pixel, set where any channel comes out white, 255 of 255, on output.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClipMask {
     width: u32,
@@ -79,6 +78,9 @@ fn transfer(referred: Referred) -> Cow<'static, SqrtLut<1>> {
     }
 }
 
+/// Encoded values from here up round to 255 in 8 bits.
+const WHITE: f32 = 254.5 / 255.0;
+
 pub struct Encoded<T> {
     pub samples: Vec<T>,
     pub histogram: Histogram,
@@ -112,12 +114,13 @@ fn finish<T: Copy + Send + Sync, const C: usize>(
                 || Box::new(Histogram::empty()),
                 |mut hist, ((out, mask), row)| {
                     for (x, (o, p)) in out.as_chunks_mut::<C>().0.iter_mut().zip(row).enumerate() {
+                        let encoded = p.map(|v| transfer.sample(v)[0]);
                         for c in 0..3 {
-                            let q = quantize(transfer.sample(p[c])[0]);
+                            let q = quantize(encoded[c]);
                             o[c] = q;
                             hist.channels[c][bin(q)] += 1;
                         }
-                        let clipped = p[0] >= 1.0 || p[1] >= 1.0 || p[2] >= 1.0;
+                        let clipped = encoded.iter().any(|v| *v >= WHITE);
                         mask[x / 64] |= u64::from(clipped) << (x % 64);
                         paint(o, clipped);
                     }
@@ -230,7 +233,11 @@ mod tests {
             );
         }
         assert_eq!(out.samples[0], 0);
-        assert_eq!(out.clipped.count(), 2, "sensor white and above still clip");
+        assert_eq!(
+            out.clipped.count(),
+            0,
+            "the look holds every one below white"
+        );
     }
 
     #[test]

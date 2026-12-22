@@ -109,11 +109,9 @@ struct Metrics {
 impl Metrics {
     fn read(output: &Render16Output, chroma_pixels: &[usize]) -> Self {
         let mut values = Vec::with_capacity(output.rgb16.len() / 3);
-        let mut clipped = 0usize;
         let mut black = 0usize;
         for p in output.rgb16.as_chunks::<3>().0 {
             values.push(encode(f64::from(luma(linear_rgb(p)))));
-            clipped += usize::from(p.contains(&u16::MAX));
             black += usize::from(*p == [0, 0, 0]);
         }
         values.sort_unstable_by(f64::total_cmp);
@@ -127,7 +125,7 @@ impl Metrics {
             / chroma_pixels.len().max(1) as f64;
         Self {
             q,
-            clipped: clipped as f64 / count as f64,
+            clipped: output.clipped.count() as f64 / count as f64,
             black: black as f64 / count as f64,
             saturation,
         }
@@ -393,7 +391,5 @@ mod tests {
         let middle_gray = encode(0.18);
         assert!((metrics.q[2] - middle_gray).abs() < 2.0 / 65535.0);
         assert_eq!(metrics.clipped, 0.0);
-        let render = render16(&image, &EditParams::default(), OutputSpec::Full);
-        assert_eq!(render.clipped.count(), 1);
     }
 }
