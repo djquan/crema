@@ -4,16 +4,17 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs;
+use std::ops::ControlFlow;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crema_core::{Asset, AssetId, EditParams};
 use crema_library::{
-    Config, ConfigLease, JobPanicked, PriorityPool, ThumbCache, ThumbError, Thumbnail, Work,
+    Config, ConfigLease, JobPanicked, PriorityPool, Root, ThumbCache, ThumbError, Thumbnail, Work,
     export_batch, panic_message, thumb_workers,
 };
 use iced::futures::channel::{mpsc, oneshot};
@@ -117,6 +118,8 @@ pub struct Shell {
     view_time: Cell<Duration>,
     /// The cancel flag of each export batch still running.
     exports: HashMap<u64, Arc<AtomicBool>>,
+    /// The generation `App` still wants batches of; a scan of another one stops.
+    wanted_scan: Arc<AtomicU64>,
 }
 
 #[derive(Clone, Debug)]
@@ -169,6 +172,7 @@ impl Shell {
         if let Some(notice) = options.notice {
             app.tell(Severity::Error, notice);
         }
+        let wanted_scan = Arc::new(AtomicU64::new(app.scan_generation));
         let mut shell = Shell {
             app,
             pool,
@@ -180,6 +184,7 @@ impl Shell {
             script: options.script,
             view_time: Cell::new(Duration::ZERO),
             exports: HashMap::new(),
+            wanted_scan,
         };
         let mut tasks = vec![
             Task::run(thumb_rx, Event::App),
@@ -309,6 +314,8 @@ impl Shell {
 
     fn dispatch(&mut self, message: Message) -> Task<Event> {
         let effects = self.app.update(message);
+        self.wanted_scan
+            .store(self.app.scan_generation, Ordering::Relaxed);
         let live = self.app.live_sessions();
         self.decoder.watch(&live);
         self.renderer.watch(&live);
@@ -319,16 +326,10 @@ impl Shell {
         match effect {
             Effect::Scan { generation, roots } => {
                 let (tx, rx) = mpsc::unbounded();
+                let wanted = self.wanted_scan.clone();
                 thread::spawn(move || {
                     let scanned = panic::catch_unwind(AssertUnwindSafe(|| {
-                        crema_library::scan(&roots, |batch| {
-                            let (arrivals, warnings) = disk::arrivals(batch);
-                            let _ = tx.unbounded_send(Message::Scanned {
-                                generation,
-                                arrivals,
-                                warnings,
-                            });
-                        })
+                        scan_batches(&roots, generation, &wanted, &tx)
                     }));
                     if let Err(payload) = scanned {
                         let message = panic_message(payload.as_ref());
@@ -657,6 +658,28 @@ pub(crate) fn trash_end(
     }))
 }
 
+/// Sends the photos under `roots` batch by batch while `wanted` is still this `generation`.
+fn scan_batches(
+    roots: &[Root],
+    generation: u64,
+    wanted: &AtomicU64,
+    tx: &mpsc::UnboundedSender<Message>,
+) {
+    crema_library::scan(roots, |batch| {
+        let (arrivals, warnings) = disk::arrivals(batch);
+        let _ = tx.unbounded_send(Message::Scanned {
+            generation,
+            arrivals,
+            warnings,
+        });
+        if wanted.load(Ordering::Relaxed) == generation {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
+        }
+    });
+}
+
 /// Runs `work` on a thread of its own and delivers what it returns. A panic arrives as a
 /// notice that `what` failed, so a message the app waits for is never silently lost.
 fn background(
@@ -693,7 +716,7 @@ fn save_png(path: &Path, shot: &Screenshot) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use crema_io::{ExportFormat, JpegQuality};
-    use crema_library::ExportSettings;
+    use crema_library::{ActiveSource, ExportSettings};
 
     use super::*;
     use crate::testing::TempDir;
@@ -740,6 +763,49 @@ mod tests {
         });
         assert!(matches!(done, Some(Event::App(Message::RetryWrites(3)))));
         assert!(contained("saving settings", || None).is_none());
+    }
+
+    #[test]
+    fn opening_another_folder_stops_the_scan_of_the_last() {
+        use iced::futures::StreamExt;
+        let dir = TempDir::new("shell-scan");
+        for name in ["a", "b", "c"] {
+            let folder = dir.path().join(name);
+            fs::create_dir(&folder).unwrap();
+            image::RgbImage::new(4, 4)
+                .save(folder.join("photo.png"))
+                .unwrap();
+        }
+        let root = |path: &Path| Root {
+            path: path.to_path_buf(),
+            subfolders: true,
+        };
+        let options = Options {
+            open: Vec::new(),
+            config_lease: None,
+            thumbs: dir.path().join("thumbs"),
+            window: Size::new(800.0, 600.0),
+            script: None,
+            notice: None,
+        };
+        let config = Config {
+            roots: vec![root(dir.path()), root(&dir.path().join("c"))],
+            ..Config::default()
+        };
+        let (mut shell, _) = Shell::new(options, config);
+        let batches = |shell: &Shell, generation| {
+            let (tx, rx) = mpsc::unbounded();
+            scan_batches(&[root(dir.path())], generation, &shell.wanted_scan, &tx);
+            drop(tx);
+            iced::futures::executor::block_on(rx.count())
+        };
+        let first = shell.app.scan_generation;
+        assert_eq!(batches(&shell, first), 3);
+        let folder = ActiveSource::Folder(dir.path().join("c"));
+        let _ = shell.update(Event::App(Message::SelectSource(folder)));
+        assert_ne!(shell.app.scan_generation, first);
+        assert_eq!(batches(&shell, first), 1);
+        assert_eq!(batches(&shell, shell.app.scan_generation), 3);
     }
 
     #[test]

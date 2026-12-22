@@ -2,12 +2,13 @@ mod common;
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 use common::TempDir;
 use crema_core::{Asset, AssetId, CaptureTime, EditParams, Flag, KeywordPath, Rating};
 use crema_io::xmp::{self, KeywordChange, SidecarChange};
-use crema_library::{DirBatch, Problem, Root, Scanned, scan, walk};
+use crema_library::{BATCH_ASSETS, DirBatch, Problem, Root, Scanned, scan, walk};
 
 fn keywords(texts: &[&str]) -> BTreeSet<KeywordPath> {
     texts
@@ -42,7 +43,10 @@ fn walked(roots: &[Root]) -> Vec<(PathBuf, Vec<String>)> {
 
 fn scan_all(roots: &[Root]) -> Vec<DirBatch> {
     let mut batches = Vec::new();
-    scan(roots, |batch| batches.push(batch));
+    scan(roots, |batch| {
+        batches.push(batch);
+        ControlFlow::Continue(())
+    });
     batches
 }
 
@@ -298,6 +302,7 @@ fn batches_arrive_per_directory_in_walk_order() {
     scan(&[root(dir.path(), true)], |batch| {
         assert!(batch.warnings.is_empty(), "{:?}", batch.warnings);
         seen.push((batch.dir, batch.assets.len()));
+        ControlFlow::Continue(())
     });
     let d = dir.path();
     assert_eq!(
@@ -309,6 +314,37 @@ fn batches_arrive_per_directory_in_walk_order() {
             (d.join("b/c"), 1),
         ]
     );
+}
+
+#[test]
+fn a_scan_told_to_stop_reads_no_further_batch() {
+    let dir = TempDir::new("stopped");
+    for n in 0..=BATCH_ASSETS {
+        dir.write(&format!("a/{n:04}.png"), b"");
+    }
+    dir.write("b/later.png", b"");
+    let gone = root(&dir.path().join("gone"), true);
+    let roots = [gone, root(dir.path(), true)];
+    let batches_before = |stop_at: usize| {
+        let mut batches = 0;
+        scan(&roots, |_| {
+            batches += 1;
+            if batches == stop_at {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        batches
+    };
+    assert_eq!(batches_before(usize::MAX), 4, "one per folder, one split");
+    for (stop_at, after) in [
+        (1, "a folder that cannot be listed"),
+        (2, "part of a folder"),
+        (3, "a whole folder"),
+    ] {
+        assert_eq!(batches_before(stop_at), stop_at, "stopped after {after}");
+    }
 }
 
 #[test]
@@ -610,7 +646,7 @@ fn a_large_directory_arrives_in_bounded_batches_in_name_order() {
     image::RgbImage::new(1, 1)
         .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
         .unwrap();
-    let total = 2 * crema_library::BATCH_ASSETS + 88;
+    let total = 2 * BATCH_ASSETS + 88;
     for n in 0..total {
         dir.write(&format!("{n:04}.png"), &png);
     }

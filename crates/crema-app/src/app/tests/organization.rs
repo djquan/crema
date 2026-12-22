@@ -198,7 +198,8 @@ fn a_late_scan_cannot_undo_a_pending_or_just_saved_change() {
     let mut h = photos();
     let mut arrivals = Vec::new();
     crema_library::scan(&h.app.config.roots, |batch| {
-        arrivals.extend(disk::arrivals(batch).0)
+        arrivals.extend(disk::arrivals(batch).0);
+        ControlFlow::Continue(())
     });
     h.click(0, Mods::NONE);
     let id = h.app.selection.focus().unwrap();
@@ -358,7 +359,10 @@ fn scan_arrivals_keep_the_sidecar_timestamp_captured_with_the_read() {
     let h = photos();
     let asset = h.app.library.asset(h.id("one.jpg")).unwrap();
     let mut batches = Vec::new();
-    crema_library::scan(&h.app.config.roots, |batch| batches.push(batch));
+    crema_library::scan(&h.app.config.roots, |batch| {
+        batches.push(batch);
+        ControlFlow::Continue(())
+    });
     xmp::write(
         asset,
         &SidecarChange {

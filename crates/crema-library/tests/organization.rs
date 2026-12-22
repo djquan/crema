@@ -142,7 +142,8 @@ fn manual_membership_resolves_either_file_of_a_new_raw_jpeg_pair() {
     let mut found = Vec::new();
     let source = ActiveSource::Album(id);
     crema_library::scan(&config.organization.roots(&source, &[]), |batch| {
-        found.extend(batch.assets)
+        found.extend(batch.assets);
+        std::ops::ControlFlow::Continue(())
     });
     assert_eq!(found.len(), 1);
     assert!(found[0].asset.files().any(|f| f.path() == jpeg));

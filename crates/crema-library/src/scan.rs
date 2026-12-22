@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 use crema_core::{Asset, AssetMeta, EditParams, fold_name, group_into_assets};
@@ -199,16 +200,20 @@ pub fn asset_of(path: &Path) -> io::Result<Option<Asset>> {
 
 /// Walks `roots` and hands each directory's assets to `on_batch` as they are read, at most
 /// `BATCH_ASSETS` at a time, so a caller can show results before the whole library is read.
-/// Metadata within a batch is read in parallel. An empty directory produces no batch.
-pub fn scan(roots: &[Root], mut on_batch: impl FnMut(DirBatch)) {
+/// Metadata within a batch is read in parallel. An empty directory produces no batch. The scan
+/// ends early, reading nothing more, when `on_batch` breaks.
+pub fn scan(roots: &[Root], mut on_batch: impl FnMut(DirBatch) -> ControlFlow<()>) {
     for listing in walk(roots) {
-        match listing {
+        let next = match listing {
             Ok(listing) => scan_dir(listing, &mut on_batch),
             Err(warning) => on_batch(DirBatch {
                 dir: warning.path.clone(),
                 assets: Vec::new(),
                 warnings: vec![warning],
             }),
+        };
+        if next.is_break() {
+            return;
         }
     }
 }
@@ -217,7 +222,10 @@ pub fn scan(roots: &[Root], mut on_batch: impl FnMut(DirBatch)) {
 /// this many assets rather than all at once.
 pub const BATCH_ASSETS: usize = 256;
 
-fn scan_dir(listing: Listing, on_batch: &mut impl FnMut(DirBatch)) {
+fn scan_dir(
+    listing: Listing,
+    on_batch: &mut impl FnMut(DirBatch) -> ControlFlow<()>,
+) -> ControlFlow<()> {
     let mut assets = group_into_assets(listing.files).into_iter().peekable();
     while assets.peek().is_some() {
         let chunk: Vec<Asset> = assets.by_ref().take(BATCH_ASSETS).collect();
@@ -233,8 +241,9 @@ fn scan_dir(listing: Listing, on_batch: &mut impl FnMut(DirBatch)) {
             dir: listing.dir.clone(),
             assets: scanned,
             warnings,
-        });
+        })?;
     }
+    ControlFlow::Continue(())
 }
 
 /// Rating, flag, keywords, and edits from the sidecar (or the embedded packet), capture date and camera

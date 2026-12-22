@@ -1,4 +1,5 @@
 use std::fs;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -121,6 +122,7 @@ impl Harness {
                             arrivals,
                             warnings,
                         });
+                        ControlFlow::Continue(())
                     });
                     messages.push(Message::ScanFinished { generation });
                     for message in messages {
@@ -1278,7 +1280,10 @@ fn a_failed_thumbnail_is_asked_for_again_when_its_asset_changes() {
     let rescan = |h: &mut Harness| {
         let roots = vec![h.app.config.roots[0].clone()];
         let mut arrivals = Vec::new();
-        crema_library::scan(&roots, |batch| arrivals.extend(disk::arrivals(batch).0));
+        crema_library::scan(&roots, |batch| {
+            arrivals.extend(disk::arrivals(batch).0);
+            ControlFlow::Continue(())
+        });
         h.send(Message::Scanned {
             generation: h.app.scan_generation,
             arrivals,

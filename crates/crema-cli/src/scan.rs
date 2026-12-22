@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -87,6 +88,7 @@ fn library_scan(roots: &[Root]) -> LibraryScan {
                 .entry(problem_label(&warning.problem))
                 .or_default() += 1;
         }
+        ControlFlow::Continue(())
     });
     scan.took = started.elapsed();
     scan.first_batch = first_batch.unwrap_or_default();

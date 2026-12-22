@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -54,6 +55,7 @@ pub fn run(dir: &Path, cache: Option<&Path>) -> Result<(), String> {
             *warnings.entry(problem_label(&warning.problem)).or_default() += 1;
         }
         jobs.extend(batch.assets.into_iter().map(|s| (s.asset, s.meta.edits)));
+        ControlFlow::Continue(())
     });
     let scanned = started.elapsed();
 
