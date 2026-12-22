@@ -4,6 +4,7 @@ mod scan;
 mod tag;
 mod thumbs;
 
+use std::ffi::OsString;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -16,6 +17,7 @@ const USAGE: &str = "usage:
   crema scan <dir>
   crema render <file> --out <x.jpg|x.png|x.tif> [--long-edge N] [--dpi N]
                [--copyright TEXT] [--border PERCENT [--border-color #rrggbb]]
+               [--ignore-edits]
   crema rate <file> <0-5>
   crema flag <file> <picked|rejected|none>
   crema thumbs <dir> [--cache <dir>]
@@ -43,49 +45,57 @@ enum Command {
     },
 }
 
-fn parse(args: &[String]) -> Result<Command, String> {
-    let strs: Vec<&str> = args.iter().map(String::as_str).collect();
-    match strs.as_slice() {
-        ["scan", dir] => Ok(Command::Scan(dir.into())),
-        ["render", file, rest @ ..] => {
+/// Paths stay as the shell gave them, since a file name need not be text; every other word is
+/// text.
+fn parse(args: &[OsString]) -> Result<Command, String> {
+    let (name, args) = args.split_first().ok_or("no command")?;
+    match (name.to_str(), args) {
+        (Some("scan"), [dir]) => Ok(Command::Scan(dir.into())),
+        (Some("render"), [file, rest @ ..]) => {
             let mut out = None;
             let mut options = render::Options::default();
             let (mut border_width, mut border_color) = (None, None);
-            for pair in rest.chunks(2) {
-                match pair {
-                    ["--out", path] => out = Some(PathBuf::from(path)),
-                    ["--long-edge", n] => {
-                        options.long_edge =
-                            Some(n.parse::<NonZeroU32>().map_err(|_| {
-                                format!("--long-edge wants a positive number, not {n}")
-                            })?)
+            let mut words = rest.iter();
+            while let Some(flag) = words.next() {
+                if flag == "--ignore-edits" {
+                    options.ignore_edits = true;
+                    continue;
+                }
+                let value = words.next().ok_or_else(|| unexpected(&[flag]))?;
+                let text = value.to_string_lossy();
+                match flag.to_str() {
+                    Some("--out") => out = Some(PathBuf::from(value)),
+                    Some("--long-edge") => {
+                        options.long_edge = Some(text.parse::<NonZeroU32>().map_err(|_| {
+                            format!("--long-edge wants a positive number, not {text}")
+                        })?)
                     }
-                    ["--dpi", n] => {
-                        options.dpi = n.parse().ok().and_then(Dpi::new).ok_or_else(|| {
+                    Some("--dpi") => {
+                        options.dpi = text.parse().ok().and_then(Dpi::new).ok_or_else(|| {
                             format!(
-                                "--dpi wants a number from {} to {}, not {n}",
+                                "--dpi wants a number from {} to {}, not {text}",
                                 Dpi::MIN,
                                 Dpi::MAX
                             )
                         })?
                     }
-                    ["--copyright", text] => {
+                    Some("--copyright") => {
+                        let text = value.to_str().ok_or("--copyright is not UTF-8 text")?;
                         options.copyright =
                             Some(Copyright::new(text).map_err(|e| format!("--copyright: {e}"))?)
                     }
-                    ["--border", percent] => border_width =
-                        Some(BorderWidth::parse_percent(percent).ok_or_else(|| {
-                            format!(
-                                "--border wants a percent from 0.5 to 10 in tenths, not {percent}"
-                            )
-                        })?),
-                    ["--border-color", hex] => {
+                    Some("--border") => {
+                        border_width = Some(BorderWidth::parse_percent(&text).ok_or_else(|| {
+                            format!("--border wants a percent from 0.5 to 10 in tenths, not {text}")
+                        })?)
+                    }
+                    Some("--border-color") => {
                         border_color =
-                            Some(Srgb8::parse(hex).ok_or_else(|| {
-                                format!("--border-color wants #rrggbb, not {hex}")
+                            Some(Srgb8::parse(&text).ok_or_else(|| {
+                                format!("--border-color wants #rrggbb, not {text}")
                             })?)
                     }
-                    _ => return Err(format!("unexpected arguments: {}", pair.join(" "))),
+                    _ => return Err(unexpected(&[flag, value])),
                 }
             }
             options.border = match (border_width, border_color) {
@@ -102,7 +112,8 @@ fn parse(args: &[String]) -> Result<Command, String> {
                 options,
             })
         }
-        ["rate", file, stars] => {
+        (Some("rate"), [file, stars]) => {
+            let stars = stars.to_string_lossy();
             let rating = stars
                 .parse::<u8>()
                 .ok()
@@ -110,8 +121,8 @@ fn parse(args: &[String]) -> Result<Command, String> {
                 .ok_or_else(|| format!("a rating is 0 to 5, not {stars}"))?;
             Ok(Command::Rate(file.into(), rating))
         }
-        ["flag", file, flag] => {
-            let flag = match *flag {
+        (Some("flag"), [file, flag]) => {
+            let flag = match &*flag.to_string_lossy() {
                 "picked" => Flag::Picked,
                 "rejected" => Flag::Rejected,
                 "none" => Flag::None,
@@ -119,27 +130,30 @@ fn parse(args: &[String]) -> Result<Command, String> {
             };
             Ok(Command::Flag(file.into(), flag))
         }
-        ["thumbs", dir] => Ok(Command::Thumbs {
+        (Some("thumbs"), [dir]) => Ok(Command::Thumbs {
             dir: dir.into(),
             cache: None,
         }),
-        ["thumbs", dir, "--cache", cache] => Ok(Command::Thumbs {
+        (Some("thumbs"), [dir, flag, cache]) if flag == "--cache" => Ok(Command::Thumbs {
             dir: dir.into(),
             cache: Some(cache.into()),
         }),
-        ["lookcheck", dir, rest @ ..] => {
+        (Some("lookcheck"), [dir, rest @ ..]) => {
             let (mut limit, mut cache, mut look) = (None, None, lookcheck::Look::Default);
             for pair in rest.chunks(2) {
-                match pair {
-                    ["--look", text] => look = lookcheck::Look::parse(text)?,
-                    ["--limit", n] => {
-                        limit =
-                            Some(n.parse::<usize>().ok().filter(|n| *n > 0).ok_or_else(|| {
-                                format!("--limit wants a positive number, not {n}")
-                            })?)
+                let [flag, value] = pair else {
+                    return Err(unexpected(&[&pair[0]]));
+                };
+                let text = value.to_string_lossy();
+                match flag.to_str() {
+                    Some("--look") => look = lookcheck::Look::parse(&text)?,
+                    Some("--limit") => {
+                        limit = Some(text.parse::<usize>().ok().filter(|n| *n > 0).ok_or_else(
+                            || format!("--limit wants a positive number, not {text}"),
+                        )?)
                     }
-                    ["--cache", path] => cache = Some(PathBuf::from(path)),
-                    _ => return Err(format!("unexpected arguments: {}", pair.join(" "))),
+                    Some("--cache") => cache = Some(PathBuf::from(value)),
+                    _ => return Err(unexpected(&[flag, value])),
                 }
             }
             Ok(Command::Lookcheck {
@@ -153,9 +167,14 @@ fn parse(args: &[String]) -> Result<Command, String> {
     }
 }
 
+fn unexpected(words: &[&OsString]) -> String {
+    let words: Vec<_> = words.iter().map(|word| word.to_string_lossy()).collect();
+    format!("unexpected arguments: {}", words.join(" "))
+}
+
 fn main() -> ExitCode {
     crema_io::silence_contained_panics();
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let command = match parse(&args) {
         Ok(command) => command,
         Err(reason) => {
@@ -202,9 +221,10 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::ffi::OsStringExt;
 
-    fn args(line: &str) -> Vec<String> {
-        line.split_whitespace().map(String::from).collect()
+    fn args(line: &str) -> Vec<OsString> {
+        line.split_whitespace().map(OsString::from).collect()
     }
 
     #[test]
@@ -240,7 +260,7 @@ mod tests {
                 "--copyright",
                 " © 2026 Dan Quan ",
             ]
-            .map(String::from),
+            .map(OsString::from),
         );
         assert_eq!(
             parse(&line),
@@ -255,6 +275,18 @@ mod tests {
                     }),
                     dpi: Dpi::new(240).unwrap(),
                     copyright: Some(Copyright::new("© 2026 Dan Quan").unwrap()),
+                    ignore_edits: false,
+                },
+            })
+        );
+        assert_eq!(
+            parse(&args("render a.ORF --ignore-edits --out b.jpg")),
+            Ok(Command::Render {
+                file: "a.ORF".into(),
+                out: "b.jpg".into(),
+                options: render::Options {
+                    ignore_edits: true,
+                    ..render::Options::default()
                 },
             })
         );
@@ -342,6 +374,21 @@ mod tests {
     }
 
     #[test]
+    fn a_path_keeps_its_bytes_and_other_words_must_be_text() {
+        let latin1 = OsString::from_vec(b"/p/Jos\xe9".to_vec());
+        assert_eq!(
+            parse(&["scan".into(), latin1.clone()]),
+            Ok(Command::Scan(latin1.clone().into()))
+        );
+        for flag in ["--copyright", "--dpi"] {
+            let line = ["render", "a", "--out", "b.jpg", flag].map(OsString::from);
+            let line = [&line[..], std::slice::from_ref(&latin1)].concat();
+            assert!(parse(&line).is_err(), "{flag}");
+        }
+        assert!(parse(&[latin1]).is_err());
+    }
+
+    #[test]
     fn rejects_bad_arguments() {
         for line in [
             "",
@@ -351,6 +398,7 @@ mod tests {
             "render a.ORF --out b.jpg --long-edge 0",
             "render a.ORF --out b.jpg --long-edge big",
             "render a.ORF --out b.jpg --size 3",
+            "render a.ORF --out b.jpg --ignore-edits yes",
             "render a.ORF --out b.jpg --dpi 0",
             "render a.ORF --out b.jpg --dpi 9",
             "render a.ORF --out b.jpg --dpi 9600",

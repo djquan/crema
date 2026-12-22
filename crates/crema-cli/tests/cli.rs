@@ -123,6 +123,83 @@ fn a_bare_file_name_is_found_in_the_working_folder() {
     assert!(dir.path().join("sane.jpg").is_file());
 }
 
+/// A script that asked for an edited photo must not get the unedited one and a success code.
+#[test]
+fn render_refuses_edits_it_cannot_apply_unless_told_to_ignore_them() {
+    let sidecar = |attributes: &str| {
+        format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:crema="https://crema.photo/ns/1.0/" {attributes}/></rdf:RDF></x:xmpmeta>"#
+        )
+    };
+    let edits = "[tone]&#xA;enabled = true&#xA;[tone.params]&#xA;exposure_ev = 1.0&#xA;";
+    for (name, text, reason) in [
+        (
+            "newer",
+            sidecar(&format!(r#"crema:Version="99" crema:Edits="{edits}""#)),
+            "newer Crema",
+        ),
+        ("damaged", sidecar(r#"crema:Edits="[tone""#), "not valid"),
+        (
+            "broken",
+            "<x:xmpmeta><open></x:xmpmeta>".into(),
+            "malformed",
+        ),
+    ] {
+        let dir = TempDir::new(name);
+        let photo = dir.path().join("photo.png");
+        let out = dir.path().join("out.png");
+        image::RgbImage::from_pixel(8, 8, image::Rgb([90, 90, 90]))
+            .save(&photo)
+            .unwrap();
+        fs::write(dir.path().join("photo.png.xmp"), text).unwrap();
+
+        let refused = crema(&["render", s(&photo), "--out", s(&out)]);
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert_eq!(refused.status.code(), Some(1), "{name}: {stderr}");
+        for part in [s(&photo), reason, "--ignore-edits"] {
+            assert!(stderr.contains(part), "{name}: {part:?} in {stderr}");
+        }
+        assert!(!out.exists(), "{name}: no picture that looks right");
+
+        ok(&["render", s(&photo), "--ignore-edits", "--out", s(&out)]);
+        assert_eq!(
+            image::open(&out).unwrap().into_rgb8().get_pixel(4, 4).0,
+            [90, 90, 90],
+            "{name}"
+        );
+    }
+}
+
+/// macOS keeps file names as text, so only Linux can hold this one.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_photo_whose_name_is_not_utf8_is_rated_and_rendered() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = TempDir::new("latin1");
+    let name = |bytes| dir.path().join(std::ffi::OsStr::from_bytes(bytes));
+    let photo = name(b"Jos\xe9.png");
+    image::RgbImage::new(8, 8)
+        .save_with_format(&photo, image::ImageFormat::Png)
+        .unwrap();
+    let run = |args: &[&std::ffi::OsStr]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_crema"))
+            .args(args)
+            .output()
+            .expect("crema runs");
+        assert!(out.status.success(), "{out:?}");
+    };
+    run(&["rate".as_ref(), photo.as_ref(), "4".as_ref()]);
+    assert!(name(b"Jos\xe9.png.xmp").is_file());
+    let out = name(b"caf\xe9.jpg");
+    run(&[
+        "render".as_ref(),
+        photo.as_ref(),
+        "--out".as_ref(),
+        out.as_ref(),
+    ]);
+    assert!(out.is_file());
+}
+
 #[test]
 fn render_applies_the_sidecar_exposure() {
     let dir = TempDir::new("render");
