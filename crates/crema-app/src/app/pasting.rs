@@ -239,7 +239,10 @@ impl App {
                 }
             }
         }
-        let mut words = format!("Paste undone on {}", pictures(undone));
+        let mut words = match undone {
+            0 => "Nothing to undo".to_owned(),
+            _ => format!("Paste undone on {}", pictures(undone)),
+        };
         if changed > 0 {
             words += &format!("; {} edited since left alone", thousands(changed));
         }

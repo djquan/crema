@@ -216,6 +216,24 @@ fn undoing_a_paste_leaves_a_picture_edited_since_alone() {
 }
 
 #[test]
+fn undoing_a_paste_edited_since_everywhere_says_nothing_was_undone() {
+    let mut h = exposure_copied();
+    select(&mut h, &["b.jpg", "c.jpg"]);
+    h.key("shift+cmd+v");
+    for name in ["b.jpg", "c.jpg"] {
+        h.view(name);
+        h.send(Message::SetKnob(Knob::Exposure, 2.0));
+        h.key("Escape");
+    }
+    h.key("cmd+z");
+    assert_eq!((exposure(&h, "b.jpg"), exposure(&h, "c.jpg")), (2.0, 2.0));
+    assert_eq!(
+        h.app.notice_words(),
+        Some("Nothing to undo; 2 edited since left alone")
+    );
+}
+
+#[test]
 fn a_paste_in_the_viewer_onto_its_picture_alone_keeps_the_earlier_batch_to_undo() {
     let mut h = exposure_copied();
     select(&mut h, &["b.jpg", "c.jpg"]);
