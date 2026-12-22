@@ -1,5 +1,5 @@
-use std::collections::{BTreeMap, HashSet};
-use std::ffi::OsStr;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use unicode_normalization::UnicodeNormalization;
@@ -129,6 +129,16 @@ impl Format {
 pub struct File {
     path: PathBuf,
     format: Format,
+    sidecars: Spellings,
+}
+
+/// How the sidecars beside a file are spelled on disk, where that is not `STEM.xmp` or
+/// `NAME.EXT.xmp` to the letter. A card or a Mac may have left `IMG_1.XMP`, and a
+/// case-sensitive filesystem finds it under no other name.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+struct Spellings {
+    stem: Option<OsString>,
+    full: Option<OsString>,
 }
 
 impl File {
@@ -136,7 +146,11 @@ impl File {
     pub fn new(path: PathBuf) -> Option<File> {
         path.file_stem()?;
         let format = Format::from_extension(path.extension()?)?;
-        Some(File { path, format })
+        Some(File {
+            path,
+            format,
+            sidecars: Spellings::default(),
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -150,6 +164,26 @@ impl File {
     pub fn name(&self) -> &OsStr {
         self.path.file_name().unwrap_or_default()
     }
+
+    fn stem_sidecar(&self) -> PathBuf {
+        match &self.sidecars.stem {
+            Some(name) => self.path.with_file_name(name),
+            None => self.path.with_extension("xmp"),
+        }
+    }
+
+    fn full_sidecar(&self) -> PathBuf {
+        match &self.sidecars.full {
+            Some(name) => self.path.with_file_name(name),
+            None => self.path.with_file_name(full_sidecar_name(self.name())),
+        }
+    }
+}
+
+fn full_sidecar_name(name: &OsStr) -> OsString {
+    let mut name = name.to_os_string();
+    name.push(".xmp");
+    name
 }
 
 /// How a sidecar is named beside its asset's files.
@@ -171,6 +205,9 @@ pub enum SidecarName {
     /// `NAME.EXT.xmp`, with an unassigned `STEM.xmp` that must never be guessed as this
     /// asset's metadata. The stem is shared by several possible owners.
     FileNameWithAmbiguousStem,
+    /// `NAME.EXT.xmp`, of which the directory holds several that differ only by case or
+    /// Unicode normalization. None may be read or written until one is left.
+    FileNameSpelledTwice,
 }
 
 /// One grid cell.
@@ -218,14 +255,11 @@ impl Asset {
     /// The asset's one sidecar, beside its primary file: where writes go.
     pub fn sidecar_path(&self) -> PathBuf {
         match self.sidecar_name() {
-            SidecarName::Stem => self.stem_sidecar(),
+            SidecarName::Stem => self.primary().stem_sidecar(),
             SidecarName::FileName
             | SidecarName::FileNameAfterStem
-            | SidecarName::FileNameWithAmbiguousStem => {
-                let mut name = self.primary().path().as_os_str().to_os_string();
-                name.push(".xmp");
-                PathBuf::from(name)
-            }
+            | SidecarName::FileNameWithAmbiguousStem
+            | SidecarName::FileNameSpelledTwice => self.primary().full_sidecar(),
         }
     }
 
@@ -233,17 +267,24 @@ impl Asset {
     /// [`sidecar_path`](Self::sidecar_path) does not exist yet.
     pub fn old_sidecar_path(&self) -> Option<PathBuf> {
         match self.sidecar_name() {
-            SidecarName::FileNameAfterStem => Some(self.stem_sidecar()),
-            SidecarName::Stem | SidecarName::FileName | SidecarName::FileNameWithAmbiguousStem => {
-                None
-            }
+            SidecarName::FileNameAfterStem => Some(self.primary().stem_sidecar()),
+            SidecarName::Stem
+            | SidecarName::FileName
+            | SidecarName::FileNameWithAmbiguousStem
+            | SidecarName::FileNameSpelledTwice => None,
         }
     }
 
     /// A shared legacy sidecar whose owner cannot be inferred when the canonical sidecar
-    /// is absent. It is a conflict to report, never a fallback to import.
+    /// is absent. It is a conflict to report, never a fallback to import. When it is
+    /// [`sidecar_path`](Self::sidecar_path) itself, another spelling of that name exists and
+    /// neither may be used.
     pub fn ambiguous_sidecar_path(&self) -> Option<PathBuf> {
-        (self.sidecar_name() == SidecarName::FileNameWithAmbiguousStem).then(|| self.stem_sidecar())
+        match self.sidecar_name() {
+            SidecarName::FileNameWithAmbiguousStem => Some(self.primary().stem_sidecar()),
+            SidecarName::FileNameSpelledTwice => Some(self.sidecar_path()),
+            SidecarName::Stem | SidecarName::FileName | SidecarName::FileNameAfterStem => None,
+        }
     }
 
     /// Where Camera Raw keeps this asset's own settings and enhanced data, `STEM.acr`. A file
@@ -253,13 +294,106 @@ impl Asset {
             SidecarName::Stem | SidecarName::FileNameAfterStem => {
                 Some(self.primary().path().with_extension("acr"))
             }
-            SidecarName::FileName | SidecarName::FileNameWithAmbiguousStem => None,
+            SidecarName::FileName
+            | SidecarName::FileNameWithAmbiguousStem
+            | SidecarName::FileNameSpelledTwice => None,
         }
     }
+}
 
-    fn stem_sidecar(&self) -> PathBuf {
-        self.primary().path().with_extension("xmp")
+/// The names in a listing, by directory and folded name.
+struct Names(HashMap<(PathBuf, Vec<u8>), BTreeSet<OsString>>);
+
+/// A sidecar as a listing spells it.
+struct Listed {
+    name: OsString,
+    /// Whether it is the only spelling, and no other photo could claim it.
+    certain: bool,
+}
+
+impl Names {
+    fn of(paths: &[PathBuf]) -> Names {
+        let mut names: HashMap<_, BTreeSet<OsString>> = HashMap::new();
+        for path in paths {
+            let name = path.file_name().unwrap_or_default();
+            names
+                .entry((dir_of(path), fold_name(name)))
+                .or_default()
+                .insert(name.to_os_string());
+        }
+        Names(names)
     }
+
+    /// The names in `dir` that fold to `folded`, in order.
+    fn spelled(&self, dir: &Path, folded: Vec<u8>) -> Vec<&OsStr> {
+        self.0
+            .get(&(dir.to_path_buf(), folded))
+            .into_iter()
+            .flatten()
+            .map(OsString::as_os_str)
+            .collect()
+    }
+
+    /// The `STEM.xmp` beside `file`.
+    fn stem_sidecar(&self, file: &File) -> Option<Listed> {
+        let name = file.path.with_extension("xmp");
+        let found = self.spelled(&dir_of(&file.path), fold_name(name.file_name()?));
+        found.first().map(|&name| Listed {
+            name: name.to_os_string(),
+            certain: found.len() == 1,
+        })
+    }
+
+    /// The `NAME.EXT.xmp` beside `file`. On a case-sensitive filesystem `A.jpg` and `a.jpg`
+    /// are two photos, each owning the sidecar that spells its name exactly.
+    fn full_sidecar(&self, file: &File) -> Option<Listed> {
+        let dir = dir_of(&file.path);
+        let photos = self.spelled(&dir, fold_name(file.name()));
+        let spells = |sidecar: &OsStr, photo: &OsStr| {
+            sidecar
+                .as_encoded_bytes()
+                .strip_prefix(photo.as_encoded_bytes())
+                .is_some_and(|rest| rest.eq_ignore_ascii_case(b".xmp"))
+        };
+        let mut found = self.spelled(&dir, fold_name(&full_sidecar_name(file.name())));
+        found.retain(|sidecar| {
+            !photos
+                .iter()
+                .any(|&photo| photo != file.name() && spells(sidecar, photo))
+        });
+        found.first().map(|&name| Listed {
+            name: name.to_os_string(),
+            certain: found.len() == 1 && (photos.len() == 1 || spells(name, file.name())),
+        })
+    }
+
+    /// Gives `file` its sidecars as they are spelled, and `sidecar` unless the spellings
+    /// leave open which file that is.
+    fn settle(&self, file: &mut File, sidecar: SidecarName) -> SidecarName {
+        let (stem, full) = (self.stem_sidecar(file), self.full_sidecar(file));
+        let unclear = |listed: &Option<Listed>| listed.as_ref().is_some_and(|l| !l.certain);
+        let settled = match sidecar {
+            _ if unclear(&full) => SidecarName::FileNameSpelledTwice,
+            SidecarName::Stem | SidecarName::FileNameAfterStem if unclear(&stem) => {
+                SidecarName::FileNameWithAmbiguousStem
+            }
+            sidecar => sidecar,
+        };
+        let differs = |listed: Option<Listed>, usual: PathBuf| {
+            listed
+                .map(|l| l.name)
+                .filter(|name| Some(name.as_os_str()) != usual.file_name())
+        };
+        file.sidecars = Spellings {
+            stem: differs(stem, file.stem_sidecar()),
+            full: differs(full, file.full_sidecar()),
+        };
+        settled
+    }
+}
+
+fn dir_of(path: &Path) -> PathBuf {
+    path.parent().unwrap_or(Path::new("")).to_path_buf()
 }
 
 /// Classifies `paths` and groups them by directory and stem, ignoring case and Unicode
@@ -277,32 +411,25 @@ impl Asset {
 /// since that is the other file's `NAME.EXT.xmp`. No two assets in a directory ever share a
 /// sidecar, even on a case-insensitive filesystem. An unassigned shared stem is a conflict,
 /// never an implicit source for a new sidecar.
+///
+/// A listed sidecar is used under the spelling it has, so a write never puts `IMG_1.xmp`
+/// beside `IMG_1.XMP`. Two spellings of the name an asset would use are a conflict too.
 pub fn group_into_assets(paths: impl IntoIterator<Item = PathBuf>) -> Vec<Asset> {
     let paths: Vec<PathBuf> = paths.into_iter().collect();
-    let listed: HashSet<(PathBuf, Vec<u8>)> = paths
-        .iter()
-        .map(|path| {
-            (
-                path.parent().unwrap_or(Path::new("")).to_path_buf(),
-                fold_name(path.file_name().unwrap_or_default()),
-            )
-        })
-        .collect();
+    let listed = Names::of(&paths);
     let files: Vec<File> = paths.into_iter().filter_map(File::new).collect();
-    let dir_of = |file: &File| file.path.parent().unwrap_or(Path::new("")).to_path_buf();
-    let has_full_sidecar = |file: &File| {
-        let mut name = file.name().to_os_string();
-        name.push(".xmp");
-        listed.contains(&(dir_of(file), fold_name(&name)))
-    };
+    let has_full_sidecar = |file: &File| listed.full_sidecar(file).is_some();
     let names: HashSet<(PathBuf, Vec<u8>)> = files
         .iter()
-        .map(|file| (dir_of(file), fold_name(file.name())))
+        .map(|file| (dir_of(&file.path), fold_name(file.name())))
         .collect();
     let mut groups: BTreeMap<(PathBuf, Vec<u8>), Vec<File>> = BTreeMap::new();
     for file in files {
         let stem = fold_name(file.path.file_stem().unwrap_or_default());
-        groups.entry((dir_of(&file), stem)).or_default().push(file);
+        groups
+            .entry((dir_of(&file.path), stem))
+            .or_default()
+            .push(file);
     }
 
     let mut assets = Vec::new();
@@ -323,7 +450,7 @@ pub fn group_into_assets(paths: impl IntoIterator<Item = PathBuf>) -> Vec<Asset>
                 .into_iter()
                 .partition(|f| f.format.is_raw() || f.format == Format::Jpeg);
             let [a, b]: [File; 2] = two.try_into().expect("one RAW and one JPEG");
-            let (raw, jpeg) = if a.format.is_raw() { (a, b) } else { (b, a) };
+            let (mut raw, jpeg) = if a.format.is_raw() { (a, b) } else { (b, a) };
             let sidecar = if !stem_is_free {
                 SidecarName::FileName
             } else if has_full_sidecar(&raw) {
@@ -331,10 +458,11 @@ pub fn group_into_assets(paths: impl IntoIterator<Item = PathBuf>) -> Vec<Asset>
             } else {
                 SidecarName::Stem
             };
+            let sidecar = listed.settle(&mut raw, sidecar);
             assets.push(Asset::Pair { raw, jpeg, sidecar });
             files = rest;
         }
-        assets.extend(files.into_iter().map(|file| {
+        assets.extend(files.into_iter().map(|mut file| {
             let sidecar = match (file.format.is_raw(), stem_is_free) {
                 _ if ambiguous_stem => SidecarName::FileNameWithAmbiguousStem,
                 (true, true) if raws == 1 && !has_full_sidecar(&file) => SidecarName::Stem,
@@ -342,6 +470,7 @@ pub fn group_into_assets(paths: impl IntoIterator<Item = PathBuf>) -> Vec<Asset>
                 (false, true) if alone => SidecarName::FileNameAfterStem,
                 _ => SidecarName::FileName,
             };
+            let sidecar = listed.settle(&mut file, sidecar);
             Asset::Single { file, sidecar }
         }));
     }
@@ -1048,5 +1177,100 @@ mod tests {
             .unwrap();
         assert_eq!(nested.sidecar_path(), PathBuf::from("/p/X.tif.ORF.xmp"));
         assert_eq!(nested.ambiguous_sidecar_path(), None);
+    }
+
+    #[test]
+    fn a_sidecar_in_another_case_or_normalization_is_the_assets_own() {
+        for (names, sidecar) in [
+            (vec!["/p/IMG_1.ORF", "/p/IMG_1.XMP"], "/p/IMG_1.XMP"),
+            (vec!["/p/IMG_1.ORF", "/p/img_1.xmp"], "/p/img_1.xmp"),
+            (
+                vec!["/p/IMG_1.ORF", "/p/IMG_1.JPG", "/p/img_1.xmp"],
+                "/p/img_1.xmp",
+            ),
+            (vec!["/p/IMG_1.ORF", "/p/img_1.orf.XMP"], "/p/img_1.orf.XMP"),
+            (vec!["/p/IMG_1.JPG", "/p/IMG_1.JPG.XMP"], "/p/IMG_1.JPG.XMP"),
+            (
+                vec!["/p/Caf\u{e9}.JPG", "/p/Cafe\u{301}.JPG.xmp"],
+                "/p/Cafe\u{301}.JPG.xmp",
+            ),
+        ] {
+            let assets = group_into_assets(paths(&names));
+            assert_eq!(sidecars(&assets), paths(&[sidecar]), "{names:?}");
+            assert_eq!(assets[0].ambiguous_sidecar_path(), None, "{names:?}");
+        }
+        let old = group_into_assets(paths(&["/p/A.JPG", "/p/a.XMP"]));
+        assert_eq!(old[0].sidecar_path(), PathBuf::from("/p/A.JPG.xmp"));
+        assert_eq!(old[0].old_sidecar_path(), Some(PathBuf::from("/p/a.XMP")));
+        let shared = group_into_assets(paths(&["/p/A.JPG", "/p/A.png", "/p/A.XMP"]));
+        for asset in shared {
+            assert_eq!(
+                asset.ambiguous_sidecar_path(),
+                Some(PathBuf::from("/p/A.XMP"))
+            );
+        }
+    }
+
+    #[test]
+    fn two_spellings_of_one_sidecar_are_a_conflict() {
+        for photos in [
+            vec!["/p/A.ORF"],
+            vec!["/p/A.ORF", "/p/A.JPG"],
+            vec!["/p/A.JPG"],
+        ] {
+            let names = [&photos[..], &["/p/A.xmp", "/p/A.XMP"]].concat();
+            let assets = group_into_assets(paths(&names));
+            assert_eq!(assets.len(), 1);
+            assert_eq!(
+                assets[0].sidecar_name(),
+                SidecarName::FileNameWithAmbiguousStem,
+                "{names:?}"
+            );
+            assert_eq!(
+                assets[0].ambiguous_sidecar_path(),
+                Some(PathBuf::from("/p/A.XMP"))
+            );
+        }
+        for photo in ["/p/A.ORF", "/p/A.JPG"] {
+            let (lower, upper) = (format!("{photo}.xmp"), format!("{photo}.XMP"));
+            let assets = group_into_assets(paths(&[photo, &lower, &upper]));
+            assert_eq!(assets[0].sidecar_path(), PathBuf::from(&upper));
+            assert_eq!(
+                assets[0].ambiguous_sidecar_path(),
+                Some(assets[0].sidecar_path()),
+                "the name itself is in doubt"
+            );
+            assert_eq!(assets[0].old_sidecar_path(), None);
+        }
+    }
+
+    #[test]
+    fn a_stem_spelled_twice_leaves_files_with_no_claim_on_it_alone() {
+        let assets = group_into_assets(paths(&["/p/X.ORF", "/p/X.HEIC", "/p/X.xmp", "/p/x.xmp"]));
+        assert_eq!(assets[0], by_name("/p/X.HEIC"));
+        assert!(assets[1].ambiguous_sidecar_path().is_some());
+    }
+
+    /// Two photos whose names differ only by case exist only where case matters, and there
+    /// each owns the sidecar spelled like it.
+    #[test]
+    fn photos_that_differ_only_by_case_keep_their_own_sidecars() {
+        let photos = ["/p/A.JPG", "/p/a.JPG"];
+        let sidecar_of = |names: &[&str]| sidecars(&group_into_assets(paths(names)));
+        assert_eq!(
+            sidecar_of(&[photos[0], photos[1], "/p/A.JPG.XMP", "/p/a.JPG.xmp"]),
+            paths(&["/p/A.JPG.XMP", "/p/a.JPG.xmp"])
+        );
+        assert_eq!(
+            sidecar_of(&[photos[0], photos[1], "/p/a.JPG.xmp"]),
+            paths(&["/p/A.JPG.xmp", "/p/a.JPG.xmp"])
+        );
+        let unclaimed = group_into_assets(paths(&[photos[0], photos[1], "/p/A.jpg.xmp"]));
+        assert!(
+            unclaimed
+                .iter()
+                .all(|a| a.sidecar_name() == SidecarName::FileNameSpelledTwice),
+            "{unclaimed:?}"
+        );
     }
 }

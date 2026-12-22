@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use common::TempDir;
 use crema_core::{Asset, AssetId, CaptureTime, EditParams, Flag, KeywordPath, Rating};
-use crema_io::xmp::{self, KeywordChange, SidecarChange};
+use crema_io::xmp::{self, KeywordChange, SidecarChange, XmpError};
 use crema_library::{BATCH_ASSETS, DirBatch, Problem, Root, Scanned, scan, walk};
 
 fn keywords(texts: &[&str]) -> BTreeSet<KeywordPath> {
@@ -288,6 +288,92 @@ fn reads_sidecar_rating_flag_keywords_and_edits_with_exif_per_asset() {
         heic.meta.captured,
         CaptureTime::from_civil(2025, 7, 26, 19, 36, 22).and_then(|t| t.at_offset(-240))
     );
+}
+
+/// A Mac or a camera card spells names its own way, and only a filesystem that ignores case
+/// finds `IMG_1.XMP` when asked for `IMG_1.xmp`.
+#[test]
+fn a_sidecar_spelled_another_way_is_read_and_written_where_it_is() {
+    for (photo, usual, spelled) in [
+        ("IMG_1.ORF", "IMG_1.xmp", "IMG_1.XMP"),
+        ("IMG_1.ORF", "IMG_1.xmp", "img_1.xmp"),
+        ("IMG_1.png", "IMG_1.png.xmp", "IMG_1.PNG.XMP"),
+        ("Caf\u{e9}.png", "Caf\u{e9}.png.xmp", "Cafe\u{301}.png.xmp"),
+    ] {
+        let dir = TempDir::new("spelled");
+        let photo = dir.write(photo, b"");
+        let asset = crema_library::asset_of(&photo).unwrap().unwrap();
+        let rate = |asset: &Asset, stars| {
+            let change = SidecarChange {
+                rating: Rating::new(stars),
+                ..SidecarChange::default()
+            };
+            xmp::write(asset, &change).unwrap();
+        };
+        rate(&asset, 4);
+        fs::rename(dir.path().join(usual), dir.path().join(spelled)).unwrap();
+        let rating = || {
+            let batches = scan_all(&[root(dir.path(), false)]);
+            batches[0].assets[0].meta.rating.stars()
+        };
+        assert_eq!(rating(), 4, "{spelled}");
+
+        rate(&crema_library::asset_of(&photo).unwrap().unwrap(), 2);
+        assert_eq!(rating(), 2, "{spelled}");
+        let sidecars = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| *path != photo);
+        assert_eq!(sidecars.count(), 1, "no second sidecar beside {spelled}");
+    }
+}
+
+/// Which of the two holds the newer work is not Crema's to guess.
+#[test]
+fn two_spellings_of_a_sidecar_are_both_left_alone() {
+    for (photo, sidecars) in [
+        ("IMG_1.ORF", ["IMG_1.xmp", "IMG_1.XMP"]),
+        ("IMG_1.png", ["IMG_1.png.xmp", "IMG_1.png.XMP"]),
+    ] {
+        let dir = TempDir::new("spelled-twice");
+        let photo = dir.write(photo, b"");
+        let sidecar = |stars| {
+            format!(
+                r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="{stars}"/></rdf:RDF></x:xmpmeta>"#
+            )
+        };
+        let held = [sidecar(1), sidecar(5)];
+        for (name, text) in sidecars.iter().zip(&held) {
+            dir.write(name, text.as_bytes());
+        }
+        if fs::read_dir(dir.path()).unwrap().count() < 3 {
+            return; // This filesystem ignores case, so it cannot hold both.
+        }
+
+        let batches = scan_all(&[root(dir.path(), false)]);
+        assert!(!batches[0].assets[0].metadata_readable);
+        assert!(
+            batches[0]
+                .warnings
+                .iter()
+                .any(|w| matches!(w.problem, Problem::Sidecar(XmpError::AmbiguousOwner(_)))),
+            "{:?}",
+            batches[0].warnings
+        );
+        let change = SidecarChange {
+            rating: Some(Rating::MAX),
+            ..SidecarChange::default()
+        };
+        let asset = crema_library::asset_of(&photo).unwrap().unwrap();
+        assert!(matches!(
+            xmp::write(&asset, &change),
+            Err(XmpError::AmbiguousOwner(_))
+        ));
+        for (name, text) in sidecars.iter().zip(&held) {
+            assert_eq!(&fs::read_to_string(dir.path().join(name)).unwrap(), text);
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
 }
 
 #[test]
