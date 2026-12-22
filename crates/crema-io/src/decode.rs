@@ -808,6 +808,15 @@ fn has_tonal_range(raw: &RawImage) -> bool {
     highest_black < lowest_white
 }
 
+/// rawler's demosaic takes 6 from each side unchecked and reads its neighbors through raw
+/// pointers, so on a mosaic smaller than that it reads memory that is not the picture's.
+fn mosaic_too_small(raw: &RawImage) -> bool {
+    const LEAST: usize = 6;
+    let small = |size: rawler::imgop::Dim2| size.w.min(size.h) < LEAST;
+    let mosaic = matches!(raw.photometric, RawPhotometricInterpretation::Cfa(_));
+    mosaic && (small(raw.dim()) || raw.active_area.is_some_and(|area| small(area.d)))
+}
+
 /// The first half of rawler's default develop, to three colors a pixel as the sensor saw
 /// them: rescale to the white level, demosaic, crop.
 const SENSOR_COLORS: &[ProcessingStep] = &[
@@ -851,6 +860,12 @@ fn decode_raw(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
         return Err(DecodeError::Damaged {
             path: path.to_path_buf(),
             reason: "its white level is not above its black level",
+        });
+    }
+    if mosaic_too_small(&raw) {
+        return Err(DecodeError::Damaged {
+            path: path.to_path_buf(),
+            reason: "its picture is too small to develop",
         });
     }
     let summary = exif::from_raw(decoder.as_ref(), &source, exif::Frame::of(&raw))

@@ -121,6 +121,34 @@ fn black_levels_given_by_row_and_column_are_taken_out() {
     }
 }
 
+/// A picture whose every sample differs from its neighbors.
+fn noise(samples: usize) -> Vec<u16> {
+    (0..samples as u64)
+        .map(|i| (i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 49) as u16 + 8000)
+        .collect()
+}
+
+#[test]
+fn a_mosaic_too_small_to_demosaic_is_refused() {
+    let dir = TempDir::new("sliver");
+    let path = dir.path().join("x.dng");
+    for (width, height) in [(4000, 5), (4000, 4), (5, 4000), (1, 1), (2, 2)] {
+        let sensor = noise(width as usize * height as usize);
+        let tags = tags(width, height, Photometric::Bayer);
+        fs::write(&path, file(tags, &sensor)).unwrap();
+        for extent in [Extent::Full, Extent::LongEdge(1)] {
+            let error = decode_extent(&path, extent).unwrap_err();
+            assert!(
+                matches!(error, DecodeError::Damaged { .. }),
+                "{width}x{height} {extent:?}: {error}"
+            );
+        }
+    }
+    let sensor = noise(6 * 6);
+    fs::write(&path, file(tags(6, 6, Photometric::Bayer), &sensor)).unwrap();
+    assert_eq!(decode(&path).unwrap().image.pixels.len(), 36);
+}
+
 #[test]
 fn a_row_black_list_that_does_not_fit_the_picture_is_ignored() {
     let dir = TempDir::new("short-black-deltas");
