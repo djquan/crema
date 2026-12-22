@@ -27,6 +27,30 @@ enum CursorHistory {
     Outside,
 }
 
+/// Whether the left button is down, as far as a widget has been told.
+#[derive(Default)]
+struct Held(bool);
+
+impl Held {
+    fn advance(&mut self, event: &Event) {
+        match event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => self.0 = true,
+            Event::Mouse(
+                mouse::Event::ButtonReleased(mouse::Button::Left) | mouse::Event::CursorLeft,
+            )
+            | Event::Window(iced::window::Event::Unfocused) => self.0 = false,
+            _ => {}
+        }
+    }
+}
+
+/// What an `AlbumPointer` keeps between events.
+#[derive(Default)]
+struct PointerState {
+    cursor: CursorHistory,
+    held: Held,
+}
+
 impl CursorHistory {
     fn advance(&mut self, event: &Event, supplied: mouse::Cursor) -> mouse::Cursor {
         let Event::Mouse(event) = event else {
@@ -71,11 +95,14 @@ enum Watch<Message> {
     /// passes on the keys a focused field does not use, such as Enter without `on_submit`
     /// or the up and down arrows, as if nothing had them.
     TextFocus(fn(bool) -> Message),
+    /// Reports a pointer over it while the left button is held, and its release there.
     AlbumTarget(Message),
     ContextPress {
         candidate: fn(&Message) -> Option<AssetId>,
         resolve: fn(AssetId, Point) -> Message,
     },
+    /// Reports the left button's drags. Moves with the button up stay in the widget: every
+    /// message has iced build the whole view again.
     AlbumPointer {
         on_event: fn(AlbumPointer) -> Message,
         target: fn(&Message) -> Option<AlbumId>,
@@ -193,7 +220,8 @@ where
 {
     fn tag(&self) -> tree::Tag {
         match self.watch {
-            Watch::AlbumPointer { .. } => tree::Tag::of::<CursorHistory>(),
+            Watch::AlbumPointer { .. } => tree::Tag::of::<PointerState>(),
+            Watch::AlbumTarget(_) => tree::Tag::of::<Held>(),
             Watch::ScrolledTo { .. } => tree::Tag::of::<PlacedFor>(),
             _ => tree::Tag::of::<bool>(),
         }
@@ -201,7 +229,8 @@ where
 
     fn state(&self) -> tree::State {
         match self.watch {
-            Watch::AlbumPointer { .. } => tree::State::new(CursorHistory::default()),
+            Watch::AlbumPointer { .. } => tree::State::new(PointerState::default()),
+            Watch::AlbumTarget(_) => tree::State::new(Held::default()),
             Watch::ScrolledTo { .. } => tree::State::new(PlacedFor::default()),
             _ => tree::State::new(false),
         }
@@ -275,9 +304,9 @@ where
     ) {
         // Iced supplies the final cursor position for every event in a batch.
         let cursor = if matches!(self.watch, Watch::AlbumPointer { .. }) {
-            tree.state
-                .downcast_mut::<CursorHistory>()
-                .advance(event, cursor)
+            let state = tree.state.downcast_mut::<PointerState>();
+            state.held.advance(event);
+            state.cursor.advance(event, cursor)
         } else {
             cursor
         };
@@ -380,13 +409,15 @@ where
                     shell,
                     viewport,
                 );
-                if matches!(
-                    event,
-                    Event::Mouse(
-                        mouse::Event::CursorMoved { .. }
-                            | mouse::Event::ButtonReleased(mouse::Button::Left)
-                    )
-                ) && let Some(visible) = layout.bounds().intersection(viewport)
+                let held = tree.state.downcast_mut::<Held>();
+                held.advance(event);
+                let reports = match event {
+                    Event::Mouse(mouse::Event::CursorMoved { .. }) => held.0,
+                    Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => true,
+                    _ => false,
+                };
+                if reports
+                    && let Some(visible) = layout.bounds().intersection(viewport)
                     && cursor.position().is_some_and(|p| visible.contains(p))
                 {
                     shell.publish(candidate.clone());
@@ -420,8 +451,9 @@ where
                     }
                     message
                 });
+                let held = tree.state.downcast_ref::<PointerState>().held.0;
                 let pointer = match event {
-                    Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                    Event::Mouse(mouse::Event::CursorMoved { .. }) if held => {
                         Some(AlbumPointer::Move(cursor.position(), hit.get()))
                     }
                     Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
@@ -765,7 +797,6 @@ mod tests {
         assert_eq!(
             messages,
             [
-                Msg::Pointer(AlbumPointer::Move(Some(origin), None)),
                 Msg::Pointer(AlbumPointer::Press(Some(origin))),
                 Msg::Pressed,
                 Msg::Target(AlbumId(7)),
@@ -774,6 +805,24 @@ mod tests {
                 Msg::Pointer(AlbumPointer::Release(Some(destination), Some(AlbumId(7)))),
             ]
         );
+    }
+
+    #[test]
+    fn moving_the_pointer_says_nothing_unless_the_left_button_is_held() {
+        let mut h = Harness::new(drag_root(target(1, 40.0)));
+        let moved = || Event::Mouse(mouse::Event::CursorMoved { position: FIELD });
+        let during_a_drag = [
+            Msg::Target(AlbumId(1)),
+            Msg::Pointer(AlbumPointer::Move(Some(FIELD), Some(AlbumId(1)))),
+        ];
+        assert_eq!(h.send(moved(), FIELD), []);
+        press(FIELD, &mut h);
+        assert_eq!(h.send(moved(), FIELD), during_a_drag);
+        release(FIELD, &mut h);
+        assert_eq!(h.send(moved(), FIELD), []);
+        press(FIELD, &mut h);
+        h.send(Event::Window(iced::window::Event::Unfocused), FIELD);
+        assert_eq!(h.send(moved(), FIELD), [], "the release went elsewhere");
     }
 
     #[test]
@@ -868,7 +917,7 @@ mod tests {
                     Event::Mouse(mouse::Event::CursorMoved { position: FIELD }),
                     supplied
                 ),
-                [Msg::Pointer(AlbumPointer::Move(None, None))]
+                []
             );
             assert_eq!(
                 h.send_cursor(

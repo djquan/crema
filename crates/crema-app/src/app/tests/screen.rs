@@ -285,3 +285,14 @@ fn an_unavailable_folder_does_not_hide_an_error() {
     screen.send(Message::Failed("the export crashed".into()));
     assert!(screen.texts().contains(&"the export crashed".into()));
 }
+
+#[test]
+fn moving_the_pointer_over_the_window_asks_nothing_of_the_app() {
+    let mut screen = Screen::new(big_library(200));
+    for step in 0..60_u8 {
+        let position = Point::new(20.0 * f32::from(step), 14.0 * f32::from(step));
+        let moved = Event::Mouse(mouse::Event::CursorMoved { position });
+        let messages = screen.event(moved, mouse::Cursor::Available(position));
+        assert!(messages.is_empty(), "at {position:?}: {messages:?}");
+    }
+}

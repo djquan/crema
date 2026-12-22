@@ -606,25 +606,26 @@ impl App {
         let warned = activity.is_empty() && !self.scan_warnings.is_empty();
         let status = self.status();
         let room = status_side_width(self.main_width(), &status);
-        let notice = |words: String, color: Color, press: Option<Message>| -> Element<'_, Message> {
-            tooltip(
-                button(
-                    text(clipped(&words, room))
-                        .size(11)
-                        .color(color)
-                        .wrapping(Wrapping::None),
+        let notice =
+            |words: String, color: Color, press: Option<Message>| -> Element<'_, Message> {
+                tooltip(
+                    button(
+                        text(clipped(&words, room))
+                            .size(11)
+                            .color(color)
+                            .wrapping(Wrapping::None),
+                    )
+                    .on_press_maybe(press)
+                    .padding([2, 6])
+                    .style(style::flat),
+                    container(text(words).size(11))
+                        .padding(6)
+                        .max_width(520)
+                        .style(style::tooltip),
+                    tooltip::Position::Top,
                 )
-                .on_press_maybe(press)
-                .padding([2, 6])
-                .style(style::flat),
-                container(text(words).size(11))
-                    .padding(6)
-                    .max_width(520)
-                    .style(style::tooltip),
-                tooltip::Position::Top,
-            )
-            .into()
-        };
+                .into()
+            };
         let right: Element<'_, Message> = match (self.unsaved_notice(), &self.notice) {
             (Some(unsaved), _) => notice(unsaved, style::REJECT, Some(Message::ShowUnsaved)),
             (None, Some(said)) => notice(
