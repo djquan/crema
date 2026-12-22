@@ -3,11 +3,11 @@ use rayon::prelude::*;
 
 use crate::Window;
 
-/// For each output index, the first source index and the weights of the source pixels
-/// its footprint overlaps. Weights sum to 1.
-fn footprints(src: usize, dst: usize) -> Vec<(usize, Vec<f32>)> {
+/// For each of `len` output indices from `start`, the first source index and the weights of
+/// the source pixels its footprint overlaps. Weights sum to 1.
+fn footprints(src: usize, dst: usize, start: usize, len: usize) -> Vec<(usize, Vec<f32>)> {
     let scale = src as f64 / dst as f64;
-    (0..dst)
+    (start..start + len)
         .map(|i| {
             let (a, b) = (i as f64 * scale, (i + 1) as f64 * scale);
             let first = a.floor() as usize;
@@ -39,10 +39,13 @@ pub fn source_rect(source: (u32, u32), width: u32, height: u32, window: Window) 
         if src == 0 || dst == 0 || len == 0 {
             return (0, 0);
         }
-        let prints = &footprints(src as usize, dst as usize)[start as usize..][..len as usize];
-        let first = prints[0].0;
-        let end = prints.last().map_or(first, |(f, w)| f + w.len());
-        (first as u32, (end - first) as u32)
+        let print = |i: u32| {
+            let (first, weights) = &footprints(src as usize, dst as usize, i as usize, 1)[0];
+            (*first, first + weights.len())
+        };
+        let (first, _) = print(start);
+        let (_, last) = print(start + len - 1);
+        (first as u32, (last - first) as u32)
     };
     let (x, w) = span(source.0, width, window.x, window.width);
     let (y, h) = span(source.1, height, window.y, window.height);
@@ -71,8 +74,8 @@ pub fn resize_part(
             .with_pixels(window.width, window.height, vec![[0.0; 3]; ww * wh])
             .expect("sized to match");
     }
-    let xs = &footprints(sw, width as usize)[window.x as usize..][..ww];
-    let ys = &footprints(sh, height as usize)[window.y as usize..][..wh];
+    let xs = &footprints(sw, width as usize, window.x as usize, ww);
+    let ys = &footprints(sh, height as usize, window.y as usize, wh);
     let top = ys[0].0;
     let bottom = ys
         .last()
@@ -113,7 +116,7 @@ mod tests {
     #[test]
     fn footprint_weights_sum_to_one() {
         for (src, dst) in [(10, 3), (9504, 1188), (7, 7), (3, 8), (1, 1), (5, 2)] {
-            for (first, w) in footprints(src, dst) {
+            for (first, w) in footprints(src, dst, 0, dst) {
                 let sum: f32 = w.iter().sum();
                 assert!((sum - 1.0).abs() < 1e-5, "{src}->{dst}: {sum}");
                 assert!(first + w.len() <= src);

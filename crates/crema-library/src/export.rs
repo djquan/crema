@@ -18,7 +18,7 @@ use crema_io::{
     Copyright, DecodeError, Dpi, ExportError, ExportFormat, KeptMetadata, Rgb16Image, Tags, decode,
     encode_to, read_exif,
 };
-use crema_pipeline::{OutputSpec, orient, render16};
+use crema_pipeline::{OutputSpec, export16, orient};
 
 use crate::border::{Border, add_border};
 
@@ -39,9 +39,9 @@ pub fn develop(
     }
     let upright = upright(decoded.image, decoded.exif.orientation);
     let spec = long_edge.map_or(OutputSpec::Full, |edge| OutputSpec::LongEdge(edge.get()));
-    let rendered = render16(&upright, edits, spec);
+    let rendered = export16(upright, edits, spec);
     let image = Rgb16Image::new(rendered.width, rendered.height, rendered.rgb16)
-        .expect("render16 returns three samples per pixel");
+        .expect("export16 returns three samples per pixel");
     Ok(match border {
         Some(border) => add_border(image, border),
         None => image,

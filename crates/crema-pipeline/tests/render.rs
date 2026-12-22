@@ -7,8 +7,8 @@ use crema_core::{
     Vignette, WhiteBalance,
 };
 use crema_pipeline::{
-    Kernel, OutputSpec, Part, Window, auto_white_balance, base_look, curve_values, frame_size,
-    neutral_white_balance, render, render_linear, render_part, render_window, render16,
+    Kernel, OutputSpec, Part, Window, auto_white_balance, base_look, curve_values, export16,
+    frame_size, neutral_white_balance, render, render_linear, render_part, render_window, render16,
     source_window,
 };
 
@@ -1509,4 +1509,94 @@ fn curve_values_follow_the_curve_the_kernel_applies() {
         curve_values(&Curve { points: Vec::new() }, 3),
         [0.0, 0.5, 1.0]
     );
+}
+
+#[test]
+fn zooming_past_the_picture_s_own_size_magnifies_the_pixels_an_export_holds() {
+    let mut rng = Rng::new(0x200);
+    let src = noise_image(&mut rng, 60, 40);
+    for straighten_deg in [0.0, 4.0] {
+        let edits = EditParams {
+            geometry: on(Geometry {
+                straighten_deg,
+                ..Geometry::default()
+            }),
+            detail: on(Detail {
+                clarity: 0.6,
+                sharpen: 1.0,
+            }),
+            ..EditParams::default()
+        };
+        let export = render(&src, &edits, OutputSpec::Full);
+        let (width, height) = (export.width * 3, export.height * 3);
+        let zoomed = render(&src, &edits, OutputSpec::Exact { width, height });
+        for y in 0..height {
+            for x in 0..width {
+                let pixel = |out: &[u8], stride: u32, x: u32, y: u32| {
+                    let i = ((y * stride + x) * 4) as usize;
+                    [out[i], out[i + 1], out[i + 2]]
+                };
+                let got = pixel(&zoomed.rgba8, width, x, y);
+                let want = pixel(&export.rgba8, export.width, x / 3, y / 3);
+                assert!(
+                    got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 1),
+                    "({x}, {y}) at {straighten_deg}: {got:?} is not {want:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_crop_of_the_empty_corners_around_a_long_thin_picture_stays_picture_sized() {
+    let src = flat(20_000, 20, [0.4; 3]);
+    let edits = EditParams {
+        geometry: on(Geometry {
+            straighten_deg: 45.0,
+            crop: Some(CropRect {
+                x: -1e6,
+                y: -1e6,
+                width: 2e6,
+                height: 2e6,
+            }),
+            ..Geometry::default()
+        }),
+        ..EditParams::default()
+    };
+    for spec in [OutputSpec::Full, OutputSpec::LongEdge(512)] {
+        let out = render(&src, &edits, spec);
+        assert!(
+            u64::from(out.width) * u64::from(out.height) <= 20_000 * 20,
+            "{}x{}",
+            out.width,
+            out.height
+        );
+        let grey = out.rgba8[0];
+        assert!(grey > 0 && out.rgba8.chunks(4).all(|p| p[0] == grey));
+    }
+    let out = export16(src, &edits, OutputSpec::Full);
+    assert!(u64::from(out.width) * u64::from(out.height) <= 20_000 * 20);
+}
+
+#[test]
+fn giving_up_the_source_exports_the_same_picture() {
+    let mut rng = Rng::new(0xE0);
+    for case in 0..80 {
+        let (w, h) = (1 + rng.below(90), 1 + rng.below(90));
+        let src = noise_image(&mut rng, w, h);
+        let mut edits = random_edits(&mut rng);
+        if rng.chance(0.5) {
+            edits.geometry.enabled = false;
+        }
+        let spec = if rng.chance(0.5) {
+            OutputSpec::Full
+        } else {
+            OutputSpec::LongEdge(1 + rng.below(100))
+        };
+        let want = render16(&src, &edits, spec);
+        let got = export16(src, &edits, spec);
+        assert_eq!((got.width, got.height), (want.width, want.height));
+        assert!(got.rgb16 == want.rgb16, "case {case}: {spec:?} {edits:?}");
+        assert_eq!(got.histogram, want.histogram);
+    }
 }

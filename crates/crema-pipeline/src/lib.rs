@@ -17,7 +17,8 @@ mod resample;
 
 use std::borrow::Cow;
 
-use crema_core::{Curve, EditParams, LinearImage};
+use crema_core::{Curve, EditParams, Geometry, LinearImage};
+use rayon::prelude::*;
 
 pub use auto::{AutoAdjustments, auto_adjust};
 pub use balance::{auto_white_balance, neutral_white_balance};
@@ -141,7 +142,8 @@ impl<'a> Part<'a> {
 }
 
 /// The size of the frame `render(src, edits, spec)` produces for a `width` by `height`
-/// source: the edit geometry, then `spec`.
+/// source: the edit geometry, then `spec`. A stored crop many times larger than the picture
+/// is the exception; `render` fits it back inside.
 pub fn frame_size(width: u32, height: u32, edits: &EditParams, spec: OutputSpec) -> (u32, u32) {
     let (w, h) = if edits.geometry.enabled {
         geometry::shaped_size(width, height, &edits.geometry.params)
@@ -154,19 +156,26 @@ pub fn frame_size(width: u32, height: u32, edits: &EditParams, spec: OutputSpec)
 /// Geometry, resize, the fused kernel, then clarity, sharpen, and vignette, computed only for
 /// `window` of a `frame`-sized output plus the margin detail needs. Borrows the source when
 /// nothing changes it.
+///
+/// A frame larger than the shaped picture is made at the picture's own size and enlarged
+/// last, so zooming past 100% magnifies the very pixels an export holds.
 fn linear<'a>(
     src: Part<'a>,
     edits: &EditParams,
     frame: (u32, u32),
     window: Window,
 ) -> Cow<'a, LinearImage> {
-    let (geometry, shaped, outer) = reach(src.size, edits, frame, window);
     let (fw, fh) = frame;
     let window = window.clamp(fw, fh);
-    let detail = edits.detail.enabled && local::has_effect(&edits.detail.params);
-    let vignette = edits.vignette.enabled && local::vignette_has_effect(&edits.vignette.params);
+    let (geometry, shaped) = shape(src.size, edits);
+    if enlarges(shaped, frame) {
+        let rect = resample::source_rect(shaped, fw, fh, window);
+        let part = linear(src, edits, shaped, rect);
+        return Cow::Owned(resample::resize_part(&part, rect, shaped, fw, fh, window));
+    }
+    let outer = with_margin(edits, frame, window);
     let whole = src.rect == Window::whole(src.size.0, src.size.1);
-    let mut image = match geometry {
+    let placed = match geometry {
         None if whole && shaped == frame && outer == Window::whole(fw, fh) => {
             Cow::Borrowed(src.image)
         }
@@ -180,13 +189,24 @@ fn linear<'a>(
             Cow::Owned(resample::resize_part(&part, rect, shaped, fw, fh, outer))
         }
     };
+    finish(placed, edits, frame, outer, window)
+}
+
+/// The kernel, detail, and vignette over `image`, which holds `outer` of a `frame`-sized
+/// output, cut to `window`.
+fn finish<'a>(
+    mut image: Cow<'a, LinearImage>,
+    edits: &EditParams,
+    frame: (u32, u32),
+    outer: Window,
+    window: Window,
+) -> Cow<'a, LinearImage> {
     let kernel = Kernel::compile(edits);
-    if !kernel.is_identity() || detail || vignette {
-        let image = image.to_mut();
-        kernel.apply(image);
-        if detail {
-            local::apply_detail(image, &edits.detail.params, fw.max(fh));
-        }
+    if !kernel.is_identity() {
+        kernel.apply(image.to_mut());
+    }
+    if has_detail(edits) {
+        local::apply_detail(image.to_mut(), &edits.detail.params, frame.0.max(frame.1));
     }
     if outer != window {
         let inner = Window {
@@ -196,7 +216,7 @@ fn linear<'a>(
         };
         image = Cow::Owned(trim(&image, inner));
     }
-    if vignette {
+    if edits.vignette.enabled && local::vignette_has_effect(&edits.vignette.params) {
         local::apply_vignette(
             image.to_mut(),
             &edits.vignette.params,
@@ -207,31 +227,34 @@ fn linear<'a>(
     image
 }
 
-/// The geometry `linear` applies, the size it shapes a `size` picture to, and the window
-/// of the frame it computes: `window` plus the margin detail needs.
-fn reach(
-    size: (u32, u32),
-    edits: &EditParams,
-    frame: (u32, u32),
-    window: Window,
-) -> (Option<&crema_core::Geometry>, (u32, u32), Window) {
+/// The geometry `edits` applies, if it changes anything, and the size it shapes a `size`
+/// picture to.
+fn shape(size: (u32, u32), edits: &EditParams) -> (Option<&Geometry>, (u32, u32)) {
     let geometry = edits
         .geometry
         .enabled
         .then_some(&edits.geometry.params)
         .filter(|g| !geometry::is_identity(g));
-    let shaped = match geometry {
-        Some(g) => geometry::shaped_size(size.0, size.1, g),
-        None => size,
-    };
-    let (fw, fh) = frame;
-    let window = window.clamp(fw, fh);
-    let margin = if edits.detail.enabled && local::has_effect(&edits.detail.params) {
-        local::detail_margin(&edits.detail.params, fw.max(fh))
+    let shaped = geometry.map_or(size, |g| geometry::shaped_size(size.0, size.1, g));
+    (geometry, shaped)
+}
+
+fn enlarges(shaped: (u32, u32), frame: (u32, u32)) -> bool {
+    frame.0 > shaped.0 || frame.1 > shaped.1
+}
+
+fn has_detail(edits: &EditParams) -> bool {
+    edits.detail.enabled && local::has_effect(&edits.detail.params)
+}
+
+/// `window` plus the margin detail reads around it.
+fn with_margin(edits: &EditParams, (fw, fh): (u32, u32), window: Window) -> Window {
+    if has_detail(edits) {
+        let margin = local::detail_margin(&edits.detail.params, fw.max(fh));
+        window.grow(margin, fw, fh)
     } else {
-        0
-    };
-    (geometry, shaped, window.grow(margin, fw, fh))
+        window
+    }
 }
 
 /// The rectangle of a `size` picture that `render_part` reads to render `window` of a
@@ -242,8 +265,14 @@ pub fn source_window(
     frame: (u32, u32),
     window: Window,
 ) -> Window {
-    let (geometry, shaped, outer) = reach(size, edits, frame, window);
     let (fw, fh) = frame;
+    let window = window.clamp(fw, fh);
+    let (geometry, shaped) = shape(size, edits);
+    if enlarges(shaped, frame) {
+        let rect = resample::source_rect(shaped, fw, fh, window);
+        return source_window(size, edits, shaped, rect);
+    }
+    let outer = with_margin(edits, frame, window);
     match geometry {
         None => resample::source_rect(size, fw, fh, outer),
         Some(g) if shaped == frame => geometry::source_rect(size.0, size.1, g, outer),
@@ -257,23 +286,46 @@ pub fn source_window(
 }
 
 fn trim(image: &LinearImage, window: Window) -> LinearImage {
-    let w = image.width as usize;
-    let (x0, x1) = (window.x as usize, (window.x + window.width) as usize);
-    let pixels = (window.y..window.y + window.height)
-        .flat_map(|y| {
-            image.pixels[y as usize * w + x0..y as usize * w + x1]
-                .iter()
-                .copied()
-        })
-        .collect();
+    let (from, across) = (image.width as usize, window.width as usize);
+    let (left, top) = (window.x as usize, window.y as usize);
+    let mut pixels = vec![[0.0; 3]; across * window.height as usize];
+    pixels
+        .par_chunks_mut(across.max(1))
+        .enumerate()
+        .for_each(|(y, row)| {
+            let start = (top + y) * from + left;
+            row.copy_from_slice(&image.pixels[start..start + across]);
+        });
     image
         .with_pixels(window.width, window.height, pixels)
         .expect("sized to match")
 }
 
+/// How many times the picture's own area a stored crop may cover. The box around an ordinary
+/// photo straightened by 45 degrees is two or three times the photo.
+const MAX_CROP_AREAS: u64 = 4;
+
+/// `edits` with a crop far larger than the picture fitted back inside it. Such a crop is
+/// nearly all empty corners, which on a long thin picture are thousands of times its size.
+/// No crop tool makes one, but a sidecar can hold anything.
+fn bounded<'e>((width, height): (u32, u32), edits: &'e EditParams) -> Cow<'e, EditParams> {
+    let area = |(w, h): (u32, u32)| u64::from(w) * u64::from(h);
+    let (geometry, shaped) = shape((width, height), edits);
+    match geometry {
+        Some(g) if area(shaped) > MAX_CROP_AREAS * area((width, height)) => {
+            let canvas = crop::Canvas::new(width, height, g);
+            let mut edits = edits.clone();
+            edits.geometry.params.crop = canvas.crop(crop::refit(&canvas, canvas.rect(g.crop)));
+            Cow::Owned(edits)
+        }
+        _ => Cow::Borrowed(edits),
+    }
+}
+
 fn whole<'a>(src: &'a LinearImage, edits: &EditParams, spec: OutputSpec) -> Cow<'a, LinearImage> {
-    let (w, h) = frame_size(src.width, src.height, edits, spec);
-    linear(Part::whole(src), edits, (w, h), Window::whole(w, h))
+    let edits = bounded((src.width, src.height), edits);
+    let (w, h) = frame_size(src.width, src.height, &edits, spec);
+    linear(Part::whole(src), &edits, (w, h), Window::whole(w, h))
 }
 
 /// The curve as the Curves module applies it, sampled at `samples` evenly spaced inputs
@@ -340,8 +392,33 @@ fn encode8(image: &LinearImage, mark_clipping: bool) -> RenderOutput {
 
 /// A 16-bit render for export.
 pub fn render16(src: &LinearImage, edits: &EditParams, spec: OutputSpec) -> Render16Output {
-    let image = whole(src, edits, spec);
-    let out = output::rgb16(&image);
+    encode16(&whole(src, edits, spec))
+}
+
+/// `render16` that gives up `src`: its pixels are edited in place, or freed once geometry or
+/// resizing has replaced them, before detail needs planes of its own.
+pub fn export16(src: LinearImage, edits: &EditParams, spec: OutputSpec) -> Render16Output {
+    let size = (src.width, src.height);
+    let edits = bounded(size, edits);
+    let frame = frame_size(size.0, size.1, &edits, spec);
+    let all = Window::whole(frame.0, frame.1);
+    let (geometry, shaped) = shape(size, &edits);
+    let image = if geometry.is_none() && shaped == frame {
+        src
+    } else {
+        let placing = EditParams {
+            geometry: edits.geometry.clone(),
+            ..EditParams::default()
+        };
+        let placed = linear(Part::whole(&src), &placing, frame, all).into_owned();
+        drop(src);
+        placed
+    };
+    encode16(&finish(Cow::Owned(image), &edits, frame, all, all))
+}
+
+fn encode16(image: &LinearImage) -> Render16Output {
+    let out = output::rgb16(image);
     Render16Output {
         width: image.width,
         height: image.height,
