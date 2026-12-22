@@ -39,6 +39,8 @@ pub enum Step {
     Key(KeySpec, Mods),
     /// Clicks the shown asset at this index.
     Click(usize),
+    /// Opens the photo menu on the shown asset at this index, mid-window.
+    Menu(usize),
     Scroll(f32),
     /// Scrolls the help overlay to this offset.
     ScrollHelp(f32),
@@ -219,6 +221,7 @@ fn parse_step(word: &str) -> Result<Step, String> {
             Step::Key(key, mods)
         }
         "click" => Step::Click(number(arg)? as usize),
+        "menu" => Step::Menu(number(arg)? as usize),
         "scroll" => Step::Scroll(number(arg)?),
         "scroll-help" => Step::ScrollHelp(number(arg)?),
         "sweep" => Step::Sweep(number(arg)?.max(1.0)),
@@ -627,6 +630,13 @@ impl Script {
             Step::Key(key, mods) => vec![Op::Dispatch(Message::Key(key, mods))],
             Step::Click(index) => match app.library.shown().get(index) {
                 Some(&id) => vec![Op::Dispatch(Message::CellPressed(id))],
+                None => vec![Op::Fail(format!("no asset at {index}"))],
+            },
+            Step::Menu(index) => match app.library.shown().get(index) {
+                Some(&asset) => vec![Op::Dispatch(Message::PhotoContext {
+                    asset,
+                    at: iced::Point::new(app.window.width / 2.0, app.window.height / 2.0),
+                })],
                 None => vec![Op::Fail(format!("no asset at {index}"))],
             },
             Step::Scroll(y) => vec![Op::Dispatch(Message::ScrollTo(y))],
@@ -1309,7 +1319,7 @@ mod tests {
     fn parses_every_step() {
         let steps = parse(
             "wait-scan, wait-thumbs; wait-writes wait:250 key:3 key:shift+Right key:cmd+a \
-             click:4 scroll:2000 sweep:40 focus shot:/tmp/a.png dump:/tmp/d.txt",
+             click:4 menu:1 scroll:2000 sweep:40 focus shot:/tmp/a.png dump:/tmp/d.txt",
         )
         .unwrap();
         assert_eq!(
@@ -1323,6 +1333,7 @@ mod tests {
                 Step::Key(KeySpec::Named(Named::ArrowRight), Mods::SHIFT),
                 Step::Key(KeySpec::Char('a'), Mods::COMMAND),
                 Step::Click(4),
+                Step::Menu(1),
                 Step::Scroll(2000.0),
                 Step::Sweep(40.0),
                 Step::Focus,

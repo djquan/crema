@@ -12,6 +12,8 @@ use crate::app::{App, KEYWORD_FIELD, KeywordEdit, KeywordSheet, Message};
 use crate::keymap::Action;
 use crate::style;
 
+use super::small_button;
+
 fn edit(edit: KeywordEdit) -> Message {
     Message::Keyword(edit)
 }
@@ -41,15 +43,15 @@ impl App {
             String::new()
         };
         let footer = row![
-            small("Copy", Some(Message::Action(Action::CopyKeywords))),
-            small(
+            small_button("Copy", Some(Message::Action(Action::CopyKeywords))),
+            small_button(
                 "Paste",
                 self.keyword_clipboard
                     .as_ref()
                     .map(|_| Message::Action(Action::PasteKeywords)),
             ),
             Space::new().width(Fill),
-            small("Add / Remove…", Some(Message::Action(Action::EditKeywords))),
+            small_button("Add / Remove…", Some(Message::Action(Action::EditKeywords))),
         ]
         .spacing(4)
         .align_y(Alignment::Center);
@@ -99,11 +101,11 @@ impl App {
                     } else {
                         style::TEXT
                     }),
-                    small(
+                    small_button(
                         "Add",
                         (n < count).then(|| edit(KeywordEdit::Add(path.clone())))
                     ),
-                    small(
+                    small_button(
                         "Remove",
                         (n > 0).then(|| edit(KeywordEdit::Remove(path.clone())))
                     ),
@@ -135,7 +137,7 @@ impl App {
                     button(text("Done").size(13))
                         .on_press(Message::Action(Action::Confirm))
                         .padding([5, 14])
-                        .style(style::secondary),
+                        .style(style::primary),
                 ]
                 .spacing(8),
             ]
@@ -234,14 +236,6 @@ fn chip<'a>(path: &KeywordPath, remove: Message) -> Element<'a, Message> {
     .padding(iced::Padding::new(2.0).left(9.0).right(4.0))
     .style(style::chip)
     .into()
-}
-
-fn small<'a>(label: &str, message: Option<Message>) -> Element<'a, Message> {
-    button(text(label.to_owned()).size(11))
-        .on_press_maybe(message)
-        .padding([2, 8])
-        .style(style::secondary_small)
-        .into()
 }
 
 fn muted<'a>(label: &str) -> Element<'a, Message> {

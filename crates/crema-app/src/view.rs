@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use crema_core::{Asset, AssetId, Direction, Flag};
 use crema_library::{ActiveSource, AlbumKind};
 use iced::widget::text::Wrapping;
@@ -5,14 +7,14 @@ use iced::widget::{
     Column, Row, Space, button, center, checkbox, column, container, image, mouse_area, opaque,
     pick_list, pin, row, scrollable, slider, stack, text, text_input, tooltip,
 };
-use iced::{Alignment, Color, ContentFit, Element, Fill, Point, Rectangle, Size};
+use iced::{Alignment, Color, ContentFit, Element, Fill, Point, Rectangle, Size, Theme};
 
 use crate::app::{
     App, Dialog, EmptyGrid, FILTER_BAR_H, FilterItem, Message, PasteSheet, Quit, Route, SIDEBAR_W,
     STATUS_H, SortChoice, TOOLBAR_H, Thumb,
 };
 use crate::grid::{self, GAP, LABEL, Layout, PADDING};
-use crate::keymap::Action;
+use crate::keymap::{self, Action};
 use crate::panel::Section;
 use crate::style;
 use crate::viewer::Side;
@@ -22,7 +24,6 @@ mod compare;
 mod editor;
 mod keywords;
 mod organization;
-use organization::organization_tip;
 mod sheet;
 
 /// The grid's scrollable, which `Effect::ScrollTo` moves.
@@ -56,7 +57,10 @@ impl App {
                     column![text(self.trash_progress().unwrap()).size(15)].spacing(12);
                 if self.can_cancel_trash() {
                     card_body = card_body.push(
-                        button(text("Cancel").size(13)).on_press(Message::Action(Action::Cancel)),
+                        button(text("Cancel").size(13))
+                            .on_press(Message::Action(Action::Cancel))
+                            .padding([5, 14])
+                            .style(style::secondary),
                     );
                 }
                 let card = container(card_body)
@@ -105,7 +109,7 @@ impl App {
                 |n| n.to_string_lossy().into_owned(),
             );
             let label = row![
-                text("▭").size(12).color(style::ACCENT).width(12),
+                text("▭").size(12).color(style::HIGHLIGHT).width(12),
                 container(
                     text(clipped(&name, 110.0))
                         .size(13)
@@ -123,7 +127,7 @@ impl App {
                     .height(28)
                     .padding([4, 7])
                     .style(style::folder(self.folder_index() == Some(index))),
-                organization_tip(root.path.display().to_string()),
+                tip(root.path.display().to_string()),
                 tooltip::Position::Right,
             );
             let settings = tooltip(
@@ -136,7 +140,7 @@ impl App {
                     .height(28)
                     .padding([4, 6])
                     .style(style::flat),
-                organization_tip(format!("Settings for {name}")),
+                tip(format!("Settings for {name}")),
                 tooltip::Position::Right,
             );
             row![entry, settings]
@@ -148,10 +152,11 @@ impl App {
             let smart = matches!(album.kind, AlbumKind::Smart { .. });
             let open = self.source == Some(ActiveSource::Album(album.id));
             let target = self.dragging_to_album() && self.album_drag_target() == Some(album.id);
+            let mark = if open { style::TEXT } else { style::MUTED };
             let mut label = row![
                 text(if smart { "◇" } else { "▣" })
                     .size(12)
-                    .color(style::MUTED)
+                    .color(mark)
                     .width(12),
                 container(
                     text(clipped(&album.name, if smart { 75.0 } else { 110.0 }))
@@ -164,7 +169,7 @@ impl App {
             .spacing(6)
             .align_y(Alignment::Center);
             if smart {
-                label = label.push(text("Smart").size(10).color(style::MUTED).width(28));
+                label = label.push(text("Smart").size(10).color(mark).width(28));
             }
             let entry = tooltip(
                 button(label)
@@ -178,7 +183,7 @@ impl App {
                     .width(Fill)
                     .height(28)
                     .padding([4, 7]),
-                organization_tip(album.name.clone()),
+                tip(album.name.clone()),
                 tooltip::Position::Right,
             );
             let edit = tooltip(
@@ -190,7 +195,7 @@ impl App {
                     .width(28)
                     .height(28)
                     .padding([4, 6]),
-                organization_tip(format!("Edit {}", album.name)),
+                tip(format!("Edit {}", album.name)),
                 tooltip::Position::Right,
             );
             album_target(
@@ -326,7 +331,9 @@ impl App {
         let query = &self.config.last_query;
         let back: Element<'_, Message> = match &self.route {
             Route::Grid => Space::new().width(0).into(),
-            Route::Viewer(_) | Route::Compare(_) => tool("‹ Grid", Message::Action(Action::Close)),
+            Route::Viewer(_) | Route::Compare(_) => {
+                tool("‹ Grid", Action::Close, tooltip::Position::Bottom)
+            }
         };
         let arrow = match query.dir {
             Direction::Ascending => "↑",
@@ -339,48 +346,56 @@ impl App {
         )
         .step(16.0_f32)
         .width(110);
-        let sizes: Element<'_, Message> = match &self.route {
-            Route::Grid => row![
-                tool("−", Message::Action(Action::Smaller)),
-                size,
-                tool("+", Message::Action(Action::Larger)),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .into(),
-            Route::Viewer(_) | Route::Compare(_) => Space::new().width(0).into(),
-        };
-        container(
-            row![
-                tool("◧", Message::ToggleSidebar),
-                back,
-                tooltip(
-                    container(text(self.title()).size(13).wrapping(Wrapping::None))
-                        .width(Fill)
-                        .clip(true),
-                    organization_tip(self.title()),
-                    tooltip::Position::Bottom,
-                ),
-                text("Sort").size(12).color(style::MUTED),
+        let below = tooltip::Position::Bottom;
+        let room = Room::of(self.main_width());
+        let cropping = self.viewer().is_some_and(|v| v.crop.is_some());
+        let mut bar = row![
+            tool("◧", Action::ToggleSidebar, below),
+            back,
+            tooltip(
+                container(text(self.title()).size(13).wrapping(Wrapping::None))
+                    .width(Fill)
+                    .clip(true),
+                tip(self.title()),
+                below,
+            ),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        if room >= Room::Some && self.compare().is_none() {
+            let two = self.selection.len() > 1 && !cropping;
+            bar = bar.push(action_button("Compare", Action::ToggleCompare, two));
+        }
+        let any = self.selection.len() > 0 && !cropping;
+        bar = bar.push(action_button("Export…", Action::Export, any));
+        if room == Room::Plenty {
+            bar = bar.push(text("Sort").size(12).color(style::MUTED));
+        }
+        bar = bar
+            .push(
                 pick_list(
                     &SortChoice::ALL[..],
                     Some(SortChoice(query.sort)),
-                    Message::Sort
+                    Message::Sort,
                 )
                 .text_size(12)
                 .padding([3, 8]),
-                tool(arrow, Message::ToggleDirection),
-                sizes,
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        )
-        .height(TOOLBAR_H)
-        .width(Fill)
-        .padding([0, 10])
-        .align_y(Alignment::Center)
-        .style(style::fill(style::CHROME))
-        .into()
+            )
+            .push(tool(arrow, Action::ReverseSort, below));
+        if matches!(self.route, Route::Grid) {
+            bar = bar.push(tool("−", Action::Smaller, below));
+            if room == Room::Plenty {
+                bar = bar.push(size);
+            }
+            bar = bar.push(tool("+", Action::Larger, below));
+        }
+        container(bar.push(tool("?", Action::Help, below)))
+            .height(TOOLBAR_H)
+            .width(Fill)
+            .padding([0, 10])
+            .align_y(Alignment::Center)
+            .style(style::fill(style::CHROME))
+            .into()
     }
 
     fn filter_bar(&self) -> Element<'_, Message> {
@@ -392,7 +407,11 @@ impl App {
         let clear: Element<'_, Message> = if shows_all {
             Space::new().width(0).into()
         } else {
-            tool("Clear Filter", Message::ClearFilter)
+            tool(
+                "Clear Filter",
+                Action::ClearFilter,
+                tooltip::Position::Bottom,
+            )
         };
         container(
             row![
@@ -426,7 +445,7 @@ impl App {
     /// stand in for the rest, so the scrollable still spans the whole folder.
     fn grid(&self) -> Element<'_, Message> {
         if let Some(empty) = self.empty_grid() {
-            return empty_grid(empty);
+            return self.nothing_shown(empty);
         }
         let layout = self.layout();
         let shown = self.library.shown();
@@ -468,6 +487,82 @@ impl App {
             .into()
     }
 
+    /// What the grid says when it has nothing to show, and the buttons that help.
+    fn nothing_shown(&self, empty: EmptyGrid) -> Element<'_, Message> {
+        let (title, hint) = match empty {
+            EmptyGrid::FirstRun => (
+                "Add a folder to get started",
+                "Crema shows the photos where they are and never changes an original.",
+            ),
+            EmptyGrid::EmptyManualAlbum => (
+                "This album is empty",
+                "Drag photos onto it, or right-click them and choose Add to Album.",
+            ),
+            EmptyGrid::EmptySmartAlbum => (
+                "No photos match these rules",
+                "Edit the smart album rules or check the grid filters.",
+            ),
+            EmptyGrid::Unavailable => (
+                "Some photos are unavailable",
+                "Reconnect the folder, then refresh.",
+            ),
+            EmptyGrid::EmptyFolder => (
+                "No pictures in this folder",
+                "Crema shows RAW, JPEG, PNG, TIFF, and HEIC files.",
+            ),
+            EmptyGrid::Filtered => (
+                "No pictures match",
+                "Nothing here passes the filter and the file name search.",
+            ),
+        };
+        let add = (!self.picking_folder).then_some(Message::PickFolder);
+        let all = Message::SelectSource(ActiveSource::AllPhotos);
+        let help = |words: &'static str, press: Option<Message>, look: ButtonLook| {
+            button(text(words).size(12))
+                .on_press_maybe(press)
+                .padding([5, 14])
+                .style(look)
+        };
+        let buttons = match empty {
+            EmptyGrid::FirstRun => row![help("Add Folder…", add, style::primary)],
+            EmptyGrid::EmptyManualAlbum => {
+                row![help("Browse All Photos", Some(all), style::secondary)]
+            }
+            EmptyGrid::EmptySmartAlbum => {
+                let edit = match self.source {
+                    Some(ActiveSource::Album(id)) => Some(Message::EditAlbum(id)),
+                    _ => None,
+                };
+                row![help("Edit Rules…", edit, style::secondary)]
+            }
+            EmptyGrid::Unavailable => row![
+                help(
+                    "Show Warnings",
+                    Some(Message::ShowScanWarnings),
+                    style::secondary
+                ),
+                help("Refresh", Some(Message::Refresh), style::secondary),
+            ],
+            EmptyGrid::EmptyFolder => {
+                row![help("Refresh", Some(Message::Refresh), style::secondary)]
+            }
+            EmptyGrid::Filtered => row![help(
+                "Clear Filter",
+                Some(Message::ClearFilter),
+                style::secondary
+            )],
+        };
+        let body = column![
+            text(title).size(15),
+            text(hint).size(12).color(style::MUTED),
+            Space::new().height(4),
+            buttons.spacing(8),
+        ]
+        .spacing(6)
+        .align_x(Alignment::Center);
+        center(body).style(style::fill(style::GRID_BG)).into()
+    }
+
     fn cell(&self, id: AssetId, layout: &Layout) -> Element<'_, Message> {
         let Some(asset) = self.library.asset(id) else {
             return Space::new().width(layout.cell_w).into();
@@ -507,23 +602,23 @@ impl App {
 
         let mut left: Vec<Element<'_, Message>> = Vec::new();
         if matches!(asset, Asset::Pair { .. }) {
-            left.push(badge("R+J", style::BADGE_TEXT));
+            left.push(badge("R+J", Badge::Plain));
         }
         if self.pinned() == Some(id) {
             left.push(pin_badge());
         }
         if meta.is_some_and(|m| m.edits.enabled().contains(&true)) {
-            left.push(badge("✎", style::BADGE_TEXT));
+            left.push(badge("✎", Badge::Plain));
         }
         match meta.map(|m| m.flag) {
-            Some(Flag::Picked) => left.push(badge("⚑", style::PICK)),
-            Some(Flag::Rejected) => left.push(badge("✕", style::REJECT)),
+            Some(Flag::Picked) => left.push(badge("⚑", Badge::Picked)),
+            Some(Flag::Rejected) => left.push(badge("✕", Badge::Bad)),
             _ => {}
         }
         if let Some(reason) = self.warned.get(&id) {
             left.push(
                 tooltip(
-                    badge("!", style::REJECT),
+                    badge("!", Badge::Bad),
                     container(text(format!("Not read in full: {reason}")).size(11))
                         .padding(6)
                         .max_width(420)
@@ -536,7 +631,7 @@ impl App {
         if let Some(reason) = self.saves().edits_locked(id) {
             left.push(
                 tooltip(
-                    badge("Edits locked", style::BADGE_TEXT),
+                    badge("Edits locked", Badge::Plain),
                     container(text(reason.to_owned()).size(11))
                         .padding(6)
                         .style(style::tooltip),
@@ -548,7 +643,7 @@ impl App {
         if let Some(reason) = self.saves().failure(id) {
             left.push(
                 tooltip(
-                    badge("Unsaved", style::REJECT),
+                    badge("Unsaved", Badge::Bad),
                     container(text(reason.to_owned()).size(11))
                         .padding(6)
                         .style(style::tooltip),
@@ -559,7 +654,7 @@ impl App {
         }
         let stars = meta.map_or(0, |m| m.rating.stars());
         let rating: Element<'_, Message> = if stars > 0 {
-            badge(&format!("{stars}★"), style::BADGE_TEXT)
+            badge(&format!("{stars}★"), Badge::Plain)
         } else {
             Space::new().into()
         };
@@ -651,7 +746,7 @@ impl App {
                 .clip(true),
                 text(status).size(11).color(style::TEXT),
                 container(
-                    row![right, tool("🗑", Message::Action(Action::Trash))]
+                    row![right, tool("🗑", Action::Trash, tooltip::Position::Top)]
                         .spacing(6)
                         .align_y(Alignment::Center)
                 )
@@ -670,8 +765,30 @@ impl App {
         .into()
     }
 
+    /// What the photo menu offers, in groups, and whether each can be done now.
+    fn photo_menu(&self) -> [Vec<(&'static str, Action, bool)>; 4] {
+        let copied = self.clipboard.is_some();
+        let albums = !self.config.organization.protected();
+        [
+            vec![
+                ("Open", Action::Open, true),
+                ("Compare", Action::ToggleCompare, self.selection.len() > 1),
+            ],
+            vec![
+                ("Copy Edits", Action::CopyEdits, true),
+                ("Paste Edits", Action::PasteEdits, copied),
+                ("Paste Special…", Action::PasteSpecial, copied),
+            ],
+            vec![
+                ("Add to Album…", Action::ChooseAlbum, albums),
+                ("Keywords…", Action::EditKeywords, true),
+                ("Export…", Action::Export, true),
+            ],
+            vec![("Move to Trash…", Action::Trash, true)],
+        ]
+    }
+
     fn photo_context_menu(&self, at: Point) -> Element<'_, Message> {
-        let bounds = photo_context_bounds(at, self.window);
         let cancel = Message::Action(Action::Cancel);
         let backdrop = opaque(
             mouse_area(Space::new().width(Fill).height(Fill))
@@ -679,33 +796,50 @@ impl App {
                 .on_right_press(cancel.clone())
                 .on_scroll(move |_| Message::Action(Action::Cancel)),
         );
-        let shortcut = crate::keymap::chord(
-            crate::keymap::KeySpec::Char('a'),
-            crate::keymap::Mods::ALT_COMMAND,
-        );
-        let menu = container(
-            button(
-                row![
-                    text("Add to Album…").size(13),
-                    Space::new().width(Fill),
-                    text(shortcut).size(11).color(style::MUTED)
-                ]
-                .align_y(Alignment::Center)
-                .spacing(16),
-            )
-            .on_press_maybe(
-                (!self.config.organization.protected())
-                    .then_some(Message::Action(Action::ChooseAlbum)),
-            )
-            .width(Fill)
-            .padding([7, 8])
-            .style(style::flat),
-        )
-        .width(bounds.width)
-        .height(bounds.height)
-        .padding(4)
-        .clip(true)
-        .style(style::tooltip);
+        let groups = self.photo_menu();
+        let bounds = photo_context_bounds(at, self.window, menu_height(&groups));
+        let mut items = Column::new();
+        for (index, group) in groups.into_iter().enumerate() {
+            if index > 0 {
+                items = items.push(
+                    container(
+                        container(Space::new().width(Fill).height(1))
+                            .style(style::fill(style::MENU_RULE)),
+                    )
+                    .padding([4, 8]),
+                );
+            }
+            for (words, action, enabled) in group {
+                let keys = keymap::shortcut(action).unwrap_or_default();
+                let keys_color = if enabled {
+                    style::MUTED
+                } else {
+                    style::DISABLED
+                };
+                items = items.push(
+                    button(
+                        row![
+                            text(words).size(13),
+                            Space::new().width(Fill),
+                            text(keys).size(11).color(keys_color)
+                        ]
+                        .align_y(Alignment::Center)
+                        .spacing(16),
+                    )
+                    .on_press_maybe(enabled.then_some(Message::Action(action)))
+                    .width(Fill)
+                    .height(MENU_ITEM_H)
+                    .padding([4, 8])
+                    .style(style::flat),
+                );
+            }
+        }
+        let menu = container(items)
+            .width(bounds.width)
+            .height(bounds.height)
+            .padding(MENU_PADDING)
+            .clip(true)
+            .style(style::tooltip);
         let menu = opaque(
             mouse_area(menu)
                 .on_right_press(cancel)
@@ -780,7 +914,7 @@ impl App {
                     button(text("Paste").size(13))
                         .on_press(Message::Action(Action::Confirm))
                         .padding([5, 14])
-                        .style(style::secondary),
+                        .style(style::primary),
                 ]
                 .spacing(8),
             ]
@@ -988,11 +1122,21 @@ fn plain_button<'a>(label: &'a str, press: Message) -> Element<'a, Message> {
         .into()
 }
 
-fn photo_context_bounds(at: Point, window: Size) -> Rectangle {
+const MENU_ITEM_H: f32 = 28.0;
+const MENU_RULE_H: f32 = 9.0;
+const MENU_PADDING: f32 = 4.0;
+
+fn menu_height<T>(groups: &[Vec<T>]) -> f32 {
+    let items: usize = groups.iter().map(Vec::len).sum();
+    let rules = groups.len().saturating_sub(1);
+    items as f32 * MENU_ITEM_H + rules as f32 * MENU_RULE_H + 2.0 * MENU_PADDING
+}
+
+fn photo_context_bounds(at: Point, window: Size, height: f32) -> Rectangle {
     let margin_x = 4.0_f32.min(window.width.max(0.0) / 2.0);
     let margin_y = 4.0_f32.min(window.height.max(0.0) / 2.0);
     let width = 280.0_f32.min((window.width - 2.0 * margin_x).max(0.0));
-    let height = 44.0_f32.min((window.height - 2.0 * margin_y).max(0.0));
+    let height = height.min((window.height - 2.0 * margin_y).max(0.0));
     Rectangle {
         x: at
             .x
@@ -1005,62 +1149,79 @@ fn photo_context_bounds(at: Point, window: Size) -> Rectangle {
     }
 }
 
-/// What the grid says when it has nothing to show, and what to do about it.
-fn empty_grid<'a>(empty: EmptyGrid) -> Element<'a, Message> {
-    let (title, hint) = match empty {
-        EmptyGrid::FirstRun => (
-            "Add a folder to get started",
-            "Click Add beside My Folders to choose a folder.",
-        ),
-        EmptyGrid::EmptyManualAlbum => (
-            "This album is empty",
-            "Choose photos in All Photos or a folder, then drag them onto this album. Right-click photos for more album options.",
-        ),
-        EmptyGrid::EmptySmartAlbum => (
-            "No photos match these rules",
-            "Edit the smart album rules or check the grid filters.",
-        ),
-        EmptyGrid::Unavailable => (
-            "Some photos are unavailable",
-            "Open scan warnings to see the paths. Reconnect the folder and refresh.",
-        ),
-        EmptyGrid::EmptyFolder => (
-            "No pictures in this folder",
-            "Crema shows RAW, JPEG, PNG, TIFF, and HEIC files.",
-        ),
-        EmptyGrid::Filtered => (
-            "No pictures match",
-            "Nothing here passes the filter and the file name search.",
-        ),
-    };
-    let mut body = column![
-        text(title).size(15),
-        text(hint).size(12).color(style::MUTED),
-    ]
-    .spacing(6)
-    .align_x(Alignment::Center);
-    if empty == EmptyGrid::Filtered {
-        body = body.push(
-            button(text("Clear Filter").size(12))
-                .on_press(Message::ClearFilter)
-                .padding([4, 12])
-                .style(style::secondary),
-        );
-    }
-    center(body).style(style::fill(style::GRID_BG)).into()
-}
-
 fn divider<'a>() -> Element<'a, Message> {
     container(Space::new().width(1).height(Fill))
         .style(style::fill(style::DIVIDER))
         .into()
 }
 
-fn tool<'a>(label: &str, message: Message) -> Element<'a, Message> {
-    button(text(label.to_owned()).size(13))
-        .on_press(message)
-        .padding([3, 8])
-        .style(style::flat)
+/// How much the toolbar can show beside the title.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Room {
+    Little,
+    Some,
+    Plenty,
+}
+
+impl Room {
+    fn of(width: f32) -> Room {
+        if width >= 760.0 {
+            Room::Plenty
+        } else if width >= 520.0 {
+            Room::Some
+        } else {
+            Room::Little
+        }
+    }
+}
+
+type ButtonLook = fn(&Theme, button::Status) -> button::Style;
+
+/// A chromeless button for `action`, whose tooltip says what it does and its shortcut.
+fn tool<'a>(label: &str, action: Action, side: tooltip::Position) -> Element<'a, Message> {
+    let button = button(text(label.to_owned()).size(13))
+        .on_press(Message::Action(action))
+        .padding([4, 8])
+        .style(style::flat);
+    hinted(button, keymap::tip(action), side)
+}
+
+/// A toolbar button with words on it.
+fn action_button<'a>(label: &'a str, action: Action, enabled: bool) -> Element<'a, Message> {
+    let button = button(text(label).size(12))
+        .on_press_maybe(enabled.then_some(Message::Action(action)))
+        .padding([4, 10])
+        .style(style::secondary);
+    hinted(button, keymap::tip(action), tooltip::Position::Bottom)
+}
+
+fn small_button<'a>(label: &str, message: Option<Message>) -> Element<'a, Message> {
+    button(text(label.to_owned()).size(12))
+        .on_press_maybe(message)
+        .padding([4, 8])
+        .style(style::secondary)
+        .into()
+}
+
+/// `content` with `words` beside it once the pointer has rested there.
+fn hinted<'a>(
+    content: impl Into<Element<'a, Message>>,
+    words: String,
+    side: tooltip::Position,
+) -> Element<'a, Message> {
+    tooltip(content, tip(words), side)
+        .delay(Duration::from_millis(400))
+        .gap(4)
+        .into()
+}
+
+fn tip(words: String) -> Element<'static, Message> {
+    container(text(words).size(11).wrapping(Wrapping::WordOrGlyph))
+        .max_width(280)
+        .max_height(160)
+        .clip(true)
+        .padding(8)
+        .style(style::tooltip)
         .into()
 }
 
@@ -1072,10 +1233,22 @@ fn pin_badge<'a>() -> Element<'a, Message> {
         .into()
 }
 
-fn badge<'a>(label: &str, color: Color) -> Element<'a, Message> {
-    container(text(label.to_owned()).size(10).color(color))
+#[derive(Clone, Copy)]
+enum Badge {
+    Plain,
+    Picked,
+    Bad,
+}
+
+fn badge<'a>(label: &str, kind: Badge) -> Element<'a, Message> {
+    let (background, words) = match kind {
+        Badge::Plain => (style::BADGE, style::BADGE_TEXT),
+        Badge::Picked => (style::PICK, style::BADGE_TEXT),
+        Badge::Bad => (style::DANGER, Color::WHITE),
+    };
+    container(text(label.to_owned()).size(10).color(words))
         .padding([1, 4])
-        .style(style::badge(style::BADGE))
+        .style(style::badge(background))
         .into()
 }
 
@@ -1183,7 +1356,7 @@ mod tests {
                 iced::Point::ORIGIN,
                 iced::Point::new(window.width, window.height),
             ] {
-                let bounds = photo_context_bounds(at, window);
+                let bounds = photo_context_bounds(at, window, 290.0);
                 assert!(bounds.x >= 0.0 && bounds.y >= 0.0);
                 assert!(bounds.x + bounds.width <= window.width);
                 assert!(bounds.y + bounds.height <= window.height);

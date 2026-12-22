@@ -1591,7 +1591,7 @@ fn photo_context_and_the_grid_shortcut_open_the_same_focused_picker() {
         asset: clicked,
         at: Point::new(600.0, 400.0),
     });
-    h.key("Enter");
+    h.key("alt+cmd+a");
     assert_eq!(
         h.app.dialog,
         Some(Dialog::AddToAlbum {
@@ -1617,6 +1617,28 @@ fn photo_context_and_the_grid_shortcut_open_the_same_focused_picker() {
         h.app.dialog.is_none(),
         "typing in a field suppresses the shortcut"
     );
+}
+
+#[test]
+fn the_photo_menu_takes_the_grid_shortcuts_it_shows() {
+    let mut h = photos();
+    let clicked = h.app.library.shown()[0];
+    let menu = Message::PhotoContext {
+        asset: clicked,
+        at: Point::new(600.0, 400.0),
+    };
+    h.send(menu.clone());
+    h.key("cmd+e");
+    assert!(matches!(h.app.dialog, Some(Dialog::Export(_))));
+    h.key("Escape");
+    h.send(menu.clone());
+    h.key("Delete");
+    assert_eq!(h.app.dialog, Some(Dialog::Trash(vec![clicked])));
+    h.key("Escape");
+    h.send(menu);
+    h.key("Enter");
+    assert!(h.app.dialog.is_none());
+    assert_eq!(h.app.viewer().map(|v| v.asset), Some(clicked));
 }
 
 #[test]
@@ -1768,8 +1790,6 @@ fn protected_album_settings_keep_the_photo_context_action_inert() {
             .update(Message::Action(Action::ChooseAlbum))
             .is_empty()
     );
-    assert_eq!(h.app.dialog, before);
-    assert!(h.app.update(Message::Action(Action::Confirm)).is_empty());
     assert_eq!(h.app.dialog, before);
     assert_eq!(h.app.config, config);
 }

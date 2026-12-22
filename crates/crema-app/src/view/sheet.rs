@@ -15,6 +15,11 @@ use crate::keymap::{self, Action, HelpSection};
 use crate::style;
 
 const LABEL_W: f32 = 104.0;
+const SHOW_FILES: &str = if cfg!(target_os = "macos") {
+    "Show in Finder"
+} else {
+    "Show in Files"
+};
 
 impl App {
     pub(super) fn export_card<'a>(&'a self, sheet: &'a ExportSheet) -> Element<'a, Message> {
@@ -164,7 +169,7 @@ impl App {
         .spacing(8)
         .align_y(Alignment::Center);
         let copyright = column![
-            text_input("© 2026 Your Name", &form.copyright)
+            text_input("© Your Name", &form.copyright)
                 .on_input(|t| edit(FormEdit::Copyright(t)))
                 .on_submit(Message::Action(Action::Confirm))
                 .size(12)
@@ -176,7 +181,7 @@ impl App {
         let after = segments(
             &[
                 (AfterExport::Nothing, "Do Nothing"),
-                (AfterExport::Reveal, "Show in Finder"),
+                (AfterExport::Reveal, SHOW_FILES),
             ],
             form.after,
             |a| edit(FormEdit::After(a)),
@@ -206,12 +211,10 @@ impl App {
             Err(e) => text(e.to_string()).size(12).color(style::REJECT).into(),
             Ok(_) => muted(&preview.map_or_else(String::new, |p| format!("First file: {p}"))),
         };
-        let mut start = button(text(format!("Export {count} {noun}")).size(13))
+        let start = button(text(format!("Export {count} {noun}")).size(13))
+            .on_press_maybe(valid.is_ok().then_some(Message::Action(Action::Confirm)))
             .padding([5, 14])
-            .style(style::secondary_small);
-        if valid.is_ok() {
-            start = start.on_press(Message::Action(Action::Confirm));
-        }
+            .style(style::primary);
         column![
             text(format!("Export {count} {noun}")).size(15),
             field("Format", format),
@@ -335,7 +338,7 @@ fn help_section<'a>(section: HelpSection) -> Element<'a, Message> {
             .push(
                 text(keys)
                     .size(12)
-                    .color(style::ACCENT)
+                    .color(style::HIGHLIGHT)
                     .width(120)
                     .wrapping(Wrapping::WordOrGlyph),
             )
@@ -354,7 +357,7 @@ fn help_section<'a>(section: HelpSection) -> Element<'a, Message> {
 fn running<'a>(progress: &Progress, cancelling: bool, noun: &str) -> Element<'a, Message> {
     let mut stop = button(text(if cancelling { "Stopping…" } else { "Stop" }).size(13))
         .padding([5, 14])
-        .style(style::secondary_small);
+        .style(style::secondary);
     if !cancelling {
         stop = stop.on_press(Message::Action(Action::Cancel));
     }

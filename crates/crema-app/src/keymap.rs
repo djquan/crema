@@ -570,6 +570,23 @@ pub fn chord(key: KeySpec, mods: Mods) -> String {
     out
 }
 
+/// The first shortcut in the table for `action`.
+pub fn shortcut(action: Action) -> Option<String> {
+    KEYMAP
+        .iter()
+        .find(|b| b.action == action)
+        .map(|b| chord(b.key, b.mods))
+}
+
+/// What a button's tooltip says: `Zoom in (Ctrl+=)`.
+pub fn tip(action: Action) -> String {
+    let does = action.describe();
+    match shortcut(action) {
+        Some(keys) => format!("{does} ({keys})"),
+        None => does,
+    }
+}
+
 /// Whether `key` is held for an action, so its release matters: the before view.
 pub fn held(key: KeySpec) -> bool {
     KEYMAP
@@ -978,6 +995,15 @@ mod tests {
                     row.action == ChooseAlbum && row.keys.contains(&(ch('a'), M::ALT_COMMAND))
                 })
         }));
+    }
+
+    #[test]
+    fn a_tip_names_the_action_and_its_first_key() {
+        assert_eq!(tip(ToggleInfo), "Info or Edit panel (I)");
+        assert_eq!(tip(Trash), "Move to Trash (Backspace)");
+        assert_eq!(tip(Rate(3)), "Rate ★★★ (3)");
+        assert_eq!(shortcut(SwapCompare), None);
+        assert_eq!(tip(SwapCompare), "Swap left and right");
     }
 
     #[test]

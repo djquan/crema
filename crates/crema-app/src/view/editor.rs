@@ -3,16 +3,17 @@
 use crema_core::{Asset, Flag, Format};
 use crema_pipeline::{BAND_CENTERS, curve_values};
 use iced::widget::text::Wrapping;
+use iced::widget::tooltip::Position;
 use iced::widget::{
     Column, Row, Space, button, canvas, center, checkbox, column, container, image, mouse_area,
     row, scrollable, slider, stack, text, text_input,
 };
 use iced::{Alignment, Color, ContentFit, Element, Fill, Point, Rectangle};
 
-use crate::app::{App, CropEdit, FILM_H, Message, PANEL_W, RAIL_W, Thumb};
+use crate::app::{App, CropEdit, FILM_H, Message, PANEL_W, RAIL_W, STATUS_H, TOOLBAR_H, Thumb};
 use crate::canvas::{CropOverlay, CurveEditor, HistogramChart, Stage};
 use crate::crop::{CropSession, Guides, MAX_ANGLE, Preset};
-use crate::keymap::Action;
+use crate::keymap::{self, Action};
 use crate::panel::{BANDS, Knob, Section};
 use crate::style;
 use crate::viewer::{
@@ -20,6 +21,13 @@ use crate::viewer::{
 };
 use crate::widget::release_after_keys;
 use crema_pipeline::crop::Field;
+
+use super::{action_button, hinted, small_button};
+
+/// The height at which the rail shows all its buttons without scrolling.
+const RAIL_H: f32 = 420.0;
+/// The height at which the edit panel's sections have room to scroll under its histogram.
+const PANEL_H: f32 = 440.0;
 
 impl App {
     pub(super) fn viewer_page<'a>(&'a self, viewer: &'a Viewer) -> Element<'a, Message> {
@@ -34,70 +42,74 @@ impl App {
         let meta = self.library.meta(viewer.asset);
         let stars = meta.map_or(0, |m| m.rating.stars());
         let flag = meta.map_or(Flag::None, |m| m.flag);
+        let act = |label: &str, action: Action, lit: Option<Color>| {
+            rail_button(label, keymap::tip(action), Message::Action(action), lit)
+        };
         let star = |n: u8| {
             let lit = n <= stars;
             rail_button(
                 if lit { "★" } else { "☆" },
+                keymap::tip(Action::Rate(n)),
                 Message::Action(Action::Rate(if n == stars { 0 } else { n })),
                 lit.then_some(style::PICK),
             )
         };
+        let mark = |label: &str, mark: Flag, color: Color| {
+            let on = flag == mark;
+            act(
+                label,
+                Action::SetFlag(if on { Flag::None } else { mark }),
+                on.then_some(color),
+            )
+        };
+        let roomy = self.viewer_height() >= RAIL_H;
+        let gap = || Space::new().height(if roomy { Fill } else { 12.into() });
+        let fit = (viewer.zoom == Zoom::Fit).then_some(style::HIGHLIGHT);
+        let clipping = viewer.clipping.then_some(style::HIGHLIGHT);
         let mut items: Vec<Element<'_, Message>> = vec![
-            rail_button("＋", Message::Zoom(ZoomTo::In), None),
-            rail_button("－", Message::Zoom(ZoomTo::Out), None),
-            rail_button(
-                "Fit",
-                Message::Zoom(ZoomTo::Fit),
-                (viewer.zoom == Zoom::Fit).then_some(style::ACCENT),
-            ),
-            rail_button("1:1", Message::Zoom(ZoomTo::Scale(1.0)), None),
-            rail_button("2:1", Message::Zoom(ZoomTo::Scale(2.0)), None),
-            Space::new().height(Fill).into(),
+            act("＋", Action::Zoom(ZoomTo::In), None),
+            act("－", Action::Zoom(ZoomTo::Out), None),
+            act("Fit", Action::Zoom(ZoomTo::Fit), fit),
+            act("1:1", Action::Zoom(ZoomTo::Scale(1.0)), None),
+            act("2:1", Action::Zoom(ZoomTo::Scale(2.0)), None),
+            gap().into(),
         ];
         items.extend((1..=5).map(star));
-        items.push(rail_button(
-            "⚑",
-            Message::Action(Action::SetFlag(if flag == Flag::Picked {
-                Flag::None
-            } else {
-                Flag::Picked
-            })),
-            (flag == Flag::Picked).then_some(style::PICK),
-        ));
-        items.push(rail_button(
-            "✕",
-            Message::Action(Action::SetFlag(if flag == Flag::Rejected {
-                Flag::None
-            } else {
-                Flag::Rejected
-            })),
-            (flag == Flag::Rejected).then_some(style::REJECT),
-        ));
-        items.push(Space::new().height(Fill).into());
-        items.push(rail_button(
-            "◐",
-            Message::ToggleClipping,
-            viewer.clipping.then_some(style::ACCENT),
-        ));
+        items.push(mark("⚑", Flag::Picked, style::PICK));
+        items.push(mark("✕", Flag::Rejected, style::REJECT));
+        items.push(gap().into());
+        items.push(act("◐", Action::ToggleClipping, clipping));
         if matches!(self.library.asset(viewer.asset), Some(Asset::Pair { .. })) {
             let label = match viewer.side {
                 Side::Raw => "RAW",
                 Side::Jpeg => "JPG",
             };
-            items.push(rail_button(label, Message::ToggleSide, Some(style::ACCENT)));
+            items.push(act(label, Action::ToggleSide, Some(style::HIGHLIGHT)));
         } else {
             items.push(rail_gap());
         }
-        container(
-            Column::with_children(items)
-                .spacing(4)
-                .align_x(Alignment::Center),
-        )
-        .width(RAIL_W)
-        .height(Fill)
-        .padding([10, 2])
-        .style(style::fill(style::CHROME))
-        .into()
+        let buttons = Column::with_children(items)
+            .spacing(3)
+            .align_x(Alignment::Center);
+        let buttons: Element<'_, Message> = if roomy {
+            buttons.into()
+        } else {
+            let thin = scrollable::Scrollbar::new().width(3).scroller_width(3);
+            scrollable(buttons)
+                .direction(scrollable::Direction::Vertical(thin))
+                .into()
+        };
+        container(buttons)
+            .width(RAIL_W)
+            .height(Fill)
+            .padding([10, 2])
+            .style(style::fill(style::CHROME))
+            .into()
+    }
+
+    /// How tall the rail, the stage, and the panel are.
+    fn viewer_height(&self) -> f32 {
+        self.window.height - TOOLBAR_H - STATUS_H - FILM_H
     }
 
     fn stage<'a>(&'a self, viewer: &'a Viewer) -> Element<'a, Message> {
@@ -168,9 +180,9 @@ impl App {
     fn panel<'a>(&'a self, viewer: &'a Viewer) -> Element<'a, Message> {
         let tab = |label: &'static str, panel: Panel| {
             button(text(label).size(12).center())
-                .on_press(Message::Panel(panel))
+                .on_press_maybe(viewer.crop.is_none().then_some(Message::Panel(panel)))
                 .width(Fill)
-                .padding([3, 0])
+                .padding([4, 0])
                 .style(style::segment(viewer.panel == panel))
         };
         let tabs = row![
@@ -227,29 +239,12 @@ impl App {
         for section in Section::ALL {
             sections.push(self.section(viewer, section, editable));
         }
-        let accordion = scrollable(
-            Column::with_children(sections)
-                .spacing(3)
-                .padding(iced::Padding::ZERO.right(6)),
-        )
-        .height(Fill);
         let footer = row![
-            small_button("Copy", Some(Message::Action(Action::CopyEdits))),
-            small_button(
-                "Paste",
-                self.clipboard
-                    .as_ref()
-                    .map(|_| Message::Action(Action::PasteEdits)),
-            ),
+            action_button("Copy", Action::CopyEdits, true),
+            action_button("Paste", Action::PasteEdits, self.clipboard.is_some()),
             Space::new().width(Fill),
-            small_button(
-                "↶",
-                (editable && viewer.history().can_undo()).then_some(Message::Action(Action::Undo)),
-            ),
-            small_button(
-                "↷",
-                (editable && viewer.history().can_redo()).then_some(Message::Action(Action::Redo)),
-            ),
+            action_button("↶", Action::Undo, editable && viewer.history().can_undo()),
+            action_button("↷", Action::Redo, editable && viewer.history().can_redo()),
             small_button("Reset", editable.then_some(Message::ResetAll)),
         ]
         .spacing(4)
@@ -262,7 +257,7 @@ impl App {
                 .into(),
             None => Space::new().height(0).into(),
         };
-        column![
+        let top = column![
             self.exposure_header(viewer),
             why,
             self.histogram(viewer),
@@ -273,16 +268,26 @@ impl App {
                     "Auto"
                 })
                 .size(13)
+                .width(Fill)
                 .center()
             )
             .on_press_maybe(self.can_auto(viewer).then_some(Message::Auto))
             .width(Fill)
-            .padding([7, 12]),
-            accordion,
-            footer,
+            .padding([7, 12])
+            .style(style::primary),
         ]
-        .spacing(8)
-        .into()
+        .spacing(8);
+        let sections = Column::with_children(sections).spacing(3);
+        let clear_of_bar = iced::Padding::ZERO.right(12);
+        if self.viewer_height() >= PANEL_H {
+            let sections = scrollable(sections.padding(clear_of_bar)).height(Fill);
+            column![top, sections, footer].spacing(8).into()
+        } else {
+            let all = column![top, sections].spacing(8).padding(clear_of_bar);
+            column![scrollable(all).height(Fill), footer]
+                .spacing(8)
+                .into()
+        }
     }
 
     fn exposure_header(&self, viewer: &Viewer) -> Element<'_, Message> {
@@ -339,11 +344,12 @@ impl App {
         .height(84);
         let colors = [style::RED, style::GREEN, style::BLUE];
         let toggles = Row::with_children((0..3).map(|c| {
-            button(Space::new().width(10).height(10))
+            let toggle = button(Space::new().width(14).height(14))
                 .on_press(Message::HistogramChannel(c))
                 .padding(0)
-                .style(style::swatch(colors[c], viewer.histogram_channels[c]))
-                .into()
+                .style(style::swatch(colors[c], viewer.histogram_channels[c]));
+            let name = ["Red", "Green", "Blue"][c];
+            hinted(toggle, format!("{name} in the histogram"), Position::Top)
         }))
         .spacing(6);
         container(
@@ -386,7 +392,11 @@ impl App {
             .padding([4, 4])
             .style(style::flat),
             enable,
-            small_button("↺", editable.then_some(Message::ResetSection(section))),
+            hinted(
+                small_button("↺", editable.then_some(Message::ResetSection(section))),
+                format!("Reset {}", section.title()),
+                Position::Top,
+            ),
         ]
         .spacing(4)
         .align_y(Alignment::Center);
@@ -415,8 +425,8 @@ impl App {
                     row![
                         small_button("Crop…", ready.then_some(Message::Action(Action::OpenCrop))),
                         Space::new().width(Fill),
-                        small_button("⟲", editable.then_some(rotate(false))),
-                        small_button("⟳", editable.then_some(rotate(true))),
+                        action_button("⟲", Action::Rotate { clockwise: false }, editable),
+                        action_button("⟳", Action::Rotate { clockwise: true }, editable),
                     ]
                     .spacing(4)
                     .align_y(Alignment::Center)
@@ -428,7 +438,7 @@ impl App {
                     small_button("Auto WB", editable.then_some(Message::AutoWhiteBalance)),
                     button(text("Eyedropper").size(11))
                         .on_press_maybe(editable.then_some(Message::Pick(Picker::WhiteBalance)))
-                        .padding([2, 8])
+                        .padding([4, 8])
                         .style(style::segment(viewer.picker == Some(Picker::WhiteBalance))),
                 ]
                 .spacing(4)
@@ -446,7 +456,7 @@ impl App {
                         button(text(label).size(11).center())
                             .on_press(Message::CurveChannel(channel))
                             .width(Fill)
-                            .padding([2, 0])
+                            .padding([4, 0])
                             .style(style::segment(viewer.curve_channel == channel))
                             .into()
                     }))
@@ -473,24 +483,26 @@ impl App {
             Section::Hsl => {
                 let mut dots: Vec<Element<'_, Message>> = (0..8u8)
                     .map(|band| {
-                        button(Space::new().width(14).height(14))
+                        let dot = button(Space::new().width(18).height(18))
                             .on_press(Message::HslBand(band))
                             .padding(0)
                             .style(style::swatch(
                                 hue_color(BAND_CENTERS[band as usize] as f32),
                                 viewer.hsl_band == band,
-                            ))
-                            .into()
+                            ));
+                        hinted(dot, BANDS[band as usize].label.to_owned(), Position::Top)
                     })
                     .collect();
                 dots.push(Space::new().width(Fill).into());
-                dots.push(
-                    button(text("⊕").size(13))
-                        .on_press_maybe(editable.then_some(Message::Pick(Picker::HslBand)))
-                        .padding([0, 4])
-                        .style(style::segment(viewer.picker == Some(Picker::HslBand)))
-                        .into(),
-                );
+                let pick = button(text("⊕").size(13))
+                    .on_press_maybe(editable.then_some(Message::Pick(Picker::HslBand)))
+                    .padding([2, 6])
+                    .style(style::segment(viewer.picker == Some(Picker::HslBand)));
+                dots.push(hinted(
+                    pick,
+                    "Pick a color in the photo".to_owned(),
+                    Position::Top,
+                ));
                 parts.push(
                     Row::with_children(dots)
                         .spacing(6)
@@ -569,10 +581,6 @@ impl App {
     }
 }
 
-fn rotate(clockwise: bool) -> Message {
-    Message::Action(Action::Rotate { clockwise })
-}
-
 /// The crop tool's controls, in place of the edit panel while it is open.
 fn crop_panel(session: &CropSession) -> Element<'_, Message> {
     let heading = |label: &'static str| text(label).size(11).color(style::MUTED);
@@ -580,7 +588,7 @@ fn crop_panel(session: &CropSession) -> Element<'_, Message> {
     let presets = Row::with_children(Preset::ALL.iter().map(|&preset| {
         button(text(preset.label(session.portrait())).size(11))
             .on_press(Message::Crop(CropEdit::Preset(preset)))
-            .padding([2, 6])
+            .padding([4, 7])
             .style(style::segment(preset == current))
             .into()
     }))
@@ -590,17 +598,14 @@ fn crop_panel(session: &CropSession) -> Element<'_, Message> {
         button(text(guides.label()).size(11).center())
             .on_press(Message::Crop(CropEdit::Guides(guides)))
             .width(Fill)
-            .padding([2, 0])
+            .padding([4, 0])
             .style(style::segment(session.guides == guides))
             .into()
     }))
     .spacing(2);
     let angle = session.geometry.straighten_deg;
     let step = |label: &'static str, by: f32| {
-        button(text(label).size(11).color(style::MUTED))
-            .on_press(Message::Crop(CropEdit::Angle(angle + by)))
-            .padding([0, 4])
-            .style(style::flat)
+        stepper(label, Some(Message::Crop(CropEdit::Angle(angle + by))))
     };
     let slider = release_after_keys(
         slider(-MAX_ANGLE..=MAX_ANGLE, angle, |v| {
@@ -630,10 +635,10 @@ fn crop_panel(session: &CropSession) -> Element<'_, Message> {
         heading("Aspect Ratio"),
         presets,
         row![
-            small_button("⇄ Swap", Some(Message::Action(Action::SwapAspect))),
+            action_button("⇄ Swap", Action::SwapAspect, true),
             Space::new().width(Fill),
-            small_button("⟲", Some(rotate(false))),
-            small_button("⟳", Some(rotate(true))),
+            action_button("⟲", Action::Rotate { clockwise: false }, true),
+            action_button("⟳", Action::Rotate { clockwise: true }, true),
         ]
         .spacing(4)
         .align_y(Alignment::Center),
@@ -664,8 +669,8 @@ fn crop_panel(session: &CropSession) -> Element<'_, Message> {
         small_button("Cancel", Some(Message::Action(Action::CancelCrop))),
         button(text("Done").size(11))
             .on_press(Message::Action(Action::FinishCrop))
-            .padding([2, 12])
-            .style(style::segment(true)),
+            .padding([4, 12])
+            .style(style::primary),
     ]
     .spacing(6)
     .padding([4, 6])
@@ -688,10 +693,7 @@ fn badge(format: Option<Format>, side: Side) -> &'static str {
 fn knob_row<'a>(knob: Knob, value: f32, editable: bool) -> Element<'a, Message> {
     let spec = knob.spec();
     let step = |label: &'static str, direction: i8| {
-        button(text(label).size(11).color(style::MUTED))
-            .on_press_maybe(editable.then_some(Message::Nudge(knob, direction)))
-            .padding([0, 4])
-            .style(style::flat)
+        stepper(label, editable.then_some(Message::Nudge(knob, direction)))
     };
     let mut track = slider(0.0..=1.0, knob.position(value), move |t| {
         Message::Slide(knob, knob.at_position(t))
@@ -723,35 +725,39 @@ fn knob_row<'a>(knob: Knob, value: f32, editable: bool) -> Element<'a, Message> 
     .into()
 }
 
-pub(super) fn rail_button<'a>(
+/// One end of a slider's value: a click moves it a step.
+fn stepper<'a>(label: &'a str, press: Option<Message>) -> Element<'a, Message> {
+    button(text(label).size(11).color(style::MUTED).center())
+        .on_press_maybe(press)
+        .width(24)
+        .padding([3, 0])
+        .style(style::flat)
+        .into()
+}
+
+fn rail_button<'a>(
     label: &str,
+    tip: String,
     message: Message,
     lit: Option<Color>,
 ) -> Element<'a, Message> {
-    button(
+    let button = button(
         text(label.to_owned())
             .size(13)
             .color(lit.unwrap_or(style::TEXT))
+            .width(Fill)
             .center(),
     )
     .on_press(message)
     .width(RAIL_W - 6.0)
-    .padding([3, 0])
-    .style(style::flat)
-    .into()
+    .padding([4, 0])
+    .style(style::flat);
+    hinted(button, tip, Position::Right)
 }
 
 /// As tall as a rail button, so the rail stays put from a pair to a single picture.
 fn rail_gap<'a>() -> Element<'a, Message> {
-    container(text(" ").size(13)).padding([3, 0]).into()
-}
-
-fn small_button<'a>(label: &str, message: Option<Message>) -> Element<'a, Message> {
-    button(text(label.to_owned()).size(11))
-        .on_press_maybe(message)
-        .padding([2, 8])
-        .style(style::secondary_small)
-        .into()
+    container(text(" ").size(13)).padding([4, 0]).into()
 }
 
 fn hue_color(hue: f32) -> Color {

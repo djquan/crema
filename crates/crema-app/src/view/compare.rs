@@ -18,7 +18,7 @@ impl App {
             button(text(label).size(12))
                 .on_press(Message::Action(action))
                 .padding([3, 10])
-                .style(style::secondary_small)
+                .style(style::secondary)
         };
         let bar = container(
             row![

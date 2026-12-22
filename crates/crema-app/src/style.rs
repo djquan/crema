@@ -12,16 +12,26 @@ pub const STATUS_BAR: Color = color!(0x0e0e0e);
 pub const DIVIDER: Color = color!(0x1a1a1c);
 pub const TILE: Color = color!(0x2a2a2a);
 pub const TILE_SELECTED: Color = color!(0x3b3b3e);
-pub const SELECT_BORDER: Color = color!(0x8db3ee);
 pub const SIDEBAR_SELECTED: Color = color!(0x5d5c61);
 pub const TEXT: Color = color!(0xd8d8d8);
-pub const MUTED: Color = color!(0x8e8e8e);
+pub const MUTED: Color = color!(0xa8a8a8);
+/// The line between groups of a menu.
+pub const MENU_RULE: Color = color!(0x55555a);
+/// Words on a button that does nothing now.
+pub const DISABLED: Color = color!(0x7c7c80);
 pub const LABEL: Color = color!(0xb8b8b8);
 pub const BADGE: Color = color!(0xf2f2f2);
 pub const BADGE_TEXT: Color = color!(0x1c1c1c);
-pub const REJECT: Color = color!(0xd9534f);
+/// Red words and marks on a dark background.
+pub const REJECT: Color = color!(0xf28b86);
+/// A red background under white words.
+pub const DANGER: Color = color!(0xc4403c);
+/// An amber mark on a dark background, or a background under `BADGE_TEXT`.
 pub const PICK: Color = color!(0xe8a33d);
-pub const ACCENT: Color = color!(0x4c84d8);
+/// Blue words, marks, and borders on a dark background.
+pub const HIGHLIGHT: Color = color!(0x8db3ee);
+/// A blue background under white words.
+pub const ACCENT: Color = color!(0x3f72c4);
 /// Compare's pinned picture.
 pub const COMPARE: Color = color!(0x5cc8a8);
 /// The caption of compare's focused side.
@@ -49,7 +59,7 @@ pub fn theme() -> Theme {
             primary: ACCENT,
             success: color!(0x5aa469),
             warning: PICK,
-            danger: REJECT,
+            danger: DANGER,
         },
     )
 }
@@ -67,7 +77,7 @@ pub fn tile(selected: bool) -> impl Fn(&Theme) -> container::Style {
         background: Some(if selected { TILE_SELECTED } else { TILE }.into()),
         border: Border {
             color: if selected {
-                SELECT_BORDER
+                HIGHLIGHT
             } else {
                 Color::TRANSPARENT
             },
@@ -131,7 +141,7 @@ pub fn flat(_: &Theme, status: button::Status) -> button::Style {
     button::Style {
         background,
         text_color: match status {
-            button::Status::Disabled => MUTED,
+            button::Status::Disabled => DISABLED,
             _ => TEXT,
         },
         border: Border {
@@ -153,30 +163,28 @@ pub fn folder(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Styl
     }
 }
 
+/// The button that does what a dialog is for.
+pub fn primary(_: &Theme, status: button::Status) -> button::Style {
+    solid(status, ACCENT, color!(0x3465b4), Color::WHITE)
+}
+
 pub fn danger(_: &Theme, status: button::Status) -> button::Style {
-    let base = match status {
-        button::Status::Hovered | button::Status::Pressed => color!(0xe2625e),
-        _ => REJECT,
-    };
-    button::Style {
-        background: Some(Background::Color(base)),
-        text_color: Color::WHITE,
-        border: Border {
-            radius: 5.0.into(),
-            ..Border::default()
-        },
-        ..button::Style::default()
-    }
+    solid(status, DANGER, color!(0xb23632), Color::WHITE)
 }
 
 pub fn secondary(_: &Theme, status: button::Status) -> button::Style {
-    let base = match status {
-        button::Status::Hovered | button::Status::Pressed => color!(0x5a5a5e),
-        _ => color!(0x4a4a4e),
+    solid(status, color!(0x4a4a4e), color!(0x5a5a5e), TEXT)
+}
+
+fn solid(status: button::Status, idle: Color, hovered: Color, words: Color) -> button::Style {
+    let (background, text_color) = match status {
+        button::Status::Active => (idle, words),
+        button::Status::Hovered | button::Status::Pressed => (hovered, words),
+        button::Status::Disabled => (color!(0x3a3a3e), DISABLED),
     };
     button::Style {
-        background: Some(Background::Color(base)),
-        text_color: TEXT,
+        background: Some(Background::Color(background)),
+        text_color,
         border: Border {
             radius: 5.0.into(),
             ..Border::default()
@@ -191,7 +199,7 @@ pub fn search(theme: &Theme, status: text_input::Status) -> text_input::Style {
     style.border = Border {
         radius: 5.0.into(),
         color: if matches!(status, text_input::Status::Focused { .. }) {
-            ACCENT
+            HIGHLIGHT
         } else {
             color!(0x3c3b40)
         },
@@ -213,7 +221,7 @@ pub fn segment(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Sty
         button::Style {
             background: Some(background.into()),
             text_color: match status {
-                button::Status::Disabled => MUTED,
+                button::Status::Disabled => DISABLED,
                 _ => TEXT,
             },
             border: Border {
@@ -236,16 +244,6 @@ pub fn swatch(fill: Color, on: bool) -> impl Fn(&Theme, button::Status) -> butto
         },
         ..button::Style::default()
     }
-}
-
-pub fn secondary_small(theme: &Theme, status: button::Status) -> button::Style {
-    let mut style = secondary(theme, status);
-    if status == button::Status::Disabled {
-        style.text_color = MUTED;
-        style.background = Some(color!(0x3a3a3e).into());
-    }
-    style.border.radius = 4.0.into();
-    style
 }
 
 /// A keyword shown as a removable pill.
@@ -272,11 +270,83 @@ mod tests {
             &Theme::Dark,
             text_input::Status::Focused { is_hovered: false },
         );
-        assert_eq!(focused.border.color, ACCENT);
+        assert_eq!(focused.border.color, HIGHLIGHT);
         assert_ne!(idle.border.color, focused.border.color);
         assert_eq!(focused.background, idle.background);
         assert_eq!(focused.value, TEXT);
         assert_eq!(focused.placeholder, MUTED);
         assert_eq!(focused.border.width, idle.border.width);
+    }
+
+    /// WCAG's contrast ratio, 1 to 21.
+    fn contrast(a: Color, b: Color) -> f32 {
+        let [a, b] = [a, b].map(|color| color.relative_luminance() + 0.05);
+        a.max(b) / a.min(b)
+    }
+
+    fn background(style: button::Style) -> Color {
+        match style.background {
+            Some(Background::Color(color)) => color,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn words_stand_out_from_what_they_are_written_on() {
+        let dialog = dialog(&Theme::Dark).background;
+        let tooltip = tooltip(&Theme::Dark).background;
+        let [
+            Some(Background::Color(dialog)),
+            Some(Background::Color(tooltip)),
+        ] = [dialog, tooltip]
+        else {
+            panic!("dialogs and tooltips are filled");
+        };
+        let surfaces = [
+            GRID_BG, CHROME, FILTER_BAR, STATUS_BAR, TILE, PANEL, dialog, tooltip,
+        ];
+        for on in surfaces {
+            for (name, words) in [
+                ("text", TEXT),
+                ("label", LABEL),
+                ("muted", MUTED),
+                ("reject", REJECT),
+                ("pick", PICK),
+                ("highlight", HIGHLIGHT),
+            ] {
+                let ratio = contrast(words, on);
+                assert!(ratio >= 4.5, "{name} on {on:?}: {ratio:.2}");
+            }
+        }
+        for (words, on) in [
+            (TEXT, SIDEBAR_SELECTED),
+            (TEXT, FOCUSED),
+            (LABEL, TILE_SELECTED),
+            (BADGE_TEXT, BADGE),
+            (BADGE_TEXT, PICK),
+            (BADGE_TEXT, COMPARE),
+            (Color::WHITE, DANGER),
+        ] {
+            let ratio = contrast(words, on);
+            assert!(ratio >= 4.5, "{words:?} on {on:?}: {ratio:.2}");
+        }
+    }
+
+    #[test]
+    fn buttons_are_readable_in_every_state_they_can_be_pressed_in() {
+        for style in [primary, danger, secondary] {
+            for status in [
+                button::Status::Active,
+                button::Status::Hovered,
+                button::Status::Pressed,
+            ] {
+                let drawn = style(&Theme::Dark, status);
+                let ratio = contrast(drawn.text_color, background(drawn));
+                assert!(ratio >= 4.5, "{status:?}: {ratio:.2}");
+            }
+            let idle = background(style(&Theme::Dark, button::Status::Active));
+            let disabled = style(&Theme::Dark, button::Status::Disabled);
+            assert_ne!(background(disabled), idle, "a disabled button looks it");
+        }
     }
 }

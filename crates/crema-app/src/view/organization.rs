@@ -12,7 +12,7 @@ use crate::app::{AlbumEdit, AlbumSheet, App, Message, RuleFlag, RuleRating};
 use crate::keymap::Action;
 use crate::style;
 
-use super::{ALBUM_NAME, ALBUM_SEARCH, clipped};
+use super::{ALBUM_NAME, ALBUM_SEARCH, clipped, tip};
 
 impl App {
     pub(super) fn organization_overlay<'a>(
@@ -50,6 +50,7 @@ impl App {
                         .style(style::secondary).padding([7, 12]),
                     button(text("Save").size(13))
                         .on_press(Message::Action(Action::Confirm))
+                        .style(style::primary)
                         .padding([7, 12]),
                 ].spacing(8),
             ].spacing(14),
@@ -202,6 +203,7 @@ impl App {
                     .on_press_maybe(
                         (!sheet.name.trim().is_empty()).then_some(Message::Action(Action::Confirm)),
                     )
+                    .style(style::primary)
                     .padding([7, 12]),
             );
         let card = container(body.push(actions))
@@ -260,7 +262,7 @@ impl App {
                 .width(Fill)
                 .padding([8, 8])
                 .style(style::flat),
-                organization_tip(album.name.clone()),
+                tip(album.name.clone()),
                 tooltip::Position::Top,
             ));
         }
@@ -353,14 +355,4 @@ impl App {
         .style(style::dialog)
         .into()
     }
-}
-
-pub(super) fn organization_tip(words: String) -> Element<'static, Message> {
-    container(text(words).size(11).wrapping(Wrapping::WordOrGlyph))
-        .max_width(280)
-        .max_height(160)
-        .clip(true)
-        .padding(8)
-        .style(style::tooltip)
-        .into()
 }

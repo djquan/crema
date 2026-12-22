@@ -133,21 +133,48 @@ impl Screen {
 
     /// Every line of text laid out, in order.
     fn texts(&mut self) -> Vec<String> {
-        struct Texts(Vec<String>);
-        impl Operation for Texts {
+        self.labels().into_iter().map(|(words, _)| words).collect()
+    }
+
+    /// Every line of text laid out and where it is, in order.
+    fn labels(&mut self) -> Vec<(String, Rectangle)> {
+        struct Labels(Vec<(String, Rectangle)>);
+        impl Operation for Labels {
             fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
                 operate(self);
             }
-            fn text(&mut self, _id: Option<&advanced::widget::Id>, _at: Rectangle, text: &str) {
-                self.0.extend(text.lines().map(str::to_owned));
+            fn text(&mut self, _id: Option<&advanced::widget::Id>, at: Rectangle, text: &str) {
+                self.0
+                    .extend(text.lines().map(|line| (line.to_owned(), at)));
             }
         }
-        let mut texts = Texts(Vec::new());
+        let mut labels = Labels(Vec::new());
         self.with(|root, tree, layout, renderer| {
             root.as_widget_mut()
-                .operate(tree, layout, renderer, &mut texts);
+                .operate(tree, layout, renderer, &mut labels);
         });
-        texts.0
+        labels.0
+    }
+
+    /// Where the last label reading `words` is, which is the one drawn on top.
+    fn find(&mut self, words: &str) -> Rectangle {
+        let labels = self.labels();
+        labels
+            .iter()
+            .rfind(|(label, _)| label == words)
+            .unwrap_or_else(|| panic!("no {words:?} on screen"))
+            .1
+    }
+
+    /// Clicks the last label reading `words` and returns what its button said.
+    fn click(&mut self, words: &str) -> Vec<Message> {
+        let at = self.find(words).center();
+        let cursor = mouse::Cursor::Available(at);
+        let button = mouse::Button::Left;
+        let mut messages = self.event(Event::Mouse(mouse::Event::ButtonPressed(button)), cursor);
+        messages.extend(self.event(Event::Mouse(mouse::Event::ButtonReleased(button)), cursor));
+        messages.retain(|message| !matches!(message, Message::AlbumPointer(_)));
+        messages
     }
 
     /// Checks that the grid on screen is where the app believes it is.
@@ -303,4 +330,84 @@ fn a_search_shows_the_button_that_clears_it() {
     assert!(!screen.texts().contains(&clear()));
     screen.send(Message::Search("0001".into()));
     assert!(screen.texts().contains(&clear()));
+}
+
+#[test]
+fn the_toolbar_fits_the_smallest_window_and_keeps_its_way_into_export_and_help() {
+    let mut screen = Screen::new(big_library(20));
+    for width in (640..=1280).step_by(40) {
+        screen.send(Message::WindowResized(Size::new(width as f32, 400.0)));
+        screen.draw();
+        for words in ["Export…", "?"] {
+            let at = screen.find(words);
+            assert!(at.width > 0.0, "{words} at {width}");
+            assert!(at.x + at.width <= width as f32, "{words} at {width}");
+        }
+    }
+    screen.click("?");
+    assert_eq!(screen.app.dialog, Some(Dialog::Help));
+    screen.act(Action::Help);
+
+    screen.click("Export…");
+    assert!(screen.app.dialog.is_none(), "nothing is selected");
+    let first = screen.app.library.shown()[0];
+    screen.send(Message::CellPressed(first));
+    screen.click("Export…");
+    assert!(matches!(screen.app.dialog, Some(Dialog::Export(_))));
+}
+
+#[test]
+fn the_compare_button_waits_for_two_pictures() {
+    let mut screen = Screen::new(big_library(20));
+    screen.send(Message::CellPressed(screen.app.library.shown()[0]));
+    screen.click("Compare");
+    assert!(screen.app.compare().is_none());
+    screen.act(Action::SelectAll);
+    screen.click("Compare");
+    assert!(screen.app.compare().is_some());
+}
+
+#[test]
+fn the_photo_menu_shows_every_item_inside_the_window_and_runs_the_one_clicked() {
+    let mut screen = Screen::new(big_library(20));
+    let smallest = Size::new(640.0, 400.0);
+    screen.send(Message::WindowResized(smallest));
+    let asset = screen.app.library.shown()[0];
+    let corner = Point::new(smallest.width, smallest.height);
+    screen.send(Message::PhotoContext { asset, at: corner });
+    screen.draw();
+    for words in ["Open", "Paste Special…", "Move to Trash…"] {
+        let at = screen.find(words);
+        assert!(
+            at.y >= 0.0 && at.y + at.height <= smallest.height,
+            "{words} at {at:?}"
+        );
+    }
+    screen.click("Paste Edits");
+    let menu = Dialog::PhotoContext { at: corner };
+    assert_eq!(screen.app.dialog, Some(menu), "nothing was copied");
+    screen.click("Export…");
+    assert!(matches!(screen.app.dialog, Some(Dialog::Export(_))));
+}
+
+#[test]
+fn an_empty_grid_offers_the_button_that_fills_it() {
+    let (app, _) = App::new(Config::default(), Vec::new(), WINDOW);
+    let mut screen = Screen::new(app);
+    let sent = screen.click("Add Folder…");
+    assert!(matches!(sent.as_slice(), [Message::PickFolder]), "{sent:?}");
+    assert!(screen.app.picking_folder);
+    assert!(
+        screen.click("Add Folder…").is_empty(),
+        "one window at a time"
+    );
+
+    let mut screen = Screen::new(big_library(20));
+    screen.send(Message::Search("no such name".into()));
+    assert!(screen.app.library.shown().is_empty());
+    let below = screen.find("No pictures match").y;
+    let button = screen.find("Clear Filter");
+    assert!(button.y > below, "the button is under the words");
+    screen.click("Clear Filter");
+    assert_eq!(screen.app.library.shown().len(), 20);
 }

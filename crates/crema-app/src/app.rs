@@ -1218,7 +1218,7 @@ impl App {
                 }
                 Vec::new()
             }
-            Message::Key(key, mods) => match keymap::lookup(key, mods, self.scope()) {
+            Message::Key(key, mods) => match self.bound(key, mods) {
                 Some(action)
                     if !self.text_focus || matches!(action, Action::Cancel | Action::Quit) =>
                 {
@@ -1491,6 +1491,15 @@ impl App {
             (None, Route::Viewer(_)) => Scope::Viewer,
             (None, Route::Compare(_)) => Scope::Compare,
         }
+    }
+
+    /// What a key does now. The photo menu shows the grid's shortcuts, so they work in it.
+    fn bound(&self, key: KeySpec, mods: Mods) -> Option<Action> {
+        keymap::lookup(key, mods, self.scope()).or_else(|| {
+            matches!(self.dialog, Some(Dialog::PhotoContext { .. }))
+                .then(|| keymap::lookup(key, mods, Scope::Grid))
+                .flatten()
+        })
     }
 
     pub fn viewer(&self) -> Option<&Viewer> {
@@ -2085,6 +2094,12 @@ impl App {
             self.album_drag = None;
             self.album_pointer = None;
         }
+        if !matches!(
+            action,
+            Action::Confirm | Action::Cancel | Action::ChooseAlbum
+        ) {
+            self.dismiss_photo_context();
+        }
         match action {
             Action::Rate(stars) => match Rating::new(stars) {
                 Some(rating) => self.tag(SidecarChange {
@@ -2147,10 +2162,7 @@ impl App {
                     .position(|r| r.path == root)
                     .map_or_else(Vec::new, |index| self.set_subfolders(index, subfolders)),
                 Some(Dialog::DeleteAlbum(id)) => self.delete_album(id),
-                Some(Dialog::PhotoContext { at }) => {
-                    self.dialog = Some(Dialog::PhotoContext { at });
-                    self.choose_album()
-                }
+                Some(Dialog::PhotoContext { .. }) => self.act(Action::Open),
                 Some(Dialog::AddToAlbum { query }) => {
                     let matches = self.matching_manual_albums(&query);
                     let id = (matches.len() == 1).then(|| matches[0].id);

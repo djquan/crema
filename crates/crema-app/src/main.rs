@@ -19,7 +19,7 @@ environment:
   CREMA_WINDOW       initial window size, WIDTHxHEIGHT
   CREMA_SCREENSHOT   play CREMA_SCRIPT, save a PNG of the window here, and exit
   CREMA_SCRIPT       steps: wait-scan wait-thumbs wait-writes wait:MS key:[shift+|cmd+]KEY
-                     click:N scroll:Y sweep:PX focus shot:PATH dump:PATH open[:N]
+                     click:N menu:N scroll:Y sweep:PX focus shot:PATH dump:PATH open[:N]
                      wait-render auto wait-auto edit:SECTION.SLIDER=V drag:SECTION.SLIDER=A..B/FRAMES
                      toggle:before|clipping|info|side|sync zoom:fit|in|out|PERCENT
                      expand:SECTION wheel:LINES thumb:PATH wait-export
