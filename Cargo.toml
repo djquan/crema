@@ -18,16 +18,16 @@ crema-library = { path = "crates/crema-library" }
 iced = "0.14"
 rawler = "0.8"
 heic-rs = "=0.1.4"
-image = "0.25"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff"] }
 kamadak-exif = "0.6"
-quick-xml = "0.42"
+quick-xml = "0.43"
 rayon = "1.12"
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 directories = "6"
 toml = "1.1"
 trash = "5.2"
-blake3 = "1.8"
+blake3 = { version = "1.8", features = ["pure"] }
 unicode-normalization = "0.1"
 
 [workspace.lints.rust]
