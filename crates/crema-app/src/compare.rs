@@ -55,13 +55,6 @@ impl Compare {
         self.pane(self.focus)
     }
 
-    /// The side showing `session`, if either does.
-    pub fn showing(&self, session: u64) -> Option<Pane> {
-        [Pane::Left, Pane::Right]
-            .into_iter()
-            .find(|&p| self.pane(p).session == session)
-    }
-
     pub fn swap(&mut self) {
         std::mem::swap(&mut self.left, &mut self.right);
     }

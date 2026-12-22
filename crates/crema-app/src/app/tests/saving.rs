@@ -802,11 +802,7 @@ fn closing_during_trash_waits_for_the_move_and_quits_after_success() {
 }
 
 fn trash_harness() -> Harness {
-    let dir = TempDir::new("trash-order");
-    image::RgbImage::from_pixel(8, 8, image::Rgb([80, 90, 100]))
-        .save(dir.path().join(A))
-        .unwrap();
-    Harness::open(dir)
+    Harness::generated(&[A])
 }
 
 #[test]

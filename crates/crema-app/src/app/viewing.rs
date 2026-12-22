@@ -6,7 +6,6 @@ use std::path::PathBuf;
 use crema_core::{Asset, AssetId, CurvePoint, EditParams, History};
 use crema_io::xmp::SidecarChange;
 
-use super::comparing::pane_of;
 use super::cropping::{set_knob, shown_geometry};
 use super::{
     App, Effect, FILM_H, Message, PANEL_W, RAIL_W, Route, STATUS_H, Severity, TOOLBAR_H, Thumb,
@@ -346,13 +345,19 @@ impl App {
         )
     }
 
-    /// The viewer or compare side showing `session`.
-    fn session_mut(&mut self, session: u64) -> Option<&mut Viewer> {
+    /// The viewer, or both sides of compare.
+    fn sessions_mut(&mut self) -> Vec<&mut Viewer> {
         match &mut self.route {
-            Route::Viewer(viewer) => Some(viewer.as_mut()).filter(|v| v.session == session),
-            Route::Compare(compare) => pane_of(compare, session),
-            Route::Grid => None,
+            Route::Viewer(viewer) => vec![viewer.as_mut()],
+            Route::Compare(compare) => vec![&mut compare.left, &mut compare.right],
+            Route::Grid => Vec::new(),
         }
+    }
+
+    fn session_mut(&mut self, session: u64) -> Option<&mut Viewer> {
+        self.sessions_mut()
+            .into_iter()
+            .find(|v| v.session == session)
     }
 
     /// Why the picture in `viewer` cannot be edited, or `None` when it can.
@@ -579,17 +584,21 @@ impl App {
         effects
     }
 
-    /// Edits another app wrote take over the viewer's, as a new history entry, unless the
-    /// user is in the middle of a drag.
-    pub(super) fn adopt_edits(&mut self, id: AssetId, edits: EditParams) -> Vec<Effect> {
-        let Some(viewer) = self
-            .viewer_mut()
-            .filter(|v| v.asset == id && v.drag().is_none())
-        else {
-            return Vec::new();
+    /// Edits `id` got from outside its open session, in the viewer or on a side of compare,
+    /// become that session's next history entry, unless the user is in the middle of a drag.
+    pub(super) fn adopt_edits(&mut self, id: AssetId, edits: &EditParams) -> Vec<Effect> {
+        let viewport = match self.compare() {
+            Some(_) => self.pane_viewport(),
+            None => self.viewport(),
         };
-        viewer.record(edits);
-        self.render(Quality::Full)
+        let mut effects = Vec::new();
+        for viewer in self.sessions_mut() {
+            if viewer.asset == id && viewer.drag().is_none() {
+                viewer.record(edits.clone());
+                effects.extend(render_effects(viewer, Quality::Full, viewport));
+            }
+        }
+        effects
     }
 
     pub(super) fn undo(&mut self) -> Vec<Effect> {

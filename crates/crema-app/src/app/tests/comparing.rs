@@ -479,3 +479,29 @@ fn compare_decodes_nothing_ahead() {
     h.key("Right");
     assert_eq!(h.next, None, "following the focus guesses nothing");
 }
+
+#[test]
+fn edits_pasted_in_compare_survive_the_next_change_in_the_viewer() {
+    let mut h = Harness::generated(&["a.jpg", "b.jpg", "c.jpg"]);
+    h.view("c.jpg");
+    h.send(Message::SetKnob(Knob::Clarity, 0.5));
+    h.key("shift+cmd+c");
+    h.key("Escape");
+    h.click(0, Mods::NONE);
+    h.click(1, Mods::COMMAND);
+    h.compare_loaded();
+    h.key("shift+cmd+v");
+    let clarity = |e: &EditParams| e.detail.params.clarity;
+    for side in [&h.compare().left, &h.compare().right] {
+        assert_eq!(
+            clarity(side.history().current()),
+            0.5,
+            "each side shows the paste at once"
+        );
+    }
+    h.send(Message::Action(Action::SelectLeft));
+    h.send(Message::SetKnob(Knob::Exposure, 1.0));
+    let left = h.viewing().unwrap();
+    assert_eq!(h.meta(&left).edits.tone.params.exposure_ev, 1.0);
+    assert_eq!(clarity(&h.meta(&left).edits), 0.5);
+}

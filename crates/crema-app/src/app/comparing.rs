@@ -6,7 +6,7 @@ use crema_core::AssetId;
 use super::{App, Effect, FILM_H, Route, STATUS_H, Severity, TOOLBAR_H};
 use crate::compare::{Back, Compare, Pane, pair};
 use crate::viewer::{
-    Pointer, Quality, Side, Viewer, WHEEL_STEP, Zoom, ZoomTo, pan, zoom_at, zoom_to,
+    Pointer, Quality, Side, WHEEL_STEP, Zoom, ZoomTo, pan, zoom_at, zoom_to,
 };
 
 /// The control bar over the two sides, each side's caption, and the gap between them.
@@ -344,10 +344,4 @@ impl App {
         self.select_right(next);
         self.follow(next)
     }
-}
-
-/// The side whose viewer shows `session`, for messages from the workers.
-pub(super) fn pane_of(compare: &mut Compare, session: u64) -> Option<&mut Viewer> {
-    let pane = compare.showing(session)?;
-    Some(compare.pane_mut(pane))
 }

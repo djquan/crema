@@ -62,6 +62,17 @@ impl Harness {
         Harness::open(dir)
     }
 
+    /// A folder of small generated JPEGs named `names`.
+    fn generated(names: &[&str]) -> Harness {
+        let dir = TempDir::new("generated");
+        for name in names {
+            image::RgbImage::from_pixel(8, 8, image::Rgb([80, 90, 100]))
+                .save(dir.path().join(name))
+                .unwrap();
+        }
+        Harness::open(dir)
+    }
+
     fn open(dir: TempDir) -> Harness {
         let (app, effects) = App::new(Config::default(), vec![dir.path().to_path_buf()], WINDOW);
         let mut harness = Harness {

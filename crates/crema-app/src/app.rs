@@ -1440,7 +1440,7 @@ impl App {
                 {
                     meta.edits = edits.clone();
                     redo.push(reread.id);
-                    effects.extend(self.adopt_edits(reread.id, edits));
+                    effects.extend(self.adopt_edits(reread.id, &edits));
                 }
             }
             self.library

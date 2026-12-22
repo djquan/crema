@@ -153,7 +153,10 @@ impl App {
                     viewer.record(edits);
                     effects.extend(self.edited());
                 }
-                None => effects.extend(self.save_edits(id, edits)),
+                None => {
+                    effects.extend(self.adopt_edits(id, &edits));
+                    effects.extend(self.save_edits(id, edits));
+                }
             }
         }
         let words = match (locked.first(), locked.len()) {
