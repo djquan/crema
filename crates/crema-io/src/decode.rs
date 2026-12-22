@@ -328,18 +328,30 @@ pub(crate) const HEAD: u64 = 4 << 20;
 /// The RAW's embedded preview, when rawler can find one. ORF has none. Non-RAW formats
 /// return `None`: decoding them is already cheap.
 pub fn embedded_preview(path: &Path) -> Result<Option<Preview>, DecodeError> {
-    embedded_preview_with_head(path, HEAD)
+    embedded_preview_with(&GATE, path, HEAD)
 }
 
-fn embedded_preview_with_head(path: &Path, head: u64) -> Result<Option<Preview>, DecodeError> {
+/// What reading a preview may hold: a 42 MP one in 8-bit RGB. A quarter of that covers the
+/// 1.6 to 2 MP ones most RAWs carry.
+const PREVIEW_BYTES: u64 = 128 << 20;
+
+fn embedded_preview_with(
+    gate: &'static Gate,
+    path: &Path,
+    head: u64,
+) -> Result<Option<Preview>, DecodeError> {
     if !classify(path)?.is_raw() {
         return Ok(None);
     }
-    let file = fs::metadata(path).map_or(0, |m| m.len());
-    let _permit = GATE.admit(file.saturating_mul(3), DECODE_BUDGET);
-    if let Ok(Some(preview)) = contain(path, || Ok(preview_from_head(path, head))) {
+    let from_head = {
+        let _permit = gate.admit(PREVIEW_BYTES, DECODE_BUDGET);
+        contain(path, || Ok(preview_from_head(path, head)))
+    };
+    if let Ok(Some(preview)) = from_head {
         return Ok(Some(preview));
     }
+    let file = fs::metadata(path).map_or(0, |m| m.len());
+    let _permit = gate.admit(file.saturating_add(PREVIEW_BYTES), DECODE_BUDGET);
     contain(path, || {
         let source = open_raw(path)?;
         let decoder = raw_decoder(path, &source)?;
@@ -353,7 +365,7 @@ fn embedded_preview_with_head(path: &Path, head: u64) -> Result<Option<Preview>,
             .map_err(|e| raw_error(path, e))?
             .orientation;
         Ok(Some(Preview {
-            image: image.to_rgb8(),
+            image: image.into_rgb8(),
             orientation,
         }))
     })
@@ -391,7 +403,7 @@ fn preview_from_head(path: &Path, len: u64) -> Option<Preview> {
         .exif
         .orientation?;
     Some(Preview {
-        image: image.to_rgb8(),
+        image: image.into_rgb8(),
         orientation: Orientation::from_exif(u32::from(orientation)),
     })
 }
@@ -1698,6 +1710,62 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
+    /// A gigabyte of DNG whose first bytes hold a preview of 32 by 24 pixels.
+    #[test]
+    fn a_huge_raws_preview_does_not_wait_for_room_for_the_whole_file() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let raw = dng::tags(64, 48, dng::Photometric::Bayer);
+        let mosaic = vec![0; 64 * 48];
+        let naming = |sub: u32| {
+            let mut tags = raw.clone();
+            tags.push(dng::long(330, &[sub]));
+            dng::file(tags, &mosaic)
+        };
+        let sub = naming(0).len() as u32;
+        let mut file = naming(sub);
+        let gray = [128; 32 * 24 * 3];
+        let entries = [
+            (254_u16, 1_u32),
+            (256, 32),
+            (257, 24),
+            (258, 8),
+            (259, 1),
+            (262, 2),
+            (273, sub + 2 + 10 * 12 + 4),
+            (277, 3),
+            (278, 24),
+            (279, gray.len() as u32),
+        ];
+        file.extend((entries.len() as u16).to_le_bytes());
+        for (tag, value) in entries {
+            file.extend([tag, 4].map(u16::to_le_bytes).concat());
+            file.extend([1, value].map(u32::to_le_bytes).concat());
+        }
+        file.extend([0; 4]);
+        file.extend(gray);
+        let path =
+            std::env::temp_dir().join(format!("crema-huge-preview-{}.dng", std::process::id()));
+        fs::write(&path, file).unwrap();
+        let sparse = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        sparse.set_len(1 << 30).unwrap();
+
+        let gate: &'static Gate = Box::leak(Box::default());
+        let held = gate.admit(DECODE_BUDGET - (256 << 20), DECODE_BUDGET);
+        let (tx, rx) = mpsc::channel();
+        let worker_path = path.clone();
+        let worker =
+            std::thread::spawn(move || tx.send(embedded_preview_with(gate, &worker_path, HEAD)));
+        let preview = rx.recv_timeout(Duration::from_secs(20));
+        drop(held);
+        worker.join().unwrap().unwrap();
+        fs::remove_file(path).unwrap();
+        let preview = preview.expect("no wait").unwrap().expect("a preview");
+        assert_eq!(preview.image.dimensions(), (32, 24));
+        assert_eq!(preview.image.get_pixel(5, 5).0, [128; 3]);
+    }
+
     fn pixels(most: u64) -> Extent {
         Extent::Pixels {
             whole: most,
@@ -2700,7 +2768,7 @@ mod tests {
     #[test]
     fn an_arw_preview_comes_from_the_head_alone() {
         let arw = fixture("DSC00294.ARW");
-        let whole = embedded_preview_with_head(&arw, 0).unwrap().unwrap();
+        let whole = embedded_preview_with(&GATE, &arw, 0).unwrap().unwrap();
         let head = preview_from_head(&arw, HEAD).expect("found in the first 4 MB");
         assert_eq!(head, whole);
         assert_eq!(embedded_preview(&arw).unwrap(), Some(whole));
@@ -2714,10 +2782,10 @@ mod tests {
             None,
             "the preview starts past 64 KB"
         );
-        let whole = embedded_preview_with_head(&arw, 0).unwrap().unwrap();
+        let whole = embedded_preview_with(&GATE, &arw, 0).unwrap().unwrap();
         for len in [64 << 10, 1 << 20] {
             assert_eq!(
-                embedded_preview_with_head(&arw, len).unwrap().as_ref(),
+                embedded_preview_with(&GATE, &arw, len).unwrap().as_ref(),
                 Some(&whole),
                 "{len}"
             );
@@ -2743,7 +2811,7 @@ mod tests {
             if !classify(&path).is_ok_and(Format::is_raw) {
                 continue;
             }
-            let whole = embedded_preview_with_head(&path, 0);
+            let whole = embedded_preview_with(&GATE, &path, 0);
             let head = preview_from_head(&path, HEAD);
             if let Some(head) = head {
                 from_head += 1;
