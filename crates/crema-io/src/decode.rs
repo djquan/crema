@@ -11,11 +11,12 @@ use rawler::RawImage;
 use rawler::decoders::{Decoder, RawDecodeParams, WellKnownIFD};
 use rawler::formats::tiff::{IFD, Rational, Value};
 use rawler::imgop::develop::{Intermediate, ProcessingStep, RawDevelop};
+use rawler::imgop::sensor::bayer::ppg::PPGDemosaic;
 use rawler::imgop::sensor::bayer::superpixel::Superpixel3Channel;
 use rawler::imgop::sensor::{Demosaic, SensorType};
-use rawler::imgop::{Point, Rect};
-use rawler::pixarray::PixF32;
-use rawler::rawimage::{RawImageData, RawPhotometricInterpretation};
+use rawler::imgop::{Dim2, Point, Rect};
+use rawler::pixarray::{Color2D, PixF32};
+use rawler::rawimage::{CFAConfig, RawImageData, RawPhotometricInterpretation};
 use rawler::rawsource::RawSource;
 use rawler::tags::{DngTag, TiffCommonTag};
 use rayon::prelude::*;
@@ -286,8 +287,8 @@ impl Sensor {
     ///
     /// ```text
     ///                       full   shrunk to 512   a 512 pixel square
-    ///   24 MP ARW             30              15                   10
-    ///   16 MP ORF             32              17                   12
+    ///   24 MP ARW             16              10                    6
+    ///   16 MP ORF             18              12                    6
     ///   12 MP linear DNG      17               6                    6
     /// ```
     ///
@@ -305,9 +306,11 @@ impl Sensor {
             (SensorKind::Linear, None) if factor == 1 => samples * 4 + pixels * 12,
             (SensorKind::Linear, None) => samples * 6 + pixels / (factor * factor) * 16,
             (SensorKind::Linear, Some(shown)) => samples * 6 + shown * 16,
-            (_, Some(shown)) => pixels * 14 + shown * 28,
-            (SensorKind::Bayer, None) if halves(extent, width, height) => pixels * 18,
-            _ => pixels * 34,
+            (SensorKind::Bayer, Some(shown)) => pixels * 8 + shown * 28,
+            (SensorKind::Bayer, None) if halves(extent, width, height) => pixels * 14,
+            (SensorKind::Bayer, None) => pixels * 20,
+            (SensorKind::OtherMosaic, Some(shown)) => pixels * 14 + shown * 28,
+            (SensorKind::OtherMosaic, None) => pixels * 34,
         }
     }
 }
@@ -812,7 +815,7 @@ fn has_tonal_range(raw: &RawImage) -> bool {
 /// pointers, so on a mosaic smaller than that it reads memory that is not the picture's.
 fn mosaic_too_small(raw: &RawImage) -> bool {
     const LEAST: usize = 6;
-    let small = |size: rawler::imgop::Dim2| size.w.min(size.h) < LEAST;
+    let small = |size: Dim2| size.w.min(size.h) < LEAST;
     let mosaic = matches!(raw.photometric, RawPhotometricInterpretation::Cfa(_));
     mosaic && (small(raw.dim()) || raw.active_area.is_some_and(|area| small(area.d)))
 }
@@ -974,7 +977,7 @@ fn sensor_rect(full: Rect, region: Region) -> Rect {
     .within(w, h);
     Rect::new(
         Point::new(full.p.x + region.x as usize, full.p.y + region.y as usize),
-        rawler::imgop::Dim2::new(region.width as usize, region.height as usize),
+        Dim2::new(region.width as usize, region.height as usize),
     )
 }
 
@@ -987,20 +990,107 @@ fn develop(mut raw: RawImage, full: Rect, extent: Extent) -> rawler::Result<Inte
         };
         return develop_in_strips(cut_linear(raw, rect, factor)?);
     }
-    if let Extent::Region(region) = extent {
-        raw.active_area = Some(sensor_rect(full, region));
-        raw.crop_area = None;
-    } else if let Some(half) = HalfSize::of(&raw, extent, full) {
+    if let Some(half) = HalfSize::of(&raw, extent, full) {
         return half.develop(raw);
+    }
+    let shown = match extent {
+        Extent::Region(region) => sensor_rect(full, region),
+        _ => full,
+    };
+    if is_plain_bayer(&raw) {
+        return develop_bayer(raw, shown);
+    }
+    if matches!(extent, Extent::Region(_)) {
+        raw.active_area = Some(shown);
+        raw.crop_area = None;
     }
     let sensor = RawDevelop::new_with(SENSOR_COLORS).develop_intermediate(&raw)?;
     true_colors(sensor, raw)
+}
+
+/// The rectangle `shown` of a Bayer RAW, as `SENSOR_COLORS` develops it but without the
+/// copies of the whole sensor that rawler makes between the steps.
+fn develop_bayer(mut raw: RawImage, shown: Rect) -> rawler::Result<Intermediate> {
+    /// The demosaic fills the outermost pixels from fewer neighbors, and the next ones from
+    /// those, so it is given this many more on each side where the sensor has them.
+    const MARGIN: usize = 8;
+    let sensor = Rect::new(Point::default(), raw.dim());
+    let end = |r: &Rect| (r.p.x + r.d.w, r.p.y + r.d.h);
+    let holds = |outer: &Rect, inner: &Rect| {
+        let (last, inner_last) = (end(outer), end(inner));
+        outer.p.x <= inner.p.x
+            && outer.p.y <= inner.p.y
+            && inner_last.0 <= last.0
+            && inner_last.1 <= last.1
+    };
+    if !holds(&sensor, &shown) {
+        return Err("the picture runs off the sensor".into());
+    }
+    let bounds = raw
+        .active_area
+        .filter(|active| holds(&sensor, active) && holds(active, &shown))
+        .unwrap_or(sensor);
+    let corner = Point::new(
+        shown.p.x.saturating_sub(MARGIN).max(bounds.p.x),
+        shown.p.y.saturating_sub(MARGIN).max(bounds.p.y),
+    );
+    let ((right, bottom), limit) = (end(&shown), end(&bounds));
+    let seen = Rect::new(
+        corner,
+        Dim2::new(
+            (right + MARGIN).min(limit.0) - corner.x,
+            (bottom + MARGIN).min(limit.1) - corner.y,
+        ),
+    );
+    let (mosaic, config) = scaled_mosaic(&mut raw)?;
+    let mut rgb = PPGDemosaic::new().demosaic(&mosaic, &config.cfa, &config.colors, seen);
+    drop(mosaic);
+    let inner = Point::new(shown.p.x - corner.x, shown.p.y - corner.y);
+    cut_in_place(&mut rgb, Rect::new(inner, shown.d));
+    true_colors(Intermediate::ThreeColor(rgb), raw)
+}
+
+/// The samples of a mosaic from black 0 to white 1, taken out of `raw`, and its pattern.
+fn scaled_mosaic(raw: &mut RawImage) -> rawler::Result<(PixF32, CFAConfig)> {
+    let RawPhotometricInterpretation::Cfa(config) = raw.photometric.clone() else {
+        unreachable!("only a mosaic is asked for its samples");
+    };
+    let scaled = matches!(raw.data, RawImageData::Float(_))
+        && raw.blacklevel.as_vec().iter().all(|v| *v == 0.0)
+        && raw.whitelevel.as_vec().iter().all(|v| *v == 1.0);
+    if !scaled {
+        raw.apply_scaling()?;
+    }
+    let data = std::mem::replace(&mut raw.data, RawImageData::Float(Vec::new()));
+    let RawImageData::Float(samples) = data else {
+        unreachable!("apply_scaling leaves a mosaic as floats");
+    };
+    let mosaic = PixF32::new_with(samples, raw.width, raw.height);
+    Ok((mosaic, config))
+}
+
+/// `rect` of `picture`, without holding both.
+fn cut_in_place(picture: &mut Color2D<f32, 3>, rect: Rect) {
+    if rect.d == picture.dim() {
+        return;
+    }
+    for y in 0..rect.d.h {
+        let from = (rect.p.y + y) * picture.width + rect.p.x;
+        picture
+            .data
+            .copy_within(from..from + rect.d.w, y * rect.d.w);
+    }
+    picture.data.truncate(rect.d.w * rect.d.h);
+    (picture.width, picture.height) = (rect.d.w, rect.d.h);
 }
 
 /// White balances `sensor`, developed from `raw`, and turns it to linear sRGB, with blown
 /// highlights restored in between. A strip at a time and in place, so that it holds no
 /// second copy.
 fn true_colors(sensor: Intermediate, mut raw: RawImage) -> rawler::Result<Intermediate> {
+    /// Every thread holds a few copies of the strip it develops, so strips that fit its cache
+    /// also keep what they hold small on a processor with many cores.
+    const STRIP: usize = (128 << 10) / size_of::<[f32; 3]>();
     raw.photometric = RawPhotometricInterpretation::LinearRaw;
     raw.active_area = None;
     raw.crop_area = None;
@@ -1028,16 +1118,14 @@ fn true_colors(sensor: Intermediate, mut raw: RawImage) -> rawler::Result<Interm
         [r, g, b, _] if [r, g, b].iter().all(|v| *v > 0.0) => [r, g, b],
         _ => [1.0; 3],
     };
-    rgb.data
-        .par_chunks_mut(STRIP_BYTES / size_of::<[f32; 3]>())
-        .try_for_each(|part| {
-            part.iter_mut().for_each(|p| *p = restore_blown(*p, gains));
-            let Intermediate::ThreeColor(done) = strip(part.as_flattened().to_vec(), 3)? else {
-                unreachable!("three colors stay three");
-            };
-            part.copy_from_slice(&done.data);
-            Ok::<_, rawler::RawlerError>(())
-        })?;
+    rgb.data.par_chunks_mut(STRIP).try_for_each(|part| {
+        part.iter_mut().for_each(|p| *p = restore_blown(*p, gains));
+        let Intermediate::ThreeColor(done) = strip(part.as_flattened().to_vec(), 3)? else {
+            unreachable!("three colors stay three");
+        };
+        part.copy_from_slice(&done.data);
+        Ok::<_, rawler::RawlerError>(())
+    })?;
     Ok(Intermediate::ThreeColor(rgb))
 }
 
@@ -1103,7 +1191,7 @@ fn develop_in_strips(mut raw: RawImage) -> rawler::Result<Intermediate> {
         }
     }
     Ok(if gray.is_empty() {
-        Intermediate::ThreeColor(rawler::pixarray::Color2D::new_with(rgb, width, height))
+        Intermediate::ThreeColor(Color2D::new_with(rgb, width, height))
     } else {
         Intermediate::Monochrome(PixF32::new_with(gray, width, height))
     })
@@ -1216,16 +1304,7 @@ impl HalfSize {
     }
 
     fn develop(self, mut raw: RawImage) -> rawler::Result<Intermediate> {
-        let RawPhotometricInterpretation::Cfa(config) = raw.photometric.clone() else {
-            unreachable!("HalfSize::of checked for a mosaic");
-        };
-        raw.apply_scaling()?;
-        let RawImageData::Float(mosaic) =
-            std::mem::replace(&mut raw.data, RawImageData::Float(Vec::new()))
-        else {
-            unreachable!("apply_scaling leaves a mosaic as floats");
-        };
-        let mosaic = PixF32::new_with(mosaic, raw.width, raw.height);
+        let (mosaic, config) = scaled_mosaic(&mut raw)?;
         let rgb =
             Superpixel3Channel::new().demosaic(&mosaic, &config.cfa, &config.colors, self.crop);
         drop(mosaic);
@@ -1974,7 +2053,7 @@ mod tests {
 
     #[test]
     fn a_linear_raw_is_cut_to_its_active_area_and_default_crop_where_they_lie() {
-        let rect = |x, y, w, h| Rect::new(Point::new(x, y), rawler::imgop::Dim2::new(w, h));
+        let rect = |x, y, w, h| Rect::new(Point::new(x, y), Dim2::new(w, h));
         let active = rect(4, 6, 30, 20);
         for (crop, cut) in [
             (None, active),
@@ -2041,7 +2120,7 @@ mod tests {
 
     #[test]
     fn a_linear_raw_is_averaged_down_before_it_develops() {
-        let active = Rect::new(Point::new(3, 2), rawler::imgop::Dim2::new(31, 23));
+        let active = Rect::new(Point::new(3, 2), Dim2::new(31, 23));
         let mut raw = linear_raw((0, 0), (40, 30));
         raw.active_area = Some(active);
         let whole = samples(&cut_linear(raw.clone(), active, 1).unwrap());
@@ -2099,10 +2178,7 @@ mod tests {
     #[test]
     fn a_region_of_a_linear_raw_is_that_part_of_its_full_develop() {
         let mut raw = linear_raw((0, 0), (40, 30));
-        raw.crop_area = Some(Rect::new(
-            Point::new(5, 4),
-            rawler::imgop::Dim2::new(30, 20),
-        ));
+        raw.crop_area = Some(Rect::new(Point::new(5, 4), Dim2::new(30, 20)));
         let full = developed(raw.clone(), Extent::Full);
         for region in [
             Region {
@@ -2293,11 +2369,11 @@ mod tests {
         for (sensor, peaks) in [
             (
                 sensor(24_337_152, 1, SensorKind::Bayer, (6000, 4000)),
-                [30, 15, 10],
+                [16, 10, 6],
             ),
             (
                 sensor(16_110_080, 1, SensorKind::Bayer, (4608, 3456)),
-                [32, 17, 12],
+                [18, 12, 6],
             ),
             (
                 sensor(12_192_768, 3, SensorKind::Linear, (4032, 3024)),
@@ -2326,9 +2402,10 @@ mod tests {
             kind,
             picture: (6000, 4000),
         };
-        let full = sensor(SensorKind::Bayer).develop_cost(Extent::Full);
         let edge = Extent::LongEdge(512);
-        assert_eq!(sensor(SensorKind::OtherMosaic).develop_cost(edge), full);
+        let other = sensor(SensorKind::OtherMosaic);
+        assert_eq!(other.develop_cost(edge), other.develop_cost(Extent::Full));
+        let full = sensor(SensorKind::Bayer).develop_cost(Extent::Full);
         let nearly_whole = Extent::LongEdge(4000);
         assert_eq!(sensor(SensorKind::Bayer).develop_cost(nearly_whole), full);
         assert!(sensor(SensorKind::Bayer).develop_cost(edge) < full);

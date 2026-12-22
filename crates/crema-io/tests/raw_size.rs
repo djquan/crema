@@ -8,7 +8,7 @@ use std::fs;
 use common::TempDir;
 use common::dng::{Photometric, Tag, file, fractions, long, short, tags};
 use crema_io::{
-    DecodeError, Extent, decode, decode_extent, embedded_preview, read_exif, read_shot_info,
+    DecodeError, Extent, Region, decode, decode_extent, embedded_preview, read_exif, read_shot_info,
 };
 
 #[test]
@@ -147,6 +147,38 @@ fn a_mosaic_too_small_to_demosaic_is_refused() {
     let sensor = noise(6 * 6);
     fs::write(&path, file(tags(6, 6, Photometric::Bayer), &sensor)).unwrap();
     assert_eq!(decode(&path).unwrap().image.pixels.len(), 36);
+}
+
+#[test]
+fn a_part_of_a_mosaic_is_the_same_pixels_as_in_the_whole() {
+    let dir = TempDir::new("part");
+    let path = dir.path().join("x.dng");
+    let mut tags = tags(64, 48, Photometric::Bayer);
+    tags.push(long(50829, &[2, 3, 47, 62]));
+    fs::write(&path, file(tags, &noise(64 * 48))).unwrap();
+    let whole = decode(&path).unwrap().image;
+    assert_eq!((whole.width, whole.height), (59, 45));
+    for (x, y, width, height) in [
+        (0, 0, 59, 45),
+        (20, 11, 9, 7),
+        (21, 12, 1, 1),
+        (0, 0, 3, 2),
+        (55, 40, 4, 5),
+    ] {
+        let region = Region {
+            x,
+            y,
+            width,
+            height,
+        };
+        let part = decode_extent(&path, Extent::Region(region)).unwrap().image;
+        assert_eq!((part.width, part.height), (width, height));
+        for (i, pixel) in part.pixels.iter().enumerate() {
+            let (px, py) = (x + i as u32 % width, y + i as u32 / width);
+            let want = whole.pixels[(py * whole.width + px) as usize];
+            assert_eq!(*pixel, want, "{region:?} at ({px}, {py})");
+        }
+    }
 }
 
 #[test]
