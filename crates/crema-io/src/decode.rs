@@ -755,6 +755,51 @@ pub(crate) fn raw_error(path: &Path, source: rawler::RawlerError) -> DecodeError
     }
 }
 
+/// Takes out the part of a DNG's black level that it gives by row and column of the active
+/// area, which rawler does not read. Adobe's converter gives many Canon files their whole
+/// black level this way. White counts from the highest black, as the DNG specification has
+/// it. A list that does not fit the active area is ignored.
+fn subtract_black_deltas(raw: &mut RawImage, ifd: &IFD) {
+    let area = raw
+        .active_area
+        .unwrap_or(Rect::new(Point::default(), raw.dim()));
+    let (width, cpp) = (raw.width, raw.cpp);
+    if area.p.x + area.d.w > width || area.p.y + area.d.h > raw.height {
+        return;
+    }
+    let deltas = |tag: DngTag, len: usize| -> Option<Vec<f32>> {
+        let value = &ifd.get_entry(tag)?.value;
+        let read = |i| value.get_f32(i).ok().flatten().filter(|v| v.is_finite());
+        (value.count() == len).then(|| (0..len).map(read).collect())?
+    };
+    let rows = deltas(DngTag::BlackLevelDeltaV, area.d.h);
+    let columns = deltas(DngTag::BlackLevelDeltaH, area.d.w);
+    let RawImageData::Integer(data) = &mut raw.data else {
+        return;
+    };
+    if (rows.is_none() && columns.is_none()) || data.len() != width * raw.height * cpp {
+        return;
+    }
+    let rows = rows.unwrap_or_else(|| vec![0.0; area.d.h]);
+    let columns = columns.unwrap_or_else(|| vec![0.0; area.d.w]);
+    data.par_chunks_mut(width * cpp)
+        .skip(area.p.y)
+        .zip(&rows)
+        .for_each(|(line, row)| {
+            let line = &mut line[area.p.x * cpp..];
+            for (pixel, column) in line.chunks_mut(cpp).zip(&columns) {
+                for sample in pixel {
+                    *sample = (f32::from(*sample) - row - column).round() as u16;
+                }
+            }
+        });
+    let highest = |deltas: &[f32]| deltas.iter().copied().fold(f32::MIN, f32::max);
+    let highest = highest(&rows) + highest(&columns);
+    for white in &mut raw.whitelevel.0 {
+        *white = (*white as f32 - highest).round() as u32;
+    }
+}
+
 /// Scaling a sample to black 0 and white 1 divides by the distance between them, so a RAW
 /// without one could only develop to NaN.
 fn has_tonal_range(raw: &RawImage) -> bool {
@@ -797,6 +842,9 @@ fn decode_raw(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
     let mut raw = decoder
         .raw_image(&source, &params, false)
         .map_err(|e| raw_error(path, e))?;
+    if let Some(ifd) = decoder.ifd(WellKnownIFD::Raw).ok().flatten() {
+        subtract_black_deltas(&mut raw, &ifd);
+    }
     if !has_tonal_range(&raw) {
         return Err(DecodeError::Damaged {
             path: path.to_path_buf(),

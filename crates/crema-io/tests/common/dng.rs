@@ -14,7 +14,7 @@ pub fn long(tag: u16, values: &[u32]) -> Tag {
 }
 
 /// Fractions over 10000, as signed rationals.
-fn fractions(tag: u16, values: &[i32]) -> Tag {
+pub fn fractions(tag: u16, values: &[i32]) -> Tag {
     let bytes = values
         .iter()
         .flat_map(|v| [v.to_le_bytes(), 10_000_i32.to_le_bytes()])
