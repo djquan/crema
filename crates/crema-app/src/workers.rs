@@ -4,17 +4,17 @@
 //!
 //! A flick through ten files must not run ten decodes. The decoder takes the request that
 //! waits and checks that its session is still on screen; a request that was replaced or
-//! closed is skipped, and a decode that finished for a closed session is dropped. So
-//! memory holds at most one pyramid per session on screen, and the one held ahead. A picture too big to hold whole
-//! comes back shrunk, and a session zoomed past it asks for detail: a full-resolution part
-//! decoded the same way. The preview and the info run on a helper beside the decode. The decode itself
-//! cannot be stopped (rawler has no cancellation), so a picture opened while another
-//! decodes waits for that one to finish: up to one extra decode of latency, the price of
-//! never holding two full decodes at once.
+//! closed is skipped, and a decode that finished for a closed session is dropped. A picture
+//! too big to hold whole comes back shrunk, and a session zoomed past it asks for detail: a
+//! full-resolution part decoded the same way. The preview and the info run on a helper
+//! beside the decode. The decode itself cannot be stopped (rawler has no cancellation), so a
+//! picture opened while another decodes waits for that one to finish: up to one extra decode
+//! of latency, the price of never running two full decodes at once.
 //!
-//! While nothing waits, the decoder reads the picture the viewer is likely to open next and
-//! holds that one pyramid, serving it only if the file has not changed since. The guess
-//! cannot be stopped either, so a request made during it waits, as above.
+//! Beside the pyramids on screen, the decoder holds two more: the picture last left, for
+//! going back to it, and the one the viewer is likely to open next, read while nothing
+//! waits. Either is served only if its file has not changed since. The guess cannot be
+//! stopped either, so a request made during it waits, as above.
 //!
 //! The renderer runs whatever waits as soon as the last render is done, without a round
 //! trip through the UI thread, so drafts pipeline at the display's frame rate.
@@ -83,28 +83,93 @@ pub struct Decoder {
     waiting: Arc<Mailbox<Request>>,
     /// The sessions on screen.
     live: Arc<Mutex<Vec<u64>>>,
-    ahead: Arc<Mutex<Option<Ahead>>>,
+    shelf: Arc<Mutex<Shelf>>,
 }
 
-/// A picture decoded before anyone asked, and its file as it stood before the decode.
-struct Ahead {
+/// A decoded picture, and its file as it stood before the decode.
+struct Picture {
     path: PathBuf,
-    stamp: (u64, SystemTime),
-    pyramid: Pyramid,
+    stamp: Stamp,
+    pyramid: Arc<Pyramid>,
 }
 
-fn stamp(path: &Path) -> Option<(u64, SystemTime)> {
+/// A file's size and date.
+type Stamp = (u64, SystemTime);
+
+fn stamp(path: &Path) -> Option<Stamp> {
     let meta = fs::metadata(path).ok()?;
     Some((meta.len(), meta.modified().ok()?))
 }
 
-/// Keeps `picture` unless every session has left. `watch` empties `held` after changing
-/// `sessions`, so a viewer closed during the decode cannot leave a picture behind.
-fn hold(held: &Mutex<Option<Ahead>>, sessions: &Mutex<Vec<u64>>, picture: Ahead) {
-    let mut held = held.lock().unwrap();
-    if !sessions.lock().unwrap().is_empty() {
-        *held = Some(picture);
+/// The pictures an open can be served from without a decode. The UI thread waits on its
+/// lock, and freeing a big picture takes a while, so every method hands back what it lets go
+/// of, to be dropped elsewhere.
+#[derive(Default)]
+struct Shelf {
+    /// Those on screen, by session.
+    shown: Vec<(u64, Picture)>,
+    /// Those whose session has left, oldest first. An open keeps only the newest.
+    left: Vec<Picture>,
+    /// The one decoded before anyone asked.
+    ahead: Option<Picture>,
+}
+
+impl Shelf {
+    /// The held picture of `path` if its file still has `stamp`, and those given up to make
+    /// room for the next decode.
+    fn take(&mut self, path: &Path, stamp: Option<Stamp>) -> (Option<Picture>, Vec<Picture>) {
+        let asked = |p: &Picture| p.path == path && Some(p.stamp) == stamp;
+        let found = match self.left.iter().position(asked) {
+            Some(at) => Some(self.left.remove(at)),
+            None => self.ahead.take_if(|p| asked(p)),
+        };
+        let extra = self.left.len().saturating_sub(1);
+        let dropped = self.left.drain(..extra).chain(self.ahead.take()).collect();
+        (found, dropped)
     }
+
+    /// Notes that `session` shows `picture`, unless it has left the screen meanwhile.
+    fn show(&mut self, live: &[u64], session: u64, picture: Picture) -> Option<Picture> {
+        if !live.contains(&session) {
+            return Some(picture);
+        }
+        self.shown.push((session, picture));
+        None
+    }
+
+    /// Holds `picture` for the open expected next, unless every session has left. `watch`
+    /// empties the shelf after changing the sessions, so a viewer closed during the decode
+    /// cannot leave a picture behind.
+    fn expect(&mut self, live: &[u64], picture: Picture) -> Option<Picture> {
+        if live.is_empty() {
+            return Some(picture);
+        }
+        self.ahead.replace(picture)
+    }
+
+    /// Sets aside the pictures of sessions not in `live`, or gives up all when none is.
+    fn leave(&mut self, live: &[u64]) -> Vec<Picture> {
+        let gone = self
+            .shown
+            .extract_if(.., |(session, _)| !live.contains(session));
+        self.left.extend(gone.map(|(_, picture)| picture));
+        if !live.is_empty() {
+            return Vec::new();
+        }
+        self.left.drain(..).chain(self.ahead.take()).collect()
+    }
+}
+
+/// `path` decoded, and as a picture to hold, unless its file has no date to know it by.
+fn read(path: PathBuf) -> Result<(Arc<Pyramid>, Option<Picture>), String> {
+    let stamp = stamp(&path);
+    let pyramid = Arc::new(disk::decode_pyramid(&path, disk::HELD_PIXELS)?);
+    let picture = stamp.map(|stamp| Picture {
+        path,
+        stamp,
+        pyramid: Arc::clone(&pyramid),
+    });
+    Ok((pyramid, picture))
 }
 
 impl Decoder {
@@ -113,11 +178,11 @@ impl Decoder {
         let send = Arc::new(send);
         let waiting = Arc::new(Mailbox::default());
         let live = Arc::new(Mutex::new(Vec::new()));
-        let ahead = Arc::new(Mutex::new(None::<Ahead>));
+        let shelf = Arc::new(Mutex::new(Shelf::default()));
         let decoder = Decoder {
             waiting: Arc::clone(&waiting),
             live: Arc::clone(&live),
-            ahead: Arc::clone(&ahead),
+            shelf: Arc::clone(&shelf),
         };
         thread::spawn(move || {
             let sessions = live;
@@ -126,20 +191,15 @@ impl Decoder {
                 if let Some(path) = wanted.take()
                     && waiting.is_empty()
                     && !sessions.lock().unwrap().is_empty()
-                    && let Some(stamp) = stamp(&path)
                 {
                     // Nobody asked for this file, so a failure costs only the guess, and
                     // the open that follows decodes it again and reports for itself.
-                    let decoded = panic::catch_unwind(AssertUnwindSafe(|| {
-                        disk::decode_pyramid(&path, disk::HELD_PIXELS)
-                    }));
-                    if let Ok(Ok(pyramid)) = decoded {
-                        let picture = Ahead {
-                            path,
-                            stamp,
-                            pyramid,
-                        };
-                        hold(&ahead, &sessions, picture);
+                    let decoded = panic::catch_unwind(AssertUnwindSafe(|| read(path)));
+                    if let Ok(Ok((_, Some(picture)))) = decoded {
+                        let mut shelf = shelf.lock().unwrap();
+                        let unwanted = shelf.expect(&sessions.lock().unwrap(), picture);
+                        drop(shelf);
+                        drop(unwanted);
                     }
                 }
                 let (session, request) = waiting.take();
@@ -166,24 +226,25 @@ impl Decoder {
                                 send_aside(Message::Info { session, result });
                             }
                         });
-                        let held = ahead.lock().unwrap().take();
-                        let decoded = match held {
-                            Some(held) if held.path == path && stamp(&path) == Some(held.stamp) => {
-                                Ok(held.pyramid)
-                            }
-                            held => {
-                                drop(held);
-                                disk::decode_pyramid(&path, disk::HELD_PIXELS)
-                            }
-                        };
                         wanted = next;
+                        let now = stamp(&path);
+                        let (held, dropped) = shelf.lock().unwrap().take(&path, now);
+                        drop(dropped);
+                        let opened = match held {
+                            Some(held) => Ok((Arc::clone(&held.pyramid), Some(held))),
+                            None => read(path),
+                        };
                         if !live() {
                             continue;
                         }
-                        send(Message::Decoded {
-                            session,
-                            result: decoded.map(Arc::new),
+                        let result = opened.map(|(pyramid, picture)| {
+                            if let Some(picture) = picture {
+                                let mut shelf = shelf.lock().unwrap();
+                                shelf.show(&sessions.lock().unwrap(), session, picture);
+                            }
+                            pyramid
                         });
+                        send(Message::Decoded { session, result });
                     }
                     Request::Detail(path, rect) => {
                         let result = disk::decode_detail(&path, rect);
@@ -216,8 +277,9 @@ impl Decoder {
     pub fn watch(&self, live: &[u64]) {
         *self.live.lock().unwrap() = live.to_vec();
         self.waiting.retain(live);
-        if live.is_empty() {
-            self.ahead.lock().unwrap().take();
+        let dropped = self.shelf.lock().unwrap().leave(live);
+        if !dropped.is_empty() {
+            thread::spawn(move || drop(dropped));
         }
     }
 }
@@ -391,7 +453,7 @@ mod tests {
         until_decoded(&held);
         held.release();
         let start = Instant::now();
-        while decoder.ahead.lock().unwrap().is_none() {
+        while decoder.shelf.lock().unwrap().ahead.is_none() {
             assert!(start.elapsed() < PATIENCE, "the guess lands");
             thread::sleep(Duration::from_millis(1));
         }
@@ -426,7 +488,7 @@ mod tests {
         // Spoiled bytes under the same size and date: only the held picture can answer.
         spoil(&next, meta.len(), meta.modified().unwrap());
         assert!(opened(&decoder, &held, &next).is_ok());
-        assert!(decoder.ahead.lock().unwrap().is_none(), "served once");
+        assert!(decoder.shelf.lock().unwrap().ahead.is_none(), "served once");
     }
 
     #[test]
@@ -472,7 +534,7 @@ mod tests {
             opened(&decoder, &held, &other),
             Ok((wanted.top().width, wanted.top().height))
         );
-        assert!(decoder.ahead.lock().unwrap().is_none());
+        assert!(decoder.shelf.lock().unwrap().ahead.is_none());
     }
 
     #[test]
@@ -486,7 +548,7 @@ mod tests {
         until_decoded(&held);
         held.release();
         assert!(opened(&decoder, &held, &next).is_err());
-        assert!(decoder.ahead.lock().unwrap().is_none());
+        assert!(decoder.shelf.lock().unwrap().ahead.is_none());
     }
 
     #[test]
@@ -495,22 +557,117 @@ mod tests {
         let next = dir.copy(JPEG);
         let (decoder, _held) = guessed(&next);
         decoder.watch(&[]);
-        assert!(decoder.ahead.lock().unwrap().is_none());
+        assert!(decoder.shelf.lock().unwrap().ahead.is_none());
     }
 
     #[test]
     fn a_guess_that_lands_after_the_viewer_closed_is_not_kept() {
-        let picture = || Ahead {
-            path: fixture(JPEG),
-            stamp: stamp(&fixture(JPEG)).unwrap(),
-            pyramid: disk::decode_pyramid(&fixture(JPEG), disk::HELD_PIXELS).unwrap(),
-        };
-        let (ahead, sessions) = (Mutex::new(None), Mutex::new(Vec::new()));
-        hold(&ahead, &sessions, picture());
-        assert!(ahead.lock().unwrap().is_none());
-        sessions.lock().unwrap().push(1);
-        hold(&ahead, &sessions, picture());
-        assert!(ahead.lock().unwrap().is_some());
+        let picture = || read(fixture(JPEG)).unwrap().1.unwrap();
+        let mut shelf = Shelf::default();
+        assert!(shelf.expect(&[], picture()).is_some());
+        assert!(shelf.ahead.is_none());
+        assert!(shelf.expect(&[1], picture()).is_none());
+        assert!(shelf.ahead.is_some());
+    }
+
+    /// Opens each of `paths` as a new session in place of the last, as stepping does, and
+    /// says for each whether a picture came.
+    fn stepped(decoder: &Decoder, held: &Held, first: u64, paths: &[&Path]) -> Vec<bool> {
+        let sessions = first..;
+        sessions
+            .zip(paths)
+            .map(|(session, path)| {
+                decoder.watch(&[session]);
+                decoder.open(session, path.to_path_buf(), None);
+                match until_decoded(held).pop() {
+                    Some(Message::Decoded { result, .. }) => result.is_ok(),
+                    other => panic!("{other:?}"),
+                }
+            })
+            .collect()
+    }
+
+    /// Copies of a picture under `names`, and a way to spoil one so that it keeps its size
+    /// and date: after that only a held picture can answer for it.
+    fn copies<const N: usize>(dir: &TempDir, names: [&str; N]) -> [PathBuf; N] {
+        names.map(|name| {
+            let path = dir.path().join(name);
+            fs::copy(fixture(JPEG), &path).unwrap();
+            path
+        })
+    }
+
+    fn spoil_unseen(path: &Path) {
+        let meta = fs::metadata(path).unwrap();
+        spoil(path, meta.len(), meta.modified().unwrap());
+    }
+
+    #[test]
+    fn going_back_and_forth_between_two_pictures_decodes_neither_again() {
+        let dir = TempDir::new("back");
+        let [a, b] = copies(&dir, ["a.jpg", "b.jpg"]);
+        let (decoder, mut held) = decoder();
+        held.release();
+        assert_eq!(stepped(&decoder, &held, 1, &[&a, &b]), [true; 2]);
+        spoil_unseen(&a);
+        spoil_unseen(&b);
+        assert_eq!(stepped(&decoder, &held, 3, &[&a, &b, &a]), [true; 3]);
+    }
+
+    #[test]
+    fn only_the_picture_last_left_is_held() {
+        let dir = TempDir::new("back");
+        let [a, b, c] = copies(&dir, ["a.jpg", "b.jpg", "c.jpg"]);
+        let (decoder, mut held) = decoder();
+        held.release();
+        assert_eq!(stepped(&decoder, &held, 1, &[&a, &b, &c]), [true; 3]);
+        assert_eq!(decoder.shelf.lock().unwrap().left.len(), 1);
+        spoil_unseen(&a);
+        spoil_unseen(&b);
+        assert_eq!(stepped(&decoder, &held, 4, &[&b, &a]), [true, false]);
+    }
+
+    #[test]
+    fn a_picture_rewritten_after_it_was_left_is_decoded_again() {
+        let dir = TempDir::new("back");
+        let [a, b] = copies(&dir, ["a.jpg", "b.jpg"]);
+        let (decoder, mut held) = decoder();
+        held.release();
+        assert_eq!(stepped(&decoder, &held, 1, &[&a, &b]), [true; 2]);
+        let meta = fs::metadata(&a).unwrap();
+        let later = meta.modified().unwrap() + Duration::from_secs(2);
+        spoil(&a, meta.len(), later);
+        assert_eq!(stepped(&decoder, &held, 3, &[&a]), [false]);
+    }
+
+    #[test]
+    fn comparing_the_picture_on_screen_with_the_one_before_it_decodes_neither() {
+        let dir = TempDir::new("back");
+        let [a, b] = copies(&dir, ["a.jpg", "b.jpg"]);
+        let (decoder, mut held) = decoder();
+        held.release();
+        assert_eq!(stepped(&decoder, &held, 1, &[&a, &b]), [true; 2]);
+        spoil_unseen(&b);
+        decoder.watch(&[3, 4]);
+        decoder.open(3, b, None);
+        decoder.open(4, a, None);
+        for _ in 0..2 {
+            let last = until_decoded(&held).pop();
+            assert!(matches!(last, Some(Message::Decoded { result: Ok(_), .. })));
+        }
+        assert_eq!(decoder.shelf.lock().unwrap().shown.len(), 2);
+    }
+
+    #[test]
+    fn closing_the_viewer_lets_go_of_every_picture() {
+        let dir = TempDir::new("back");
+        let [a, b, c] = copies(&dir, ["a.jpg", "b.jpg", "c.jpg"]);
+        let (decoder, mut held) = decoder();
+        held.release();
+        assert_eq!(stepped(&decoder, &held, 1, &[&a, &b, &c]), [true; 3]);
+        decoder.watch(&[]);
+        let shelf = decoder.shelf.lock().unwrap();
+        assert!(shelf.shown.is_empty() && shelf.left.is_empty() && shelf.ahead.is_none());
     }
 
     #[test]
@@ -524,7 +681,7 @@ mod tests {
         decoder.watch(&[]);
         held.release();
         no_decode_was_left_waiting(&decoder, &held);
-        assert!(decoder.ahead.lock().unwrap().is_none());
+        assert!(decoder.shelf.lock().unwrap().ahead.is_none());
     }
 
     #[test]
