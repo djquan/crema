@@ -1,13 +1,19 @@
+use std::sync::LazyLock;
+
 use crema_core::{Detail, LinearImage, Vignette};
 use rayon::prelude::*;
 
-use crate::color::{luma, smoothstep};
+use crate::color::{decode, encode, luma, smoothstep};
+use crate::lut::SqrtLut;
 use crate::param;
 
-/// Clarity's blur radius as a fraction of the long edge, so a proxy and the full image
+/// Clarity's reach as a fraction of the long edge, so a proxy and the full image
 /// get the same look.
 const CLARITY_RADIUS: f64 = 0.01;
 const CLARITY_STRENGTH: f32 = 0.5;
+/// Encoded brightness changes well above the square root of this count as edges, which
+/// clarity leaves alone.
+const CLARITY_EDGE_VARIANCE: f32 = 0.01;
 const SHARPEN_STRENGTH: f32 = 1.5;
 
 /// Rows per band of the vertical pass. Each band sums its first rows afresh, so its height
@@ -66,8 +72,53 @@ fn blur(plane: &[f32], w: usize, h: usize, r: usize, passes: usize) -> Vec<f32> 
     out
 }
 
-fn luma_plane(image: &LinearImage) -> Vec<f32> {
-    image.pixels.par_iter().map(|p| luma(*p)).collect()
+/// The brightest luminance detail works on; anything brighter is left alone.
+const LUMA_MAX: f64 = 64.0;
+
+static ENCODE: LazyLock<SqrtLut<1>> = LazyLock::new(|| SqrtLut::bake(LUMA_MAX, |y| [encode(y)]));
+static DECODE: LazyLock<SqrtLut<1>> =
+    LazyLock::new(|| SqrtLut::bake(encode(LUMA_MAX), |e| [decode(e)]));
+
+/// The perceived brightness of a pixel: its luminance in the display encoding.
+fn brightness(p: [f32; 3]) -> f32 {
+    ENCODE.sample(luma(p))[0]
+}
+
+/// `p` scaled, so its color holds, from a brightness of `from` to one of `to`.
+fn rebrighten(p: [f32; 3], from: f32, to: f32) -> [f32; 3] {
+    let y = DECODE.sample(from)[0];
+    if y <= 0.0 {
+        return p;
+    }
+    let gain = DECODE.sample(to)[0] / y;
+    p.map(|v| v * gain)
+}
+
+fn brightness_plane(image: &LinearImage) -> Vec<f32> {
+    image.pixels.par_iter().map(|p| brightness(*p)).collect()
+}
+
+/// Slope and offset planes of a guided filter over the brightness of `image`: `slope * e +
+/// offset` is `e` with its texture smoothed away and its edges kept, so the difference
+/// holds no edge for a halo to grow from. He, Sun, and Tang, "Guided Image Filtering".
+fn smooth_base(image: &LinearImage, w: usize, h: usize, r: usize) -> (Vec<f32>, Vec<f32>) {
+    let mut mean = brightness_plane(image);
+    let mut square: Vec<f32> = mean.par_iter().map(|e| e * e).collect();
+    let mut wide = vec![0.0f32; w * h];
+    box_pass(&mut mean, &mut wide, w, h, r);
+    box_pass(&mut square, &mut wide, w, h, r);
+    let (mut slope, mut offset) = (square, mean);
+    slope
+        .par_iter_mut()
+        .zip(offset.par_iter_mut())
+        .for_each(|(s, m)| {
+            let variance = (*s - *m * *m).max(0.0);
+            *s = variance / (variance + CLARITY_EDGE_VARIANCE);
+            *m *= 1.0 - *s;
+        });
+    box_pass(&mut slope, &mut wide, w, h, r);
+    box_pass(&mut offset, &mut wide, w, h, r);
+    (slope, offset)
 }
 
 pub fn has_effect(detail: &Detail) -> bool {
@@ -82,7 +133,7 @@ fn clarity_radius(frame_long_edge: u32) -> usize {
 /// larger frame come out different from the frame's own render.
 pub fn detail_margin(detail: &Detail, frame_long_edge: u32) -> u32 {
     let clarity = if param::signed(detail.clarity) != 0.0 {
-        3 * clarity_radius(frame_long_edge)
+        2 * clarity_radius(frame_long_edge)
     } else {
         0
     };
@@ -95,7 +146,7 @@ pub fn detail_margin(detail: &Detail, frame_long_edge: u32) -> u32 {
 }
 
 /// `frame_long_edge` sizes the clarity radius, so a window of a frame and the frame
-/// itself get the same blur.
+/// itself come out the same.
 pub fn apply_detail(image: &mut LinearImage, detail: &Detail, frame_long_edge: u32) {
     let (w, h) = (image.width as usize, image.height as usize);
     if w == 0 || h == 0 {
@@ -103,33 +154,33 @@ pub fn apply_detail(image: &mut LinearImage, detail: &Detail, frame_long_edge: u
     }
     let clarity = param::signed(detail.clarity) as f32;
     if clarity != 0.0 {
-        let r = clarity_radius(frame_long_edge);
-        let y = luma_plane(image);
-        let base = blur(&y, w, h, r, 3);
-        let a = clarity * CLARITY_STRENGTH;
+        let (slope, offset) = smooth_base(image, w, h, clarity_radius(frame_long_edge));
+        let amount = clarity * CLARITY_STRENGTH;
         image
             .pixels
-            .par_iter_mut()
-            .zip(y.par_iter().zip(&base))
-            .for_each(|(p, (y, b))| {
-                if *y > 0.0 && *b > 0.0 {
-                    let gain = (y / b).clamp(0.125, 8.0).powf(a);
-                    *p = p.map(|v| v * gain);
+            .par_chunks_mut(w)
+            .zip(slope.par_chunks(w).zip(offset.par_chunks(w)))
+            .for_each(|(row, (slope, offset))| {
+                for (p, (slope, offset)) in row.iter_mut().zip(slope.iter().zip(offset)) {
+                    let e = brightness(*p);
+                    let base = slope * e + offset;
+                    *p = rebrighten(*p, e, e + amount * (e - base));
                 }
             });
     }
     let sharpen = param::fraction(detail.sharpen) as f32;
     if sharpen != 0.0 {
-        let y = luma_plane(image);
-        let soft = blur(&y, w, h, 1, 2);
-        let a = sharpen * SHARPEN_STRENGTH;
+        let e = brightness_plane(image);
+        let soft = blur(&e, w, h, 1, 2);
+        let amount = sharpen * SHARPEN_STRENGTH;
         image
             .pixels
-            .par_iter_mut()
-            .zip(y.par_iter().zip(&soft))
-            .for_each(|(p, (y, s))| {
-                let d = a * (y - s);
-                *p = p.map(|v| v + d);
+            .par_chunks_mut(w)
+            .zip(e.par_chunks(w).zip(soft.par_chunks(w)))
+            .for_each(|(row, (e, soft))| {
+                for (p, (e, soft)) in row.iter_mut().zip(e.iter().zip(soft)) {
+                    *p = rebrighten(*p, *e, e + amount * (e - soft));
+                }
             });
     }
 }
@@ -286,6 +337,91 @@ mod tests {
                 .iter()
                 .all(|p| p.iter().all(|v| (v - 0.2).abs() < 1e-5))
         );
+    }
+
+    /// Brightness across a hard edge between two flat halves, after `detail`.
+    fn across_an_edge(dark: f32, bright: f32, detail: &Detail) -> Vec<f32> {
+        let (w, h) = (1000u32, 40u32);
+        let pixels = (0..w * h)
+            .map(|i| [if i % w < w / 2 { dark } else { bright }; 3])
+            .collect();
+        let mut img = LinearImage::new(w, h, pixels).unwrap();
+        apply_detail(&mut img, detail, w);
+        img.pixels[20 * 1000..21 * 1000]
+            .iter()
+            .map(|p| brightness(*p))
+            .collect()
+    }
+
+    #[test]
+    fn clarity_leaves_no_halo_beside_a_hard_edge() {
+        for clarity in [-1.0, 0.5, 1.0] {
+            let detail = Detail {
+                clarity,
+                sharpen: 0.0,
+            };
+            for (dark, bright) in [(0.05, 0.8), (0.01, 0.3), (0.2, 4.0)] {
+                let row = across_an_edge(dark, bright, &detail);
+                for (side, flat) in [(&row[..500], row[0]), (&row[500..], row[999])] {
+                    let halo = side.iter().map(|e| (e - flat).abs()).fold(0.0, f32::max);
+                    assert!(
+                        halo < 0.03,
+                        "clarity {clarity}, {dark} to {bright}: a halo of {halo}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clarity_strengthens_and_softens_fine_texture() {
+        let texture = |clarity: f32| {
+            let (w, h) = (400u32, 40u32);
+            let pixels = (0..w * h)
+                .map(|i| [decode(0.5 + 0.03 * f64::from(i % w).sin()) as f32; 3])
+                .collect();
+            let mut img = LinearImage::new(w, h, pixels).unwrap();
+            let detail = Detail {
+                clarity,
+                sharpen: 0.0,
+            };
+            apply_detail(&mut img, &detail, 1000);
+            let row: Vec<f32> = img.pixels[8000..8400]
+                .iter()
+                .map(|p| brightness(*p))
+                .collect();
+            row.iter().copied().fold(0.0, f32::max) - row.iter().copied().fold(1.0, f32::min)
+        };
+        assert!(texture(1.0) > texture(0.0) * 1.3, "{}", texture(1.0));
+        assert!(texture(-1.0) < texture(0.0) * 0.7, "{}", texture(-1.0));
+    }
+
+    #[test]
+    fn half_strength_sharpening_draws_no_black_line_along_an_edge() {
+        let detail = Detail {
+            clarity: 0.0,
+            sharpen: 0.5,
+        };
+        let row = across_an_edge(0.05, 0.6, &detail);
+        assert!(row[499] < row[0], "the dark side still darkens");
+        assert!(row[499] > 0.05, "{}", row[499]);
+    }
+
+    #[test]
+    fn detail_keeps_the_color_of_what_it_brightens() {
+        let mut img = edge_image();
+        for p in &mut img.pixels {
+            *p = [p[0] * 1.5, p[0], p[0] * 0.5];
+        }
+        let detail = Detail {
+            clarity: 1.0,
+            sharpen: 1.0,
+        };
+        apply_detail(&mut img, &detail, 64);
+        for p in &img.pixels {
+            assert!((p[0] / p[1] - 1.5).abs() < 1e-3, "{p:?}");
+            assert!((p[2] / p[1] - 0.5).abs() < 1e-3, "{p:?}");
+        }
     }
 
     #[test]
