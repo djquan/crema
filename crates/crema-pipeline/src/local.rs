@@ -284,6 +284,43 @@ mod tests {
         assert_eq!(on(1), on(7));
     }
 
+    #[test]
+    fn a_vignette_follows_its_curve_from_center_to_corner() {
+        let (w, h) = (300u32, 200u32);
+        for (amount, midpoint, feather, roundness) in [
+            (-1.0, 0.5, 0.5, 0.0),
+            (1.0, 0.3, 1.0, 1.0),
+            (-0.6, 0.8, 0.2, 0.4),
+        ] {
+            let vignette = Vignette {
+                amount,
+                midpoint,
+                feather,
+                roundness,
+            };
+            let mut image =
+                LinearImage::new(w, h, vec![[1.0; 3]; w as usize * h as usize]).unwrap();
+            apply_vignette(&mut image, &vignette, (w, h), (0, 0));
+            for (i, pixel) in image.pixels.iter().enumerate() {
+                let (cx, cy) = (f64::from(w) / 2.0, f64::from(h) / 2.0);
+                let dx = (i % w as usize) as f64 + 0.5 - cx;
+                let dy = (i / w as usize) as f64 + 0.5 - cy;
+                let ellipse = (dx / cx).hypot(dy / cy) / 2f64.sqrt();
+                let circle = dx.hypot(dy) / cx.hypot(cy);
+                let (round, feather) = (f64::from(roundness), f64::from(feather));
+                let start = f64::from(midpoint) - feather / 2.0;
+                let along = smoothstep(
+                    start,
+                    start + feather + 1e-3,
+                    ellipse + (circle - ellipse) * round,
+                );
+                let want = (f64::from(amount) * param::VIGNETTE_MAX_EV * along).exp2();
+                let off = (f64::from(pixel[0]) / want - 1.0).abs();
+                assert!(off < 1e-4, "{vignette:?} at {i}: {} not {want}", pixel[0]);
+            }
+        }
+    }
+
     fn edge_image() -> LinearImage {
         let (w, h) = (64u32, 16u32);
         let pixels = (0..w * h)
