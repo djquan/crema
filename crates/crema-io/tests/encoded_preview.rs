@@ -31,6 +31,27 @@ fn an_encoded_preview_refuses_a_header_claiming_gigabytes_of_pixels() {
 }
 
 #[test]
+fn a_jpeg_cut_short_is_known_for_one_whatever_its_extension() {
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+        .encode_image(&image::RgbImage::from_fn(64, 64, |x, y| {
+            image::Rgb([(x * 4) as u8, (y * 4) as u8, 90])
+        }))
+        .unwrap();
+    let dir = common::TempDir::new("cut-jpeg");
+    for extension in ["jpg", "png", "tif"] {
+        let path = dir.path().join(format!("a.{extension}"));
+        fs::write(&path, &jpeg).unwrap();
+        encoded_preview(&path, 512).unwrap();
+        assert_eq!(decode(&path).unwrap().damage, None);
+        fs::write(&path, &jpeg[..jpeg.len() * 3 / 4]).unwrap();
+        let error = encoded_preview(&path, 512).expect_err("half a picture is no preview");
+        assert!(matches!(error, DecodeError::Damaged { .. }), "{error}");
+        assert!(decode(&path).unwrap().damage.is_some(), "{extension}");
+    }
+}
+
+#[test]
 fn a_picture_of_another_format_under_a_photos_name_is_refused_by_what_it_is() {
     let gif =
         b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xFF\xFF\xFF,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";

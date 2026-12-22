@@ -39,7 +39,11 @@ pub fn open_regular(path: &Path) -> io::Result<fs::File> {
 
 /// All of the regular file at `path`, or an error when it holds more than `most` bytes.
 pub fn read_regular(path: &Path, most: u64) -> io::Result<Vec<u8>> {
-    let file = open_regular(path)?;
+    read_all(open_regular(path)?, most)
+}
+
+/// The rest of an open file, or an error when it holds more than `most` bytes.
+pub(crate) fn read_all(file: fs::File, most: u64) -> io::Result<Vec<u8>> {
     let len = file.metadata()?.len();
     let mut bytes = Vec::new();
     if len <= most {

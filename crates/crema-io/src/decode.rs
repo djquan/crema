@@ -26,7 +26,7 @@ use crate::heic;
 use crate::icc::{self, Conversion};
 use crate::opcode::{Shading, Target, shading};
 use crate::tiff::{self, Tiff};
-use crate::untrusted::{self, open_regular, read_regular};
+use crate::untrusted::{open_regular, read_all, read_regular};
 
 #[derive(Debug, thiserror::Error)]
 pub enum DecodeError {
@@ -1200,9 +1200,11 @@ fn dim_u32(n: usize) -> u32 {
 }
 
 fn decode_encoded(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
-    with_encoded(path, |decoded, colour| {
+    let file = Encoded::open(path)?;
+    let damage = file.damage();
+    with_encoded(path, &file, |decoded, colour| {
         let dimensions = (decoded.width(), decoded.height());
-        let summary = exif::read_exif(path).unwrap_or_default();
+        let summary = file.exif(path);
         let decoded = match stored_extent(extent, summary.orientation, dimensions) {
             Extent::Region(r) => decoded.crop_imm(r.x, r.y, r.width, r.height),
             _ => decoded,
@@ -1214,7 +1216,7 @@ fn decode_encoded(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
                 ..summary
             },
             image,
-            damage: encoded_damage(path)?,
+            damage,
         })
     })
 }
@@ -1223,14 +1225,14 @@ fn decode_encoded(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
 /// the viewer's memory budget, and incomplete JPEGs are refused rather than cached.
 pub fn encoded_preview(path: &Path, edge: u32) -> Result<Preview, DecodeError> {
     contain(path, || {
-        with_encoded(path, |decoded, colour| {
-            if let Some(reason) = encoded_damage(path)? {
-                return Err(DecodeError::Damaged {
-                    path: path.to_path_buf(),
-                    reason,
-                });
-            }
-            let orientation = exif::read_exif(path).unwrap_or_default().orientation;
+        let file = Encoded::open(path)?;
+        if let Some(reason) = file.damage() {
+            return Err(DecodeError::Damaged {
+                path: path.to_path_buf(),
+                reason,
+            });
+        }
+        with_encoded(path, &file, |decoded, colour| {
             let edge = edge.max(1);
             let image = if decoded.width().max(decoded.height()) > edge {
                 decoded.thumbnail(edge, edge)
@@ -1239,7 +1241,7 @@ pub fn encoded_preview(path: &Path, edge: u32) -> Result<Preview, DecodeError> {
             };
             Ok(Preview {
                 image: to_srgb8(image, &colour),
-                orientation,
+                orientation: file.exif(path).orientation,
             })
         })
     })
@@ -1266,71 +1268,131 @@ fn encoded_limits(decoded: u64) -> image::Limits {
     limits
 }
 
-/// The picture at `path` by what its bytes are, whatever its extension says. The `image` crate
-/// carries decoders for formats Crema does not read, and the app's build turns them all on.
-fn encoded_reader(path: &Path) -> Result<ImageReader<BufReader<fs::File>>, DecodeError> {
-    let io_error = |source| DecodeError::Io {
-        path: path.to_path_buf(),
-        source,
-    };
-    let file = open_regular(path).map_err(io_error)?;
-    let len = file.metadata().map_err(io_error)?.len();
-    let reader = ImageReader::new(BufReader::new(file))
-        .with_guessed_format()
-        .map_err(io_error)?;
-    match reader.format() {
-        // The JPEG decoder reads the whole file before it says how large the picture is.
-        Some(ImageFormat::Jpeg) if len > MOST_WHOLE_BYTES => {
-            return Err(io_error(untrusted::too_large(MOST_WHOLE_BYTES)));
-        }
-        Some(ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::Tiff) => {}
-        Some(other) => {
-            return Err(DecodeError::Unimplemented {
-                path: path.to_path_buf(),
-                message: format!("{other:?}"),
-            });
-        }
-        None => {
-            return Err(DecodeError::Damaged {
-                path: path.to_path_buf(),
-                reason: "it does not begin as a JPEG, PNG, or TIFF does",
-            });
+/// An open JPEG, PNG, or TIFF, by what its bytes are and not by its extension. The `image`
+/// crate carries decoders for formats Crema does not read, and the app's build turns them all
+/// on.
+struct Encoded {
+    format: ImageFormat,
+    len: u64,
+    contents: Contents,
+}
+
+enum Contents {
+    /// A JPEG, which its decoder and the check for a missing end both read to the last byte.
+    Whole(Vec<u8>),
+    OnDisk(fs::File),
+}
+
+trait ReadSeek: Read + Seek {}
+impl<T: Read + Seek> ReadSeek for T {}
+
+impl Encoded {
+    fn open(path: &Path) -> Result<Encoded, DecodeError> {
+        let io_error = |source| DecodeError::Io {
+            path: path.to_path_buf(),
+            source,
+        };
+        let mut file = open_regular(path).map_err(io_error)?;
+        let len = file.metadata().map_err(io_error)?.len();
+        let mut magic = Vec::new();
+        file.by_ref()
+            .take(16)
+            .read_to_end(&mut magic)
+            .map_err(io_error)?;
+        file.rewind().map_err(io_error)?;
+        let format = image::guess_format(&magic).map_err(|_| DecodeError::Damaged {
+            path: path.to_path_buf(),
+            reason: "it does not begin as a JPEG, PNG, or TIFF does",
+        })?;
+        let contents = match format {
+            ImageFormat::Jpeg => {
+                Contents::Whole(read_all(file, MOST_WHOLE_BYTES).map_err(io_error)?)
+            }
+            ImageFormat::Png | ImageFormat::Tiff => Contents::OnDisk(file),
+            other => {
+                return Err(DecodeError::Unimplemented {
+                    path: path.to_path_buf(),
+                    message: format!("{other:?}"),
+                });
+            }
+        };
+        Ok(Encoded {
+            format,
+            len,
+            contents,
+        })
+    }
+
+    /// The file from its start. Readers of one file share its position, so one is done with
+    /// before the next is made.
+    fn reader(&self) -> io::Result<BufReader<Box<dyn ReadSeek + '_>>> {
+        Ok(BufReader::new(match &self.contents {
+            Contents::Whole(bytes) => Box::new(io::Cursor::new(bytes)),
+            Contents::OnDisk(file) => {
+                let mut file = file;
+                file.rewind()?;
+                Box::new(file)
+            }
+        }))
+    }
+
+    fn decoder(&self, path: &Path) -> Result<impl ImageDecoder + '_, DecodeError> {
+        let reader = self.reader().map_err(|source| DecodeError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        sized_decoder(path, ImageReader::with_format(reader, self.format))
+    }
+
+    fn profile(&self) -> io::Result<Option<Vec<u8>>> {
+        match self.format {
+            ImageFormat::Tiff => tiff_profile(&mut self.reader()?),
+            _ => Ok(None),
         }
     }
-    Ok(reader)
+
+    fn exif(&self, path: &Path) -> ExifSummary {
+        self.reader()
+            .ok()
+            .and_then(|reader| exif::from_container(path, reader).ok())
+            .unwrap_or_default()
+    }
+
+    /// Why the picture is not all there, for a JPEG, whose decoder fills what is missing with
+    /// gray.
+    fn damage(&self) -> Option<&'static str> {
+        let cut_short = matches!(&self.contents, Contents::Whole(jpeg) if jpeg_ends_early(jpeg));
+        cut_short.then_some("the file ends before its picture data does")
+    }
 }
 
 /// The size of the picture at `path`, from its header.
 pub(crate) fn encoded_dimensions(path: &Path) -> Result<(u32, u32), DecodeError> {
-    Ok(sized_decoder(path, encoded_reader(path)?)?.dimensions())
+    Ok(Encoded::open(path)?.decoder(path)?.dimensions())
 }
 
 /// What an encoded picture holds a pixel beyond its decoded samples: at first a strip as large
 /// again, then those samples in 16 bits and the floats they become.
 const ENCODED_BYTES_PER_PIXEL: u64 = 18;
 
+/// What it holds for each byte of a JPEG's file: the file, and the decoder's own copy of it.
+const ENCODED_BYTES_PER_FILE_BYTE: u64 = 2;
+
 fn with_encoded<T>(
     path: &Path,
+    file: &Encoded,
     use_image: impl FnOnce(DynamicImage, Conversion) -> Result<T, DecodeError>,
 ) -> Result<T, DecodeError> {
-    let mut reader = encoded_reader(path)?;
-    let mut tagged = None;
-    if reader.format() == Some(ImageFormat::Tiff) {
-        let mut file = reader.into_inner();
-        tagged = tiff_profile(&mut file)
-            .and_then(|profile| file.rewind().map(|()| profile))
-            .map_err(|source| DecodeError::Io {
-                path: path.to_path_buf(),
-                source,
-            })?;
-        reader = ImageReader::with_format(file, ImageFormat::Tiff);
-    }
-    let mut decoder = sized_decoder(path, reader)?;
-    let colour = conversion(tagged.or_else(|| own_profile(&mut decoder)));
+    let profile = file.profile().map_err(|source| DecodeError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut decoder = file.decoder(path)?;
+    let colour = conversion(profile.or_else(|| own_profile(&mut decoder)));
     let (width, height) = decoder.dimensions();
     let cost = decoder.total_bytes()
         + u64::from(width) * u64::from(height) * ENCODED_BYTES_PER_PIXEL
-        + fs::metadata(path).map_or(0, |m| m.len());
+        + file.len * ENCODED_BYTES_PER_FILE_BYTE;
     let _permit = GATE.admit(cost, DECODE_BUDGET);
     let mut image = DynamicImage::from_decoder(decoder).map_err(|e| image_error(path, e))?;
     match &mut image {
@@ -1411,12 +1473,6 @@ fn conversion(profile: Option<Vec<u8>>) -> Conversion {
         .unwrap_or_default()
 }
 
-fn encoded_damage(path: &Path) -> Result<Option<&'static str>, DecodeError> {
-    let is_jpeg = matches!(classify(path)?, Format::Jpeg);
-    let cut_short = is_jpeg && jpeg_ends_early(&read_whole(path)?);
-    Ok(cut_short.then_some("the file ends before its picture data does"))
-}
-
 /// What a decoding HEIC holds a pixel at its peak: coded planes, 16-bit RGB, and floats,
 /// with a copy of the cut when it reads a region.
 const HEIC_BYTES_PER_PIXEL: u64 = 36;
@@ -1429,7 +1485,7 @@ const HEIC_BYTES_PER_FILE_BYTE: u64 = 4;
 /// be priced.
 const MOST_WHOLE_BYTES: u64 = 1 << 30;
 
-/// The bytes of a JPEG or a HEIC, unless it is far too large to be one.
+/// The bytes of a HEIC, unless it is far too large to be one.
 pub(crate) fn read_whole(path: &Path) -> Result<Vec<u8>, DecodeError> {
     read_regular(path, MOST_WHOLE_BYTES).map_err(|source| DecodeError::Io {
         path: path.to_path_buf(),
@@ -1466,7 +1522,7 @@ fn decode_heic(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
     let _permit = GATE.admit(cost, DECODE_BUDGET);
     let picture = heic::decode(&bytes, &plan).map_err(|e| heic_error(path, e))?;
     let dimensions = (picture.image.width(), picture.image.height());
-    let summary = exif::read_exif(path).unwrap_or_default();
+    let summary = exif::from_container(path, io::Cursor::new(&bytes)).unwrap_or_default();
     let cropped = match stored_extent(extent, summary.orientation, dimensions) {
         Extent::Region(r) => picture.image.crop_imm(r.x, r.y, r.width, r.height),
         _ => picture.image,

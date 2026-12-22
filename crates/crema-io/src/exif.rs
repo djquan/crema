@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -138,14 +138,11 @@ pub fn read_exif(path: &Path) -> Result<ExifSummary, ExifError> {
         })?);
     }
     if classify(path)? == Format::Heic {
-        let upright = contain(path, || {
-            let bytes = read_whole(path)?;
-            Ok(heic::plan(&bytes).map_err(|e| heic_error(path, e))?.upright)
-        });
-        let summary = read_container(path);
-        return match upright {
-            Ok(upright) => Ok(ExifSummary {
-                dimensions: Some(upright),
+        let bytes = read_whole(path)?;
+        let summary = from_container(path, Cursor::new(&bytes));
+        return match contain(path, || heic::plan(&bytes).map_err(|e| heic_error(path, e))) {
+            Ok(plan) => Ok(ExifSummary {
+                dimensions: Some(plan.upright),
                 ..summary.unwrap_or_default()
             }),
             Err(_) => summary,
@@ -347,17 +344,29 @@ fn parse_container(mut file: impl Read + Seek) -> Result<exif::Exif, exif::Error
     exif::Reader::new().read_from_container(&mut reader)
 }
 
-/// The summary of a JPEG, PNG, TIFF, or HEIC. No EXIF at all is an empty summary.
 fn read_container(path: &Path) -> Result<ExifSummary, ExifError> {
-    let exif_error = |source| ExifError::Exif {
+    let file = open_regular(path).map_err(|e| ExifError::Exif {
         path: path.to_path_buf(),
-        source,
-    };
-    let file = open_regular(path).map_err(|e| exif_error(exif::Error::Io(e)))?;
+        source: exif::Error::Io(e),
+    })?;
+    from_container(path, file)
+}
+
+/// The summary of the JPEG, PNG, TIFF, or HEIC at `path`, already open as `file`. No EXIF at
+/// all is an empty summary.
+pub(crate) fn from_container(
+    path: &Path,
+    file: impl Read + Seek,
+) -> Result<ExifSummary, ExifError> {
     let summary = match contain(path, || Ok(parse_container(file)))? {
         Ok(exif) => from_kamadak(&exif),
         Err(exif::Error::NotFound(_)) => ExifSummary::default(),
-        Err(e) => return Err(exif_error(e)),
+        Err(source) => {
+            return Err(ExifError::Exif {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
     };
     // The decoder has applied what the container and this tag both say.
     let upright = path.extension().and_then(Format::from_extension) == Some(Format::Heic);
