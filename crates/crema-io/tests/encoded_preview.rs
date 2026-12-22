@@ -3,7 +3,7 @@ mod common;
 use std::fs;
 use std::io::{Seek, SeekFrom, Write};
 
-use crema_io::{DecodeError, Extent, Region, decode_extent, encoded_preview};
+use crema_io::{DecodeError, Extent, Region, decode, decode_extent, encoded_preview};
 
 #[test]
 fn an_encoded_preview_refuses_a_header_claiming_gigabytes_of_pixels() {
@@ -28,6 +28,34 @@ fn an_encoded_preview_refuses_a_header_claiming_gigabytes_of_pixels() {
     assert!(matches!(error, DecodeError::Damaged { .. }), "{error}");
     assert!(error.to_string().contains("huge.jpg"), "{error}");
     assert_eq!(fs::read(path).unwrap(), bytes);
+}
+
+#[test]
+fn a_picture_of_another_format_under_a_photos_name_is_refused_by_what_it_is() {
+    let gif =
+        b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xFF\xFF\xFF,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
+    let mut bmp =
+        b"BM\x3A\0\0\0\0\0\0\0\x36\0\0\0\x28\0\0\0\x01\0\0\0\x01\0\0\0\x01\0\x18\0".to_vec();
+    bmp.resize(58, 0);
+    let dir = common::TempDir::new("other-format");
+    for (extension, bytes, found) in [
+        ("jpg", &gif[..], "Gif"),
+        ("png", &bmp, "Bmp"),
+        ("tif", &gif[..], "Gif"),
+    ] {
+        let path = dir.path().join(format!("a.{extension}"));
+        fs::write(&path, bytes).unwrap();
+        for error in [
+            decode(&path).unwrap_err(),
+            encoded_preview(&path, 512).unwrap_err(),
+        ] {
+            assert!(
+                matches!(error, DecodeError::Unimplemented { .. }),
+                "{error:?}"
+            );
+            assert!(error.to_string().contains(found), "{error}");
+        }
+    }
 }
 
 /// 16-bit RGB in one strip, black but for its last pixel. The file is sparse, so it costs no

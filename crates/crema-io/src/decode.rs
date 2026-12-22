@@ -1,12 +1,12 @@
 use std::collections::HashSet;
 use std::fs;
-use std::io::{Read, Seek};
+use std::io::{BufReader, Read, Seek};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crema_core::{BaseLook, Format, LinearImage, Orientation, Referred};
-use image::{DynamicImage, ImageDecoder, ImageReader, RgbImage};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbImage};
 use rawler::RawImage;
 use rawler::decoders::{Decoder, RawDecodeParams, WellKnownIFD};
 use rawler::formats::tiff::{Rational, Value};
@@ -285,7 +285,7 @@ fn ifd0_preview(path: &Path) -> Result<Option<Preview>, DecodeError> {
         return Ok(None);
     };
     let image =
-        image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg).map_err(|source| {
+        image::load_from_memory_with_format(&jpeg, ImageFormat::Jpeg).map_err(|source| {
             DecodeError::Image {
                 path: path.to_path_buf(),
                 source,
@@ -1093,6 +1093,38 @@ fn encoded_limits(decoded: u64) -> image::Limits {
     limits
 }
 
+/// The picture at `path` by what its bytes are, whatever its extension says. The `image` crate
+/// carries decoders for formats Crema does not read, and the app's build turns them all on.
+fn encoded_reader(path: &Path) -> Result<ImageReader<BufReader<fs::File>>, DecodeError> {
+    let mut reader = ImageReader::open(path)
+        .and_then(ImageReader::with_guessed_format)
+        .map_err(|source| DecodeError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    match reader.format() {
+        Some(ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::Tiff) => {}
+        other => {
+            return Err(DecodeError::Unimplemented {
+                path: path.to_path_buf(),
+                message: other.map_or("an unknown format".to_owned(), |f| format!("{f:?}")),
+            });
+        }
+    }
+    reader.limits(encoded_limits(0));
+    Ok(reader)
+}
+
+/// The size of the picture at `path`, from its header.
+pub(crate) fn encoded_dimensions(path: &Path) -> Result<(u32, u32), DecodeError> {
+    encoded_reader(path)?
+        .into_dimensions()
+        .map_err(|source| DecodeError::Image {
+            path: path.to_path_buf(),
+            source,
+        })
+}
+
 /// What an encoded picture holds a pixel beyond its decoded samples: at first a strip as large
 /// again, then those samples in 16 bits and the floats they become.
 const ENCODED_BYTES_PER_PIXEL: u64 = 18;
@@ -1105,18 +1137,7 @@ fn with_encoded<T>(
         path: path.to_path_buf(),
         source,
     };
-    let mut reader = ImageReader::open(path)
-        .map_err(|source| DecodeError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?
-        .with_guessed_format()
-        .map_err(|source| DecodeError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    reader.limits(encoded_limits(0));
-    let mut decoder = reader.into_decoder().map_err(image_error)?;
+    let mut decoder = encoded_reader(path)?.into_decoder().map_err(image_error)?;
     let (width, height) = decoder.dimensions();
     let pixels = u64::from(width) * u64::from(height);
     if pixels > MOST_PIXELS || decoder.total_bytes() > MOST_DECODED_BYTES {
