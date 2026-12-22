@@ -8,7 +8,7 @@ use std::time::Duration;
 use crema_core::{Asset, AssetId};
 use crema_io::xmp::{EditsLock, SidecarChange};
 
-use super::{App, Dialog, Effect, Reread, RootCheck};
+use super::{App, Dialog, Effect, Reread, RootCheck, Severity};
 use crate::writer::{Cause, Written};
 
 /// The longest wait between retries of failed writes.
@@ -37,6 +37,10 @@ pub enum Quit {
     Saving,
     /// A write failed; the Unsaved dialog asks whether to retry or quit anyway.
     Asking,
+    /// Nothing else is left: the window closes when albums and settings are on disk.
+    Settings,
+    /// They could not be written; the SettingsUnsaved dialog asks the same.
+    AskingSettings,
 }
 
 /// The unsaved changes, and when to try the failed ones again.
@@ -325,7 +329,7 @@ impl App {
         effects.extend(self.check_root(RootCheck::Timer));
         let settled = self.saves.unsaved.values().all(|u| u.failure.is_some());
         match self.quit {
-            Some(Quit::Saving) if self.saves.is_empty() => effects.push(Effect::Exit),
+            Some(Quit::Saving) if self.saves.is_empty() => effects.extend(self.exit()),
             Some(Quit::Saving) if settled => {
                 self.quit = Some(Quit::Asking);
                 self.dialog = Some(Dialog::Unsaved);
@@ -378,8 +382,7 @@ impl App {
             return Vec::new();
         }
         if self.saves.is_empty() {
-            self.quit = Some(Quit::Saving);
-            return vec![Effect::Exit];
+            return self.exit();
         }
         self.dialog = None;
         self.quit = Some(Quit::Saving);
@@ -393,13 +396,37 @@ impl App {
         self.saves.arm().into_iter().collect()
     }
 
-    /// Quit Anyway: drops what is unsaved.
+    /// Quit Anyway: drops what the quit is waiting for and goes on to the next step.
     pub(super) fn quit_anyway(&mut self) -> Vec<Effect> {
-        if matches!(self.quit, Some(Quit::Saving | Quit::Asking)) {
-            vec![Effect::Exit]
-        } else {
-            Vec::new()
+        match self.quit {
+            Some(Quit::Saving | Quit::Asking) => self.exit(),
+            Some(Quit::Settings | Quit::AskingSettings) => vec![Effect::ExitNow],
+            Some(Quit::Export | Quit::StoppingExport) | None => Vec::new(),
         }
+    }
+
+    /// The last step of a quit: the window closes once albums and settings are on disk.
+    pub(super) fn exit(&mut self) -> Vec<Effect> {
+        self.dialog = None;
+        self.quit = Some(Quit::Settings);
+        vec![Effect::Exit]
+    }
+
+    /// Albums and settings could not be written for a quit, which asks what to do.
+    pub(super) fn exit_failed(&mut self, reason: String) {
+        self.settings_failed(reason);
+        if self.quit == Some(Quit::Settings) {
+            self.quit = Some(Quit::AskingSettings);
+            self.dialog = Some(Dialog::SettingsUnsaved);
+        }
+    }
+
+    pub(super) fn settings_failed(&mut self, reason: String) {
+        self.tell(
+            Severity::Error,
+            format!("Albums and settings not saved: {reason}"),
+        );
+        self.settings_error = Some(reason);
     }
 
     /// `3 changes not saved: Read-only file system (os error 30)`, or the missing folder.

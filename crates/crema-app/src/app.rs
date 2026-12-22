@@ -109,6 +109,8 @@ pub enum Dialog {
     Help,
     /// The changes that could not be saved, with Retry; when quitting, also Quit Anyway.
     Unsaved,
+    /// Quitting, albums and settings could not be written: Retry, or Quit Anyway.
+    SettingsUnsaved,
     /// The files the scan could not read in full.
     ScanWarnings,
     Album(Box<AlbumSheet>),
@@ -318,6 +320,8 @@ pub enum Message {
         reason: String,
     },
     SettingsSaved(Result<(), String>),
+    /// `Effect::Exit` could not write albums and settings, so the window stays open.
+    ExitFailed(String),
     RetrySettings,
     SelectSource(ActiveSource),
     Refresh,
@@ -595,8 +599,10 @@ pub enum Effect {
         serial: u64,
         after: std::time::Duration,
     },
-    /// Close the window and end the program.
+    /// Write albums and settings, then close the window and end the program.
     Exit,
+    /// End the program without waiting for anything.
+    ExitNow,
     Trash(Vec<(AssetId, Asset)>),
     SaveConfig(Box<Config>),
     ScrollTo(f32),
@@ -1001,20 +1007,17 @@ impl App {
                 Vec::new()
             }
             Message::SettingsSaved(result) => {
-                let retrying = self.settings_error.is_some();
-                self.settings_error = result.err();
-                if retrying && self.settings_error.is_none() {
-                    self.tell(Severity::Info, "Albums and settings saved");
+                match result {
+                    Ok(()) if self.settings_error.take().is_some() => {
+                        self.tell(Severity::Info, "Albums and settings saved");
+                    }
+                    Ok(()) => {}
+                    Err(reason) => self.settings_failed(reason),
                 }
-                if self.settings_error.is_some() {
-                    self.quit = None;
-                }
-                if let Some(reason) = &self.settings_error {
-                    self.tell(
-                        Severity::Error,
-                        format!("Albums and settings not saved: {reason}"),
-                    );
-                }
+                Vec::new()
+            }
+            Message::ExitFailed(reason) => {
+                self.exit_failed(reason);
                 Vec::new()
             }
             Message::RetrySettings => vec![self.save()],
@@ -2099,6 +2102,7 @@ impl App {
                 Some(Dialog::Keywords(sheet)) => self.close_keyword_sheet(*sheet, true),
                 Some(Dialog::PasteSpecial(sheet)) => self.confirm_paste_special(*sheet),
                 Some(Dialog::Unsaved) => self.retry_now(),
+                Some(Dialog::SettingsUnsaved) => self.exit(),
                 Some(Dialog::Album(sheet)) => self.confirm_album(*sheet),
                 Some(Dialog::FolderSettings { root, subfolders }) => self
                     .config
@@ -2122,7 +2126,7 @@ impl App {
             Action::Cancel => match self.dialog.take() {
                 Some(Dialog::Export(sheet)) => self.cancel_export(sheet),
                 Some(Dialog::Keywords(sheet)) => self.close_keyword_sheet(*sheet, false),
-                Some(Dialog::Unsaved) => self.stay(),
+                Some(Dialog::Unsaved | Dialog::SettingsUnsaved) => self.stay(),
                 Some(
                     Dialog::Trash(_)
                     | Dialog::PasteSpecial(_)

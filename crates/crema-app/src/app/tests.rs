@@ -49,6 +49,8 @@ struct Harness {
     retries: Vec<(u32, Duration)>,
     flushes: usize,
     exits: usize,
+    /// Exits that wait for nothing.
+    exits_now: usize,
     /// Timed checks of the open folder, run by `tick_root`.
     root_timers: Vec<(u64, PathBuf)>,
     /// When the notices on screen go away.
@@ -97,6 +99,7 @@ impl Harness {
             retries: Vec::new(),
             flushes: 0,
             exits: 0,
+            exits_now: 0,
             root_timers: Vec::new(),
             notice_timers: Vec::new(),
         };
@@ -224,6 +227,7 @@ impl Harness {
                     Err(reason) => self.send(Message::FolderPicked(Err(reason))),
                 },
                 Effect::Exit => self.exits += 1,
+                Effect::ExitNow => self.exits_now += 1,
             }
         }
     }

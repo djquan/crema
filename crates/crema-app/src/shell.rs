@@ -210,20 +210,22 @@ impl Shell {
         element
     }
 
+    /// Ends the program, dropping the sidecar writes that have not started.
+    fn close(&mut self) -> Task<Event> {
+        if let Some(writer) = self.writer.take() {
+            writer.abandon();
+        }
+        match self.window {
+            Some(id) => window::close(id).chain(iced::exit()),
+            None => iced::exit(),
+        }
+    }
+
     pub fn update(&mut self, event: Event) -> Task<Event> {
         match event {
-            Event::ExitReady(result) => match result {
-                Ok(()) => {
-                    if let Some(writer) = self.writer.take() {
-                        writer.abandon();
-                    }
-                    match self.window {
-                        Some(id) => window::close(id).chain(iced::exit()),
-                        None => iced::exit(),
-                    }
-                }
-                Err(reason) => self.dispatch(Message::SettingsSaved(Err(reason))),
-            },
+            Event::ExitReady(Ok(())) if self.app.quit() == Some(Quit::Settings) => self.close(),
+            Event::ExitReady(Ok(())) => Task::none(),
+            Event::ExitReady(Err(reason)) => self.dispatch(Message::ExitFailed(reason)),
             Event::App(message) => {
                 if let Message::ExportDone { batch, .. } = message {
                     self.exports.remove(&batch);
@@ -418,6 +420,7 @@ impl Shell {
                 }
                 None => Task::done(Event::ExitReady(Ok(()))),
             },
+            Effect::ExitNow => self.close(),
             Effect::PickFolder => Task::perform(
                 async {
                     Ok(rfd::AsyncFileDialog::new()
@@ -599,9 +602,16 @@ impl Shell {
                 }
                 Op::Exit => match self.app.quit() {
                     None => tasks.push(self.close_requested()),
-                    Some(Quit::Saving | Quit::StoppingExport) => {}
+                    Some(Quit::Saving | Quit::StoppingExport | Quit::Settings) => {}
                     Some(Quit::Export) => {
                         eprintln!("crema: quit blocked: an export is running");
+                        std::process::exit(1);
+                    }
+                    Some(Quit::AskingSettings) => {
+                        eprintln!(
+                            "crema: quit blocked: {}",
+                            self.app.notice_words().unwrap_or_default()
+                        );
                         std::process::exit(1);
                     }
                     Some(Quit::Asking) => {

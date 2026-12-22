@@ -50,7 +50,7 @@ impl App {
         };
         let page: Element<'_, Message> = match (&self.dialog, self.quit()) {
             (Some(dialog), _) => stack![body, self.dialog(dialog)].into(),
-            (None, Some(Quit::Saving | Quit::StoppingExport)) => {
+            (None, Some(Quit::Saving | Quit::StoppingExport | Quit::Settings)) => {
                 stack![body, self.saving_card()].into()
             }
             (None, _) if self.trash_progress().is_some() => {
@@ -719,6 +719,7 @@ impl App {
             Dialog::PasteSpecial(sheet) => self.paste_card(sheet),
             Dialog::Help => self.help_card(),
             Dialog::Unsaved => self.unsaved_card(),
+            Dialog::SettingsUnsaved => self.settings_unsaved_card(),
             Dialog::ScanWarnings => self.scan_warnings_card(),
             Dialog::Album(sheet) => return self.organization_overlay(self.album_card(sheet)),
             Dialog::AddToAlbum { query } => {
@@ -789,12 +790,20 @@ impl App {
 
     /// While quitting: what is still being written.
     fn saving_card(&self) -> Element<'_, Message> {
+        let (doing, until) = match self.quit() {
+            Some(Quit::Settings) => (
+                "Saving albums and settings…".to_owned(),
+                "Crema closes once they are saved.",
+            ),
+            _ => (
+                format!("Saving {}…", changes(self.writes_pending())),
+                "Crema closes once they are in their sidecars.",
+            ),
+        };
         let card = container(
             column![
-                text(format!("Saving {}…", changes(self.writes_pending()))).size(15),
-                text("Crema closes once they are in their sidecars.")
-                    .size(12)
-                    .color(style::MUTED),
+                text(doing).size(15),
+                text(until).size(12).color(style::MUTED),
             ]
             .spacing(8),
         )
@@ -802,6 +811,31 @@ impl App {
         .width(380)
         .style(style::dialog);
         opaque(center(card).style(style::backdrop))
+    }
+
+    fn settings_unsaved_card(&self) -> Element<'_, Message> {
+        let reason = self.settings_error.clone().unwrap_or_default();
+        container(
+            column![
+                text("Albums and settings could not be saved").size(15),
+                text("Quitting now loses what changed in them since they last saved.")
+                    .size(12)
+                    .color(style::MUTED),
+                text(reason).size(11).color(style::MUTED),
+                row![
+                    Space::new().width(Fill),
+                    quit_anyway_button(),
+                    plain_button("Don't Quit", Message::Action(Action::Cancel)),
+                    plain_button("Retry", Message::Action(Action::Confirm)),
+                ]
+                .spacing(8),
+            ]
+            .spacing(12),
+        )
+        .padding(20)
+        .width(460)
+        .style(style::dialog)
+        .into()
     }
 
     /// The changes that could not be saved, each file with its reason.
@@ -849,28 +883,11 @@ impl App {
         };
         let mut buttons: Vec<Element<'_, Message>> = vec![Space::new().width(Fill).into()];
         if quitting {
-            buttons.push(
-                button(text("Quit Anyway").size(13))
-                    .on_press(Message::QuitAnyway)
-                    .padding([5, 14])
-                    .style(style::danger)
-                    .into(),
-            );
+            buttons.push(quit_anyway_button());
         }
-        buttons.push(
-            button(text(if quitting { "Don't Quit" } else { "Close" }).size(13))
-                .on_press(Message::Action(Action::Cancel))
-                .padding([5, 14])
-                .style(style::secondary)
-                .into(),
-        );
-        buttons.push(
-            button(text("Retry").size(13))
-                .on_press(Message::Retry)
-                .padding([5, 14])
-                .style(style::secondary)
-                .into(),
-        );
+        let close = if quitting { "Don't Quit" } else { "Close" };
+        buttons.push(plain_button(close, Message::Action(Action::Cancel)));
+        buttons.push(plain_button("Retry", Message::Retry));
         container(
             column![
                 text(headline).size(15),
@@ -892,6 +909,22 @@ impl App {
 fn changes(count: usize) -> String {
     let noun = if count == 1 { "change" } else { "changes" };
     format!("{} {noun}", crate::app::thousands(count))
+}
+
+fn quit_anyway_button<'a>() -> Element<'a, Message> {
+    button(text("Quit Anyway").size(13))
+        .on_press(Message::QuitAnyway)
+        .padding([5, 14])
+        .style(style::danger)
+        .into()
+}
+
+fn plain_button<'a>(label: &'a str, press: Message) -> Element<'a, Message> {
+    button(text(label).size(13))
+        .on_press(press)
+        .padding([5, 14])
+        .style(style::secondary)
+        .into()
 }
 
 fn trash_card<'a>(ids: &[AssetId]) -> Element<'a, Message> {

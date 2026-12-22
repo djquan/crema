@@ -177,7 +177,7 @@ fn quitting_with_nothing_unsaved_exits_at_once() {
     assert_eq!(h.exits, 1);
     assert_eq!(
         h.app.quit(),
-        Some(Quit::Saving),
+        Some(Quit::Settings),
         "the saving overlay stays until settings flush"
     );
 }
@@ -981,4 +981,39 @@ fn a_panicked_trash_cancels_quit_and_releases_the_library() {
     rate(&mut h, &[A], "4");
     h.flush_writes();
     assert_eq!(rating_on_disk(&h, A), 4);
+}
+
+#[test]
+fn a_quit_that_cannot_save_the_settings_asks_and_can_still_quit() {
+    let mut h = trash_harness();
+    h.send(Message::Closing);
+    assert_eq!(h.exits, 1);
+    h.send(Message::ExitFailed("No space left on device".into()));
+    assert_eq!(h.app.dialog, Some(Dialog::SettingsUnsaved));
+    assert_eq!(h.app.quit(), Some(Quit::AskingSettings));
+
+    h.key("Enter");
+    assert_eq!(h.exits, 2, "Retry writes them again");
+    assert_eq!(h.app.dialog, None);
+    h.send(Message::ExitFailed("No space left on device".into()));
+
+    h.key("Escape");
+    assert_eq!((h.app.quit(), &h.app.dialog), (None, &None));
+    assert_eq!(h.exits_now, 0, "Don't Quit keeps the window");
+
+    h.send(Message::Closing);
+    h.send(Message::ExitFailed("No space left on device".into()));
+    h.key("cmd+d");
+    assert_eq!(h.exits_now, 1, "Quit Anyway waits for nothing");
+}
+
+#[test]
+fn a_settings_save_that_fails_in_the_background_does_not_cancel_a_quit() {
+    let mut h = trash_harness();
+    rate(&mut h, &[A], "4");
+    h.send(Message::Closing);
+    h.send(Message::SettingsSaved(Err("No space left on device".into())));
+    assert_eq!(h.app.quit(), Some(Quit::Saving));
+    h.flush_writes();
+    assert_eq!(h.exits, 1);
 }
