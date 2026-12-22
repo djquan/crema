@@ -37,7 +37,11 @@ fn paste_reaches_a_heic_with_no_complaint() {
     h.send(Message::CellPressed(h.id(HEIC)));
     h.key("shift+cmd+v");
     assert_eq!(h.meta(HEIC).edits.tone, h.meta(JPEG).edits.tone);
-    assert_eq!(h.app.notice_words(), None);
+    let said = h.app.notice_words().unwrap();
+    assert!(
+        said.starts_with("Edits pasted onto 1 picture. Press "),
+        "{said}"
+    );
 }
 
 #[test]

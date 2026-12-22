@@ -703,6 +703,8 @@ pub struct App {
     pub(crate) clipboard: Option<Copied>,
     /// The asset whose edits changed last in the viewer, for Paste Most Recent Edit.
     last_edited: Option<AssetId>,
+    /// What the last paste changed, for Undo in the grid.
+    last_paste: Vec<pasting::Pasted>,
     histories: viewing::Histories,
     pub(crate) keyword_clipboard: Option<BTreeSet<KeywordPath>>,
     /// What the keyword Add field holds.
@@ -785,6 +787,7 @@ impl App {
             scale_factor: 1.0,
             clipboard: None,
             last_edited: None,
+            last_paste: Vec::new(),
             histories: viewing::Histories::default(),
             keyword_clipboard: None,
             keyword_entry: String::new(),
@@ -2158,6 +2161,7 @@ impl App {
             }
             Action::Auto => self.update_viewer(Message::Auto),
             Action::Undo => self.undo(),
+            Action::UndoPaste => self.undo_paste(),
             Action::Redo => self.redo(),
             Action::CopyEdits => {
                 self.copy_edits();

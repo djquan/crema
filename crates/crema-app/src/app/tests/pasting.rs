@@ -160,3 +160,73 @@ fn paste_special_ticks_only_what_the_copy_has_on() {
     assert_eq!(h.meta(JPEG).edits.detail, detail, "Detail stays as it was");
     assert!(h.meta(JPEG).edits.tone.enabled);
 }
+
+/// Three generated pictures, `a.jpg` with +1 exposure copied from it.
+fn exposure_copied() -> Harness {
+    let mut h = Harness::generated(&["a.jpg", "b.jpg", "c.jpg"]);
+    h.view("a.jpg");
+    h.send(Message::SetKnob(Knob::Exposure, 1.0));
+    h.key("shift+cmd+c");
+    h.key("Escape");
+    h
+}
+
+fn exposure(h: &Harness, name: &str) -> f32 {
+    h.meta(name).edits.tone.params.exposure_ev
+}
+
+#[test]
+fn undo_in_the_grid_takes_back_a_whole_paste_and_saves_it() {
+    let mut h = exposure_copied();
+    h.view("c.jpg");
+    h.send(Message::SetKnob(Knob::Exposure, -0.5));
+    h.key("Escape");
+    select(&mut h, &["b.jpg", "c.jpg"]);
+    h.key("shift+cmd+v");
+    assert_eq!((exposure(&h, "b.jpg"), exposure(&h, "c.jpg")), (1.0, 1.0));
+    let words = h.app.notice_words().unwrap();
+    assert!(words.starts_with("Edits pasted onto 2 pictures"), "{words}");
+    h.flush_writes();
+
+    h.key("cmd+z");
+    assert_eq!((exposure(&h, "b.jpg"), exposure(&h, "c.jpg")), (0.0, -0.5));
+    assert_eq!(h.app.notice_words(), Some("Paste undone on 2 pictures"));
+    h.flush_writes();
+    let saved = xmp::read(h.app.library.asset(h.id("c.jpg")).unwrap()).unwrap();
+    assert_eq!(saved.edits.unwrap().tone.params.exposure_ev, -0.5);
+
+    h.key("cmd+z");
+    assert_eq!(h.app.notice_words(), Some("Nothing to undo"));
+}
+
+#[test]
+fn undoing_a_paste_leaves_a_picture_edited_since_alone() {
+    let mut h = exposure_copied();
+    select(&mut h, &["b.jpg", "c.jpg"]);
+    h.key("shift+cmd+v");
+    h.view("c.jpg");
+    h.send(Message::SetKnob(Knob::Exposure, 2.0));
+    h.key("Escape");
+    h.key("cmd+z");
+    assert_eq!((exposure(&h, "b.jpg"), exposure(&h, "c.jpg")), (0.0, 2.0));
+    assert_eq!(
+        h.app.notice_words(),
+        Some("Paste undone on 1 picture; 1 edited since left alone")
+    );
+}
+
+#[test]
+fn a_paste_in_the_viewer_onto_its_picture_alone_keeps_the_earlier_batch_to_undo() {
+    let mut h = exposure_copied();
+    select(&mut h, &["b.jpg", "c.jpg"]);
+    h.key("shift+cmd+v");
+    h.view("a.jpg");
+    h.send(Message::SetKnob(Knob::Exposure, 0.0));
+    h.key("shift+cmd+v");
+    assert_eq!(exposure(&h, "a.jpg"), 1.0);
+    h.key("cmd+z");
+    assert_eq!(exposure(&h, "a.jpg"), 0.0, "the viewer undoes its own");
+    h.key("Escape");
+    h.key("cmd+z");
+    assert_eq!((exposure(&h, "b.jpg"), exposure(&h, "c.jpg")), (0.0, 0.0));
+}

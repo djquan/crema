@@ -1,8 +1,10 @@
-//! Copy Edits, Paste Edits, Paste Special (pick the sections), and Paste Most Recent Edit.
+//! Copy Edits, Paste Edits, Paste Special (pick the sections), and Paste Most Recent Edit,
+//! and undoing the last paste as a whole.
 
 use crema_core::{AssetId, EditParams};
 
-use super::{App, Dialog, Effect, Severity, thousands};
+use super::{App, Dialog, Effect, Route, Severity, thousands};
+use crate::keymap::{self, KeySpec, Mods};
 use crate::panel::Section;
 
 /// Edits on the clipboard, and whether they came from a RAW, whose White Balance means
@@ -19,6 +21,14 @@ pub struct PasteSheet {
     pub sections: [bool; Section::ALL.len()],
     /// Why White Balance starts unchecked, when it does.
     pub note: Option<&'static str>,
+}
+
+/// One picture a paste changed, and its edits on both sides of it.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Pasted {
+    id: AssetId,
+    before: EditParams,
+    after: EditParams,
 }
 
 /// What plain Paste carries: everything but crop and rotation, which belong to each picture.
@@ -131,6 +141,7 @@ impl App {
     ) -> Vec<Effect> {
         let mut effects = Vec::new();
         let mut locked: Vec<String> = Vec::new();
+        let mut pasted: Vec<Pasted> = Vec::new();
         for id in self.selection.in_order(self.library.shown()) {
             if Some(id) == source {
                 continue;
@@ -142,11 +153,19 @@ impl App {
             let Some(meta) = self.library.meta(id) else {
                 continue;
             };
-            let mut edits = meta.edits.clone();
+            let before = meta.edits.clone();
+            let mut edits = before.clone();
             for section in Section::ALL {
                 if sections[section as usize] {
                     section.copy(copied, &mut edits);
                 }
+            }
+            if edits != before {
+                pasted.push(Pasted {
+                    id,
+                    before,
+                    after: edits.clone(),
+                });
             }
             match self.editor().filter(|v| v.asset == id) {
                 Some(viewer) => {
@@ -159,17 +178,83 @@ impl App {
                 }
             }
         }
-        let words = match (locked.first(), locked.len()) {
-            (Some(reason), 1) => Some(format!("Edits not pasted onto 1 picture: {reason}")),
-            (Some(reason), refused) => Some(format!(
-                "Edits not pasted onto {} pictures: {reason}",
-                thousands(refused)
-            )),
-            (None, _) => None,
+        let refused = locked.first().map(|reason| {
+            let count = pictures(locked.len());
+            format!("Edits not pasted onto {count}: {reason}")
+        });
+        let done = self.remember_paste(pasted);
+        let severity = match refused {
+            Some(_) => Severity::Warning,
+            None => Severity::Info,
         };
-        if let Some(words) = words {
-            self.tell(Severity::Warning, words);
+        let words: Vec<String> = refused.into_iter().chain(done).collect();
+        if !words.is_empty() {
+            self.tell(severity, words.join(". "));
         }
         effects
+    }
+
+    /// Keeps `pasted` for Undo in the grid and says so. The viewer's own Undo covers a
+    /// paste that changed only the picture it shows.
+    fn remember_paste(&mut self, pasted: Vec<Pasted>) -> Option<String> {
+        let viewing = self.viewer().map(|v| v.asset);
+        if pasted.iter().all(|p| Some(p.id) == viewing) {
+            return None;
+        }
+        let place = match self.route {
+            Route::Grid => "",
+            _ => " in the grid",
+        };
+        let words = format!(
+            "Edits pasted onto {}. Press {}{place} to undo",
+            pictures(pasted.len()),
+            keymap::chord(KeySpec::Char('z'), Mods::COMMAND),
+        );
+        self.last_paste = pasted;
+        Some(words)
+    }
+
+    /// Puts back what the last paste replaced, except where the edits changed again since.
+    /// Pictures outside the open folder wait for an undo there.
+    pub(super) fn undo_paste(&mut self) -> Vec<Effect> {
+        let pasted = std::mem::take(&mut self.last_paste);
+        if pasted.is_empty() {
+            self.tell(Severity::Info, "Nothing to undo");
+            return Vec::new();
+        }
+        let mut effects = Vec::new();
+        let (mut undone, mut changed) = (0, 0);
+        for paste in pasted {
+            match self.library.meta(paste.id).map(|m| &m.edits) {
+                None => self.last_paste.push(paste),
+                Some(edits) if *edits == paste.before => {}
+                Some(edits)
+                    if *edits != paste.after || self.saves.edits_locked(paste.id).is_some() =>
+                {
+                    changed += 1;
+                }
+                Some(_) => {
+                    undone += 1;
+                    effects.extend(self.save_edits(paste.id, paste.before));
+                }
+            }
+        }
+        let mut words = format!("Paste undone on {}", pictures(undone));
+        if changed > 0 {
+            words += &format!("; {} edited since left alone", thousands(changed));
+        }
+        if !self.last_paste.is_empty() {
+            let away = thousands(self.last_paste.len());
+            words += &format!("; {away} not in this folder");
+        }
+        self.tell(Severity::Info, words);
+        effects
+    }
+}
+
+fn pictures(count: usize) -> String {
+    match count {
+        1 => "1 picture".into(),
+        _ => format!("{} pictures", thousands(count)),
     }
 }
