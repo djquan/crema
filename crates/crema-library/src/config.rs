@@ -56,7 +56,7 @@ pub enum ConfigError {
 #[derive(Debug)]
 pub struct ConfigLease {
     path: PathBuf,
-    _lock: fs::File,
+    lock: fs::File,
 }
 
 impl ConfigLease {
@@ -96,7 +96,7 @@ impl ConfigLease {
         match lock.try_lock() {
             Ok(()) => Ok(Self {
                 path: path.clone(),
-                _lock: lock,
+                lock,
             }),
             Err(fs::TryLockError::WouldBlock) => Err(ConfigError::InUse { path }),
             Err(fs::TryLockError::Error(source)) => Err(io_error(source)),
@@ -105,6 +105,14 @@ impl ConfigLease {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+}
+
+impl Drop for ConfigLease {
+    /// Closing the file is not enough: a process being started at that moment holds a copy of
+    /// it, and the lock with it, until its own program runs.
+    fn drop(&mut self) {
+        let _ = self.lock.unlock();
     }
 }
 
