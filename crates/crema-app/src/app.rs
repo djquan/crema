@@ -1219,7 +1219,11 @@ impl App {
                 Vec::new()
             }
             Message::Key(key, mods) => match keymap::lookup(key, mods, self.scope()) {
-                Some(action) if !self.text_focus || action == Action::Cancel => self.act(action),
+                Some(action)
+                    if !self.text_focus || matches!(action, Action::Cancel | Action::Quit) =>
+                {
+                    self.act(action)
+                }
                 _ => Vec::new(),
             },
             Message::Modifiers(mods) => {
@@ -2181,6 +2185,7 @@ impl App {
                 Vec::new()
             }
             Action::PasteKeywords => self.paste_keywords(),
+            Action::Quit => self.handle(Message::Closing),
             Action::QuitAnyway => self.quit_anyway(),
             Action::Help => {
                 match self.dialog {

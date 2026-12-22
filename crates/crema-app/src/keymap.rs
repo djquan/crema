@@ -268,6 +268,8 @@ pub enum Action {
     PasteKeywords,
     /// Shows or hides the keyboard help.
     Help,
+    /// Closes the window, once what is unsaved is saved.
+    Quit,
     /// Quits although some changes could not be saved.
     QuitAnyway,
 }
@@ -333,6 +335,7 @@ impl Action {
             Action::CopyKeywords => "Copy keywords".into(),
             Action::PasteKeywords => "Paste keywords".into(),
             Action::Help => "Keyboard help".into(),
+            Action::Quit => "Quit".into(),
             Action::QuitAnyway => "Quit without the unsaved changes".into(),
         }
     }
@@ -431,6 +434,7 @@ pub const KEYMAP: &[Binding] = {
         bind(ch('z'), M::COMMAND, Grid, UndoPaste),
         bind(ch('z'), M::COMMAND, Viewer, Undo),
         bind(ch('z'), M::SHIFT_COMMAND, Viewer, Redo),
+        bind(ch('y'), M::COMMAND, Viewer, Redo),
         bind(ch('c'), M::SHIFT_COMMAND, Browse, CopyEdits),
         bind(ch('v'), M::SHIFT_COMMAND, Browse, PasteEdits),
         bind(ch('v'), M::ALT_SHIFT_COMMAND, Browse, PasteSpecial),
@@ -475,6 +479,9 @@ pub const KEYMAP: &[Binding] = {
         bind(ch('/'), M::COMMAND, Browse, Help),
         bind(ch('?'), M::SHIFT, Dialog, Help),
         bind(ch('/'), M::COMMAND, Dialog, Help),
+        bind(ch('q'), M::COMMAND, Browse, Quit),
+        bind(ch('q'), M::COMMAND, Crop, Quit),
+        bind(ch('q'), M::COMMAND, Dialog, Quit),
     ]
 };
 
@@ -535,26 +542,24 @@ pub fn help() -> Vec<HelpSection> {
         .collect()
 }
 
-/// A key with its modifiers as the help overlay shows it: `⇧⌘Z`, `→`, `Delete`.
+/// A key with its modifiers in the platform's own notation: `⇧⌘Z` on macOS, `Ctrl+Shift+Z`
+/// elsewhere.
 pub fn chord(key: KeySpec, mods: Mods) -> String {
-    let mut out = String::new();
-    if mods.alt {
-        out.push_str(if cfg!(target_os = "macos") {
-            "⌥"
-        } else {
-            "Alt+"
-        });
-    }
-    if mods.shift && key != KeySpec::Char('?') {
-        out.push('⇧');
-    }
-    if mods.command {
-        out.push_str(if cfg!(target_os = "macos") {
-            "⌘"
-        } else {
-            "Ctrl+"
-        });
-    }
+    const MAC: bool = cfg!(target_os = "macos");
+    let shift = mods.shift && key != KeySpec::Char('?');
+    let held = if MAC {
+        [(mods.alt, "⌥"), (shift, "⇧"), (mods.command, "⌘")]
+    } else {
+        [
+            (mods.command, "Ctrl+"),
+            (mods.alt, "Alt+"),
+            (shift, "Shift+"),
+        ]
+    };
+    let mut out: String = held
+        .into_iter()
+        .filter_map(|(held, name)| held.then_some(name))
+        .collect();
     out.push_str(&match key {
         KeySpec::Named(Named::ArrowLeft) => "←".into(),
         KeySpec::Named(Named::ArrowRight) => "→".into(),
@@ -767,8 +772,14 @@ mod tests {
         let help_row = browse.rows.iter().find(|r| r.action == Help).unwrap();
         let keys: Vec<String> = help_row.keys.iter().map(|&(k, m)| chord(k, m)).collect();
         assert_eq!(keys, ["?".to_string(), format!("{cmd}/")]);
-        assert_eq!(chord(ch('z'), M::SHIFT_COMMAND), format!("⇧{cmd}Z"));
-        assert_eq!(chord(named(Named::ArrowLeft), M::SHIFT), "⇧←");
+        let (undo, left, special) = if cfg!(target_os = "macos") {
+            ("⇧⌘Z", "⇧←", "⌥⇧⌘V")
+        } else {
+            ("Ctrl+Shift+Z", "Shift+←", "Ctrl+Alt+Shift+V")
+        };
+        assert_eq!(chord(ch('z'), M::SHIFT_COMMAND), undo);
+        assert_eq!(chord(named(Named::ArrowLeft), M::SHIFT), left);
+        assert_eq!(chord(ch('v'), M::ALT_SHIFT_COMMAND), special);
     }
 
     #[test]
@@ -899,7 +910,7 @@ mod tests {
         let cmd = if cfg!(target_os = "macos") {
             "⌥⌘"
         } else {
-            "Alt+Ctrl+"
+            "Ctrl+Alt+"
         };
         assert_eq!(chord(ch('c'), M::ALT_COMMAND), format!("{cmd}C"));
     }
@@ -967,5 +978,13 @@ mod tests {
                     row.action == ChooseAlbum && row.keys.contains(&(ch('a'), M::ALT_COMMAND))
                 })
         }));
+    }
+
+    #[test]
+    fn quitting_and_the_second_redo_key_work_where_people_try_them() {
+        for scope in [Grid, Viewer, Compare, Crop, Dialog] {
+            assert_eq!(lookup(ch('q'), M::COMMAND, scope), Some(Quit), "{scope:?}");
+        }
+        assert_eq!(lookup(ch('y'), M::COMMAND, Viewer), Some(Redo));
     }
 }
