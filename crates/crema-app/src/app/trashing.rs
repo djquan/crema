@@ -14,8 +14,14 @@ enum Phase {
 }
 
 impl App {
+    /// Starts the move, leaving what is on screen there. Nothing may write a sidecar once
+    /// its photo is on the way, so whatever would still edit one ends here.
     pub(super) fn begin_trash(&mut self, ids: Vec<AssetId>) -> Vec<Effect> {
-        let mut effects = self.close_viewer();
+        let mut effects = self.end_drag();
+        effects.extend(self.finish_crop());
+        for viewer in self.sessions_mut() {
+            viewer.auto_request = None;
+        }
         let assets = ids
             .into_iter()
             .filter_map(|id| self.library.asset(id).cloned().map(|asset| (id, asset)))
@@ -110,8 +116,6 @@ pub(super) fn background(message: &Message) -> bool {
             | Message::Detailed { .. }
             | Message::Rendered { .. }
             | Message::Presented { .. }
-            | Message::Sampled { .. }
-            | Message::AutoAdjusted { .. }
             | Message::Exported { .. }
             | Message::ExportDone { .. }
             | Message::NoticeExpired(_)

@@ -1166,7 +1166,6 @@ impl App {
                     self.abandoned_thumbs.remove(id);
                 }
                 self.saves.forget(&gone);
-                self.histories.forget(&gone);
                 self.library.remove(&gone);
                 if let Some(first) = failures.first() {
                     let words = match failures.len() {
@@ -1183,6 +1182,8 @@ impl App {
                     Some(source) if failures.iter().any(|f| f.partial) => self.open_source(source),
                     _ => self.requery(),
                 };
+                // Leaving the viewer of a trashed picture keeps its history.
+                self.histories.forget(&gone);
                 if quit_after && failures.is_empty() {
                     effects.extend(self.request_quit());
                 }

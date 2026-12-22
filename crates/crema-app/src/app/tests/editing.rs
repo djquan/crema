@@ -381,12 +381,15 @@ fn only_the_last_64_pictures_keep_their_undo() {
 
 #[test]
 fn a_trashed_picture_takes_its_undo_with_it() {
-    let mut h = Harness::fixtures();
-    h.send(Message::CellPressed(h.id(JPEG)));
-    h.view(JPEG);
-    h.send(Message::SetKnob(Knob::Exposure, 0.5));
-    h.key("Escape");
-    let id = h.id(JPEG);
-    h.send(Message::Trashed(vec![(id, Ok(()))]));
-    assert!(h.app.histories.0.is_empty());
+    for back_in_the_grid in [true, false] {
+        let mut h = Harness::generated(&["a.jpg", "b.jpg"]);
+        h.view("a.jpg");
+        h.send(Message::SetKnob(Knob::Exposure, 0.5));
+        if back_in_the_grid {
+            h.key("Escape");
+        }
+        let id = h.id("a.jpg");
+        h.send(Message::Trashed(vec![(id, Ok(()))]));
+        assert!(h.app.histories.0.is_empty());
+    }
 }

@@ -824,17 +824,60 @@ fn cancelling_trash_while_saving_keeps_the_pending_change() {
 }
 
 #[test]
-fn trash_retires_the_viewers_pending_analysis_session() {
+fn an_analysis_that_ends_during_the_move_edits_nothing() {
     let mut h = trash_harness();
     h.view(A);
     h.send(Message::Auto);
     assert_eq!(h.auto.len(), 1);
     h.key("Delete");
     h.key("Enter");
-    assert!(h.app.viewer().is_none());
     h.run_auto();
     assert!(h.writes.is_empty());
     assert_eq!(h.trash.len(), 1);
+}
+
+/// Runs the moves asked for, on the real files.
+fn move_to_trash(h: &mut Harness) {
+    for assets in std::mem::take(&mut h.trash) {
+        let results = disk::trash(assets);
+        assert!(results.iter().all(|(_, r)| r.is_ok()), "{results:?}");
+        h.send(Message::Trashed(results));
+    }
+}
+
+#[test]
+fn trashing_in_the_viewer_goes_on_to_the_next_picture() {
+    let mut h = Harness::generated(&["a.jpg", "b.jpg", "c.jpg"]);
+    h.view("b.jpg");
+    h.key("Delete");
+    h.key("Enter");
+    assert!(h.app.viewer().is_some(), "the picture stays while it moves");
+    move_to_trash(&mut h);
+    assert_eq!(h.viewer().asset, h.id("c.jpg"));
+    h.key("Delete");
+    h.key("Enter");
+    move_to_trash(&mut h);
+    assert_eq!(h.viewer().asset, h.id("a.jpg"));
+    h.key("Delete");
+    h.key("Enter");
+    move_to_trash(&mut h);
+    assert!(h.app.viewer().is_none(), "nothing is left to view");
+}
+
+#[test]
+fn a_failed_move_leaves_the_viewer_on_its_picture() {
+    let mut h = Harness::generated(&["a.jpg", "b.jpg"]);
+    h.view("a.jpg");
+    h.key("Delete");
+    h.key("Enter");
+    h.trash.clear();
+    let id = h.id("a.jpg");
+    let failure = TrashFailure {
+        reason: "no trash here".into(),
+        partial: false,
+    };
+    h.send(Message::Trashed(vec![(id, Err(failure))]));
+    assert_eq!(h.viewer().asset, id);
 }
 
 #[test]
