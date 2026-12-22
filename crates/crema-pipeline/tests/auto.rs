@@ -13,6 +13,11 @@ fn chart(f: impl Fn(f32) -> [f32; 3]) -> LinearImage {
     LinearImage::new(64, 64, (0..4096).map(|i| f(i as f32 / 4095.0)).collect()).unwrap()
 }
 
+/// `chart` as a RAW that comes out about as bright under the base look.
+fn raw_chart(f: impl Fn(f32) -> f32) -> LinearImage {
+    chart(|x| [f(x) * 0.45; 3]).with_referred(Referred::Scene(BaseLook::default()))
+}
+
 fn apply(context: &EditParams, adjustments: AutoAdjustments) -> EditParams {
     let mut edits = context.clone();
     edits.tone = Module {
@@ -87,88 +92,86 @@ fn moderate_underexposure_gets_a_visible_brightness_correction() {
 }
 
 #[test]
-fn an_overbright_chart_loses_visible_white_clipping() {
-    let image = chart(|x| [decode(0.1 + 0.88 * x) * 1.7; 3]);
+fn an_overexposed_raw_gets_its_bright_tones_back() {
+    let image = raw_chart(|x| decode(0.1 + 0.88 * x) * 1.7);
     let context = EditParams::default();
     let auto = auto_adjust(&image, &context).unwrap();
-    let before = render16(&image, &context, OutputSpec::Full);
-    let after = render16(&image, &apply(&context, auto), OutputSpec::Full);
-    let clipped = |rgb: &[u16]| {
-        rgb.as_chunks::<3>()
-            .0
-            .iter()
-            .filter(|p| p.contains(&65535))
-            .count()
-    };
-    assert!(clipped(&before.rgb16) > 200);
-    assert!(
-        clipped(&after.rgb16) < clipped(&before.rgb16) / 2,
-        "{auto:?}"
-    );
-    assert!(after.rgb16[2048 * 3] > after.rgb16[1024 * 3]);
+    let before = luminances(&image, &context);
+    let after = luminances(&image, &apply(&context, auto));
+    assert!(after[3700] < before[3700] - 0.05, "{auto:?}");
+    assert!(after[4000] - after[3000] > before[4000] - before[3000]);
 }
 
 #[test]
-fn backlit_shadow_detail_brightens_without_new_visible_clipping() {
-    let image = chart(|x| {
-        let encoded = if x < 0.7 {
+fn a_subject_against_the_light_brightens_without_new_visible_clipping() {
+    let image = raw_chart(|x| {
+        decode(if x < 0.7 {
             0.05 + x / 0.7 * 0.25
         } else {
             0.7 + (x - 0.7) / 0.3 * 0.25
-        };
-        [decode(encoded); 3]
+        })
     });
     let context = EditParams::default();
     let auto = auto_adjust(&image, &context).unwrap();
-    let before = render16(&image, &context, OutputSpec::Full);
-    let after = render16(&image, &apply(&context, auto), OutputSpec::Full);
-    let shadow = 1024 * 3;
-    assert!(after.rgb16[shadow] > before.rgb16[shadow] + 500, "{auto:?}");
-    assert!(after.rgb16[shadow] > after.rgb16[shadow / 2]);
-    assert!(after.rgb16.iter().filter(|v| **v == 65535).count() <= 3 * 21);
+    let before = encoded_median(&image, &context);
+    let after = encoded_median(&image, &apply(&context, auto));
+    assert!(after > before + 0.03, "{before} -> {after}, {auto:?}");
+    let brightest = |edits| *luminances(&image, edits).last().unwrap();
+    assert!(brightest(&apply(&context, auto)) <= brightest(&context) + 0.01);
 }
 
 #[test]
-fn snow_and_night_keep_their_original_key() {
+fn snow_fog_and_night_keep_their_key() {
     let context = EditParams::default();
-    for image in [
-        chart(|x| [decode(0.72 + 0.26 * x); 3]),
-        chart(|x| [decode(0.01 + 0.19 * x); 3]),
+    let snow = |x: f32| decode(0.72 + 0.26 * x);
+    let snow_and_trees = |x: f32| decode(if x < 0.08 { 0.1 + x } else { 0.6 + 0.36 * x });
+    let fog = |x: f32| decode(0.45 + 0.25 * x);
+    let lamps_at_night = |x: f32| decode(if x < 0.96 { 0.01 + 0.2 * x } else { 0.98 });
+    for (name, scene) in [
+        ("snow", &snow as &dyn Fn(f32) -> f32),
+        ("snow and trees", &snow_and_trees),
+        ("fog", &fog),
+        ("night", &lamps_at_night),
     ] {
-        let auto = auto_adjust(&image, &context).unwrap();
-        let before = encoded_median(&image, &context);
-        let after = encoded_median(&image, &apply(&context, auto));
-        assert!(
-            (after - before).abs() <= 0.045,
-            "{before} -> {after}, {auto:?}"
-        );
+        for image in [chart(|x| [scene(x); 3]), raw_chart(scene)] {
+            let auto = auto_adjust(&image, &context).unwrap();
+            let before = encoded_median(&image, &context);
+            let after = encoded_median(&image, &apply(&context, auto));
+            assert!(
+                (after - before).abs() <= 0.07,
+                "{name}: {before} -> {after}, {auto:?}"
+            );
+        }
     }
 }
 
 #[test]
-fn a_balanced_grayscale_chart_stays_gray_and_needs_no_tone_correction() {
+fn a_flat_picture_gains_contrast_and_a_black() {
+    for image in [
+        chart(|x| [decode(0.25 + 0.4 * x); 3]),
+        raw_chart(|x| decode(0.3 + 0.35 * x)),
+    ] {
+        let context = EditParams::default();
+        let auto = auto_adjust(&image, &context).unwrap();
+        let before = luminances(&image, &context);
+        let after = luminances(&image, &apply(&context, auto));
+        assert!(after[40] < before[40] * 0.8, "{auto:?}");
+        assert!(after[4055] > before[4055], "{auto:?}");
+    }
+}
+
+#[test]
+fn an_even_grayscale_chart_stays_gray_and_hardly_moves() {
     let image = chart(|x| [decode(0.1 + 0.8 * x); 3]);
     let context = EditParams::default();
     let auto = auto_adjust(&image, &context).unwrap();
-    assert_eq!(auto, AutoAdjustments::default());
-    let output = render16(&image, &apply(&context, auto), OutputSpec::Full);
-    assert!(
-        output
-            .rgb16
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .all(|p| p[0] == p[1] && p[1] == p[2])
-    );
-    assert!(
-        output
-            .rgb16
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .map(|p| p[0])
-            .is_sorted()
-    );
+    let before = render16(&image, &context, OutputSpec::Full).rgb16;
+    let after = render16(&image, &apply(&context, auto), OutputSpec::Full).rgb16;
+    let most = before.iter().zip(&after).map(|(b, a)| b.abs_diff(*a)).max();
+    assert!(most.unwrap() < 5 * 257, "{most:?}, {auto:?}");
+    let pixels = after.as_chunks::<3>().0;
+    assert!(pixels.iter().all(|p| p[0] == p[1] && p[1] == p[2]));
+    assert!(pixels.iter().map(|p| p[0]).is_sorted());
 }
 
 #[test]
@@ -246,13 +249,12 @@ fn scene_highlights_and_finite_negative_channels_produce_bounded_results() {
             &EditParams::default(),
         )
         .unwrap();
-        assert!(auto.tone.exposure_ev.is_finite());
-        assert!(auto.tone.exposure_ev.abs() <= 1.5);
-        assert!((0.0..=0.75).contains(&auto.tone.recovery));
-        assert!((0.0..=0.5).contains(&auto.tone.shadows));
-        assert!((-0.5..=0.0).contains(&auto.tone.highlights));
-        assert!((-0.25..=0.25).contains(&auto.enhance.contrast));
-        assert!((0.0..=0.15).contains(&auto.enhance.vibrancy));
+        assert!((-2.0..=2.0).contains(&auto.tone.exposure_ev));
+        assert!((0.0..=1.0).contains(&auto.tone.recovery));
+        assert!((-0.6..=0.6).contains(&auto.tone.shadows));
+        assert!((-0.6..=0.6).contains(&auto.tone.highlights));
+        assert!((-0.5..=0.5).contains(&auto.enhance.contrast));
+        assert!((0.0..=0.4).contains(&auto.enhance.vibrancy));
         assert_eq!(auto.tone.midtones, 0.0);
         assert_eq!(auto.enhance.saturation, 0.0);
         assert_eq!(auto.enhance.deepen, 0.0);

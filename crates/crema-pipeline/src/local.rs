@@ -80,7 +80,7 @@ static DECODE: LazyLock<SqrtLut<1>> =
     LazyLock::new(|| SqrtLut::bake(encode(LUMA_MAX), |e| [decode(e)]));
 
 /// The perceived brightness of a pixel: its luminance in the display encoding.
-fn brightness(p: [f32; 3]) -> f32 {
+pub(crate) fn brightness(p: [f32; 3]) -> f32 {
     ENCODE.sample(luma(p))[0]
 }
 

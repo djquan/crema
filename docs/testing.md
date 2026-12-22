@@ -75,7 +75,7 @@ For visual evaluation on additional photos, the `auto_review` example writes bef
 cargo run --release -p crema-cli --example auto_review -- /tmp/auto-review /path/to/photo.ORF /path/to/photo.JPG
 ```
 
-The Auto tests assert rendered pixels, bounds, crop and white balance context, repeat stability, and preservation of high-key and low-key scenes. A passing pixel test does not establish aesthetic quality. Inspect the contact sheet across varied subjects and lighting when tuning Auto.
+The Auto tests assert rendered pixels, bounds, crop and white balance context, repeat stability, and preservation of high-key and low-key scenes. The targets in `auto.rs` come from the [MIT-Adobe FiveK](https://data.csail.mit.edu/graphics/fivek/) photos and its expert C, whose license allows research use only, so neither the photos nor pictures made from them belong in this repository. A passing pixel test does not establish aesthetic quality. Inspect the contact sheet across varied subjects and lighting when tuning Auto.
 
 ## Check organization and native dragging
 
