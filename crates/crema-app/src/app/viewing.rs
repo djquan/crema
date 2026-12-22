@@ -318,18 +318,21 @@ impl App {
             Message::Zoom(to) if self.compare().is_some() => self.compare_zoom(to),
             Message::Zoom(to) => self.zoom(to),
             Message::Pointer(pointer) => self.pointer(pointer),
-            Message::Before(before) => {
-                let Some(viewer) = self.viewer_mut() else {
-                    return Vec::new();
-                };
-                if viewer.before == before {
-                    return Vec::new();
-                }
-                viewer.before = before;
-                self.render(Quality::Full)
-            }
+            Message::Before(before) => self.show_before(before),
             other => unreachable!("App::update routes {other:?} elsewhere"),
         }
+    }
+
+    /// Shows the picture without its edits, or with them again.
+    pub(super) fn show_before(&mut self, before: bool) -> Vec<Effect> {
+        let Some(viewer) = self.viewer_mut() else {
+            return Vec::new();
+        };
+        if viewer.before == before {
+            return Vec::new();
+        }
+        viewer.before = before;
+        self.render(Quality::Full)
     }
 
     /// The image area in physical pixels.

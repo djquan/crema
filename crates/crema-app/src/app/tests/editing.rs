@@ -196,6 +196,17 @@ fn losing_window_focus_mid_slide_records_and_saves_the_slide() {
 }
 
 #[test]
+fn losing_window_focus_brings_the_edits_back_into_view() {
+    let mut h = Harness::generated(&["a.jpg"]);
+    h.view("a.jpg");
+    h.send(Message::SetKnob(Knob::Exposure, 1.0));
+    h.key("\\");
+    assert_eq!(h.viewer().shown_edits(), EditParams::default());
+    h.send(Message::WindowUnfocused);
+    assert_eq!(h.viewer().shown_edits().tone.params.exposure_ev, 1.0);
+}
+
+#[test]
 fn a_slide_released_at_once_is_one_entry_per_step() {
     let mut h = Harness::fixtures();
     h.send(Message::CellOpened(h.id(JPEG)));

@@ -1269,7 +1269,10 @@ impl App {
             Message::WindowUnfocused => {
                 self.album_drag = None;
                 self.album_pointer = None;
-                self.end_drag()
+                // Another window hears the release of whatever is held.
+                let mut effects = self.end_drag();
+                effects.extend(self.show_before(false));
+                effects
             }
             Message::Sort(SortChoice(key)) => {
                 self.config.last_query.sort = key;
