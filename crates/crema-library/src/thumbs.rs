@@ -14,6 +14,7 @@ use image::codecs::jpeg::JpegEncoder;
 use image::{DynamicImage, RgbImage, RgbaImage, metadata};
 
 use crate::pool::Work;
+use crate::thumb_files;
 
 /// Long edge of a cached thumbnail, in pixels.
 pub const THUMB_EDGE: u32 = 512;
@@ -112,7 +113,7 @@ impl ThumbCache {
         edits: &EditParams,
     ) -> Result<Option<Thumbnail>, ThumbError> {
         let path = self.path_for(asset, edits)?;
-        if let Ok(image) = encoded(&path) {
+        if let Some(image) = thumb_files::read(&path) {
             return Ok(Some(Thumbnail {
                 image,
                 source: ThumbSource::Cache,

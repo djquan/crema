@@ -2,7 +2,7 @@ mod common;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use common::TempDir;
 use crema_core::{Asset, EditParams, group_into_assets};
@@ -352,6 +352,94 @@ fn a_corrupt_cache_entry_is_replaced() {
         image::open(&path).unwrap().into_rgb8().dimensions(),
         (384, 512)
     );
+}
+
+/// A photo that fills the decode memory budget holds up every other photo, but a cached
+/// thumbnail is not one.
+#[test]
+fn a_cached_thumbnail_does_not_wait_for_a_large_photo() {
+    let setup = Setup::new();
+    let cache = setup.cache();
+    let small = setup.files.path().join("small.png");
+    RgbImage::from_pixel(300, 200, image::Rgb([9, 90, 200]))
+        .save(&small)
+        .unwrap();
+    let large = setup.files.path().join("large.png");
+    image::GrayImage::new(12_000, 12_000).save(&large).unwrap();
+    let mut assets = group_into_assets([small, large]);
+    assert_eq!(assets.len(), 2);
+    let (small, large) = (assets.remove(1), assets.remove(0));
+    let edits = EditParams::default();
+    make(&cache, &small, &edits);
+
+    let (decoding, longest_hit) = std::thread::scope(|scope| {
+        let decode = scope.spawn(|| {
+            let started = Instant::now();
+            make(&cache, &large, &EditParams::default());
+            started.elapsed()
+        });
+        let mut longest = Duration::ZERO;
+        while !decode.is_finished() {
+            let started = Instant::now();
+            assert_eq!(make(&cache, &small, &edits).source, ThumbSource::Cache);
+            longest = longest.max(started.elapsed());
+        }
+        (decode.join().unwrap(), longest)
+    });
+    assert!(
+        longest_hit < decoding / 2,
+        "a hit took {longest_hit:?} of the {decoding:?} the large photo took"
+    );
+}
+
+#[test]
+fn a_cache_entry_that_is_cut_short_oversized_or_not_a_file_is_made_again() {
+    let setup = Setup::new();
+    let cache = setup.cache();
+    let photo = setup.files.path().join("photo.png");
+    RgbImage::from_fn(300, 200, |x, y| image::Rgb([x as u8, y as u8, 90]))
+        .save(&photo)
+        .unwrap();
+    let asset = group_into_assets([photo]).remove(0);
+    let edits = EditParams::default();
+    let fresh = make(&cache, &asset, &edits);
+    assert_eq!(fresh.source, ThumbSource::Encoded);
+    let path = cache.path_for(&asset, &edits).unwrap();
+    let whole = fs::read(&path).unwrap();
+
+    let mut wide = Vec::new();
+    RgbImage::new(THUMB_EDGE + 1, 8)
+        .write_to(
+            &mut std::io::Cursor::new(&mut wide),
+            image::ImageFormat::Jpeg,
+        )
+        .unwrap();
+    let mut padded = whole.clone();
+    padded.resize(3 << 20, 0);
+    padded.extend([0xff, 0xd9]);
+    for (bytes, why) in [
+        (&whole[..whole.len() / 2], "cut short"),
+        (&whole[..whole.len() - 1], "cut by one byte"),
+        (&[][..], "empty"),
+        (&wide[..], "wider than a thumbnail"),
+        (&padded[..], "larger than any thumbnail"),
+    ] {
+        fs::write(&path, bytes).unwrap();
+        assert_eq!(
+            make(&cache, &asset, &edits).source,
+            ThumbSource::Encoded,
+            "{why}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), whole, "{why}");
+    }
+    assert_eq!(make(&cache, &asset, &edits).source, ThumbSource::Cache);
+
+    let elsewhere = setup.files.write("elsewhere.jpg", &whole);
+    fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+    assert_eq!(make(&cache, &asset, &edits).source, ThumbSource::Encoded);
+    assert!(fs::symlink_metadata(&path).unwrap().is_file());
+    assert_eq!(fs::read(&elsewhere).unwrap(), whole);
 }
 
 #[cfg(unix)]

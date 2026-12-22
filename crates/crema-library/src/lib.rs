@@ -8,6 +8,7 @@ mod organization;
 mod pool;
 mod scan;
 mod stored_path;
+mod thumb_files;
 mod thumbs;
 
 pub use border::{Border, BorderWidth, Srgb8, add_border};
