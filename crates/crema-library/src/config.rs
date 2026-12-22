@@ -12,6 +12,7 @@ use crate::Organization;
 use crate::border::Border;
 use crate::export::NamePattern;
 use crate::scan::Root;
+use crate::stored_path;
 
 /// Where Crema keeps its own files: `<config>/config.toml` and `<cache>/thumbs/`. Production
 /// uses the platform directories; tests pass their own.
@@ -114,6 +115,7 @@ pub struct Config {
     pub roots: Vec<Root>,
     pub organization: Organization,
     /// The root shown when the app last ran, shown again at launch.
+    #[serde(with = "stored_path::option")]
     pub last_folder: Option<PathBuf>,
     pub last_query: Query,
     /// Edge of a grid cell, in logical pixels.
@@ -180,6 +182,7 @@ pub struct ExportDefaults {
     /// Written whatever `metadata` says: an explicit copyright is always wanted.
     pub copyright: Option<Copyright>,
     /// `None` until an export picks one; `default_export_folder` stands in.
+    #[serde(with = "stored_path::option")]
     pub folder: Option<PathBuf>,
     pub name_pattern: NamePattern,
     pub after: AfterExport,

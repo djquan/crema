@@ -1,15 +1,18 @@
 mod common;
 
+use std::ffi::OsString;
 use std::fs;
 use std::num::NonZeroU32;
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
 use common::TempDir;
 use crema_core::{Direction, Flag, KeywordPath, Query, Rating, RatingFilter, SortKey};
 use crema_io::{Copyright, Dpi, ExportFormat, JpegQuality};
 use crema_library::{
-    AfterExport, Border, BorderWidth, Config, Dirs, ExportDefaults, ExportKind, MetadataPolicy,
-    NamePattern, Root, Srgb8, UnknownSettings, WindowPlacement, default_export_folder,
+    ActiveSource, AfterExport, AlbumKind, Border, BorderWidth, Config, Dirs, ExportDefaults,
+    ExportKind, MetadataPolicy, NamePattern, Root, Srgb8, UnknownSettings, WindowPlacement,
+    default_export_folder,
 };
 
 fn dirs(base: &TempDir) -> Dirs {
@@ -412,4 +415,109 @@ fn dirs_name_the_config_file_and_thumbnail_folder() {
     assert!(system.config.ends_with("crema"));
     assert!(system.cache.ends_with("crema"));
     assert_ne!(system.config, system.cache);
+}
+
+/// Linux file names are bytes. One that is not text must not stop every later save, wherever
+/// in the settings it is.
+#[test]
+fn paths_that_are_not_utf8_survive_a_save_in_every_setting() {
+    let base = TempDir::new("config-latin1");
+    let dirs = dirs(&base);
+    let latin1 = |name: &[u8]| PathBuf::from(OsString::from_vec([b"/photos/", name].concat()));
+    let folder = latin1(b"Jos\xe9");
+    let photo = latin1(b"Jos\xe9/caf\xe9.jpg");
+    let plain = PathBuf::from("/photos/Jos\u{e9}/caf\u{e9}.jpg");
+    let mut config = customized();
+    config.roots.push(Root {
+        path: folder.clone(),
+        subfolders: false,
+    });
+    config.last_folder = Some(folder.clone());
+    config.export.folder = Some(folder.clone());
+    config
+        .organization
+        .create(
+            "Trip".into(),
+            AlbumKind::Manual {
+                members: [photo, plain].into(),
+            },
+        )
+        .unwrap();
+    config.organization.last_source = Some(ActiveSource::Folder(folder));
+
+    config.save(&dirs.config_file()).unwrap();
+    assert_eq!(load(&dirs.config_file()), config);
+    let text = fs::read_to_string(dirs.config_file()).unwrap();
+    assert!(
+        text.contains("/photos/Jos\u{e9}/caf\u{e9}.jpg"),
+        "text stays text: {text}"
+    );
+}
+
+/// The settings file is what an older Crema reads too, so a path that is text is written as
+/// the plain string it has always been.
+#[test]
+fn text_paths_are_written_as_plain_strings() {
+    let mut config = Config {
+        roots: vec![Root {
+            path: "/photos/caf\u{e9}".into(),
+            subfolders: true,
+        }],
+        last_folder: Some("/photos/caf\u{e9}".into()),
+        ..Config::default()
+    };
+    config.export.folder = Some("bytes:2f".into());
+    config
+        .organization
+        .create(
+            "Trip".into(),
+            AlbumKind::Manual {
+                members: ["/photos/b.jpg".into(), "/photos/a.jpg".into()].into(),
+            },
+        )
+        .unwrap();
+    config.organization.last_source = Some(ActiveSource::Folder("/photos/caf\u{e9}".into()));
+    let base = TempDir::new("config-golden");
+    let file = dirs(&base).config_file();
+    config.save(&file).unwrap();
+    let text = fs::read_to_string(&file).unwrap();
+    for line in [
+        "path = \"/photos/caf\u{e9}\"",
+        "last_folder = \"/photos/caf\u{e9}\"",
+        "folder = \"/photos/caf\u{e9}\"",
+        "folder = \"bytes:2f\"",
+        "members = [\"/photos/a.jpg\", \"/photos/b.jpg\"]",
+    ] {
+        assert_eq!(
+            text.lines().filter(|l| *l == line).count(),
+            1,
+            "{line} in\n{text}"
+        );
+    }
+    assert_eq!(load(&file), config);
+}
+
+#[test]
+fn a_path_whose_bytes_are_not_hex_is_refused_with_a_reason() {
+    let base = TempDir::new("config-bad-bytes");
+    let dirs = dirs(&base);
+    fs::create_dir_all(&dirs.config).unwrap();
+    for bytes in ["2", "zz", "2f\u{e9}", "+1"] {
+        fs::write(
+            dirs.config_file(),
+            format!("last_folder = {{ bytes = \"{bytes}\" }}\n"),
+        )
+        .unwrap();
+        let loaded = Config::load(&dirs.config_file());
+        assert_eq!(loaded.config, Config::default(), "{bytes}");
+        let notice = loaded.notice.unwrap();
+        assert!(notice.contains("are not hex"), "{bytes}: {notice}");
+        assert!(
+            notice.contains("last_folder took defaults"),
+            "{bytes}: {notice}"
+        );
+        for kept in bad_files(&dirs.config) {
+            fs::remove_file(dirs.config.join(kept)).unwrap();
+        }
+    }
 }

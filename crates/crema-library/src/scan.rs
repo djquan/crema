@@ -9,9 +9,12 @@ use crema_io::{ExifError, raw_cut_short, read_shot_info};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::stored_path;
+
 /// A folder the user added to the library.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Root {
+    #[serde(with = "stored_path")]
     pub path: PathBuf,
     /// Whether folders below `path` are listed too.
     #[serde(default = "listed")]

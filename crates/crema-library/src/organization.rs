@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use crema_core::{Asset, Flag, KeywordPath, Query, RatingFilter};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::{Root, UnknownSettings};
+use crate::{Root, UnknownSettings, stored_path};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -14,7 +14,7 @@ pub struct AlbumId(pub u64);
 #[serde(rename_all = "snake_case")]
 pub enum ActiveSource {
     AllPhotos,
-    Folder(PathBuf),
+    Folder(#[serde(with = "stored_path")] PathBuf),
     Album(AlbumId),
 }
 
@@ -42,8 +42,13 @@ impl SmartRules {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AlbumKind {
-    Manual { members: BTreeSet<PathBuf> },
-    Smart { rules: SmartRules },
+    Manual {
+        #[serde(with = "stored_path::set")]
+        members: BTreeSet<PathBuf>,
+    },
+    Smart {
+        rules: SmartRules,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
