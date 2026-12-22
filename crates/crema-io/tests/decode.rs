@@ -10,6 +10,45 @@ use crema_io::{
     read_exif, read_shot_info, xmp,
 };
 
+/// A gray 2 by 2 picture in the TIFF variant with 64-bit offsets.
+fn big_tiff() -> Vec<u8> {
+    const SHORT: u16 = 3;
+    const LONG: u16 = 4;
+    const ENTRIES: [(u16, u16, u64); 8] = [
+        (256, LONG, 2),
+        (257, LONG, 2),
+        (258, SHORT, 8),
+        (259, SHORT, 1),
+        (262, SHORT, 1),
+        (273, LONG, 16 + 8 + 8 * 20 + 8),
+        (278, LONG, 2),
+        (279, LONG, 4),
+    ];
+    let mut bytes = b"II\x2b\0\x08\0\0\0".to_vec();
+    bytes.extend(16_u64.to_le_bytes());
+    bytes.extend((ENTRIES.len() as u64).to_le_bytes());
+    for (tag, kind, value) in ENTRIES {
+        bytes.extend(tag.to_le_bytes());
+        bytes.extend(kind.to_le_bytes());
+        bytes.extend(1_u64.to_le_bytes());
+        bytes.extend(value.to_le_bytes());
+    }
+    bytes.extend(0_u64.to_le_bytes());
+    bytes.extend([255, 0, 0, 255]);
+    bytes
+}
+
+#[test]
+fn a_tiff_with_64_bit_offsets_opens() {
+    let dir = TempDir::new("big-tiff");
+    let path = dir.path().join("panorama.tif");
+    fs::write(&path, big_tiff()).unwrap();
+    let image = decode(&path).unwrap().image;
+    assert_eq!((image.width, image.height), (2, 2));
+    let whites: Vec<bool> = image.pixels.iter().map(|p| p[1] > 0.99).collect();
+    assert_eq!(whites, [true, false, false, true]);
+}
+
 fn mean(image: &LinearImage) -> [f64; 3] {
     let n = image.pixels.len() as f64;
     [0, 1, 2].map(|c| image.pixels.iter().map(|p| f64::from(p[c])).sum::<f64>() / n)

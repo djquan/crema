@@ -1312,7 +1312,13 @@ impl Encoded {
             .read_to_end(&mut magic)
             .map_err(io_error)?;
         file.rewind().map_err(io_error)?;
-        let format = image::guess_format(&magic).map_err(|_| DecodeError::Damaged {
+        const BIG_TIFF: [&[u8]; 2] = [b"II\x2b\0", b"MM\0\x2b"];
+        let format = if BIG_TIFF.iter().any(|big| magic.starts_with(big)) {
+            Ok(ImageFormat::Tiff)
+        } else {
+            image::guess_format(&magic)
+        };
+        let format = format.map_err(|_| DecodeError::Damaged {
             path: path.to_path_buf(),
             reason: "it does not begin as a JPEG, PNG, or TIFF does",
         })?;
