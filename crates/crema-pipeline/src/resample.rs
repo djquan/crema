@@ -3,21 +3,49 @@ use rayon::prelude::*;
 
 use crate::Window;
 
-/// For each of `len` output indices from `start`, the first source index and the weights of
-/// the source pixels its footprint overlaps. Weights sum to 1.
-fn footprints(src: usize, dst: usize, start: usize, len: usize) -> Vec<(usize, Vec<f32>)> {
-    let scale = src as f64 / dst as f64;
-    (start..start + len)
-        .map(|i| {
-            let (a, b) = (i as f64 * scale, (i + 1) as f64 * scale);
-            let first = a.floor() as usize;
-            let last = (b.ceil() as usize).min(src).max(first + 1);
-            let weights = (first..last)
-                .map(|j| ((b.min(j as f64 + 1.0) - a.max(j as f64)) / scale) as f32)
-                .collect();
+/// Output rows a task resizes at a time.
+const BAND_ROWS: usize = 16;
+
+/// Which source pixels each output pixel along one axis averages, and how much of each.
+struct Footprints {
+    /// Per output pixel: its first source index, and where its weights end in `weights`.
+    prints: Vec<(usize, usize)>,
+    weights: Vec<f32>,
+}
+
+impl Footprints {
+    /// The footprints of `len` of `dst` output pixels from `start`, over `src` source
+    /// pixels. The weights of each sum to 1.
+    fn new(src: usize, dst: usize, start: usize, len: usize) -> Footprints {
+        let scale = src as f64 / dst as f64;
+        let mut weights = Vec::with_capacity(len * (scale.ceil() as usize + 1));
+        let prints = (start..start + len)
+            .map(|i| {
+                let (a, b) = (i as f64 * scale, (i + 1) as f64 * scale);
+                let first = a.floor() as usize;
+                let last = (b.ceil() as usize).min(src).max(first + 1);
+                weights.extend(
+                    (first..last)
+                        .map(|j| ((b.min(j as f64 + 1.0) - a.max(j as f64)) / scale) as f32),
+                );
+                (first, weights.len())
+            })
+            .collect();
+        Footprints { prints, weights }
+    }
+
+    /// The first source index and the weights of each output pixel after the first `skip`.
+    fn after(&self, skip: usize) -> impl Iterator<Item = (usize, &[f32])> {
+        let mut start = match skip {
+            0 => 0,
+            n => self.prints[n - 1].1,
+        };
+        self.prints[skip..].iter().map(move |&(first, end)| {
+            let weights = &self.weights[start..end];
+            start = end;
             (first, weights)
         })
-        .collect()
+    }
 }
 
 /// Area-average resample: each output pixel is the mean of the source area it covers.
@@ -40,8 +68,9 @@ pub fn source_rect(source: (u32, u32), width: u32, height: u32, window: Window) 
             return (0, 0);
         }
         let print = |i: u32| {
-            let (first, weights) = &footprints(src as usize, dst as usize, i as usize, 1)[0];
-            (*first, first + weights.len())
+            let print = Footprints::new(src as usize, dst as usize, i as usize, 1);
+            let first = print.prints[0].0;
+            (first, first + print.weights.len())
         };
         let (first, _) = print(start);
         let (_, last) = print(start + len - 1);
@@ -74,34 +103,37 @@ pub fn resize_part(
             .with_pixels(window.width, window.height, vec![[0.0; 3]; ww * wh])
             .expect("sized to match");
     }
-    let xs = &footprints(sw, width as usize, window.x as usize, ww);
-    let ys = &footprints(sh, height as usize, window.y as usize, wh);
-    let top = ys[0].0;
-    let bottom = ys
-        .last()
-        .map_or(top, |(first, weights)| first + weights.len());
+    let xs = &Footprints::new(sw, width as usize, window.x as usize, ww);
+    let ys = &Footprints::new(sh, height as usize, window.y as usize, wh);
     let (px, py, pw) = (rect.x as usize, rect.y as usize, part.width as usize);
-    let mut wide = vec![[0.0f32; 3]; ww * (bottom - top)];
-    wide.par_chunks_mut(ww).enumerate().for_each(|(i, row)| {
-        let y = top + i - py;
-        let src_row = &part.pixels[y * pw..(y + 1) * pw];
-        for (p, (first, weights)) in row.iter_mut().zip(xs) {
-            *p = weights.iter().enumerate().fold([0.0; 3], |acc, (k, wt)| {
-                let s = src_row[first + k - px];
+    let narrow = |y: usize, row: &mut [[f32; 3]]| {
+        let src_row = &part.pixels[(y - py) * pw..(y - py + 1) * pw];
+        for (p, (first, weights)) in row.iter_mut().zip(xs.after(0)) {
+            let under = &src_row[first - px..][..weights.len()];
+            *p = under.iter().zip(weights).fold([0.0; 3], |acc, (s, wt)| {
                 std::array::from_fn(|c| acc[c] + s[c] * wt)
             });
         }
-    });
+    };
     let mut pixels = vec![[0.0f32; 3]; ww * wh];
     pixels
-        .par_chunks_mut(ww)
-        .zip(ys)
-        .for_each(|(row, (first, weights))| {
-            for (k, wt) in weights.iter().enumerate() {
-                let y = first + k - top;
-                let src_row = &wide[y * ww..(y + 1) * ww];
-                for (p, s) in row.iter_mut().zip(src_row) {
-                    *p = std::array::from_fn(|c| p[c] + s[c] * wt);
+        .par_chunks_mut(ww * BAND_ROWS)
+        .enumerate()
+        .for_each(|(band, rows)| {
+            // Neighbouring output rows share at most the one source row between them, so
+            // holding the last one narrowed is all a band needs.
+            let mut held = vec![[0.0f32; 3]; ww];
+            let mut held_y = None;
+            let rows = rows.chunks_exact_mut(ww);
+            for (row, (first, weights)) in rows.zip(ys.after(band * BAND_ROWS)) {
+                for (y, wt) in (first..).zip(weights) {
+                    if held_y != Some(y) {
+                        narrow(y, &mut held);
+                        held_y = Some(y);
+                    }
+                    for (p, s) in row.iter_mut().zip(&held) {
+                        *p = std::array::from_fn(|c| p[c] + s[c] * wt);
+                    }
                 }
             }
         });
@@ -116,7 +148,7 @@ mod tests {
     #[test]
     fn footprint_weights_sum_to_one() {
         for (src, dst) in [(10, 3), (9504, 1188), (7, 7), (3, 8), (1, 1), (5, 2)] {
-            for (first, w) in footprints(src, dst, 0, dst) {
+            for (first, w) in Footprints::new(src, dst, 0, dst).after(0) {
                 let sum: f32 = w.iter().sum();
                 assert!((sum - 1.0).abs() < 1e-5, "{src}->{dst}: {sum}");
                 assert!(first + w.len() <= src);
@@ -166,6 +198,42 @@ mod tests {
             }
         }
         assert_eq!(resize(&src, w, h), src);
+    }
+
+    #[test]
+    fn a_resize_of_many_bands_averages_the_area_under_each_pixel() {
+        let (w, h) = (31usize, 211usize);
+        let pixels: Vec<[f32; 3]> = (0..w * h)
+            .map(|i| [7919, 104_729, 31].map(|n| (i * n % 101) as f32 / 100.0))
+            .collect();
+        let src = LinearImage::new(w as u32, h as u32, pixels).unwrap();
+        for (dw, dh) in [(9usize, 97usize), (31, 40), (12, 211), (45, 300)] {
+            let out = resize(&src, dw as u32, dh as u32);
+            let (across, down) = (w as f64 / dw as f64, h as f64 / dh as f64);
+            let covered = |i: usize, scale: f64, source: usize| {
+                let (a, b) = (i as f64 * scale, (i + 1) as f64 * scale);
+                (b.min(source as f64 + 1.0) - a.max(source as f64)).max(0.0) / scale
+            };
+            for y in 0..dh {
+                for x in 0..dw {
+                    let mut want = [0.0f64; 3];
+                    for sy in 0..h {
+                        for sx in 0..w {
+                            let share = covered(x, across, sx) * covered(y, down, sy);
+                            for (sum, v) in want.iter_mut().zip(src.pixels[sy * w + sx]) {
+                                *sum += share * f64::from(v);
+                            }
+                        }
+                    }
+                    for (got, want) in out.pixels[y * dw + x].iter().zip(want) {
+                        assert!(
+                            (f64::from(*got) - want).abs() < 1e-5,
+                            "{dw}x{dh} at ({x}, {y}): {got}, not {want}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
