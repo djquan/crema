@@ -10,14 +10,17 @@ const CLARITY_RADIUS: f64 = 0.01;
 const CLARITY_STRENGTH: f32 = 0.5;
 const SHARPEN_STRENGTH: f32 = 1.5;
 
-fn band_rows(height: usize) -> usize {
-    (height / (rayon::current_num_threads() * 4)).max(32)
+/// Rows per band of the vertical pass. Each band sums its first rows afresh, so its height
+/// decides how the running sums round; it depends on the radius alone, never on the number
+/// of threads, or the same export would differ between machines.
+fn band_rows(r: usize) -> usize {
+    (4 * r).max(64)
 }
 
-/// One horizontal and one vertical running-sum box pass with clamped edges.
-fn box_pass(plane: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+/// One horizontal and one vertical running-sum box pass over `plane` with clamped edges.
+/// `wide` is scratch of the same size.
+fn box_pass(plane: &mut [f32], wide: &mut [f32], w: usize, h: usize, r: usize) {
     let n = (2 * r + 1) as f32;
-    let mut wide = vec![0.0f32; w * h];
     wide.par_chunks_mut(w)
         .zip(plane.par_chunks(w))
         .for_each(|(out, row)| {
@@ -28,9 +31,10 @@ fn box_pass(plane: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
                 acc += at(x as isize + r as isize + 1) - at(x as isize - r as isize);
             }
         });
-    let mut out = vec![0.0f32; w * h];
-    let band = band_rows(h);
-    out.par_chunks_mut(w * band)
+    let wide = &*wide;
+    let band = band_rows(r);
+    plane
+        .par_chunks_mut(w * band)
         .enumerate()
         .for_each(|(b, chunk)| {
             let row = |y: isize| {
@@ -51,13 +55,13 @@ fn box_pass(plane: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
                     .for_each(|(a, (p, m))| *a += p - m);
             }
         });
-    out
 }
 
 fn blur(plane: &[f32], w: usize, h: usize, r: usize, passes: usize) -> Vec<f32> {
     let mut out = plane.to_vec();
+    let mut wide = vec![0.0f32; w * h];
     for _ in 0..passes {
-        out = box_pass(&out, w, h, r);
+        box_pass(&mut out, &mut wide, w, h, r);
     }
     out
 }
@@ -180,7 +184,7 @@ mod tests {
         let (w, h) = (23usize, 150usize);
         let plane: Vec<f32> = (0..w * h).map(|i| ((i * 7919) % 101) as f32).collect();
         for r in [1usize, 3, 40] {
-            let fast = box_pass(&plane, w, h, r);
+            let fast = blur(&plane, w, h, r, 1);
             let at = |x: isize, y: isize| {
                 plane[y.clamp(0, h as isize - 1) as usize * w + x.clamp(0, w as isize - 1) as usize]
             };
@@ -211,6 +215,22 @@ mod tests {
                 .iter()
                 .all(|v| (v - 0.3).abs() < 1e-5)
         );
+    }
+
+    #[test]
+    fn a_blur_does_not_depend_on_how_many_threads_run_it() {
+        let (w, h) = (37usize, 1500usize);
+        let plane: Vec<f32> = (0..w * h)
+            .map(|i| ((i * 7919) % 101) as f32 * 0.013)
+            .collect();
+        let on = |threads| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap()
+                .install(|| blur(&plane, w, h, 9, 3))
+        };
+        assert_eq!(on(1), on(7));
     }
 
     fn edge_image() -> LinearImage {
