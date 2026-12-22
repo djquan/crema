@@ -421,3 +421,14 @@ fn the_zoom_and_the_clipping_overlay_carry_from_picture_to_picture() {
     h.view("a.jpg");
     assert_eq!(h.viewer().zoom, Zoom::Fit, "the grid opens a picture whole");
 }
+
+#[test]
+fn escape_puts_the_eyedropper_away_before_it_closes_the_viewer() {
+    let mut h = Harness::generated(&["a.jpg"]);
+    h.view("a.jpg");
+    h.send(Message::Pick(Picker::WhiteBalance));
+    h.key("Escape");
+    assert_eq!(h.viewer().picker, None);
+    h.key("Escape");
+    assert!(h.app.viewer().is_none());
+}

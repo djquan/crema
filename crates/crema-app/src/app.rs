@@ -1208,6 +1208,16 @@ impl App {
             {
                 self.album_pointer_event(crate::widget::AlbumPointer::Cancel)
             }
+            Message::Key(KeySpec::Named(iced::keyboard::key::Named::Escape), _)
+                if self.scope() == Scope::Viewer
+                    && !self.text_focus
+                    && self.viewer().is_some_and(|v| v.picker.is_some()) =>
+            {
+                if let Some(viewer) = self.viewer_mut() {
+                    viewer.picker = None;
+                }
+                Vec::new()
+            }
             Message::Key(key, mods) => match keymap::lookup(key, mods, self.scope()) {
                 Some(action) if !self.text_focus || action == Action::Cancel => self.act(action),
                 _ => Vec::new(),
