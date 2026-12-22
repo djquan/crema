@@ -2,6 +2,8 @@
 //! (opcode 3), which a camera leaves for the renderer to apply. A phone's raw data depends
 //! on them; an iPhone 17 Pro Max frame is 2 EV or more too dark at its edges without its map.
 
+use rayon::prelude::*;
+
 /// A multiplicative correction of a stage image.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Shading {
@@ -56,6 +58,20 @@ pub(crate) struct Target<'a> {
     pub size: (usize, usize),
 }
 
+impl<'a> Target<'a> {
+    /// Each row of the stage image with its samples.
+    fn rows(self) -> impl ParallelIterator<Item = (usize, &'a mut [f32])> {
+        let start = self.origin.0 * self.cpp;
+        let end = start + self.size.0 * self.cpp;
+        self.data
+            .par_chunks_mut((self.width * self.cpp).max(1))
+            .skip(self.origin.1)
+            .take(self.size.1)
+            .map(move |line| &mut line[start..end])
+            .enumerate()
+    }
+}
+
 const FIX_VIGNETTE_RADIAL: u32 = 3;
 const GAIN_MAP: u32 = 9;
 
@@ -88,7 +104,11 @@ impl Shading {
     /// `plane_of(row, col, sample)` names the plane a sample of the stage image belongs to:
     /// the CFA color for a mosaic read as the demosaiced image it becomes, else the sample
     /// index.
-    pub(crate) fn apply(&self, target: Target, plane_of: impl Fn(usize, usize, usize) -> usize) {
+    pub(crate) fn apply(
+        &self,
+        target: Target,
+        plane_of: impl Fn(usize, usize, usize) -> usize + Sync,
+    ) {
         match self {
             Shading::Gain(map) => map.apply(target, plane_of),
             Shading::Radial(vignette) => vignette.apply(target),
@@ -113,19 +133,18 @@ impl RadialVignette {
         if max_sq <= 0.0 {
             return;
         }
-        for row in 0..target.size.1 {
+        let cpp = target.cpp;
+        target.rows().for_each(|(row, samples)| {
             let dy = row as f64 - cy;
-            let line = (target.origin.1 + row) * target.width;
-            for col in 0..target.size.0 {
+            for (col, pixel) in samples.chunks_mut(cpp).enumerate() {
                 let dx = col as f64 - cx;
                 let r2 = (dx * dx + dy * dy) / max_sq;
                 let gain = 1.0 + self.k.iter().rev().fold(0.0, |acc, k| (acc + k) * r2);
-                let at = (line + target.origin.0 + col) * target.cpp;
-                for v in &mut target.data[at..at + target.cpp] {
+                for v in pixel {
                     *v *= gain as f32;
                 }
             }
-        }
+        });
     }
 }
 
@@ -176,21 +195,25 @@ impl GainMap {
         })
     }
 
-    fn apply(&self, target: Target, plane_of: impl Fn(usize, usize, usize) -> usize) {
+    fn apply(&self, target: Target, plane_of: impl Fn(usize, usize, usize) -> usize + Sync) {
         let (stage_w, stage_h) = target.size;
         let bottom = (self.area.bottom as usize).min(stage_h);
         let right = (self.area.right as usize).min(stage_w);
         let planes =
             self.plane as usize..(self.plane as usize).saturating_add(self.planes as usize);
-        for row in (self.area.top as usize..bottom).step_by(self.row_pitch as usize) {
+        let (top, left) = (self.area.top as usize, self.area.left as usize);
+        let cpp = target.cpp;
+        target.rows().for_each(|(row, samples)| {
+            if !(top..bottom).contains(&row) || !(row - top).is_multiple_of(self.row_pitch as usize)
+            {
+                return;
+            }
             let v = (row as f64 / stage_h as f64 - self.origin_v) / self.spacing_v;
             let (v0, v1, fv) = between(v, self.points_v);
-            let line = (target.origin.1 + row) * target.width;
-            for col in (self.area.left as usize..right).step_by(self.col_pitch as usize) {
+            for col in (left..right).step_by(self.col_pitch as usize) {
                 let h = (col as f64 / stage_w as f64 - self.origin_h) / self.spacing_h;
                 let (h0, h1, fh) = between(h, self.points_h);
-                let at = (line + target.origin.0 + col) * target.cpp;
-                for sample in 0..target.cpp {
+                for sample in 0..cpp {
                     let plane = plane_of(row, col, sample);
                     if !planes.contains(&plane) {
                         continue;
@@ -199,12 +222,12 @@ impl GainMap {
                     let g = |v: usize, h: usize| {
                         f64::from(self.gains[(v * self.points_h + h) * self.map_planes + m])
                     };
-                    let top = g(v0, h0) + (g(v0, h1) - g(v0, h0)) * fh;
+                    let above = g(v0, h0) + (g(v0, h1) - g(v0, h0)) * fh;
                     let below = g(v1, h0) + (g(v1, h1) - g(v1, h0)) * fh;
-                    target.data[at + sample] *= (top + (below - top) * fv) as f32;
+                    samples[col * cpp + sample] *= (above + (below - above) * fv) as f32;
                 }
             }
-        }
+        });
     }
 }
 
