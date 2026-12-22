@@ -464,13 +464,33 @@ fn exif_fields(tags: &Tags, format: ExportFormat, width: u32, height: u32) -> Ve
     fields
 }
 
+/// `v` as the simplest fraction that is the same to the seven digits an `f32` holds, found
+/// by its continued fraction: 0.4 is 2/5, and 1.78 is 89/50. What no EXIF fraction can hold
+/// is 0.
+fn fraction(v: f64) -> (u32, u32) {
+    const MOST: f64 = u32::MAX as f64;
+    if !(v > 0.0 && v <= MOST) {
+        return (0, 1);
+    }
+    let (mut before, mut last) = ((0.0, 1.0), (1.0, 0.0));
+    let mut rest = v;
+    loop {
+        let whole = rest.floor();
+        let next = (whole * last.0 + before.0, whole * last.1 + before.1);
+        if next.0 > MOST || next.1 > MOST {
+            break;
+        }
+        (before, last) = (last, next);
+        if (last.0 / last.1 - v).abs() <= v * 1e-7 {
+            break;
+        }
+        rest = 1.0 / (rest - whole);
+    }
+    (last.0 as u32, last.1 as u32)
+}
+
 fn kept_fields(metadata: &KeptMetadata) -> Vec<Field> {
-    let rational = |v: f64, denom: u32| {
-        Value::Rational(vec![Rational::from((
-            (v * f64::from(denom)).round() as u32,
-            denom,
-        ))])
-    };
+    let rational = |v: f64| Value::Rational(vec![Rational::from(fraction(v))]);
     let mut fields = vec![
         field(Tag::ExifVersion, Value::Undefined(b"0231".to_vec(), 0)),
         field(Tag::FlashpixVersion, Value::Undefined(b"0100".to_vec(), 0)),
@@ -487,15 +507,10 @@ fn kept_fields(metadata: &KeptMetadata) -> Vec<Field> {
     }
     if let Some(exposure) = &metadata.exposure {
         if let Some(seconds) = exposure.exposure_time_s.filter(|s| *s > 0.0) {
-            let value = if seconds < 1.0 {
-                Value::Rational(vec![Rational::from((1, (1.0 / seconds).round() as u32))])
-            } else {
-                rational(seconds, 10)
-            };
-            fields.push(field(Tag::ExposureTime, value));
+            fields.push(field(Tag::ExposureTime, rational(seconds)));
         }
         if let Some(f) = exposure.f_number {
-            fields.push(field(Tag::FNumber, rational(f64::from(f), 10)));
+            fields.push(field(Tag::FNumber, rational(f64::from(f))));
         }
         if let Some(iso) = exposure.iso {
             match u16::try_from(iso) {
@@ -514,7 +529,7 @@ fn kept_fields(metadata: &KeptMetadata) -> Vec<Field> {
             fields.push(field(Tag::ExposureBiasValue, Value::SRational(vec![bias])));
         }
         if let Some(mm) = exposure.focal_length_mm {
-            fields.push(field(Tag::FocalLength, rational(f64::from(mm), 10)));
+            fields.push(field(Tag::FocalLength, rational(f64::from(mm))));
         }
     }
     if let Some(captured) = metadata.captured {
@@ -822,6 +837,38 @@ fn crc32(bytes: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fraction_is_the_one_a_camera_would_write() {
+        for (v, wanted) in [
+            (0.6, (3, 5)),
+            (0.8, (4, 5)),
+            (0.4, (2, 5)),
+            (1.0 / 3.0, (1, 3)),
+            (1.0 / 8000.0, (1, 8000)),
+            (2.5, (5, 2)),
+            (30.0, (30, 1)),
+            (f64::from(1.78_f32), (89, 50)),
+            (f64::from(2.8_f32), (14, 5)),
+            (f64::from(5.96_f32), (149, 25)),
+            (f64::from(u32::MAX), (u32::MAX, 1)),
+            (0.0, (0, 1)),
+            (-1.0, (0, 1)),
+            (1e300, (0, 1)),
+            (f64::NAN, (0, 1)),
+            (f64::INFINITY, (0, 1)),
+        ] {
+            assert_eq!(fraction(v), wanted, "{v}");
+        }
+        for v in [std::f64::consts::PI, 1e-9, 1e-12, 123_456.789, 0.999_999_99] {
+            let (n, d) = fraction(v);
+            assert!(d > 0, "{v}");
+            assert!(
+                (f64::from(n) / f64::from(d) - v).abs() < 1e-7 * v.max(1.0),
+                "{v}: {n}/{d}"
+            );
+        }
+    }
 
     #[test]
     fn rejects_sample_count_mismatch() {

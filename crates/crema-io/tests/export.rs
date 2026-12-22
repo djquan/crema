@@ -255,6 +255,36 @@ fn a_kept_jpeg_carries_exif_and_the_rating_and_the_same_pixels() {
 }
 
 #[test]
+fn slow_shutter_speeds_and_fine_apertures_are_kept_as_they_were() {
+    let dir = TempDir::new("kept-exposure");
+    let path = dir.path().join("kept.jpg");
+    for (seconds, f_number, focal_length) in [
+        (0.6, 1.78, 6.86),
+        (0.8, 5.6, 77.0),
+        (0.4, 0.95, 2.22),
+        (1.0 / 3.0, 11.0, 400.0),
+        (1.3, 2.2, 13.5),
+        (1.0 / 8000.0, 1.4, 50.0),
+    ] {
+        let mut kept = kept();
+        let exposure = kept.exposure.as_mut().unwrap();
+        exposure.exposure_time_s = Some(seconds);
+        exposure.f_number = Some(f_number);
+        exposure.focal_length_mm = Some(focal_length);
+        std::fs::write(
+            &path,
+            encode(&gradient(), jpeg90(), &keeping(&kept)).unwrap(),
+        )
+        .unwrap();
+        let read = read_exif(&path).unwrap().exposure.unwrap();
+        let time = read.exposure_time_s.unwrap();
+        assert!((time - seconds).abs() < 1e-9, "{time} for {seconds}");
+        assert_eq!(read.f_number, Some(f_number));
+        assert_eq!(read.focal_length_mm, Some(focal_length));
+    }
+}
+
+#[test]
 fn a_stripped_export_carries_no_metadata() {
     let dir = TempDir::new("stripped");
     for (name, format) in [("s.jpg", jpeg90()), ("s.png", ExportFormat::Png)] {
