@@ -462,8 +462,8 @@ impl App {
             .width(Fill)
             .height(Fill);
         container(scrolled_to(cells, GRID, self.scroll_y, layout))
-        .style(style::fill(style::GRID_BG))
-        .into()
+            .style(style::fill(style::GRID_BG))
+            .into()
     }
 
     fn cell(&self, id: AssetId, layout: &Layout) -> Element<'_, Message> {
@@ -711,7 +711,7 @@ impl App {
     fn dialog<'a>(&'a self, dialog: &'a Dialog) -> Element<'a, Message> {
         let card = match dialog {
             Dialog::PhotoContext { at } => return self.photo_context_menu(*at),
-            Dialog::Trash(ids) => trash_card(ids),
+            Dialog::Trash(ids) => self.trash_card(ids),
             Dialog::Export(sheet) => self.export_card(sheet),
             Dialog::Keywords(sheet) => self.keyword_card(sheet),
             Dialog::PasteSpecial(sheet) => self.paste_card(sheet),
@@ -820,6 +820,52 @@ impl App {
         .width(380)
         .style(style::dialog);
         opaque(center(card).style(style::backdrop))
+    }
+
+    fn trash_card(&self, ids: &[AssetId]) -> Element<'_, Message> {
+        const LISTED: usize = 5;
+        let names: Vec<String> = ids
+            .iter()
+            .filter_map(|&id| self.library.asset(id))
+            .map(|asset| asset.primary().name().to_string_lossy().into_owned())
+            .collect();
+        let mut card = Column::new().spacing(12);
+        match names.as_slice() {
+            [name] => card = card.push(text(format!("Move {name} to the Trash?")).size(15)),
+            _ => {
+                let count = crate::app::thousands(names.len());
+                let mut list = names[..names.len().min(LISTED)].join("\n");
+                if names.len() > LISTED {
+                    let more = crate::app::thousands(names.len() - LISTED);
+                    list += &format!("\nand {more} more");
+                }
+                card = card
+                    .push(text(format!("Move {count} items to the Trash?")).size(15))
+                    .push(text(list).size(12));
+            }
+        }
+        card = card
+            .push(
+                text("RAW+JPEG pairs go together, with their sidecars.")
+                    .size(12)
+                    .color(style::MUTED),
+            )
+            .push(
+                row![
+                    Space::new().width(Fill),
+                    plain_button("Cancel", Message::Action(Action::Cancel)),
+                    button(text("Move to Trash").size(13))
+                        .on_press(Message::Action(Action::Confirm))
+                        .padding([5, 14])
+                        .style(style::danger),
+                ]
+                .spacing(8),
+            );
+        container(card)
+            .padding(20)
+            .width(380)
+            .style(style::dialog)
+            .into()
     }
 
     fn settings_unsaved_card(&self) -> Element<'_, Message> {
@@ -934,39 +980,6 @@ fn plain_button<'a>(label: &'a str, press: Message) -> Element<'a, Message> {
         .padding([5, 14])
         .style(style::secondary)
         .into()
-}
-
-fn trash_card<'a>(ids: &[AssetId]) -> Element<'a, Message> {
-    let noun = if ids.len() == 1 { "item" } else { "items" };
-    let card = container(
-        column![
-            text(format!(
-                "Move {} {noun} to the Trash?",
-                crate::app::thousands(ids.len())
-            ))
-            .size(15),
-            text("RAW+JPEG pairs go together, with their sidecars.")
-                .size(12)
-                .color(style::MUTED),
-            row![
-                Space::new().width(Fill),
-                button(text("Cancel").size(13))
-                    .on_press(Message::Action(Action::Cancel))
-                    .padding([5, 14])
-                    .style(style::secondary),
-                button(text("Move to Trash").size(13))
-                    .on_press(Message::Action(Action::Confirm))
-                    .padding([5, 14])
-                    .style(style::danger),
-            ]
-            .spacing(8),
-        ]
-        .spacing(12),
-    )
-    .padding(20)
-    .width(380)
-    .style(style::dialog);
-    card.into()
 }
 
 fn photo_context_bounds(at: Point, window: Size) -> Rectangle {

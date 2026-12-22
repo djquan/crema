@@ -19,7 +19,7 @@ fn edit(edit: KeywordEdit) -> Message {
 impl App {
     pub(super) fn keywords_panel(&self) -> Element<'_, Message> {
         let keywords = self
-            .keyword_focus()
+            .current_asset()
             .and_then(|id| self.library.meta(id))
             .map(|meta| &meta.keywords);
         let chips: Element<'_, Message> = match keywords {

@@ -131,6 +131,25 @@ impl Screen {
         offset.0.expect("the grid is on screen")
     }
 
+    /// Every line of text laid out, in order.
+    fn texts(&mut self) -> Vec<String> {
+        struct Texts(Vec<String>);
+        impl Operation for Texts {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn text(&mut self, _id: Option<&advanced::widget::Id>, _at: Rectangle, text: &str) {
+                self.0.extend(text.lines().map(str::to_owned));
+            }
+        }
+        let mut texts = Texts(Vec::new());
+        self.with(|root, tree, layout, renderer| {
+            root.as_widget_mut()
+                .operate(tree, layout, renderer, &mut texts);
+        });
+        texts.0
+    }
+
     /// Checks that the grid on screen is where the app believes it is.
     fn assert_in_step(&mut self) {
         let (shown, believed) = (self.grid_offset(), self.app.scroll_y);
@@ -200,7 +219,11 @@ fn resizing_the_window_step_by_step_keeps_the_pictures_in_view() {
     let mut screen = scrolled_to(300);
     let y = screen.app.scroll_y;
     let first = screen.app.library.shown()[300 * screen.app.layout().columns];
-    for width in (700..1280).rev().step_by(20).chain((700..=1280).step_by(20)) {
+    for width in (700..1280)
+        .rev()
+        .step_by(20)
+        .chain((700..=1280).step_by(20))
+    {
         let size = Size::new(width as f32, WINDOW.height);
         screen.send(Message::WindowResized(size));
         screen.draw();
@@ -224,4 +247,25 @@ fn a_new_thumbnail_size_keeps_the_pictures_in_view_wherever_the_focus_is() {
     screen.assert_in_step();
     let at = screen.app.library.position(first).unwrap();
     assert!(screen.app.visible_range().contains(&at));
+}
+
+#[test]
+fn the_trash_dialog_names_the_files() {
+    let mut screen = Screen::new(big_library(20));
+    screen.send(Message::CellPressed(screen.app.library.shown()[0]));
+    screen.act(Action::Trash);
+    let texts = screen.texts();
+    assert!(texts.contains(&"Move IMG_00000.jpg to the Trash?".into()));
+    screen.act(Action::Cancel);
+
+    screen.act(Action::SelectAll);
+    screen.act(Action::Trash);
+    let texts = screen.texts();
+    let at = texts
+        .iter()
+        .position(|t| t == "Move 20 items to the Trash?")
+        .unwrap();
+    assert_eq!(texts[at + 1], "IMG_00000.jpg");
+    assert_eq!(texts[at + 5], "IMG_00004.jpg");
+    assert_eq!(texts[at + 6], "and 15 more");
 }

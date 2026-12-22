@@ -51,21 +51,11 @@ impl App {
         &self.keyword_entry
     }
 
-    /// The asset whose keywords the panel lists and Copy Keywords copies: compare's
-    /// focused side, the viewer's picture, or the grid's focus.
-    pub fn keyword_focus(&self) -> Option<AssetId> {
-        self.focused_asset()
-            .or(self.viewer().map(|v| v.asset))
-            .or(self.selection.focus())
-    }
-
-    /// What adding or removing a keyword changes: the sheet's assets, compare's focused
-    /// side, or the selection.
+    /// What adding or removing a keyword changes: the sheet's assets while it is open.
     pub fn keyword_targets(&self) -> Vec<AssetId> {
-        match (self.keyword_sheet(), self.focused_asset()) {
-            (Some(sheet), _) => sheet.ids.clone(),
-            (None, Some(id)) => vec![id],
-            (None, None) => self.selection.in_order(self.library.shown()),
+        match self.keyword_sheet() {
+            Some(sheet) => sheet.ids.clone(),
+            None => self.targets(),
         }
     }
 
@@ -235,7 +225,7 @@ impl App {
     }
 
     pub(super) fn copy_keywords(&mut self) {
-        if let Some(meta) = self.keyword_focus().and_then(|id| self.library.meta(id)) {
+        if let Some(meta) = self.current_asset().and_then(|id| self.library.meta(id)) {
             self.keyword_clipboard = Some(meta.keywords.clone());
         }
     }

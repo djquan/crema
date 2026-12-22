@@ -546,7 +546,7 @@ fn compare_tags_only_the_focused_side() {
     let mut h = tagged();
     select(&mut h, &[1, 3]);
     h.key("k");
-    let focused = h.app.keyword_focus().unwrap();
+    let focused = h.app.current_asset().unwrap();
     assert_eq!(h.app.keyword_targets(), [focused]);
     submit(&mut h, "Chosen");
     assert_eq!(keyword_writes(&h).len(), 1);

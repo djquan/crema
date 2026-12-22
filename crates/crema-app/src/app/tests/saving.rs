@@ -1012,7 +1012,9 @@ fn a_settings_save_that_fails_in_the_background_does_not_cancel_a_quit() {
     let mut h = trash_harness();
     rate(&mut h, &[A], "4");
     h.send(Message::Closing);
-    h.send(Message::SettingsSaved(Err("No space left on device".into())));
+    h.send(Message::SettingsSaved(
+        Err("No space left on device".into()),
+    ));
     assert_eq!(h.app.quit(), Some(Quit::Saving));
     h.flush_writes();
     assert_eq!(h.exits, 1);

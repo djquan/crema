@@ -46,9 +46,9 @@ impl App {
         }
     }
 
-    /// The viewer's edits, or the focused asset's in the grid.
+    /// The current picture's edits, as the viewer shows them if it is open.
     pub(super) fn copy_edits(&mut self) {
-        let id = self.viewer().map(|v| v.asset).or(self.selection.focus());
+        let id = self.current_asset();
         let Some((id, asset)) = id.and_then(|id| Some((id, self.library.asset(id)?))) else {
             return;
         };

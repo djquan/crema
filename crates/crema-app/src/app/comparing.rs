@@ -5,9 +5,7 @@ use crema_core::AssetId;
 
 use super::{App, Effect, FILM_H, Route, STATUS_H, Severity, TOOLBAR_H};
 use crate::compare::{Back, Compare, Pane, pair};
-use crate::viewer::{
-    Pointer, Quality, Side, WHEEL_STEP, Zoom, ZoomTo, pan, zoom_at, zoom_to,
-};
+use crate::viewer::{Pointer, Quality, Side, WHEEL_STEP, Zoom, ZoomTo, pan, zoom_at, zoom_to};
 
 /// The control bar over the two sides, each side's caption, and the gap between them.
 pub const COMPARE_BAR_H: f32 = 34.0;
@@ -211,9 +209,23 @@ impl App {
         vec![open]
     }
 
-    /// The rating, flag, and zoom keys act on the focused side.
-    pub(super) fn focused_asset(&self) -> Option<AssetId> {
-        self.compare().map(|c| c.focused().asset)
+    /// The one picture the user is looking at: compare's focused side, the viewer's, or
+    /// the focused one in the grid.
+    pub fn current_asset(&self) -> Option<AssetId> {
+        match &self.route {
+            Route::Compare(compare) => Some(compare.focused().asset),
+            Route::Viewer(viewer) => Some(viewer.asset),
+            Route::Grid => self.selection.focus(),
+        }
+    }
+
+    /// What ratings, flags, keywords, and Trash act on: compare's focused side, or the
+    /// selection.
+    pub(super) fn targets(&self) -> Vec<AssetId> {
+        match self.compare() {
+            Some(compare) => vec![compare.focused().asset],
+            None => self.selection.in_order(self.library.shown()),
+        }
     }
 
     /// A zoom on the focused side, and on the other too while synchronized.

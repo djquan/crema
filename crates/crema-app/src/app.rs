@@ -2091,7 +2091,7 @@ impl App {
                 effects
             }
             Action::Trash => {
-                let ids = self.selection.in_order(self.library.shown());
+                let ids = self.targets();
                 if !ids.is_empty() {
                     self.dialog = Some(Dialog::Trash(ids));
                 }
@@ -2217,11 +2217,7 @@ impl App {
     /// side, in memory at once and to its sidecar through the writer.
     fn tag(&mut self, change: SidecarChange) -> Vec<Effect> {
         let mut effects = Vec::new();
-        let ids = match self.focused_asset() {
-            Some(id) => vec![id],
-            None => self.selection.in_order(self.library.shown()),
-        };
-        for id in ids {
+        for id in self.targets() {
             let Some(asset) = self.library.asset(id).cloned() else {
                 continue;
             };

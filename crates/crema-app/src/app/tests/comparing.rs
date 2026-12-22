@@ -505,3 +505,26 @@ fn edits_pasted_in_compare_survive_the_next_change_in_the_viewer() {
     assert_eq!(h.meta(&left).edits.tone.params.exposure_ev, 1.0);
     assert_eq!(clarity(&h.meta(&left).edits), 0.5);
 }
+
+#[test]
+fn trash_and_copy_edits_act_on_the_focused_side() {
+    let mut h = Harness::generated(&["a.jpg", "b.jpg", "c.jpg"]);
+    h.view("a.jpg");
+    h.send(Message::SetKnob(Knob::Clarity, 0.5));
+    h.key("Escape");
+    h.click(1, Mods::NONE);
+    h.click(0, Mods::COMMAND);
+    h.compare_loaded();
+    assert_eq!(h.sides(), ("a.jpg".into(), "b.jpg".into()));
+    h.key("Tab");
+    h.key("shift+cmd+c");
+    let copied = h.app.clipboard.as_ref().unwrap();
+    assert_eq!(copied.edits, h.meta("a.jpg").edits);
+
+    h.key("Delete");
+    assert_eq!(h.app.dialog, Some(Dialog::Trash(vec![h.id("a.jpg")])));
+    h.key("Enter");
+    h.flush_writes();
+    let moved: Vec<AssetId> = h.trash[0].iter().map(|(id, _)| *id).collect();
+    assert_eq!(moved, [h.id("a.jpg")]);
+}

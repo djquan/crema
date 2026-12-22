@@ -29,7 +29,7 @@ pub enum Back {
 pub struct Compare {
     pub left: Viewer,
     pub right: Viewer,
-    /// The side ratings, flags, and zoom keys act on.
+    /// The side that ratings, flags, keywords, Copy Edits, Trash, and the zoom keys act on.
     pub focus: Pane,
     /// Zoom and pan on one side move the other the same way.
     pub sync: bool,

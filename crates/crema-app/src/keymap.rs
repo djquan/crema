@@ -172,7 +172,8 @@ pub enum Step {
     Last,
 }
 
-/// What a key or a button asks for. Rating, flag, and trash act on the whole selection.
+/// What a key or a button asks for. Rating, flag, and trash act on the whole selection, or
+/// in compare on the focused side.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
     /// Stars, 0 to 5.
