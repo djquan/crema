@@ -62,3 +62,117 @@ impl Drop for TempDir {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
+
+/// Pictures for culling: scenes of hard-edged rectangles, as JPEGs that say when and by
+/// what camera they were taken.
+pub mod shoot {
+    use image::codecs::jpeg::JpegEncoder;
+    use image::{Rgb, RgbImage, imageops};
+
+    pub const WIDTH: u32 = 1000;
+    pub const HEIGHT: u32 = 700;
+
+    /// A scene that is the same for the same `seed` and unlike any other.
+    pub fn scene(seed: u64) -> RgbImage {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 40) as u32
+        };
+        let mut picture = RgbImage::from_pixel(WIDTH, HEIGHT, Rgb([128; 3]));
+        for _ in 0..80 {
+            let (w, h) = (next() % 260 + 30, next() % 200 + 30);
+            let (x, y) = (next() % (WIDTH - w), next() % (HEIGHT - h));
+            let color = Rgb([next() as u8, next() as u8, next() as u8]);
+            for row in y..y + h {
+                for column in x..x + w {
+                    picture.put_pixel(column, row, color);
+                }
+            }
+        }
+        picture
+    }
+
+    pub fn blurred(picture: &RgbImage, sigma: f32) -> RgbImage {
+        imageops::blur(picture, sigma)
+    }
+
+    /// The EXIF of a camera: its make and model, and the moment as the camera writes it.
+    pub struct Exif<'a> {
+        pub make: &'a str,
+        pub model: &'a str,
+        /// `2026:10:04 08:04:58`
+        pub date: &'a str,
+        /// The digits after the decimal point.
+        pub subsec: &'a str,
+    }
+
+    /// The JPEG of `picture`, with `exif` in it when given.
+    pub fn jpeg(picture: &RgbImage, exif: Option<&Exif>) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        JpegEncoder::new_with_quality(&mut bytes, 92)
+            .encode_image(picture)
+            .unwrap();
+        let Some(exif) = exif else {
+            return bytes;
+        };
+        let tiff = tiff(exif);
+        let mut app1 = b"Exif\0\0".to_vec();
+        app1.extend(tiff);
+        let mut out = bytes[..2].to_vec();
+        out.extend([0xff, 0xe1]);
+        out.extend((app1.len() as u16 + 2).to_be_bytes());
+        out.extend(app1);
+        out.extend(&bytes[2..]);
+        out
+    }
+
+    /// A little-endian TIFF: IFD0 with the make, model, and a pointer to the EXIF IFD, which
+    /// has the date and its fraction.
+    fn tiff(exif: &Exif) -> Vec<u8> {
+        const IFD0: u32 = 8;
+        const EXIF_IFD: u32 = IFD0 + 2 + 3 * 12 + 4;
+        const DATA: u32 = EXIF_IFD + 2 + 2 * 12 + 4;
+        let mut data = Vec::new();
+        let mut entry = |tag: u16, text: &str| {
+            let mut bytes = text.as_bytes().to_vec();
+            bytes.push(0);
+            let count = bytes.len() as u32;
+            let value = if count <= 4 {
+                bytes.resize(4, 0);
+                u32::from_le_bytes(bytes.try_into().unwrap())
+            } else {
+                let at = DATA + data.len() as u32;
+                data.extend(bytes);
+                at
+            };
+            let mut out = tag.to_le_bytes().to_vec();
+            out.extend(2u16.to_le_bytes());
+            out.extend(count.to_le_bytes());
+            out.extend(value.to_le_bytes());
+            out
+        };
+        let make = entry(0x010f, exif.make);
+        let model = entry(0x0110, exif.model);
+        let date = entry(0x9003, exif.date);
+        let subsec = entry(0x9291, exif.subsec);
+        let mut out = b"II*\0".to_vec();
+        out.extend(IFD0.to_le_bytes());
+        out.extend(3u16.to_le_bytes());
+        out.extend(make);
+        out.extend(model);
+        out.extend(0x8769u16.to_le_bytes());
+        out.extend(4u16.to_le_bytes());
+        out.extend(1u32.to_le_bytes());
+        out.extend(EXIF_IFD.to_le_bytes());
+        out.extend(0u32.to_le_bytes());
+        out.extend(2u16.to_le_bytes());
+        out.extend(date);
+        out.extend(subsec);
+        out.extend(0u32.to_le_bytes());
+        out.extend(data);
+        out
+    }
+}

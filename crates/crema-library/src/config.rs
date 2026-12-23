@@ -52,6 +52,11 @@ impl Dirs {
         self.data.join("sightings")
     }
 
+    /// What was measured of each photo for culling, which is made again from the photos.
+    pub fn cull(&self) -> PathBuf {
+        self.cache.join("cull")
+    }
+
     pub fn people_file(&self) -> PathBuf {
         self.data.join("people.toml")
     }

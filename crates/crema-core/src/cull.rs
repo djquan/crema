@@ -12,7 +12,7 @@ pub const GRID: usize = 24;
 pub const LOOK_SIDE: usize = 16;
 /// Cells on a side of the grid of color.
 pub const COLOR_SIDE: usize = 4;
-const LOOK_LEN: usize = LOOK_SIDE * LOOK_SIDE + 2 * COLOR_SIDE * COLOR_SIDE;
+pub const LOOK_LEN: usize = LOOK_SIDE * LOOK_SIDE + 2 * COLOR_SIDE * COLOR_SIDE;
 
 /// Frames from one camera that are further apart than this are not one burst.
 pub const MOST_GAP_MS: i64 = 2_000;

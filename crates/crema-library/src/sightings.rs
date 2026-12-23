@@ -42,6 +42,16 @@ impl PhotoKey {
     }
 }
 
+impl PhotoKey {
+    pub(crate) fn bytes(self) -> [u8; 16] {
+        self.0
+    }
+
+    pub(crate) fn from_bytes(bytes: [u8; 16]) -> PhotoKey {
+        PhotoKey(bytes)
+    }
+}
+
 impl fmt::Display for PhotoKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
@@ -88,6 +98,23 @@ impl Subject {
             Subject::Pets => "pets.log",
         }
     }
+}
+
+/// Where each subject was seen, for readers that must not disturb a look going on: the file
+/// is read and never opened for writing, so a torn end is left for the look to cut off.
+pub(crate) fn places(dir: &Path, subject: Subject) -> HashMap<PhotoKey, Vec<Rect>> {
+    let mut places: HashMap<PhotoKey, Vec<Rect>> = HashMap::new();
+    let Ok(bytes) = fs::read(dir.join(subject.file())) else {
+        return places;
+    };
+    let mut rest = bytes.strip_prefix(MAGIC).unwrap_or_default();
+    while let Some((record, after)) = next_record(rest)
+        && let Some((key, seen)) = read_look(record)
+    {
+        places.insert(key, seen.iter().map(|s| s.rect).collect());
+        rest = after;
+    }
+    places
 }
 
 /// The sightings of one subject, on disk and in memory.
@@ -198,7 +225,7 @@ impl PhotoKeys {
 
 /// A file of records that only grows: a magic line, then for each record its length, a
 /// checksum, and its bytes. A crash can only tear the last one, which is cut off on opening.
-struct Log {
+pub(crate) struct Log {
     file: File,
     /// Where the whole records end.
     end: u64,
@@ -209,9 +236,18 @@ const MAGIC: &[u8; 16] = b"crema sightings1";
 const MOST_RECORD: usize = 16 << 20;
 
 impl Log {
+    fn open(path: &Path, read: impl FnMut(&[u8]) -> Option<()>) -> io::Result<Log> {
+        Log::open_as(path, MAGIC, read)
+    }
+
     /// Opens the file, handing each whole record to `read` until one is torn or `read`
-    /// refuses it. What follows is dropped, as it would be found again.
-    fn open(path: &Path, mut read: impl FnMut(&[u8]) -> Option<()>) -> io::Result<Log> {
+    /// refuses it. What follows is dropped, as it would be found again. A file that does
+    /// not begin with `magic` is started over.
+    pub(crate) fn open_as(
+        path: &Path,
+        magic: &[u8; 16],
+        mut read: impl FnMut(&[u8]) -> Option<()>,
+    ) -> io::Result<Log> {
         if let Some(dir) = path.parent() {
             private_dir::create(dir)?;
         }
@@ -225,7 +261,7 @@ impl Log {
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
         let mut end = 0;
-        if let Some(mut rest) = bytes.strip_prefix(MAGIC) {
+        if let Some(mut rest) = bytes.strip_prefix(magic) {
             while let Some((record, after)) = next_record(rest)
                 && read(record).is_some()
             {
@@ -239,12 +275,12 @@ impl Log {
         };
         log.file.set_len(log.end)?;
         if log.end == 0 {
-            log.write(MAGIC)?;
+            log.write(magic)?;
         }
         Ok(log)
     }
 
-    fn append(&mut self, record: &[u8]) -> io::Result<()> {
+    pub(crate) fn append(&mut self, record: &[u8]) -> io::Result<()> {
         if record.len() > MOST_RECORD {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -282,16 +318,16 @@ fn next_record(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
 }
 
 /// Bytes read from the front.
-struct Record<'a>(&'a [u8]);
+pub(crate) struct Record<'a>(pub(crate) &'a [u8]);
 
 impl<'a> Record<'a> {
-    fn take<const N: usize>(&mut self) -> Option<[u8; N]> {
+    pub(crate) fn take<const N: usize>(&mut self) -> Option<[u8; N]> {
         let (taken, rest) = self.0.split_first_chunk()?;
         self.0 = rest;
         Some(*taken)
     }
 
-    fn slice(&mut self, len: usize) -> Option<&'a [u8]> {
+    pub(crate) fn slice(&mut self, len: usize) -> Option<&'a [u8]> {
         let (taken, rest) = self.0.split_at_checked(len)?;
         self.0 = rest;
         Some(taken)

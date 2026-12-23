@@ -274,6 +274,25 @@ pub(crate) fn unedited(asset: &Asset, edge: u32) -> Result<RgbImage, ThumbError>
     developed(primary, &EditParams::default(), edge)
 }
 
+/// The picture the camera made, upright, with a long edge of at most `edge` and never
+/// developed from the RAW: the paired JPEG, else the RAW's own preview at whatever size it
+/// is, which is `None` when it has none.
+pub(crate) fn camera_picture(asset: &Asset, edge: u32) -> Result<Option<RgbImage>, ThumbError> {
+    if let Asset::Pair { jpeg, .. } = asset {
+        return encoded(jpeg.path(), edge).map(Some);
+    }
+    let primary = asset.primary();
+    if !primary.format().is_raw() {
+        return unedited(asset, edge).map(Some);
+    }
+    Ok(embedded_preview(primary.path())?.map(|preview| {
+        upright(
+            shrink(DynamicImage::ImageRgb8(preview.image), edge),
+            preview.orientation,
+        )
+    }))
+}
+
 /// A JPEG, PNG, or TIFF decoded with its own EXIF orientation applied.
 fn encoded(path: &Path, edge: u32) -> Result<RgbImage, ThumbError> {
     let preview = encoded_preview(path, edge)?;

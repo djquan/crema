@@ -1,0 +1,286 @@
+//! Measures photos for culling and finds the bursts among them.
+//!
+//! Each photo is measured once, from the picture the camera made and not from a develop of
+//! the RAW, which would take a second a photo. What was measured is kept by what is in the
+//! photo, so moving or renaming one, or opening the folder again, costs nothing, and a
+//! pass that was stopped carries on where it was.
+
+use std::collections::{HashMap, HashSet};
+use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::thread;
+
+use crema_core::Asset;
+use crema_core::cull::{
+    self, Acuity, Contender, GRID, LOOK_LEN, Look, Measure, Ranking, Region, Shot,
+};
+use crema_io::read_shot_info;
+use crema_pipeline::focus;
+use crema_vision::Rect;
+
+use crate::models::Recognition;
+use crate::recognition::Progress;
+use crate::sightings::{Log, PhotoKey, PhotoKeys, Record, Subject, places};
+use crate::thumbs::camera_picture;
+
+/// Starts a new file whenever what is measured changes, so that old numbers are not mixed
+/// with new.
+const MAGIC: &[u8; 16] = b"crema measures01";
+
+/// Where faces and animals were seen, by photo.
+#[derive(Default)]
+pub struct Faces(HashMap<PhotoKey, Vec<Rect>>);
+
+impl Faces {
+    /// Reads what recognition has found so far for the subjects that are on, without
+    /// disturbing a look going on. Nothing is read for a subject that is off, and nothing
+    /// is found where recognition has not looked.
+    pub fn read(sightings: &Path, wanted: &Recognition) -> Faces {
+        let people = wanted.people.map(Subject::People);
+        let pets = wanted.pets.then_some(Subject::Pets);
+        let mut all: HashMap<PhotoKey, Vec<Rect>> = HashMap::new();
+        for subject in people.into_iter().chain(pets) {
+            for (key, rects) in places(sightings, subject) {
+                all.entry(key).or_default().extend(rects);
+            }
+        }
+        Faces(all)
+    }
+}
+
+/// Frames of one burst, as positions in the photos given, in the order they were shot.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Burst {
+    pub frames: Vec<usize>,
+    /// One mark for each of `frames`.
+    pub ranking: Ranking,
+}
+
+pub struct Culler {
+    keys: PhotoKeys,
+    log: Log,
+    measures: HashMap<PhotoKey, Measure>,
+}
+
+impl Culler {
+    /// Opens what was measured before in `dir`, creating it as needed.
+    pub fn open(dir: &Path) -> io::Result<Culler> {
+        let mut measures = HashMap::new();
+        let log = Log::open_as(&dir.join("measures.log"), MAGIC, |record| {
+            let (key, measure) = read_measure(record)?;
+            measures.insert(key, measure);
+            Some(())
+        })?;
+        Ok(Culler {
+            keys: PhotoKeys::open(dir)?,
+            log,
+            measures,
+        })
+    }
+
+    /// Measures the photos not measured yet, `workers` at a time, telling `progress` after
+    /// each. A photo that cannot be read is counted and left for the next pass. Stops
+    /// early once `cancel` is set.
+    pub fn measure(
+        &mut self,
+        photos: &[Asset],
+        workers: usize,
+        cancel: &AtomicBool,
+        mut progress: impl FnMut(Progress),
+    ) -> io::Result<Progress> {
+        let mut at = Progress {
+            total: photos.len(),
+            ..Progress::default()
+        };
+        progress(at);
+        let mut queued = HashSet::new();
+        let mut wanted = Vec::new();
+        for photo in photos {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(at);
+            }
+            match self.keys.key(photo.primary().path()) {
+                Err(_) => {
+                    at.failed += 1;
+                    at.done += 1;
+                }
+                Ok(key) if self.measures.contains_key(&key) || !queued.insert(key) => at.done += 1,
+                Ok(key) => wanted.push((key, photo)),
+            }
+        }
+        progress(at);
+        let next = AtomicUsize::new(0);
+        let (sender, receiver) = mpsc::channel();
+        thread::scope(|scope| {
+            for _ in 0..workers.clamp(1, wanted.len().max(1)) {
+                let (sender, next, wanted) = (sender.clone(), &next, &wanted);
+                scope.spawn(move || {
+                    while !cancel.load(Ordering::Relaxed)
+                        && let Some(&(key, photo)) =
+                            wanted.get(next.fetch_add(1, Ordering::Relaxed))
+                    {
+                        let measured = catch_unwind(AssertUnwindSafe(|| measure_photo(photo)));
+                        if sender.send((key, measured.ok().flatten())).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(sender);
+            for (key, measured) in receiver {
+                match measured {
+                    Some(measure) => self.insert(key, measure)?,
+                    None => at.failed += 1,
+                }
+                at.done += 1;
+                progress(at);
+            }
+            Ok(at)
+        })
+    }
+
+    fn insert(&mut self, key: PhotoKey, measure: Measure) -> io::Result<()> {
+        self.log.append(&write_measure(key, &measure))?;
+        self.measures.insert(key, measure);
+        Ok(())
+    }
+
+    /// The bursts among `photos`, from what is measured of them. A photo not measured, with
+    /// no capture time, or without a look-alike shot close to it is in none.
+    pub fn bursts(&self, photos: &[Asset], faces: &Faces) -> Vec<Burst> {
+        let known: Vec<(usize, PhotoKey, &Measure)> = photos
+            .iter()
+            .enumerate()
+            .filter_map(|(at, photo)| {
+                let key = self.keys.known(photo.primary().path())?;
+                Some((at, key, self.measures.get(&key)?))
+            })
+            .collect();
+        let measures: Vec<&Measure> = known.iter().map(|&(_, _, measure)| measure).collect();
+        cull::bursts(&measures)
+            .into_iter()
+            .map(|group| {
+                let regions: Vec<Vec<Region>> = group
+                    .iter()
+                    .map(|&at| {
+                        faces
+                            .0
+                            .get(&known[at].1)
+                            .map(|rects| rects.iter().filter_map(region).collect())
+                            .unwrap_or_default()
+                    })
+                    .collect();
+                let contenders: Vec<Contender> = group
+                    .iter()
+                    .zip(&regions)
+                    .map(|(&at, faces)| Contender {
+                        measure: known[at].2,
+                        faces,
+                    })
+                    .collect();
+                Burst {
+                    frames: group.iter().map(|&at| known[at].0).collect(),
+                    ranking: cull::rank(&contenders),
+                }
+            })
+            .collect()
+    }
+}
+
+/// A seen rectangle as a region of the picture, or `None` for one that is not on it.
+fn region(rect: &Rect) -> Option<Region> {
+    let on_picture = |from: f32, len: f32| {
+        from.is_finite() && len.is_finite() && len > 0.0 && from >= -1.0 && from + len <= 2.0
+    };
+    (on_picture(rect.x, rect.width) && on_picture(rect.y, rect.height)).then_some(Region {
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
+    })
+}
+
+/// What is measured of one photo, or `None` when it cannot be read or has no picture of the
+/// camera's to judge by.
+fn measure_photo(photo: &Asset) -> Option<Measure> {
+    let picture = camera_picture(photo, focus::MOST_EDGE as u32).ok()??;
+    let shot = shot_of(photo.primary().path());
+    focus::measure(
+        picture.as_raw(),
+        picture.width() as usize,
+        picture.height() as usize,
+        shot,
+    )
+}
+
+/// When and by what the photo was taken, as its file says.
+fn shot_of(path: &Path) -> Option<Shot> {
+    let info = read_shot_info(path).ok()?;
+    let at_ms = info
+        .captured?
+        .instant()
+        .checked_mul(1000)?
+        .checked_add(i64::from(info.millis.unwrap_or(0)))?;
+    let camera = info.camera.map_or(0, |camera| {
+        let hash = blake3::hash(format!("{}\0{}", camera.make, camera.model).as_bytes());
+        u64::from_le_bytes(hash.as_bytes()[..8].try_into().expect("eight bytes"))
+    });
+    Some(Shot { at_ms, camera })
+}
+
+const HAS_SHOT: u8 = 1;
+const HAS_ACUITY: u8 = 2;
+
+fn write_measure(key: PhotoKey, measure: &Measure) -> Vec<u8> {
+    let mut record = key.bytes().to_vec();
+    let flags = u8::from(measure.shot.is_some()) * HAS_SHOT
+        + u8::from(measure.acuity.is_some()) * HAS_ACUITY;
+    record.push(flags);
+    if let Some(shot) = measure.shot {
+        record.extend(shot.at_ms.to_le_bytes());
+        record.extend(shot.camera.to_le_bytes());
+    }
+    record.extend(measure.size.0.to_le_bytes());
+    record.extend(measure.size.1.to_le_bytes());
+    record.extend(measure.look.0);
+    if let Some(acuity) = &measure.acuity {
+        record.extend(acuity.0);
+    }
+    record
+}
+
+fn read_measure(record: &[u8]) -> Option<(PhotoKey, Measure)> {
+    let mut record = Record(record);
+    let key = PhotoKey::from_bytes(record.take()?);
+    let [flags] = record.take()?;
+    let shot = if flags & HAS_SHOT != 0 {
+        Some(Shot {
+            at_ms: i64::from_le_bytes(record.take()?),
+            camera: u64::from_le_bytes(record.take()?),
+        })
+    } else {
+        None
+    };
+    let size = (
+        u16::from_le_bytes(record.take()?),
+        u16::from_le_bytes(record.take()?),
+    );
+    let look = Look(record.take::<LOOK_LEN>()?);
+    let acuity = if flags & HAS_ACUITY != 0 {
+        Some(Acuity(record.take::<{ GRID * GRID }>()?))
+    } else {
+        None
+    };
+    record.0.is_empty().then_some((
+        key,
+        Measure {
+            shot,
+            size,
+            look,
+            acuity,
+        },
+    ))
+}

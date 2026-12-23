@@ -1,0 +1,477 @@
+mod common;
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use common::TempDir;
+use common::shoot::{self, Exif};
+use crema_core::cull::{Basis, Mark, Skip, Verdict};
+use crema_core::{Asset, group_into_assets};
+use crema_library::{
+    Burst, Culler, Faces, PeopleModel, PhotoKeys, Progress, Recognition, Sightings, Subject,
+};
+use crema_vision::{Kind, Rect, Sighting};
+use image::RgbImage;
+
+const CANON: (&str, &str) = ("Canon", "EOS R6");
+const SONY: (&str, &str) = ("SONY", "ILCE-7M3");
+
+struct Roll {
+    dir: TempDir,
+    cache: PathBuf,
+}
+
+impl Roll {
+    fn new(label: &str) -> Roll {
+        let dir = TempDir::new(label);
+        let cache = dir.path().join("cache");
+        Roll { dir, cache }
+    }
+
+    /// Puts a picture in the roll as shot at `date` and `subsec` by `camera`.
+    fn shoot(
+        &self,
+        name: &str,
+        picture: &RgbImage,
+        camera: (&str, &str),
+        date: &str,
+        subsec: &str,
+    ) -> PathBuf {
+        let exif = Exif {
+            make: camera.0,
+            model: camera.1,
+            date,
+            subsec,
+        };
+        self.dir.write(
+            &format!("photos/{name}.jpg"),
+            &shoot::jpeg(picture, Some(&exif)),
+        )
+    }
+
+    fn photos(&self) -> Vec<Asset> {
+        let mut paths: Vec<PathBuf> = fs::read_dir(self.dir.path().join("photos"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        paths.sort();
+        group_into_assets(paths)
+    }
+
+    fn pass(&self, cancel: &AtomicBool, mut after: impl FnMut(Progress)) -> Progress {
+        let mut culler = Culler::open(&self.cache).unwrap();
+        culler
+            .measure(&self.photos(), 2, cancel, &mut after)
+            .unwrap()
+    }
+
+    fn measured(&self) -> Progress {
+        self.pass(&AtomicBool::new(false), |_| {})
+    }
+
+    fn bursts(&self, faces: &Faces) -> Vec<Burst> {
+        Culler::open(&self.cache)
+            .unwrap()
+            .bursts(&self.photos(), faces)
+    }
+
+    fn log_len(&self) -> u64 {
+        fs::metadata(self.cache.join("measures.log")).unwrap().len()
+    }
+}
+
+fn names(roll: &Roll, burst: &Burst) -> Vec<String> {
+    let photos = roll.photos();
+    burst
+        .frames
+        .iter()
+        .map(|&at| {
+            photos[at]
+                .primary()
+                .path()
+                .file_stem()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect()
+}
+
+/// Five frames a fifth of a second apart, the third the sharp one.
+fn burst_of_five(roll: &Roll, seed: u64, name: &str, camera: (&str, &str), second: &str) {
+    let sharp = shoot::scene(seed);
+    for (i, blur) in [2.5, 1.5, 0.0, 1.5, 3.0].into_iter().enumerate() {
+        let frame = if blur == 0.0 {
+            sharp.clone()
+        } else {
+            shoot::blurred(&sharp, blur)
+        };
+        roll.shoot(
+            &format!("{name}{i}"),
+            &frame,
+            camera,
+            second,
+            &format!("{}", i * 2),
+        );
+    }
+}
+
+#[test]
+fn a_burst_of_real_files_is_found_and_its_sharp_frame_suggested() {
+    let roll = Roll::new("cull-burst");
+    burst_of_five(&roll, 1, "a", CANON, "2026:10:04 08:04:58");
+    let done = roll.measured();
+    assert_eq!((done.total, done.done, done.failed), (5, 5, 0));
+    let found = roll.bursts(&Faces::default());
+    assert_eq!(found.len(), 1);
+    assert_eq!(names(&roll, &found[0]), ["a0", "a1", "a2", "a3", "a4"]);
+    assert_eq!(found[0].ranking.basis, Basis::Regions);
+    assert_eq!(found[0].ranking.verdict, Verdict::Suggest(2));
+    assert_eq!(found[0].ranking.marks[2], Mark::Sharpest);
+    assert_eq!(found[0].ranking.marks[4], Mark::Soft);
+}
+
+#[test]
+fn two_bursts_of_different_scenes_a_moment_apart_are_two_groups_and_a_lone_shot_is_none() {
+    let roll = Roll::new("cull-two");
+    burst_of_five(&roll, 1, "a", CANON, "2026:10:04 08:04:58");
+    for i in 0..4 {
+        roll.shoot(
+            &format!("b{i}"),
+            &shoot::scene(2),
+            CANON,
+            "2026:10:04 08:04:59",
+            &format!("{}", 5 + i),
+        );
+    }
+    roll.shoot("c", &shoot::scene(3), CANON, "2026:10:04 08:05:30", "0");
+    roll.measured();
+    let found = roll.bursts(&Faces::default());
+    let found: Vec<Vec<String>> = found.iter().map(|b| names(&roll, b)).collect();
+    assert_eq!(
+        found,
+        [
+            vec!["a0", "a1", "a2", "a3", "a4"],
+            vec!["b0", "b1", "b2", "b3"]
+        ]
+    );
+}
+
+#[test]
+fn the_sub_second_decides_the_order_of_frames_that_share_a_second() {
+    let roll = Roll::new("cull-subsec");
+    let scene = shoot::scene(4);
+    roll.shoot("late", &scene, CANON, "2026:10:04 08:04:58", "9");
+    roll.shoot("early", &scene, CANON, "2026:10:04 08:04:58", "1");
+    roll.shoot("middle", &scene, CANON, "2026:10:04 08:04:58", "5");
+    roll.measured();
+    let found = roll.bursts(&Faces::default());
+    assert_eq!(names(&roll, &found[0]), ["early", "middle", "late"]);
+}
+
+#[test]
+fn two_cameras_shooting_the_same_scene_at_once_are_not_one_burst() {
+    let roll = Roll::new("cull-cameras");
+    let scene = shoot::scene(5);
+    roll.shoot("a1", &scene, CANON, "2026:10:04 08:04:58", "1");
+    roll.shoot("b1", &scene, SONY, "2026:10:04 08:04:58", "2");
+    roll.shoot("a2", &scene, CANON, "2026:10:04 08:04:58", "3");
+    roll.shoot("b2", &scene, SONY, "2026:10:04 08:04:58", "4");
+    roll.measured();
+    let found = roll.bursts(&Faces::default());
+    let found: Vec<Vec<String>> = found.iter().map(|b| names(&roll, b)).collect();
+    assert_eq!(found, [vec!["a1", "a2"], vec!["b1", "b2"]]);
+}
+
+#[test]
+fn photos_with_no_capture_time_are_never_a_burst_however_alike() {
+    let roll = Roll::new("cull-untimed");
+    let scene = shoot::scene(6);
+    roll.dir.write("photos/x1.jpg", &shoot::jpeg(&scene, None));
+    roll.dir.write("photos/x2.jpg", &shoot::jpeg(&scene, None));
+    roll.shoot("t1", &scene, CANON, "2026:10:04 08:04:58", "1");
+    roll.measured();
+    assert!(roll.bursts(&Faces::default()).is_empty());
+}
+
+#[test]
+fn the_same_scene_hours_apart_is_not_a_burst() {
+    let roll = Roll::new("cull-hours");
+    let scene = shoot::scene(7);
+    roll.shoot("morning", &scene, CANON, "2026:10:04 08:04:58", "1");
+    roll.shoot("noon", &scene, CANON, "2026:10:04 12:04:58", "1");
+    roll.measured();
+    assert!(roll.bursts(&Faces::default()).is_empty());
+}
+
+#[test]
+fn a_pass_stopped_part_way_resumes_without_measuring_again() {
+    let roll = Roll::new("cull-resume");
+    burst_of_five(&roll, 1, "a", CANON, "2026:10:04 08:04:58");
+    let stop = AtomicBool::new(false);
+    let stopped = {
+        let mut culler = Culler::open(&roll.cache).unwrap();
+        culler
+            .measure(&roll.photos(), 1, &stop, |progress| {
+                if progress.done >= 2 {
+                    stop.store(true, Ordering::Relaxed);
+                }
+            })
+            .unwrap()
+    };
+    assert!(stopped.done >= 2 && stopped.done < 5, "{stopped:?}");
+    let partial = roll.log_len();
+    let resumed = roll.measured();
+    assert_eq!((resumed.done, resumed.failed), (5, 0));
+    assert!(roll.log_len() > partial);
+    let whole = roll.log_len();
+    let again = roll.measured();
+    assert_eq!((again.done, again.failed), (5, 0));
+    assert_eq!(roll.log_len(), whole, "nothing was measured twice");
+    assert_eq!(roll.bursts(&Faces::default()).len(), 1);
+}
+
+#[test]
+fn a_pass_stopped_before_it_starts_measures_nothing() {
+    let roll = Roll::new("cull-stopped");
+    burst_of_five(&roll, 1, "a", CANON, "2026:10:04 08:04:58");
+    let done = roll.pass(&AtomicBool::new(true), |_| {});
+    assert_eq!(done.done, 0);
+    assert!(roll.bursts(&Faces::default()).is_empty());
+}
+
+#[test]
+fn moving_a_photo_does_not_measure_it_again() {
+    let roll = Roll::new("cull-moved");
+    burst_of_five(&roll, 1, "a", CANON, "2026:10:04 08:04:58");
+    roll.measured();
+    let whole = roll.log_len();
+    fs::rename(
+        roll.dir.path().join("photos/a0.jpg"),
+        roll.dir.path().join("photos/renamed.jpg"),
+    )
+    .unwrap();
+    roll.measured();
+    assert_eq!(roll.log_len(), whole);
+    assert_eq!(roll.bursts(&Faces::default()).len(), 1);
+}
+
+#[test]
+fn changing_a_photos_content_measures_it_again() {
+    let roll = Roll::new("cull-changed");
+    burst_of_five(&roll, 1, "a", CANON, "2026:10:04 08:04:58");
+    roll.measured();
+    let before = roll.log_len();
+    let sharp = shoot::scene(1);
+    // The soft last frame becomes the sharp one.
+    roll.shoot("a4", &sharp, CANON, "2026:10:04 08:04:58", "8");
+    roll.shoot(
+        "a2",
+        &shoot::blurred(&sharp, 4.0),
+        CANON,
+        "2026:10:04 08:04:58",
+        "4",
+    );
+    roll.measured();
+    assert!(roll.log_len() > before);
+    let found = roll.bursts(&Faces::default());
+    assert_eq!(found[0].ranking.verdict, Verdict::Suggest(4));
+    assert_eq!(found[0].ranking.marks[2], Mark::Soft);
+}
+
+#[test]
+fn a_damaged_file_is_skipped_and_the_pass_goes_on() {
+    let roll = Roll::new("cull-damaged");
+    burst_of_five(&roll, 1, "a", CANON, "2026:10:04 08:04:58");
+    roll.dir.write(
+        "photos/broken.jpg",
+        b"\xff\xd8\xff\xe0 not a picture at all",
+    );
+    roll.dir.write("photos/empty.jpg", b"");
+    let done = roll.measured();
+    assert_eq!((done.total, done.done, done.failed), (7, 7, 2));
+    let found = roll.bursts(&Faces::default());
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].frames.len(), 5);
+    let again = roll.measured();
+    assert_eq!(
+        again.failed, 2,
+        "they are tried again, not remembered as good"
+    );
+}
+
+#[test]
+fn a_file_that_vanished_before_it_was_measured_is_counted_not_fatal() {
+    let roll = Roll::new("cull-vanished");
+    burst_of_five(&roll, 1, "a", CANON, "2026:10:04 08:04:58");
+    let photos = roll.photos();
+    fs::remove_file(roll.dir.path().join("photos/a1.jpg")).unwrap();
+    let mut culler = Culler::open(&roll.cache).unwrap();
+    let done = culler
+        .measure(&photos, 2, &AtomicBool::new(false), |_| {})
+        .unwrap();
+    assert_eq!((done.done, done.failed), (5, 1));
+}
+
+#[test]
+fn a_preview_too_small_to_judge_is_grouped_but_not_ranked() {
+    let roll = Roll::new("cull-small");
+    let small = image::imageops::resize(
+        &shoot::scene(8),
+        640,
+        448,
+        image::imageops::FilterType::Triangle,
+    );
+    for i in 0..3 {
+        roll.shoot(
+            &format!("s{i}"),
+            &small,
+            CANON,
+            "2026:10:04 08:04:58",
+            &format!("{i}"),
+        );
+    }
+    roll.measured();
+    let found = roll.bursts(&Faces::default());
+    assert_eq!(found[0].frames.len(), 3);
+    assert_eq!(found[0].ranking.verdict, Verdict::Unjudged);
+    assert!(
+        found[0]
+            .ranking
+            .marks
+            .iter()
+            .all(|mark| *mark == Mark::Left(Skip::TooSmall))
+    );
+}
+
+fn face_at(x: f32) -> Sighting {
+    Sighting {
+        kind: Kind::Person,
+        rect: Rect {
+            x,
+            y: 0.25,
+            width: 0.25,
+            height: 0.3,
+        },
+        score: 0.9,
+        embedding: None,
+    }
+}
+
+/// Tells the sightings of `dir` that every photo of `roll` has a face where the sharp one
+/// has its detail.
+fn see_faces(roll: &Roll, dir: &Path, model: PeopleModel) {
+    let mut keys = PhotoKeys::open(dir).unwrap();
+    let mut seen = Sightings::open(dir, Subject::People(model)).unwrap();
+    for photo in roll.photos() {
+        let key = keys.key(photo.primary().path()).unwrap();
+        seen.insert(key, vec![face_at(0.1)]).unwrap();
+    }
+}
+
+#[test]
+fn faces_found_by_people_recognition_are_what_the_burst_is_judged_by() {
+    let roll = Roll::new("cull-faces");
+    burst_of_five(&roll, 1, "a", CANON, "2026:10:04 08:04:58");
+    roll.measured();
+    let sightings = roll.dir.path().join("sightings");
+    see_faces(&roll, &sightings, PeopleModel::Small);
+    let on = Recognition {
+        people: Some(PeopleModel::Small),
+        ..Recognition::default()
+    };
+    let found = roll.bursts(&Faces::read(&sightings, &on));
+    assert_eq!(found[0].ranking.basis, Basis::Faces);
+    let off = roll.bursts(&Faces::read(&sightings, &Recognition::default()));
+    assert_eq!(off[0].ranking.basis, Basis::Regions, "people are off");
+    let other = Recognition {
+        people: Some(PeopleModel::Large),
+        ..Recognition::default()
+    };
+    let none = roll.bursts(&Faces::read(&sightings, &other));
+    assert_eq!(
+        none[0].ranking.basis,
+        Basis::Regions,
+        "that model saw nothing"
+    );
+}
+
+#[test]
+fn reading_faces_leaves_the_files_of_a_look_going_on_exactly_as_they_are() {
+    let roll = Roll::new("cull-readonly");
+    burst_of_five(&roll, 1, "a", CANON, "2026:10:04 08:04:58");
+    let sightings = roll.dir.path().join("sightings");
+    see_faces(&roll, &sightings, PeopleModel::Small);
+    let file = sightings.join("people-small.log");
+    let mut torn = OpenOptions::new().append(true).open(&file).unwrap();
+    torn.write_all(&[9, 0, 0, 0, 1, 2, 3, 4, 5]).unwrap();
+    drop(torn);
+    let before = fs::read(&file).unwrap();
+    let on = Recognition {
+        people: Some(PeopleModel::Small),
+        pets: true,
+        ..Recognition::default()
+    };
+    Faces::read(&sightings, &on);
+    assert_eq!(fs::read(&file).unwrap(), before);
+    assert!(!sightings.join("pets.log").exists(), "nothing was created");
+}
+
+#[test]
+fn a_missing_sightings_folder_is_no_faces_and_not_an_error() {
+    let roll = Roll::new("cull-nofaces");
+    let on = Recognition {
+        people: Some(PeopleModel::Small),
+        pets: true,
+        ..Recognition::default()
+    };
+    let _ = Faces::read(&roll.dir.path().join("never-made"), &on);
+}
+
+#[test]
+fn measures_survive_a_torn_end_and_a_file_of_another_kind_is_started_over() {
+    let roll = Roll::new("cull-torn");
+    burst_of_five(&roll, 1, "a", CANON, "2026:10:04 08:04:58");
+    roll.measured();
+    let log = roll.cache.join("measures.log");
+    let mut torn = OpenOptions::new().append(true).open(&log).unwrap();
+    torn.write_all(&[200, 0, 0, 0, 7, 7, 7, 7, 1, 2, 3])
+        .unwrap();
+    drop(torn);
+    let whole = roll.measured();
+    assert_eq!(whole.failed, 0);
+    assert_eq!(roll.bursts(&Faces::default()).len(), 1);
+
+    fs::write(&log, b"some other program's file, longer than a magic").unwrap();
+    roll.measured();
+    assert_eq!(roll.bursts(&Faces::default()).len(), 1);
+}
+
+#[test]
+fn a_thousand_photos_are_measured_and_grouped_in_the_order_they_were_shot() {
+    let roll = Roll::new("cull-many");
+    let small = shoot::scene(9);
+    let small = image::imageops::resize(&small, 200, 140, image::imageops::FilterType::Triangle);
+    let bytes = |second: usize, tenth: usize| {
+        shoot::jpeg(
+            &small,
+            Some(&Exif {
+                make: CANON.0,
+                model: CANON.1,
+                date: &format!("2026:10:04 08:{:02}:{:02}", second / 60, second % 60),
+                subsec: &tenth.to_string(),
+            }),
+        )
+    };
+    for i in 0..1000 {
+        roll.dir
+            .write(&format!("photos/p{i:04}.jpg"), &bytes(i / 5 * 4, i % 5));
+    }
+    let done = roll.measured();
+    assert_eq!((done.total, done.failed), (1000, 0));
+    let found = roll.bursts(&Faces::default());
+    assert_eq!(found.len(), 200, "five frames a burst");
+    assert!(found.iter().all(|b| b.frames.len() == 5));
+}

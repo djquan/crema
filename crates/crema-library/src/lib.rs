@@ -3,6 +3,7 @@
 
 mod border;
 mod config;
+mod culling;
 mod export;
 mod models;
 mod organization;
@@ -22,6 +23,7 @@ pub use config::{
     MetadataPolicy, UnknownSettings, WindowPlacement, default_export_folder,
 };
 pub use crema_vision::Species;
+pub use culling::{Burst, Culler, Faces};
 pub use export::{
     ExportItem, ExportSettings, NameFields, NamePattern, PatternError, contained, develop,
     export_batch, extension, write_new,
