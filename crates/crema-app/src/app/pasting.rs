@@ -31,10 +31,12 @@ pub(super) struct Pasted {
     after: EditParams,
 }
 
-/// What plain Paste carries: everything but crop and rotation, which belong to each picture.
+/// What plain Paste carries: everything but crop, rotation, and masks, which belong to what
+/// is in each picture.
 const PASTE: [bool; Section::ALL.len()] = {
     let mut sections = [true; Section::ALL.len()];
     sections[Section::Crop as usize] = false;
+    sections[Section::Masks as usize] = false;
     sections
 };
 
@@ -70,7 +72,7 @@ impl App {
         }
     }
 
-    /// Opens Paste Special with the sections the copy has on checked, except crop, and
+    /// Opens Paste Special with the sections the copy has on checked, except crop and masks, and
     /// White Balance unchecked when the copy came from a RAW and goes onto a JPEG, or the
     /// other way.
     pub(super) fn open_paste_special(&mut self) -> Vec<Effect> {

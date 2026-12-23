@@ -1,0 +1,5 @@
+ts	phase	decision	why	evidence	result
+2026-12-23T01:49:09Z	frame	Build masks, culling, lens correction as three separable units	They share only the panel list, message routing, and README	.audit/masks-culling-lens-plan.md	in progress
+2026-12-23T01:49:09Z	design	Masks are a module of EditParams reusing Tone, Enhance, WhiteBalance	Sidecar merge, paste, and reset already walk modules	crates/crema-core/src/edit.rs	chosen over a top-level list
+2026-12-23T01:49:09Z	design	No new sidecar version for masks	merge_edits keeps modules it does not know	crates/crema-io/src/xmp/edits.rs	chosen
+2026-12-23T01:49:09Z	design	Lens correction at decode, not in the pipeline	It is on by default, so a pipeline warp would cost every slider step	crates/crema-io/src/decode.rs correct_shading	chosen

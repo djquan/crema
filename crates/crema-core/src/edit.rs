@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::Masks;
+
 /// The whole non-destructive edit of one asset, one module per panel section. The default
 /// is the identity: every module disabled, every parameter neutral. Modules equal to their
 /// default are not serialized, and missing fields deserialize to their defaults, so a stored
@@ -29,13 +31,15 @@ pub struct EditParams {
     pub split_toning: Module<SplitToning>,
     #[serde(skip_serializing_if = "is_default")]
     pub vignette: Module<Vignette>,
+    #[serde(skip_serializing_if = "is_default")]
+    pub masks: Module<Masks>,
 }
 
 impl EditParams {
     /// The stored name of each module, in panel order. A stored edit holds one table per
     /// module under these keys; anything else in it belongs to a newer Crema and is kept as
     /// it is when a module is rewritten.
-    pub const MODULE_KEYS: [&str; 11] = [
+    pub const MODULE_KEYS: [&str; 12] = [
         "geometry",
         "white_balance",
         "tone",
@@ -47,10 +51,11 @@ impl EditParams {
         "black_white",
         "split_toning",
         "vignette",
+        "masks",
     ];
 
     /// Each module's enable checkbox, in panel order.
-    pub fn enabled(&self) -> [bool; 11] {
+    pub fn enabled(&self) -> [bool; 12] {
         [
             self.geometry.enabled,
             self.white_balance.enabled,
@@ -63,6 +68,7 @@ impl EditParams {
             self.black_white.enabled,
             self.split_toning.enabled,
             self.vignette.enabled,
+            self.masks.enabled,
         ]
     }
 
@@ -72,7 +78,7 @@ impl EditParams {
     }
 }
 
-fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+pub(crate) fn is_default<T: Default + PartialEq>(value: &T) -> bool {
     *value == T::default()
 }
 
@@ -398,7 +404,7 @@ mod tests {
 
     #[test]
     fn default_disables_every_module() {
-        assert_eq!(EditParams::default().enabled(), [false; 11]);
+        assert_eq!(EditParams::default().enabled(), [false; 12]);
         assert!(!EditParams::default().any_enabled());
     }
 
@@ -466,7 +472,8 @@ mod tests {
         every_module.black_white.enabled = true;
         every_module.split_toning.enabled = true;
         every_module.vignette.enabled = true;
-        assert_eq!(every_module.enabled(), [true; 11]);
+        every_module.masks.enabled = true;
+        assert_eq!(every_module.enabled(), [true; 12]);
         let table = toml::Table::try_from(&every_module).unwrap();
         let mut keys: Vec<&str> = table.keys().map(String::as_str).collect();
         keys.sort_unstable();

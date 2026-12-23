@@ -4,8 +4,9 @@
 use std::time::{Duration, Instant};
 
 use crema_core::{
-    BlackWhite, CurvePoint, Curves, Detail, EditParams, Enhance, Hsl, HslBand, LinearImage, Module,
-    SplitToning, Tone, Vignette, WhiteBalance,
+    BlackWhite, Brush, CurvePoint, Curves, Detail, EditParams, Enhance, Hsl, HslBand,
+    LinearGradient, LinearImage, Mask, MaskShape, Masks, Module, RadialGradient, SplitToning,
+    Stroke, Tone, Vignette, WhiteBalance,
 };
 use crema_pipeline::{OutputSpec, Pyramid, render, render16};
 
@@ -91,6 +92,60 @@ fn everything() -> EditParams {
     }
 }
 
+/// The kernel modules and a sky gradient, a lit face, and a subject painted in twenty strokes.
+fn masked() -> EditParams {
+    let strokes = (0..20)
+        .map(|s| Stroke {
+            erase: s % 5 == 4,
+            radius: 0.04,
+            feather: 0.5,
+            strength: 1.0,
+            points: (0..60)
+                .map(|p| {
+                    let t = p as f32 / 60.0;
+                    [
+                        0.3 + 0.4 * t,
+                        0.2 + 0.03 * s as f32 + 0.02 * (t * 20.0).sin(),
+                    ]
+                })
+                .collect(),
+        })
+        .collect();
+    let shapes = [
+        MaskShape::Linear(LinearGradient {
+            full: [0.5, 0.1],
+            none: [0.5, 0.5],
+        }),
+        MaskShape::Radial(RadialGradient {
+            center: [0.4, 0.4],
+            radius: [0.2, 0.25],
+            angle_deg: 20.0,
+            feather: 0.5,
+        }),
+        MaskShape::Brush(Brush { strokes }),
+    ];
+    let list = shapes
+        .into_iter()
+        .map(|shape| Mask {
+            tone: Tone {
+                exposure_ev: 0.5,
+                shadows: 0.2,
+                ..Tone::default()
+            },
+            enhance: Enhance {
+                contrast: 0.2,
+                saturation: 0.2,
+                ..Enhance::default()
+            },
+            ..Mask::new(shape)
+        })
+        .collect();
+    EditParams {
+        masks: on(Masks { list }),
+        ..kernel_edits()
+    }
+}
+
 fn best_of<T>(runs: usize, mut f: impl FnMut() -> T) -> Duration {
     (0..runs)
         .map(|_| {
@@ -119,6 +174,7 @@ fn time_full_and_proxy_renders() {
     let cases = [
         ("identity", EditParams::default()),
         ("kernel modules + vignette", kernel_edits()),
+        ("kernel modules + vignette + 3 masks", masked()),
         ("every module incl. clarity, sharpen, b&w", everything()),
     ];
     for (name, edits) in &cases {
@@ -126,6 +182,9 @@ fn time_full_and_proxy_renders() {
         eprintln!("full 8-bit, {name}: {t:?}");
         let t = best_of(10, || render(proxy, edits, OutputSpec::Full));
         eprintln!("1/8 proxy 8-bit, {name}: {t:?}");
+        let half = &pyramid.levels()[2];
+        let t = best_of(10, || render(half, edits, OutputSpec::LongEdge(1600)));
+        eprintln!("1/4 proxy to 1600 long edge, {name}: {t:?}");
     }
     let t = best_of(2, || render16(full, &everything(), OutputSpec::Full));
     eprintln!("full 16-bit, every module: {t:?}");

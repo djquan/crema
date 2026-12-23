@@ -2,9 +2,9 @@ mod common;
 
 use common::{Rng, exact_srgb, noise_image};
 use crema_core::{
-    BaseLook, BlackWhite, CropRect, Curve, CurvePoint, Curves, Detail, EditParams, Enhance,
-    Geometry, Hsl, HslBand, Levels, LinearImage, Module, Referred, Rotation, SplitToning, Tone,
-    Vignette, WhiteBalance,
+    BaseLook, BlackWhite, Brush, CropRect, Curve, CurvePoint, Curves, Detail, EditParams, Enhance,
+    Geometry, Hsl, HslBand, Levels, LinearGradient, LinearImage, Mask, MaskShape, Masks, Module,
+    RadialGradient, Referred, Rotation, SplitToning, Stroke, Tone, Vignette, WhiteBalance,
 };
 use crema_pipeline::{
     Kernel, OutputSpec, Part, Window, auto_white_balance, base_look, curve_values, export16,
@@ -145,11 +145,67 @@ fn random_edits(rng: &mut Rng) -> EditParams {
             roundness: wild(rng, -0.2, 1.2),
             feather: wild(rng, -0.2, 1.2),
         }),
+        masks: on(Masks {
+            list: (0..rng.below(4)).map(|_| random_mask(rng)).collect(),
+        }),
     };
     if rng.chance(0.2) {
         edits.black_white.enabled = false;
     }
     edits
+}
+
+fn random_mask(rng: &mut Rng) -> Mask {
+    let wild = |rng: &mut Rng, lo: f32, hi: f32| {
+        if rng.chance(0.02) {
+            [f32::NAN, f32::INFINITY, -1e9, 1e9][rng.below(4) as usize]
+        } else {
+            rng.range(lo, hi)
+        }
+    };
+    let point = |rng: &mut Rng| [wild(rng, -0.2, 1.2), wild(rng, -0.2, 1.2)];
+    let shape = match rng.below(3) {
+        0 => MaskShape::Linear(LinearGradient {
+            full: point(rng),
+            none: point(rng),
+        }),
+        1 => MaskShape::Radial(RadialGradient {
+            center: point(rng),
+            radius: [wild(rng, 0.0, 0.8), wild(rng, 0.0, 0.8)],
+            angle_deg: wild(rng, -400.0, 400.0),
+            feather: wild(rng, -0.2, 1.2),
+        }),
+        _ => MaskShape::Brush(Brush {
+            strokes: (0..rng.below(4))
+                .map(|_| Stroke {
+                    erase: rng.chance(0.3),
+                    radius: wild(rng, -0.05, 0.4),
+                    feather: wild(rng, -0.2, 1.2),
+                    strength: wild(rng, -0.2, 1.2),
+                    points: (0..rng.below(6)).map(|_| point(rng)).collect(),
+                })
+                .collect(),
+        }),
+    };
+    Mask {
+        enabled: rng.chance(0.9),
+        inverted: rng.chance(0.3),
+        white_balance: WhiteBalance {
+            temperature_k: wild(rng, 1000.0, 30000.0),
+            tint: wild(rng, -1.5, 1.5),
+        },
+        tone: Tone {
+            exposure_ev: wild(rng, -6.0, 6.0),
+            shadows: wild(rng, -1.2, 1.2),
+            ..Tone::default()
+        },
+        enhance: Enhance {
+            contrast: wild(rng, -1.2, 1.2),
+            saturation: wild(rng, -1.2, 1.2),
+            ..Enhance::default()
+        },
+        ..Mask::new(shape)
+    }
 }
 
 /// Looks to anchor scene-referred renders on: the default and one unlike it, so no test
@@ -843,7 +899,7 @@ fn disabled_modules_are_bit_identical_to_omitting_them() {
         );
 
         let full = random_edits(&mut rng);
-        for module in 0..11 {
+        for module in 0..EditParams::MODULE_KEYS.len() {
             let mut disabled = full.clone();
             *enabled_flags(&mut disabled)[module] = false;
             let mut omitted = disabled.clone();
@@ -856,7 +912,7 @@ fn disabled_modules_are_bit_identical_to_omitting_them() {
     }
 }
 
-fn enabled_flags(e: &mut EditParams) -> [&mut bool; 11] {
+fn enabled_flags(e: &mut EditParams) -> [&mut bool; 12] {
     [
         &mut e.geometry.enabled,
         &mut e.white_balance.enabled,
@@ -869,6 +925,7 @@ fn enabled_flags(e: &mut EditParams) -> [&mut bool; 11] {
         &mut e.black_white.enabled,
         &mut e.split_toning.enabled,
         &mut e.vignette.enabled,
+        &mut e.masks.enabled,
     ]
 }
 
@@ -885,7 +942,8 @@ fn reset_module(e: &mut EditParams, module: usize) {
         7 => e.hsl = d.hsl,
         8 => e.black_white = d.black_white,
         9 => e.split_toning = d.split_toning,
-        _ => e.vignette = d.vignette,
+        10 => e.vignette = d.vignette,
+        _ => e.masks = d.masks,
     }
 }
 

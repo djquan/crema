@@ -48,7 +48,58 @@ pub enum MergeError {
 
 #[cfg(test)]
 mod tests {
+    use crema_core::{Brush, LinearGradient, Mask, MaskShape, Masks, Module, Stroke};
+
     use super::*;
+
+    fn masked(shapes: Vec<MaskShape>) -> EditParams {
+        EditParams {
+            masks: Module {
+                enabled: true,
+                params: Masks {
+                    list: shapes.into_iter().map(Mask::new).collect(),
+                },
+            },
+            ..EditParams::default()
+        }
+    }
+
+    #[test]
+    fn masks_round_trip_and_store_only_what_was_set() {
+        let mut edits = masked(vec![
+            MaskShape::Linear(LinearGradient {
+                full: [0.5, 0.1],
+                none: [0.5, 0.45],
+            }),
+            MaskShape::Brush(Brush {
+                strokes: vec![Stroke {
+                    erase: false,
+                    radius: 0.05,
+                    feather: 0.5,
+                    strength: 1.0,
+                    points: vec![[0.1234, 0.5], [0.2, 0.61]],
+                }],
+            }),
+        ]);
+        edits.masks.params.list[0].tone.exposure_ev = -0.7;
+        edits.masks.params.list[1].inverted = true;
+        let text = encode_edits(&edits).unwrap();
+        assert_eq!(decode_edits(&text).unwrap(), edits);
+        assert_eq!(text.matches(".tone]").count(), 1, "{text}");
+        assert!(!text.contains("enhance"), "{text}");
+        assert!(text.contains("0.1234"), "{text}");
+        assert!(!text.contains("0.12340"), "{text}");
+    }
+
+    #[test]
+    fn a_mask_of_a_kind_this_build_does_not_know_is_refused_not_dropped() {
+        let stored = "[masks]\nenabled = true\n[[masks.params.list]]\n[masks.params.list.shape.subject]\nmodel = 1\n";
+        assert!(decode_edits(stored).is_err());
+        assert!(matches!(
+            merge_edits(stored, &masked(Vec::new())),
+            Err(MergeError::Unreadable(_))
+        ));
+    }
 
     #[test]
     fn round_trips_non_default_edits() {

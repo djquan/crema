@@ -52,6 +52,10 @@ macro_rules! section_module {
                 let $m = $($borrow)+ $e.vignette;
                 $body
             }
+            Section::Masks => {
+                let $m = $($borrow)+ $e.masks;
+                $body
+            }
         }
     };
 }
@@ -70,10 +74,11 @@ pub enum Section {
     BlackWhite,
     SplitToning,
     Vignette,
+    Masks,
 }
 
 impl Section {
-    pub const ALL: [Section; 11] = [
+    pub const ALL: [Section; 12] = [
         Section::Crop,
         Section::WhiteBalance,
         Section::Tone,
@@ -85,6 +90,7 @@ impl Section {
         Section::BlackWhite,
         Section::SplitToning,
         Section::Vignette,
+        Section::Masks,
     ];
 
     pub fn index(self) -> usize {
@@ -104,6 +110,7 @@ impl Section {
             Section::BlackWhite => "Black & White",
             Section::SplitToning => "Split Toning",
             Section::Vignette => "Vignette",
+            Section::Masks => "Masks",
         }
     }
 
@@ -121,6 +128,7 @@ impl Section {
             Section::BlackWhite => "bw",
             Section::SplitToning => "split",
             Section::Vignette => "vignette",
+            Section::Masks => "masks",
         }
     }
 
@@ -146,6 +154,7 @@ impl Section {
             Section::BlackWhite => to.black_white = from.black_white.clone(),
             Section::SplitToning => to.split_toning = from.split_toning.clone(),
             Section::Vignette => to.vignette = from.vignette.clone(),
+            Section::Masks => to.masks = from.masks.clone(),
         }
     }
 
@@ -168,7 +177,7 @@ impl Section {
             Section::Enhance => vec![Deepen, Lighten, Contrast, Saturation, Vibrancy],
             Section::Detail => vec![Clarity, Sharpen],
             Section::Levels => vec![Black, White, Gamma],
-            Section::Curves => Vec::new(),
+            Section::Curves | Section::Masks => Vec::new(),
             Section::Hsl => HslPart::ALL
                 .iter()
                 .map(|&part| Hsl(hsl_band, part))
@@ -528,7 +537,7 @@ mod tests {
             assert_eq!(section.index(), i);
             let mut e = EditParams::default();
             section.set_enabled(&mut e, true);
-            let mut expected = [false; 11];
+            let mut expected = [false; Section::ALL.len()];
             expected[i] = true;
             assert_eq!(e.enabled(), expected, "{section:?}");
             assert!(section.enabled(&e));

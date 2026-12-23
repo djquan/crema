@@ -10,6 +10,7 @@ mod kernel;
 mod local;
 mod look;
 mod lut;
+mod mask;
 mod output;
 mod param;
 mod pyramid;
@@ -26,6 +27,7 @@ pub use geometry::orient;
 pub use kernel::Kernel;
 pub use look::apply as base_look;
 pub use lut::{BAND_CENTERS, hue_saturation};
+pub use mask::{MOST_POINTS, Place, show_mask};
 pub use output::{ClipMask, Histogram};
 pub use pyramid::Pyramid;
 
@@ -153,7 +155,7 @@ pub fn frame_size(width: u32, height: u32, edits: &EditParams, spec: OutputSpec)
     spec.size(w, h)
 }
 
-/// Geometry, resize, the fused kernel, then clarity, sharpen, and vignette, computed only for
+/// Geometry, resize, the fused kernel, masks, then clarity, sharpen, and vignette, computed only for
 /// `window` of a `frame`-sized output plus the margin detail needs. Borrows the source when
 /// nothing changes it.
 ///
@@ -189,13 +191,14 @@ fn linear<'a>(
             Cow::Owned(resample::resize_part(&part, rect, shaped, fw, fh, outer))
         }
     };
-    finish(placed, edits, frame, outer, window)
+    finish(placed, src.size, edits, frame, outer, window)
 }
 
-/// The kernel, detail, and vignette over `image`, which holds `outer` of a `frame`-sized
-/// output, cut to `window`.
+/// The kernel, masks, detail, and vignette over `image`, which holds `outer` of a
+/// `frame`-sized output of a `source`-sized picture, cut to `window`.
 fn finish<'a>(
     mut image: Cow<'a, LinearImage>,
+    source: (u32, u32),
     edits: &EditParams,
     frame: (u32, u32),
     outer: Window,
@@ -205,6 +208,7 @@ fn finish<'a>(
     if !kernel.is_identity() {
         kernel.apply(image.to_mut());
     }
+    mask::apply(&mut image, source, edits, frame, (outer.x, outer.y));
     if has_detail(edits) {
         local::apply_detail(image.to_mut(), &edits.detail.params, frame.0.max(frame.1));
     }
@@ -414,7 +418,7 @@ pub fn export16(src: LinearImage, edits: &EditParams, spec: OutputSpec) -> Rende
         drop(src);
         placed
     };
-    encode16(&finish(Cow::Owned(image), &edits, frame, all, all))
+    encode16(&finish(Cow::Owned(image), size, &edits, frame, all, all))
 }
 
 fn encode16(image: &LinearImage) -> Render16Output {

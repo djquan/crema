@@ -124,6 +124,7 @@ impl<'a> Evaluator<'a> {
     fn new(image: &'a LinearImage, context: &EditParams) -> Self {
         let mut context = context.clone();
         context.geometry.enabled = false;
+        context.masks.enabled = false;
         Self {
             image,
             context,

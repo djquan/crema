@@ -68,7 +68,11 @@ impl Kernel {
         image
             .pixels
             .par_chunks_mut(image.width as usize)
-            .for_each(|row| self.ops.iter().for_each(|op| op.apply(row)));
+            .for_each(|row| self.apply_row(row));
+    }
+
+    pub(crate) fn apply_row(&self, row: &mut [[f32; 3]]) {
+        self.ops.iter().for_each(|op| op.apply(row));
     }
 }
 
