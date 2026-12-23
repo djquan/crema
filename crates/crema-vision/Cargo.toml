@@ -1,0 +1,19 @@
+[package]
+name = "crema-vision"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+image.workspace = true
+rayon.workspace = true
+rten.workspace = true
+rten-onnx.workspace = true
+rten-tensor.workspace = true
+safetensors.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

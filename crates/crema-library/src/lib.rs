@@ -4,6 +4,7 @@
 mod border;
 mod config;
 mod export;
+mod models;
 mod organization;
 mod pool;
 mod private_dir;
@@ -21,6 +22,7 @@ pub use export::{
     ExportItem, ExportSettings, NameFields, NamePattern, PatternError, contained, develop,
     export_batch, extension, write_new,
 };
+pub use models::{ModelError, ModelFile, ModelStore, PET_FILES, PeopleModel, Recognition};
 pub use pool::{JobPanicked, PoolResults, PriorityPool, Work, panic_message, thumb_workers};
 pub use scan::{
     BATCH_ASSETS, DirBatch, Listing, Problem, Root, ScanWarning, Scanned, Walk, asset_of, scan,

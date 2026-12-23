@@ -41,7 +41,7 @@ GitHub Actions runs `.github/workflows/ci.yml` on pushes to main, on pull reques
 | --- | --- |
 | `lint` | `cargo fmt --check`, and clippy with warnings as errors |
 | `test` | `scripts/ci-test.sh` and `scripts/ci-smoke.sh`, on Linux and macOS |
-| `msrv` | `cargo check` on Rust 1.89 |
+| `msrv` | `cargo check` on Rust 1.94 |
 | `dependencies` | `cargo deny` for licenses, advisories, banned crates, and sources |
 
 `deny.toml` lists six maintenance advisory exceptions for transitive dependencies

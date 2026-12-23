@@ -33,7 +33,7 @@ Run these from the repository root.
 
 - **No C dependencies.** The whole tree stays pure Rust. `unsafe` is forbidden by the workspace lints.
 - **Ask before adding a dependency.** Pick the most used, best maintained option, and check its license. Crema is MIT, so copyleft crates are a decision for the owner. `heic-rs` is pinned with `=` because it is young and parses untrusted input. Moving the pin needs a re-run of the HEIC checks in [docs/testing.md](docs/testing.md).
-- **Respect the crate direction.** `crema-core` depends on no other crema crate. `crema-pipeline` is pure math and does no I/O. File formats belong in `crema-io`, and folders, caches, and batches in `crema-library`. `App::update` reaches disk only through `Effect`s, which the `Shell` runs.
+- **Respect the crate direction.** `crema-core` depends on no other crema crate. `crema-pipeline` is pure math and does no I/O, and `crema-vision` runs models on pixels and does none either. File formats belong in `crema-io`, and folders, caches, and batches in `crema-library`. `App::update` reaches disk only through `Effect`s, which the `Shell` runs.
 - **Keep `App::update` pure.** It takes a `Message` and returns `Vec<Effect>`, so tests can drive the whole app without a window.
 - **Fix the cause.** A workaround that hides a symptom is not a fix. Delete dead code in the same change, and leave no comment saying where code moved.
 - **Comment only what the code cannot say.** Most functions need one line of `///` or nothing. Write comments as plain statements of why.
@@ -69,6 +69,7 @@ Run these from the repository root.
 | Edit parameters | `crates/crema-core/src/edit.rs` |
 | File naming and pairing | `crates/crema-core/src/asset.rs` |
 | Image math | `crates/crema-pipeline/src/` |
+| Recognition | `crates/crema-vision/src/`, `crates/crema-library/src/models.rs` |
 | Decoding | `crates/crema-io/src/decode.rs`, `heic.rs`, `sps.rs` |
 | Sidecars | `crates/crema-io/src/xmp/` |
 | Export encoding | `crates/crema-io/src/export.rs`, `crates/crema-library/src/export.rs` |

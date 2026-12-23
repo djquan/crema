@@ -5,7 +5,7 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.94"
 publish = false
 license = "MIT"
 
@@ -14,6 +14,7 @@ crema-core = { path = "crates/crema-core" }
 crema-pipeline = { path = "crates/crema-pipeline" }
 crema-io = { path = "crates/crema-io" }
 crema-library = { path = "crates/crema-library" }
+crema-vision = { path = "crates/crema-vision" }
 
 iced = "0.14"
 rawler = "0.8"
@@ -29,6 +30,14 @@ toml = "1.1"
 trash = "5.2"
 blake3 = { version = "1.8", features = ["pure"] }
 unicode-normalization = "0.1"
+# Dropout, which SFace's file still names, is behind `random`.
+rten = { version = "0.28", default-features = false, features = ["onnx_format", "random"] }
+rten-onnx = "0.28"
+rten-tensor = "0.28"
+safetensors = "0.8"
+# Downloads go through rustls with Graviola, the one provider that needs no C compiler.
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls-graviola = "0.4"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

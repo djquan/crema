@@ -30,7 +30,7 @@ A RAW and a JPEG with the same name form one asset unless the JPEG already has i
 
 ## Build and run
 
-You need a Rust toolchain, version 1.89 or newer. There are no C dependencies.
+You need a Rust toolchain, version 1.94 or newer. There are no C dependencies.
 
 ```bash
 cargo build --release
@@ -158,7 +158,8 @@ The workspace has six crates:
 | `crema-core` | Assets, ratings, flags, keywords, edits, and queries, with no other crema dependency |
 | `crema-pipeline` | The image math, with no I/O |
 | `crema-io` | Decoders, sidecars, metadata, and export encoding |
-| `crema-library` | Folder scans, thumbnails, organization, settings, and batch export |
+| `crema-vision` | Face and animal recognition, without files or network |
+| `crema-library` | Folder scans, thumbnails, organization, settings, batch export, and recognition models |
 | `crema-app` | The Iced desktop app |
 | `crema-cli` | The `crema` command |
 

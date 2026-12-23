@@ -6,6 +6,7 @@ Crema is six crates with one idea behind them: the picture on disk never changes
 flowchart TD
     app[crema-app<br/>iced GUI] --> library[crema-library<br/>scan, thumbnails, config, export]
     cli[crema-cli] --> library
+    library --> vision[crema-vision<br/>faces and animals]
     library --> io[crema-io<br/>decode, EXIF, XMP, encode]
     library --> pipeline[crema-pipeline<br/>image math]
     io --> core[crema-core<br/>shared types]
@@ -14,7 +15,7 @@ flowchart TD
 
 The arrows show the main direction of use, and the app and the CLI also call the lower crates directly. Nothing points upward.
 
-`crema-core` holds the types everyone shares: `Asset`, `EditParams`, `Rating`, `Flag`, and undo history. `crema-pipeline` is pure math, so it can be tested without a file. `crema-io` is the boundary with the filesystem and with every parser that handles untrusted bytes. `crema-library` adds folders, caches, and batches. The CLI and the app sit on top and share all of it, which is why `crema render` and the app's export can produce identical bytes.
+`crema-core` holds the types everyone shares: `Asset`, `EditParams`, `Rating`, `Flag`, and undo history. `crema-pipeline` is pure math, so it can be tested without a file. `crema-io` is the boundary with the filesystem and with every parser that handles untrusted bytes. `crema-vision` finds and compares faces and animals in a decoded picture; it reads no files and uses no network. `crema-library` adds folders, caches, batches, and the recognition models. `crema-library/src/models.rs` is the only code that uses the network, and it runs only when the user asks for a model. The CLI and the app sit on top and share all of it, which is why `crema render` and the app's export can produce identical bytes.
 
 ## Why the app is a reducer
 
