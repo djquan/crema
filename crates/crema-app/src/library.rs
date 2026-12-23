@@ -1,7 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::SystemTime;
 
-use crema_core::{Asset, AssetId, AssetMeta, KeywordPath, Metadata, Query, select};
+use crema_core::{Asset, AssetId, AssetMeta, KeywordPath, Metadata, Query, arrange};
 use crema_library::Scanned;
 
 /// One scanned asset and the sidecar mtime its metadata was read at (`None` when it had no
@@ -77,27 +77,31 @@ impl Library {
     }
 
     /// Shows the assets `query` finds among those of the open source, which are the ones
-    /// `belongs` accepts and, in a smart album, its `rules` find.
+    /// `belongs` accepts and, in a smart album, its `rules` find. The `held` ones are shown
+    /// whatever any of these say.
     pub fn requery(
         &mut self,
         query: &Query,
         rules: Option<&Query>,
         belongs: impl Fn(&Asset) -> bool,
+        held: &HashSet<AssetId>,
     ) {
         self.recount_touched();
         let rules = rules.map(Query::filter);
-        let source: Vec<&Asset> = self
+        let keep = query.filter();
+        let mut found = 0;
+        let shown: Vec<&Asset> = self
             .assets
             .iter()
-            .filter(|asset| belongs(asset))
             .filter(|asset| {
-                rules
-                    .as_ref()
-                    .is_none_or(|keep| keep(asset, self.meta.get(&asset.id())))
+                let meta = self.meta.get(&asset.id());
+                let in_source = belongs(asset) && rules.as_ref().is_none_or(|r| r(asset, meta));
+                found += usize::from(in_source);
+                in_source && keep(asset, meta) || held.contains(&asset.id())
             })
             .collect();
-        self.source_total = source.len();
-        self.shown = select(source, &self.meta, query);
+        self.shown = arrange(shown, &self.meta, query);
+        self.source_total = found;
         self.position = self
             .shown
             .iter()
@@ -237,7 +241,7 @@ mod tests {
     fn a_keyword_is_known_for_as_long_as_an_asset_has_it() {
         let mut library = Library::default();
         let known = |library: &mut Library| -> Vec<String> {
-            library.requery(&Query::default(), None, |_| true);
+            library.requery(&Query::default(), None, |_| true, &HashSet::new());
             library.keywords().map(ToString::to_string).collect()
         };
         library.add([

@@ -274,6 +274,116 @@ fn undo_goes_back_one_step_at_a_time_in_the_order_they_were_taken() {
     assert_eq!(h.writes.len(), written, "nothing left to undo");
 }
 
+/// Nothing on the page has the keyboard, and no key changes, opens, or trashes a photo.
+fn assert_keys_do_nothing(h: &mut Harness) {
+    let before: Vec<_> = NAMES.iter().map(|name| h.meta(name).clone()).collect();
+    let written = h.writes.len();
+    for key in ["x", "p", "5", "a", "Enter", "cmd+Backspace"] {
+        h.key(key);
+    }
+    h.send(Message::Action(Action::Trash));
+    let after: Vec<_> = NAMES.iter().map(|name| h.meta(name).clone()).collect();
+    assert_eq!(before, after);
+    assert_eq!(h.writes.len(), written);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog);
+    assert!(matches!(h.app.route, Route::Cull));
+}
+
+#[test]
+fn keys_and_trash_do_nothing_until_a_burst_is_on_the_page() {
+    let mut h = Harness::generated(&NAMES);
+    h.click(4, Mods::NONE);
+    h.key("g");
+    assert_keys_do_nothing(&mut h);
+    tell(&mut h, vec![]);
+    let measured = culler::Heard::Measured {
+        turn: turn(&h),
+        result: Ok(Progress::default()),
+    };
+    h.send(Message::Culled(measured));
+    assert_keys_do_nothing(&mut h);
+    h.key("Escape");
+    assert_eq!(focused(&h), "e.jpg", "the grid has its selection back");
+}
+
+/// All six photos picked, the grid showing picks only, and the page open over them.
+fn bursting_among_picks(bursts: Vec<Burst>) -> Harness {
+    let mut h = Harness::generated(&NAMES);
+    h.key("cmd+a");
+    h.key("p");
+    h.send(Message::Filter(FilterItem::Flagged));
+    h.key("g");
+    tell(&mut h, bursts);
+    h
+}
+
+#[test]
+fn a_frame_the_grid_filter_leaves_out_stays_on_the_page_with_the_keyboard_on_it() {
+    let mut h = bursting_among_picks(vec![
+        burst(&[0, 1, 2], Verdict::Suggest(0)),
+        burst(&[4, 5], Verdict::Suggest(0)),
+    ]);
+    h.key("Right");
+    h.key("Right");
+    h.key("x");
+    assert_eq!(focused(&h), "c.jpg");
+    h.key("x");
+    assert_eq!(h.meta("d.jpg").flag, Flag::Picked, "d is in no burst");
+    assert_eq!(h.meta("c.jpg").flag, Flag::Rejected);
+    h.key("Enter");
+    assert_eq!(h.viewing(), Some("c.jpg".into()));
+    h.key("Escape");
+    assert_eq!(focused(&h), "c.jpg");
+    h.key("Escape");
+    assert_eq!(
+        h.names(),
+        ["a.jpg", "b.jpg", "d.jpg", "e.jpg", "f.jpg"],
+        "the grid shows what its filter says again"
+    );
+}
+
+#[test]
+fn every_tile_of_a_burst_keeps_its_picture_after_the_filter_leaves_it_out() {
+    let mut h = bursting_among_picks(two_bursts());
+    for name in ["a.jpg", "b.jpg", "c.jpg"] {
+        let id = h.id(name);
+        h.send(Message::CellPressed(id));
+        h.key("x");
+    }
+    for name in ["a.jpg", "b.jpg", "c.jpg"] {
+        let id = h.id(name);
+        assert!(h.app.thumbs.contains_key(&id), "{name} has no thumbnail");
+        assert!(h.app.library.position(id).is_some(), "{name}");
+    }
+}
+
+#[test]
+fn a_frame_rated_under_the_unrated_filter_keeps_the_keyboard() {
+    let mut h = Harness::generated(&NAMES);
+    h.send(Message::Filter(FilterItem::Unrated));
+    h.key("g");
+    tell(&mut h, two_bursts());
+    h.key("Right");
+    h.key("Right");
+    h.key("5");
+    h.key("x");
+    assert_eq!(focused(&h), "c.jpg");
+    assert_eq!(h.meta("c.jpg").flag, Flag::Rejected);
+    assert_eq!(flags(&h).iter().filter(|f| **f != Flag::None).count(), 1);
+}
+
+#[test]
+fn a_picture_opened_from_the_page_walks_through_frames_the_filter_leaves_out() {
+    let mut h = bursting_among_picks(two_bursts());
+    h.key("Right");
+    h.key("Enter");
+    h.key("x");
+    assert_eq!(h.viewing(), Some("b.jpg".into()), "it stays open");
+    h.key("Right");
+    h.key("Left");
+    assert_eq!(h.viewing(), Some("b.jpg".into()));
+}
+
 #[test]
 fn a_burst_too_close_to_call_suggests_nothing_and_says_so_when_asked_to_pick_it() {
     let mut h = bursting(two_bursts());

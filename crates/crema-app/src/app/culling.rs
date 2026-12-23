@@ -2,6 +2,7 @@
 //! the sharpest frame suggested. Crema suggests; flags and ratings change only when the
 //! person asks, and every such change can be taken back.
 
+use std::collections::HashSet;
 use std::ops::Range;
 
 use crema_core::cull::{Basis, Mark, Ranking, Skip, Verdict};
@@ -143,7 +144,7 @@ impl App {
                 ..Progress::default()
             }),
             scope,
-            grid: Some((self.scroll_y, self.selection.clone())),
+            grid: Some((self.scroll_y, std::mem::take(&mut self.selection))),
             ..Culling::default()
         };
         self.route = Route::Cull;
@@ -169,25 +170,40 @@ impl App {
 
     /// Leaves the page for the grid, as it was.
     pub(super) fn close_bursts(&mut self) -> Vec<Effect> {
-        let mut effects = self.leave_bursts();
         self.route = Route::Grid;
+        let mut effects = self.leave_bursts();
         effects.extend(self.reveal_focus());
         effects.extend(self.refresh_thumbs());
         effects
     }
 
-    /// Stops the pass and puts the grid's selection and scroll back, if the page is open.
+    /// Stops the pass and puts the grid's selection, scroll, and filter back, if the page, or
+    /// a picture opened from it, was what the window showed.
     pub(super) fn leave_bursts(&mut self) -> Vec<Effect> {
-        if !self.bursts_page() && !self.culling.from_bursts {
+        let Some((scroll, selection)) = self.culling.grid.take() else {
             return Vec::new();
-        }
-        if let Some((scroll, selection)) = self.culling.grid.take() {
-            self.scroll_y = scroll;
-            self.selection = selection;
-        }
+        };
+        self.scroll_y = scroll;
+        self.selection = selection;
+        self.culling.scope.clear();
         self.culling.pass = Pass::Idle;
         self.culling.from_bursts = false;
-        vec![Effect::Cull(Order::Stop)]
+        let mut effects = vec![Effect::Cull(Order::Stop)];
+        effects.extend(self.requery());
+        effects
+    }
+
+    /// The photos the grid's list keeps whatever its filter says: those the page is about,
+    /// so a frame just rejected under a filter for picks stays where it was.
+    pub(super) fn held_for_bursts(&self) -> HashSet<AssetId> {
+        self.culling.scope.iter().copied().collect()
+    }
+
+    /// A press on a tile of the page.
+    pub(super) fn press_frame(&mut self, id: AssetId) {
+        if self.culling.place(id).is_some() {
+            self.selection.select_only(id);
+        }
     }
 
     /// Opens the picture in `id` from the page, noting where Back goes.
@@ -201,9 +217,7 @@ impl App {
         self.culling.from_bursts = false;
         self.scroll_y = self.culling.scroll;
         let mut effects = Vec::new();
-        if let Some(id) = self.selection.focus()
-            && self.culling.place(id).is_none()
-        {
+        if self.burst_focus().is_none() {
             effects.extend(self.focus_first());
         }
         effects.extend(self.reveal_burst_focus());
@@ -242,14 +256,9 @@ impl App {
                 if !self.bursts_page() {
                     return Vec::new();
                 }
-                let focused = self
-                    .selection
-                    .focus()
-                    .is_some_and(|id| self.culling.place(id).is_some());
-                let mut effects = if focused {
-                    Vec::new()
-                } else {
-                    self.focus_first()
+                let mut effects = match self.burst_focus() {
+                    Some(_) => Vec::new(),
+                    None => self.focus_first(),
                 };
                 effects.extend(self.keep_scroll_in_range());
                 effects.extend(self.refresh_thumbs());
@@ -270,7 +279,8 @@ impl App {
         (self.bursts_page() || self.culling.from_bursts) && turn == self.culling.turn
     }
 
-    /// Focuses the first frame of the first burst, when there is one.
+    /// Focuses the first frame of the first burst. With none, nothing has the keyboard, so
+    /// no key reaches a photo that is not on the page.
     fn focus_first(&mut self) -> Vec<Effect> {
         let first = self
             .culling
@@ -282,7 +292,10 @@ impl App {
                 self.selection.select_only(id);
                 self.reveal_burst_focus()
             }
-            None => Vec::new(),
+            None => {
+                self.selection.clear();
+                Vec::new()
+            }
         }
     }
 

@@ -113,27 +113,39 @@ struct Row<'a> {
     modified: Option<SystemTime>,
 }
 
-/// Filters and sorts `assets`. An asset with no entry in `metadata` is undated. Undated
-/// assets sort last in either direction. Ties fall back to name, then path, both ascending,
-/// so the order is total.
+/// Filters and sorts `assets`. An asset with no entry in `metadata` is undated.
 pub fn select<'a>(
     assets: impl IntoIterator<Item = &'a Asset>,
     metadata: &Metadata,
     query: &Query,
 ) -> Vec<AssetId> {
     let keep = query.filter();
+    let kept = assets
+        .into_iter()
+        .filter(|asset| keep(asset, metadata.get(&asset.id())));
+    arrange(kept, metadata, query)
+}
+
+/// Sorts `assets` as `query` asks, whatever its filters say. Undated assets sort last in
+/// either direction. Ties fall back to name, then path, both ascending, so the order is
+/// total.
+pub fn arrange<'a>(
+    assets: impl IntoIterator<Item = &'a Asset>,
+    metadata: &Metadata,
+    query: &Query,
+) -> Vec<AssetId> {
     let mut rows: Vec<Row> = assets
         .into_iter()
-        .filter_map(|asset| {
+        .map(|asset| {
             let id = asset.id();
             let meta = metadata.get(&id);
-            keep(asset, meta).then(|| Row {
+            Row {
                 id,
                 name: lowercase_name(asset.primary()),
                 path: asset.primary().path(),
                 captured: meta.and_then(|m| m.captured),
                 modified: meta.map(|m| m.modified),
-            })
+            }
         })
         .collect();
 

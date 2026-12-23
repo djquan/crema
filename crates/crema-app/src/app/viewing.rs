@@ -517,8 +517,8 @@ impl App {
     /// Leaves the viewer, recording a drag still in progress and what the crop tool
     /// shows.
     pub(super) fn close_viewer(&mut self) -> Vec<Effect> {
-        let mut effects = self.leave_bursts();
-        effects.extend(self.release_viewer());
+        let mut effects = self.release_viewer();
+        effects.extend(self.leave_bursts());
         effects
     }
 

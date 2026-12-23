@@ -6,6 +6,8 @@ After a shoot, the Bursts page shows each run of shots as one group, suggests th
 
 Press `G` in the grid, or click **Bursts**. The page covers the photos the grid shows, or only the selected photos when you have selected two or more. It measures them in the background and fills in as it goes. The status bar shows how far it is, and you can keep working. Measuring a photo happens once: the numbers are kept by the photo's content, so closing the page, quitting, or renaming a file costs nothing, and a photo you edit on disk is measured again.
 
+The photos stay on the page until you leave it, whatever the grid's quick filter says: a frame you reject while the grid shows picks only keeps its tile and the keyboard. Every key, and Trash in the status bar, acts on the frame in focus, and does nothing while the page has no burst.
+
 Each burst is a card of tiles larger than the grid's. Under a tile:
 
 - **Suggested: sharpest face** or **Suggested: sharpest** names the frame Crema would pick, and what it judged by.

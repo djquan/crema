@@ -1291,7 +1291,7 @@ impl App {
             Message::PhotoContext { asset, at } => self.photo_context(asset, at),
             Message::CellPressed(id) => {
                 if self.bursts_page() {
-                    self.selection.select_only(id);
+                    self.press_frame(id);
                 } else {
                     self.press_album_cell(id);
                 }
@@ -1937,14 +1937,18 @@ impl App {
                 || rules.flag.is_some()
                 || !rules.keywords.is_empty()
         });
+        let belongs = |asset: &Asset| {
+            source.is_none_or(|s| self.config.organization.contains(s, asset))
+                && self.recognition.shows(asset.primary().path())
+                && !(reads_metadata && self.unknown_metadata.contains(&asset.id()))
+        };
+        let held = self.held_for_bursts();
         self.library
-            .requery(&self.config.last_query, rules.as_ref(), |asset| {
-                source.is_none_or(|s| self.config.organization.contains(s, asset))
-                    && self.recognition.shows(asset.primary().path())
-                    && !(reads_metadata && self.unknown_metadata.contains(&asset.id()))
-            });
+            .requery(&self.config.last_query, rules.as_ref(), belongs, &held);
         let shown = self.library.shown();
-        let fallback = old.and_then(|i| shown.get(i.min(shown.len().saturating_sub(1))).copied());
+        let fallback = old
+            .filter(|_| !self.bursts_page())
+            .and_then(|i| shown.get(i.min(shown.len().saturating_sub(1))).copied());
         self.selection.retain(shown, fallback);
         let mut effects = self.keep_scroll_in_range();
         effects.extend(self.recheck_compare(old));
