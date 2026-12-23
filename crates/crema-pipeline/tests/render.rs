@@ -3,8 +3,8 @@ mod common;
 use common::{Rng, exact_srgb, noise_image};
 use crema_core::{
     BaseLook, BlackWhite, Brush, CropRect, Curve, CurvePoint, Curves, Detail, EditParams, Enhance,
-    Geometry, Hsl, HslBand, Levels, LinearGradient, LinearImage, Mask, MaskShape, Masks, Module,
-    RadialGradient, Referred, Rotation, SplitToning, Stroke, Tone, Vignette, WhiteBalance,
+    Geometry, Hsl, HslBand, Lens, Levels, LinearGradient, LinearImage, Mask, MaskShape, Masks,
+    Module, RadialGradient, Referred, Rotation, SplitToning, Stroke, Tone, Vignette, WhiteBalance,
 };
 use crema_pipeline::{
     Kernel, OutputSpec, Part, Window, auto_white_balance, base_look, curve_values, export16,
@@ -88,6 +88,7 @@ fn random_edits(rng: &mut Rng) -> EditParams {
             crop,
             ..Geometry::default()
         }),
+        lens: Lens::default(),
         white_balance: on(WhiteBalance {
             temperature_k: wild(rng, 1000.0, 30000.0),
             tint: wild(rng, -1.5, 1.5),
@@ -912,9 +913,10 @@ fn disabled_modules_are_bit_identical_to_omitting_them() {
     }
 }
 
-fn enabled_flags(e: &mut EditParams) -> [&mut bool; 12] {
+fn enabled_flags(e: &mut EditParams) -> [&mut bool; 13] {
     [
         &mut e.geometry.enabled,
+        &mut e.lens.enabled,
         &mut e.white_balance.enabled,
         &mut e.tone.enabled,
         &mut e.enhance.enabled,
@@ -933,16 +935,17 @@ fn reset_module(e: &mut EditParams, module: usize) {
     let d = EditParams::default();
     match module {
         0 => e.geometry = d.geometry,
-        1 => e.white_balance = d.white_balance,
-        2 => e.tone = d.tone,
-        3 => e.enhance = d.enhance,
-        4 => e.detail = d.detail,
-        5 => e.levels = d.levels,
-        6 => e.curves = d.curves,
-        7 => e.hsl = d.hsl,
-        8 => e.black_white = d.black_white,
-        9 => e.split_toning = d.split_toning,
-        10 => e.vignette = d.vignette,
+        1 => e.lens = d.lens,
+        2 => e.white_balance = d.white_balance,
+        3 => e.tone = d.tone,
+        4 => e.enhance = d.enhance,
+        5 => e.detail = d.detail,
+        6 => e.levels = d.levels,
+        7 => e.curves = d.curves,
+        8 => e.hsl = d.hsl,
+        9 => e.black_white = d.black_white,
+        10 => e.split_toning = d.split_toning,
+        11 => e.vignette = d.vignette,
         _ => e.masks = d.masks,
     }
 }

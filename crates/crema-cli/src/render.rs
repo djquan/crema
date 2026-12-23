@@ -54,7 +54,13 @@ pub fn run(file: &Path, out: &Path, options: &Options) -> Result<(), String> {
     })?;
     let export_time = t.elapsed();
 
-    let enabled = edits.enabled().iter().filter(|e| **e).count();
+    let unedited = EditParams::default().enabled();
+    let enabled = edits
+        .enabled()
+        .iter()
+        .zip(unedited)
+        .filter(|(now, was)| *now != was)
+        .count();
     println!(
         "{} -> {} ({}x{}, {enabled} edit modules on)",
         file.display(),

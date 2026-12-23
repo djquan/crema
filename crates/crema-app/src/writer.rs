@@ -557,7 +557,7 @@ mod tests {
         );
     }
 
-    const NEWER_EDITS: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:crema="https://crema.photo/ns/1.0/" xmp:Rating="1" crema:Version="3" crema:Edits="{}"/></rdf:RDF></x:xmpmeta>"#;
+    const NEWER_EDITS: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:crema="https://crema.photo/ns/1.0/" xmp:Rating="1" crema:Version="4" crema:Edits="{}"/></rdf:RDF></x:xmpmeta>"#;
 
     fn failure_of(asset: &Asset, change: SidecarChange) -> WriteFailure {
         let (tx, rx) = mpsc::channel();
@@ -580,7 +580,7 @@ mod tests {
         assert_eq!(failure.cause, Cause::EditsLocked);
         assert_eq!(
             failure.reason,
-            "the sidecar's edits were written by a newer Crema (version 3) and can only be read"
+            "the sidecar's edits were written by a newer Crema (version 4) and can only be read"
         );
 
         fs::write(asset.sidecar_path(), "").unwrap();

@@ -335,7 +335,7 @@ fn a_write_result_does_not_undo_a_newer_change_still_pending() {
 }
 
 /// A sidecar a newer Crema wrote: its edits can only be read.
-pub(super) const NEWER_EDITS: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:crema="https://crema.photo/ns/1.0/" xmp:Rating="1" crema:Version="3" crema:Edits="{}"/></rdf:RDF></x:xmpmeta>"#;
+pub(super) const NEWER_EDITS: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:crema="https://crema.photo/ns/1.0/" xmp:Rating="1" crema:Version="4" crema:Edits="{}"/></rdf:RDF></x:xmpmeta>"#;
 
 #[test]
 fn edits_a_newer_crema_wrote_lock_while_the_rating_still_saves() {
@@ -350,7 +350,7 @@ fn edits_a_newer_crema_wrote_lock_while_the_rating_still_saves() {
     assert!(
         locked
             .as_deref()
-            .is_some_and(|r| r.contains("newer Crema (version 3)")),
+            .is_some_and(|r| r.contains("newer Crema (version 4)")),
         "{locked:?}"
     );
     h.flush_writes();
@@ -360,7 +360,7 @@ fn edits_a_newer_crema_wrote_lock_while_the_rating_still_saves() {
         text.contains(r#"crema:Edits="{}""#),
         "the newer edits stay: {text}"
     );
-    assert!(text.contains(r#"crema:Version="3""#), "{text}");
+    assert!(text.contains(r#"crema:Version="4""#), "{text}");
     assert_eq!(
         rating_on_disk(&h, A),
         3,
@@ -392,7 +392,7 @@ fn edits_a_newer_crema_wrote_are_locked_from_the_scan() {
     assert!(
         locked
             .as_deref()
-            .is_some_and(|r| r.contains("newer Crema (version 3)")),
+            .is_some_and(|r| r.contains("newer Crema (version 4)")),
         "known before any write: {locked:?}"
     );
     assert_eq!(h.app.saves().edits_locked(h.id(B)), None);
@@ -424,7 +424,7 @@ fn edits_a_newer_crema_wrote_are_locked_from_the_scan() {
 #[test]
 fn edits_this_version_cannot_read_are_locked_from_the_scan() {
     let broken = NEWER_EDITS
-        .replace(r#"crema:Version="3""#, r#"crema:Version="1""#)
+        .replace(r#"crema:Version="4""#, r#"crema:Version="1""#)
         .replace(r#"crema:Edits="{}""#, r#"crema:Edits="= broken""#);
     let mut h = scanned_with(A, &broken);
     let locked = h.app.saves().edits_locked(h.id(A)).map(str::to_owned);
@@ -445,7 +445,7 @@ fn a_locked_sidecar_another_app_rewrites_readable_unlocks_on_focus() {
     let mut h = scanned_with(A, NEWER_EDITS);
     assert!(h.app.saves().edits_locked(h.id(A)).is_some());
     let readable = NEWER_EDITS
-        .replace(r#"crema:Version="3""#, r#"crema:Version="1""#)
+        .replace(r#"crema:Version="4""#, r#"crema:Version="1""#)
         .replace(r#"crema:Edits="{}""#, r#"crema:Edits="""#);
     let path = sidecar(&h, A);
     fs::write(&path, readable).unwrap();

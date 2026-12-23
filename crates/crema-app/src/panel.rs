@@ -12,6 +12,10 @@ macro_rules! section_module {
                 let $m = $($borrow)+ $e.geometry;
                 $body
             }
+            Section::Lens => {
+                let $m = $($borrow)+ $e.lens;
+                $body
+            }
             Section::WhiteBalance => {
                 let $m = $($borrow)+ $e.white_balance;
                 $body
@@ -64,6 +68,7 @@ macro_rules! section_module {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Section {
     Crop,
+    Lens,
     WhiteBalance,
     Tone,
     Enhance,
@@ -78,8 +83,9 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Section; 12] = [
+    pub const ALL: [Section; 13] = [
         Section::Crop,
+        Section::Lens,
         Section::WhiteBalance,
         Section::Tone,
         Section::Enhance,
@@ -100,6 +106,7 @@ impl Section {
     pub fn title(self) -> &'static str {
         match self {
             Section::Crop => "Crop & Rotate",
+            Section::Lens => "Lens Correction",
             Section::WhiteBalance => "White Balance",
             Section::Tone => "Tone",
             Section::Enhance => "Enhance",
@@ -118,6 +125,7 @@ impl Section {
     pub fn name(self) -> &'static str {
         match self {
             Section::Crop => "crop",
+            Section::Lens => "lens",
             Section::WhiteBalance => "wb",
             Section::Tone => "tone",
             Section::Enhance => "enhance",
@@ -144,6 +152,7 @@ impl Section {
     pub fn copy(self, from: &EditParams, to: &mut EditParams) {
         match self {
             Section::Crop => to.geometry = from.geometry.clone(),
+            Section::Lens => to.lens = from.lens,
             Section::WhiteBalance => to.white_balance = from.white_balance.clone(),
             Section::Tone => to.tone = from.tone.clone(),
             Section::Enhance => to.enhance = from.enhance.clone(),
@@ -162,7 +171,7 @@ impl Section {
         section_module!(self, e, m => m.enabled = on, &mut);
     }
 
-    /// Back to the module's defaults, unchecked.
+    /// Back to the module's defaults: unchecked, but the lens, which is checked.
     pub fn reset(self, e: &mut EditParams) {
         section_module!(self, e, m => *m = Default::default(), &mut);
     }
@@ -172,6 +181,7 @@ impl Section {
         use Knob::*;
         match self {
             Section::Crop => vec![Straighten],
+            Section::Lens => Vec::new(),
             Section::WhiteBalance => vec![Temperature, Tint],
             Section::Tone => vec![Exposure, Highlights, Shadows, Midtones, Recovery],
             Section::Enhance => vec![Deepen, Lighten, Contrast, Saturation, Vibrancy],
@@ -657,11 +667,11 @@ mod tests {
         for (i, section) in Section::ALL.into_iter().enumerate() {
             assert_eq!(section.index(), i);
             let mut e = EditParams::default();
-            section.set_enabled(&mut e, true);
-            let mut expected = [false; Section::ALL.len()];
-            expected[i] = true;
+            let mut expected = e.enabled();
+            expected[i] = !expected[i];
+            section.set_enabled(&mut e, expected[i]);
             assert_eq!(e.enabled(), expected, "{section:?}");
-            assert!(section.enabled(&e));
+            assert_eq!(section.enabled(&e), expected[i]);
             assert_eq!(Section::parse(section.name()), Some(section));
         }
     }

@@ -451,8 +451,9 @@ impl Shell {
                 session,
                 path,
                 next,
+                lens,
             } => {
-                self.decoder.open(session, path, next);
+                self.decoder.open(session, path, next, lens);
                 Task::none()
             }
             Effect::Render(job) => {
@@ -463,8 +464,9 @@ impl Shell {
                 session,
                 path,
                 rect,
+                lens,
             } => {
-                self.decoder.detail(session, path, rect);
+                self.decoder.detail(session, path, rect, lens);
                 Task::none()
             }
             Effect::Present { session, frame } => {

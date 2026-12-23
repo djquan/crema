@@ -26,12 +26,13 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 use std::{fs, thread};
 
+use crema_io::{LensCorrection, Parts};
 use crema_pipeline::{Pyramid, Window};
 
 use crate::app::Message;
 use crate::disk;
 use crate::mailbox::Mailbox;
-use crate::viewer::RenderJob;
+use crate::viewer::{Opened, RenderJob};
 
 pub struct Renderer {
     waiting: Arc<Mailbox<Box<RenderJob>>>,
@@ -75,9 +76,9 @@ impl Renderer {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Request {
     /// The picture, with its preview and info meanwhile, and the one likely to follow it.
-    Open(PathBuf, Option<PathBuf>),
+    Open(PathBuf, Option<PathBuf>, LensCorrection),
     /// A part of the upright picture at full resolution.
-    Detail(PathBuf, Window),
+    Detail(PathBuf, Window, LensCorrection),
 }
 
 pub struct Decoder {
@@ -91,6 +92,8 @@ pub struct Decoder {
 struct Picture {
     path: PathBuf,
     stamp: Stamp,
+    lens: LensCorrection,
+    parts: Parts,
     pyramid: Arc<Pyramid>,
 }
 
@@ -127,9 +130,9 @@ struct Taken {
 }
 
 impl Shelf {
-    /// The held picture of `path` if its file still has `stamp`.
-    fn take(&mut self, path: &Path, stamp: Option<Stamp>) -> Taken {
-        let asked = |p: &Picture| p.path == path && Some(p.stamp) == stamp;
+    /// The held picture of `path` decoded with `lens` if its file still has `stamp`.
+    fn take(&mut self, path: &Path, stamp: Option<Stamp>, lens: LensCorrection) -> Taken {
+        let asked = |p: &Picture| p.path == path && Some(p.stamp) == stamp && p.lens == lens;
         let at = self.left.iter().position(asked);
         let went_back = std::mem::replace(&mut self.went_back, at.is_some());
         let picture = match at {
@@ -146,13 +149,20 @@ impl Shelf {
         }
     }
 
-    /// Notes that `session` shows `picture`, unless it has left the screen meanwhile.
-    fn show(&mut self, live: &[u64], session: u64, picture: Picture) -> Option<Picture> {
-        if !live.contains(&session) {
-            return Some(picture);
+    /// Notes that `session` shows `picture` in place of the one it showed, unless it has
+    /// left the screen meanwhile. Hands back what it lets go of.
+    fn show(&mut self, live: &[u64], session: u64, picture: Picture) -> Vec<Picture> {
+        let mut gone: Vec<Picture> = self
+            .shown
+            .extract_if(.., |(shown, _)| *shown == session)
+            .map(|(_, picture)| picture)
+            .collect();
+        if live.contains(&session) {
+            self.shown.push((session, picture));
+        } else {
+            gone.push(picture);
         }
-        self.shown.push((session, picture));
-        None
+        gone
     }
 
     /// Holds `picture` for the open expected next, unless every session has left. `watch`
@@ -178,16 +188,25 @@ impl Shelf {
     }
 }
 
-/// `path` decoded, and as a picture to hold, unless its file has no date to know it by.
-fn read(path: PathBuf) -> Result<(Arc<Pyramid>, Option<Picture>), String> {
+/// `path` decoded with `lens`, and as a picture to hold, unless its file has no date to know
+/// it by.
+fn read(path: PathBuf, lens: LensCorrection) -> Result<(Opened, Option<Picture>), String> {
     let stamp = stamp(&path);
-    let pyramid = Arc::new(disk::decode_pyramid(&path, disk::HELD_PIXELS)?);
+    let (pyramid, parts) = disk::decode_pyramid(&path, disk::HELD_PIXELS, lens)?;
+    let pyramid = Arc::new(pyramid);
+    let opened = Opened {
+        pyramid: Arc::clone(&pyramid),
+        lens,
+        parts,
+    };
     let picture = stamp.map(|stamp| Picture {
         path,
         stamp,
-        pyramid: Arc::clone(&pyramid),
+        lens,
+        parts,
+        pyramid,
     });
-    Ok((pyramid, picture))
+    Ok((opened, picture))
 }
 
 impl Decoder {
@@ -212,7 +231,8 @@ impl Decoder {
                 {
                     // Nobody asked for this file, so a failure costs only the guess, and
                     // the open that follows decodes it again and reports for itself.
-                    let decoded = panic::catch_unwind(AssertUnwindSafe(|| read(path)));
+                    let decoded =
+                        panic::catch_unwind(AssertUnwindSafe(|| read(path, LensCorrection::On)));
                     if let Ok(Ok((_, Some(picture)))) = decoded {
                         let mut shelf = shelf.lock().unwrap();
                         let unwanted = shelf.expect(&sessions.lock().unwrap(), picture);
@@ -226,9 +246,9 @@ impl Decoder {
                     continue;
                 }
                 match request {
-                    Request::Open(path, next) => {
+                    Request::Open(path, next, lens) => {
                         let now = stamp(&path);
-                        let taken = shelf.lock().unwrap().take(&path, now);
+                        let taken = shelf.lock().unwrap().take(&path, now, lens);
                         wanted = next.filter(|_| !taken.keeps_guess);
                         // The preview and info are a tenth of the decode; they run beside
                         // it rather than before it, and the viewer ignores a preview that
@@ -251,27 +271,37 @@ impl Decoder {
                         });
                         drop(taken.dropped);
                         let opened = match taken.picture {
-                            Some(held) => Ok((Arc::clone(&held.pyramid), Some(held))),
-                            None => read(path),
+                            Some(held) => Ok((
+                                Opened {
+                                    pyramid: Arc::clone(&held.pyramid),
+                                    lens: held.lens,
+                                    parts: held.parts,
+                                },
+                                Some(held),
+                            )),
+                            None => read(path, lens),
                         };
                         if !live() {
                             continue;
                         }
-                        let result = opened.map(|(pyramid, picture)| {
+                        let result = opened.map(|(opened, picture)| {
                             if let Some(picture) = picture {
                                 let mut shelf = shelf.lock().unwrap();
-                                shelf.show(&sessions.lock().unwrap(), session, picture);
+                                let gone = shelf.show(&sessions.lock().unwrap(), session, picture);
+                                drop(shelf);
+                                drop(gone);
                             }
-                            pyramid
+                            opened
                         });
                         send(Message::Decoded { session, result });
                     }
-                    Request::Detail(path, rect) => {
-                        let result = disk::decode_detail(&path, rect);
+                    Request::Detail(path, rect, lens) => {
+                        let result = disk::decode_detail(&path, rect, lens);
                         if live() {
                             send(Message::Detailed {
                                 session,
                                 rect,
+                                lens,
                                 result,
                             });
                         }
@@ -283,14 +313,14 @@ impl Decoder {
     }
 
     /// Asks for `path` as `session`, which `watch` has put on screen.
-    pub fn open(&self, session: u64, path: PathBuf, next: Option<PathBuf>) {
-        self.waiting.put(session, Request::Open(path, next));
+    pub fn open(&self, session: u64, path: PathBuf, next: Option<PathBuf>, lens: LensCorrection) {
+        self.waiting.put(session, Request::Open(path, next, lens));
     }
 
     /// Asks for `rect` of `session`'s upright picture at full resolution, in place of any
     /// request the session still has waiting.
-    pub fn detail(&self, session: u64, path: PathBuf, rect: Window) {
-        self.waiting.put(session, Request::Detail(path, rect));
+    pub fn detail(&self, session: u64, path: PathBuf, rect: Window, lens: LensCorrection) {
+        self.waiting.put(session, Request::Detail(path, rect, lens));
     }
 
     /// Tells the worker which sessions are on screen now, dropping the others' requests.
@@ -407,7 +437,7 @@ mod tests {
     /// shell does when the viewer moves to another file.
     fn open(decoder: &Decoder, session: u64, name: &str) {
         decoder.watch(&[session]);
-        decoder.open(session, fixture(name), None);
+        decoder.open(session, fixture(name), None, LensCorrection::On);
     }
 
     #[test]
@@ -421,13 +451,12 @@ mod tests {
         assert_eq!(decoded_sessions(&messages), [5]);
         let last = messages.last().unwrap();
         let Message::Decoded {
-            result: Ok(pyramid),
-            ..
+            result: Ok(opened), ..
         } = last
         else {
             panic!("{last:?}");
         };
-        assert_eq!(pyramid.size(), (3024, 4032));
+        assert_eq!(opened.pyramid.size(), (3024, 4032));
         let info = |m: &Message| matches!(m, Message::Info { session: 5, .. });
         if !messages.iter().any(info) {
             assert!(info(&held.next()), "the newest session's info arrives");
@@ -469,7 +498,12 @@ mod tests {
     fn guessed(next: &Path) -> (Decoder, Held) {
         let (decoder, mut held) = decoder();
         decoder.watch(&[1]);
-        decoder.open(1, fixture(JPEG), Some(next.to_path_buf()));
+        decoder.open(
+            1,
+            fixture(JPEG),
+            Some(next.to_path_buf()),
+            LensCorrection::On,
+        );
         until_decoded(&held);
         held.release();
         let start = Instant::now();
@@ -483,10 +517,10 @@ mod tests {
     /// The upright size or the error that opening `path` as a new session ends with.
     fn opened(decoder: &Decoder, held: &Held, path: &Path) -> Result<(u32, u32), String> {
         decoder.watch(&[2]);
-        decoder.open(2, path.to_path_buf(), None);
+        decoder.open(2, path.to_path_buf(), None, LensCorrection::On);
         match until_decoded(held).pop() {
             Some(Message::Decoded { result, .. }) => {
-                result.map(|pyramid| (pyramid.top().width, pyramid.top().height))
+                result.map(|opened| (opened.pyramid.top().width, opened.pyramid.top().height))
             }
             other => panic!("{other:?}"),
         }
@@ -505,7 +539,7 @@ mod tests {
         let (decoder, held) = guessed(&next);
         // The first open's own reports may still be on their way.
         decoder.watch(&[2]);
-        decoder.open(2, next, None);
+        decoder.open(2, next, None, LensCorrection::On);
         let (mut decoded, mut info) = (false, false);
         while !(decoded && info) {
             match held.next() {
@@ -567,7 +601,9 @@ mod tests {
         let next = dir.copy(JPEG);
         let other = dir.copy(ARW);
         let (decoder, held) = guessed(&next);
-        let wanted = disk::decode_pyramid(&other, disk::HELD_PIXELS).unwrap();
+        let wanted = disk::decode_pyramid(&other, disk::HELD_PIXELS, LensCorrection::On)
+            .unwrap()
+            .0;
         assert_eq!(
             opened(&decoder, &held, &other),
             Ok((wanted.top().width, wanted.top().height))
@@ -582,7 +618,7 @@ mod tests {
         fs::write(&next, b"not a picture").unwrap();
         let (decoder, mut held) = decoder();
         decoder.watch(&[1]);
-        decoder.open(1, fixture(JPEG), Some(next.clone()));
+        decoder.open(1, fixture(JPEG), Some(next.clone()), LensCorrection::On);
         until_decoded(&held);
         held.release();
         assert!(opened(&decoder, &held, &next).is_err());
@@ -600,7 +636,7 @@ mod tests {
 
     #[test]
     fn a_guess_that_lands_after_the_viewer_closed_is_not_kept() {
-        let picture = || read(fixture(JPEG)).unwrap().1.unwrap();
+        let picture = || read(fixture(JPEG), LensCorrection::On).unwrap().1.unwrap();
         let mut shelf = Shelf::default();
         assert!(shelf.expect(&[], picture()).is_some());
         assert!(shelf.ahead.is_none());
@@ -616,7 +652,7 @@ mod tests {
             .zip(paths)
             .map(|(session, path)| {
                 decoder.watch(&[session]);
-                decoder.open(session, path.to_path_buf(), None);
+                decoder.open(session, path.to_path_buf(), None, LensCorrection::On);
                 match until_decoded(held).pop() {
                     Some(Message::Decoded { result, .. }) => result.is_ok(),
                     other => panic!("{other:?}"),
@@ -664,7 +700,7 @@ mod tests {
         };
         let step = |session, to: &PathBuf, next: &PathBuf| {
             decoder.watch(&[session]);
-            decoder.open(session, to.clone(), Some(next.clone()));
+            decoder.open(session, to.clone(), Some(next.clone()), LensCorrection::On);
             until_decoded(&held);
         };
         let guessed = |path: &PathBuf| {
@@ -727,8 +763,8 @@ mod tests {
         assert_eq!(stepped(&decoder, &held, 1, &[&a, &b]), [true; 2]);
         spoil_unseen(&b);
         decoder.watch(&[3, 4]);
-        decoder.open(3, b, None);
-        decoder.open(4, a, None);
+        decoder.open(3, b, None, LensCorrection::On);
+        decoder.open(4, a, None, LensCorrection::On);
         for _ in 0..2 {
             let last = until_decoded(&held).pop();
             assert!(matches!(last, Some(Message::Decoded { result: Ok(_), .. })));
@@ -754,7 +790,7 @@ mod tests {
         let next = dir.copy(JPEG);
         let (decoder, mut held) = decoder();
         decoder.watch(&[1]);
-        decoder.open(1, fixture(JPEG), Some(next));
+        decoder.open(1, fixture(JPEG), Some(next), LensCorrection::On);
         until_decoded(&held);
         decoder.watch(&[]);
         held.release();
@@ -766,12 +802,12 @@ mod tests {
     fn two_sessions_on_screen_both_decode_and_a_burst_on_one_spares_the_other() {
         let (decoder, mut held) = decoder();
         decoder.watch(&[1, 2]);
-        decoder.open(1, fixture(ARW), None);
+        decoder.open(1, fixture(ARW), None, LensCorrection::On);
         assert!(matches!(held.next(), Message::Previewed { session: 1, .. }));
-        decoder.open(2, fixture(JPEG), None);
+        decoder.open(2, fixture(JPEG), None, LensCorrection::On);
         for session in 3..=5 {
             decoder.watch(&[1, session]);
-            decoder.open(session, fixture(JPEG), None);
+            decoder.open(session, fixture(JPEG), None, LensCorrection::On);
         }
         held.release();
         let mut decoded = decoded_sessions(&until_decoded(&held));

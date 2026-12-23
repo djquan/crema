@@ -134,6 +134,7 @@ fn element_form_parses_through_namespace_uris() {
     assert_eq!(sidecar.rating, rating(2));
     assert_eq!(sidecar.flag, Flag::Rejected);
     let mut expected = EditParams::default();
+    expected.lens.enabled = false;
     expected.tone.enabled = true;
     expected.tone.params.exposure_ev = 0.5;
     assert_eq!(sidecar.edits.unwrap(), expected);
@@ -357,7 +358,7 @@ fn patching_lightroom_only_inserts_attributes_on_the_first_description() {
         format!(
             "\n   xmlns:crema=\"https://crema.photo/ns/1.0/\"\
              \n   xmp:Rating=\"4\"\
-             \n   crema:Version=\"2\"\
+             \n   crema:Version=\"3\"\
              \n   crema:Flag=\"picked\"\
              \n   crema:Edits=\"{edits}\""
         )
@@ -1379,7 +1380,7 @@ fn edits_this_version_cannot_read_are_never_overwritten() {
     let asset = single(dir.copy_raw_fixture("IMG_4002.JPG"));
     let future = "[tone]\nenabled = true\n\n[tone.params]\nexposure_ev = 1.0\n\n[geometry]\nenabled = true\n\n[geometry.params]\nrotation = \"deg45\"\n";
     let doc = format!(
-        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:crema="https://crema.photo/ns/1.0/" xmp:Rating="4" crema:Version="3" crema:Edits="{}"/></rdf:RDF></x:xmpmeta>"#,
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:crema="https://crema.photo/ns/1.0/" xmp:Rating="4" crema:Version="4" crema:Edits="{}"/></rdf:RDF></x:xmpmeta>"#,
         future.replace('"', "&quot;").replace('\n', "&#xA;")
     );
     let doc = bound_to_source(&doc, &asset);
@@ -1403,7 +1404,7 @@ fn edits_this_version_cannot_read_are_never_overwritten() {
     )
     .unwrap_err();
     assert!(
-        matches!(refused, XmpError::EditsLocked(EditsLock::Newer(ref v)) if v == "3"),
+        matches!(refused, XmpError::EditsLocked(EditsLock::Newer(ref v)) if v == "4"),
         "{refused}"
     );
     assert_eq!(
@@ -1424,7 +1425,7 @@ fn edits_this_version_cannot_read_are_never_overwritten() {
     .unwrap();
     let after = fs::read_to_string(asset.sidecar_path()).unwrap();
     assert!(
-        after.contains("crema:Version=\"3\""),
+        after.contains("crema:Version=\"4\""),
         "the version is never lowered: {after}"
     );
     assert!(
@@ -1442,7 +1443,7 @@ fn edits_this_version_cannot_read_are_never_overwritten() {
     // they hold rather than by the version.
     fs::write(
         asset.sidecar_path(),
-        doc.replace("crema:Version=\"3\"", "crema:Version=\"1\""),
+        doc.replace("crema:Version=\"4\"", "crema:Version=\"1\""),
     )
     .unwrap();
     let refused = xmp::write(
@@ -2527,8 +2528,8 @@ fn keywords_read_from_the_embedded_packet_without_a_sidecar() {
 fn reading_a_sidecar_says_whether_its_edits_may_be_replaced() {
     assert_eq!(xmp::parse(ELEMENT_FORM).unwrap().edits_lock(), None);
 
-    let newer = xmp::parse(&ELEMENT_FORM.replace("<c:Version>1<", "<c:Version>3<")).unwrap();
-    assert_eq!(newer.edits_lock(), Some(EditsLock::Newer("3".into())));
+    let newer = xmp::parse(&ELEMENT_FORM.replace("<c:Version>1<", "<c:Version>4<")).unwrap();
+    assert_eq!(newer.edits_lock(), Some(EditsLock::Newer("4".into())));
     assert_eq!(
         newer.edits.as_ref().unwrap().tone.params.exposure_ev,
         0.5,
@@ -2547,7 +2548,7 @@ fn reading_a_sidecar_says_whether_its_edits_may_be_replaced() {
     );
 
     for doc in [
-        ELEMENT_FORM.replace("<c:Version>1<", "<c:Version>3<"),
+        ELEMENT_FORM.replace("<c:Version>1<", "<c:Version>4<"),
         broken,
     ] {
         let lock = xmp::parse(&doc).unwrap().edits_lock().unwrap();
@@ -2561,9 +2562,9 @@ fn reading_a_sidecar_says_whether_its_edits_may_be_replaced() {
 #[test]
 fn every_version_property_protects_newer_edits() {
     for versions in [
-        "<c:Version>1</c:Version><c:Version>3</c:Version>",
-        "<c:Version>3</c:Version><c:Version>1</c:Version>",
-        "<c:Version><rdf:value>3</rdf:value></c:Version>",
+        "<c:Version>1</c:Version><c:Version>4</c:Version>",
+        "<c:Version>4</c:Version><c:Version>1</c:Version>",
+        "<c:Version><rdf:value>4</rdf:value></c:Version>",
         "<c:Version>1</c:Version><c:Version>future</c:Version>",
     ] {
         let doc = ELEMENT_FORM.replace("<c:Version>1</c:Version>", versions);
@@ -2682,4 +2683,218 @@ fn source_ownership_round_trips_non_utf8_names_without_guessing() {
             .contains("SourceFile=\"bytes:")
     );
     assert_eq!(xmp::read(&asset).unwrap().edits.unwrap(), sample_edits());
+}
+
+/// A sidecar bound to `asset` with `version` and `edits` as given, as an older Crema left it.
+fn sidecar_with(asset: &Asset, version: Option<&str>, edits: Option<&str>) -> String {
+    let version = version.map_or(String::new(), |v| format!(" crema:Version=\"{v}\""));
+    let edits = edits.map_or(String::new(), |e| {
+        format!(
+            " crema:Edits=\"{}\"",
+            e.replace('"', "&quot;").replace('\n', "&#xA;")
+        )
+    });
+    let doc = format!(
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:crema="https://crema.photo/ns/1.0/"{version}{edits}/></rdf:RDF></x:xmpmeta>"#
+    );
+    let doc = bound_to_source(&doc, asset);
+    fs::write(asset.sidecar_path(), &doc).unwrap();
+    doc
+}
+
+fn stored_version(asset: &Asset) -> Option<String> {
+    let doc = fs::read_to_string(asset.sidecar_path()).unwrap();
+    let at = doc.find("crema:Version=\"")? + "crema:Version=\"".len();
+    Some(doc[at..].split('"').next().unwrap().to_string())
+}
+
+fn lens_on(asset: &Asset) -> bool {
+    xmp::read(asset).unwrap().edits.unwrap().lens.enabled
+}
+
+fn change_edits(edits: EditParams) -> SidecarChange {
+    SidecarChange {
+        edits: Some(edits),
+        ..SidecarChange::default()
+    }
+}
+
+const OLD_TONE: &str = "[tone]\nenabled = true\n\n[tone.params]\nexposure_ev = 1.0\n";
+
+#[test]
+fn edits_saved_before_the_lens_existed_read_with_it_off_and_newer_ones_with_it_on() {
+    let dir = TempDir::new("lens-read");
+    let asset = single(dir.copy_raw_fixture("IMG_4002.JPG"));
+    let cases: [(Option<&str>, Option<&str>, bool, &str); 9] = [
+        (
+            Some("2"),
+            Some(OLD_TONE),
+            false,
+            "version 2 edits that say nothing of the lens",
+        ),
+        (Some("1"), Some(OLD_TONE), false, "version 1 edits"),
+        (None, Some(OLD_TONE), false, "edits with no version"),
+        (
+            Some("2"),
+            Some("[lens]\nenabled = true\n"),
+            true,
+            "version 2 edits that name the lens",
+        ),
+        (
+            Some("3"),
+            Some(OLD_TONE),
+            true,
+            "version 3 edits with no lens entry",
+        ),
+        (
+            Some("3"),
+            Some("[lens]\nenabled = false\n"),
+            false,
+            "version 3 edits with it off",
+        ),
+        (Some("2"), None, true, "no edits"),
+        (Some("2"), Some(""), true, "empty edits are no edits"),
+        (None, None, true, "no version and no edits"),
+    ];
+    for (version, edits, want, what) in cases {
+        sidecar_with(&asset, version, edits);
+        assert_eq!(lens_on(&asset), want, "{what}");
+    }
+}
+
+#[test]
+fn a_flag_or_rating_beside_old_edits_leaves_them_old_so_their_lens_stays_off() {
+    let dir = TempDir::new("lens-flag");
+    let asset = single(dir.copy_raw_fixture("IMG_4002.JPG"));
+    for (stored, kept) in [(Some("2"), "2"), (Some("1"), "2"), (None, "2")] {
+        sidecar_with(&asset, stored, Some(OLD_TONE));
+        xmp::write(
+            &asset,
+            &SidecarChange {
+                flag: Some(Flag::Picked),
+                rating: Some(rating(3)),
+                keywords: exactly(&["Sunset"]),
+                ..SidecarChange::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            stored_version(&asset).as_deref(),
+            Some(kept),
+            "from {stored:?}"
+        );
+        let read = xmp::read(&asset).unwrap();
+        assert!(!read.edits.unwrap().lens.enabled, "from {stored:?}");
+        assert_eq!(read.flag, Flag::Picked);
+    }
+}
+
+#[test]
+fn rewriting_old_edits_makes_them_version_3_and_keeps_the_lens_the_way_the_picture_had_it() {
+    let dir = TempDir::new("lens-rewrite");
+    let asset = single(dir.copy_raw_fixture("IMG_4002.JPG"));
+    sidecar_with(&asset, Some("2"), Some(OLD_TONE));
+    let original = xmp::read(&asset).unwrap().edits.unwrap();
+    assert!(!original.lens.enabled);
+
+    let mut edited = original.clone();
+    edited.white_balance.enabled = true;
+    edited.white_balance.params.temperature_k = 5000.0;
+    xmp::write(&asset, &change_edits(edited.clone())).unwrap();
+    assert_eq!(stored_version(&asset).as_deref(), Some("3"));
+    assert_eq!(
+        xmp::read(&asset).unwrap().edits.unwrap(),
+        edited,
+        "still off"
+    );
+
+    xmp::write(&asset, &change_edits(original.clone())).unwrap();
+    assert_eq!(
+        xmp::read(&asset).unwrap().edits.unwrap(),
+        original,
+        "undone, still off"
+    );
+
+    let mut on = original.clone();
+    on.lens.enabled = true;
+    xmp::write(&asset, &change_edits(on.clone())).unwrap();
+    let doc = fs::read_to_string(asset.sidecar_path()).unwrap();
+    assert!(!doc.contains("lens"), "{doc}");
+    assert_eq!(xmp::read(&asset).unwrap().edits.unwrap(), on);
+
+    xmp::write(
+        &asset,
+        &SidecarChange {
+            flag: Some(Flag::Rejected),
+            ..SidecarChange::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        stored_version(&asset).as_deref(),
+        Some("3"),
+        "a flag keeps it"
+    );
+    assert!(lens_on(&asset));
+}
+
+#[test]
+fn a_picture_never_edited_has_the_lens_on_through_flags_and_edits_alike() {
+    let dir = TempDir::new("lens-fresh");
+    let asset = single(dir.copy_raw_fixture("IMG_4002.JPG"));
+    assert!(lens_on(&asset));
+
+    xmp::write(
+        &asset,
+        &SidecarChange {
+            flag: Some(Flag::Picked),
+            ..SidecarChange::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(stored_version(&asset).as_deref(), Some("2"));
+    assert!(lens_on(&asset));
+
+    let mut edits = EditParams::default();
+    edits.tone.enabled = true;
+    edits.tone.params.exposure_ev = 0.5;
+    xmp::write(&asset, &change_edits(edits.clone())).unwrap();
+    assert_eq!(stored_version(&asset).as_deref(), Some("3"));
+    assert_eq!(xmp::read(&asset).unwrap().edits.unwrap(), edits);
+    assert!(lens_on(&asset));
+
+    edits.lens.enabled = false;
+    xmp::write(&asset, &change_edits(edits.clone())).unwrap();
+    assert_eq!(xmp::read(&asset).unwrap().edits.unwrap(), edits);
+    xmp::write(
+        &asset,
+        &SidecarChange {
+            rating: Some(rating(2)),
+            ..SidecarChange::default()
+        },
+    )
+    .unwrap();
+    assert!(!lens_on(&asset), "the off survives a rating");
+
+    xmp::write(&asset, &change_edits(EditParams::default())).unwrap();
+    assert!(
+        lens_on(&asset),
+        "everything undone is the unedited picture again"
+    );
+    assert_eq!(stored_version(&asset).as_deref(), Some("3"));
+}
+
+#[test]
+fn an_old_edit_with_the_lens_off_and_nothing_else_set_is_stored_as_just_that() {
+    let dir = TempDir::new("lens-only");
+    let asset = single(dir.copy_raw_fixture("IMG_4002.JPG"));
+    let mut off = EditParams::default();
+    off.lens.enabled = false;
+    xmp::write(&asset, &change_edits(off.clone())).unwrap();
+    let doc = fs::read_to_string(asset.sidecar_path()).unwrap();
+    assert!(
+        doc.contains("crema:Edits=\"[lens]&#xA;enabled = false&#xA;\""),
+        "{doc}"
+    );
+    assert_eq!(xmp::read(&asset).unwrap().edits.unwrap(), off);
 }

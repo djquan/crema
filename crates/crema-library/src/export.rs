@@ -15,8 +15,8 @@ use std::time::Duration;
 
 use crema_core::{CaptureTime, EditParams, LinearImage, Orientation, Rating};
 use crema_io::{
-    Copyright, DecodeError, Dpi, ExportError, ExportFormat, KeptMetadata, Rgb16Image, Tags, decode,
-    encode_to, read_exif,
+    Copyright, DecodeError, Dpi, ExportError, ExportFormat, Extent, KeptMetadata, LensCorrection,
+    Rgb16Image, Tags, decode_lens, encode_to, read_exif,
 };
 use crema_pipeline::{OutputSpec, export16, orient};
 
@@ -30,7 +30,7 @@ pub fn develop(
     long_edge: Option<NonZeroU32>,
     border: Option<Border>,
 ) -> Result<Rgb16Image, DecodeError> {
-    let decoded = decode(file)?;
+    let decoded = decode_lens(file, Extent::Full, LensCorrection::when(edits.lens.enabled))?;
     if let Some(reason) = decoded.damage {
         return Err(DecodeError::Damaged {
             path: file.to_path_buf(),

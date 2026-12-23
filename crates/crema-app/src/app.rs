@@ -9,6 +9,7 @@ use crema_core::{
     Asset, AssetId, Direction, EditParams, Flag, KeywordPath, Query, Rating, RatingFilter, SortKey,
 };
 use crema_core::{LinearImage, WhiteBalance};
+use crema_io::LensCorrection;
 use crema_io::xmp::{EditsLock, SidecarChange};
 use crema_library::{
     ActiveSource, AlbumId, AlbumKind, Config, ExportItem, ExportSettings, Root, WindowPlacement,
@@ -30,7 +31,7 @@ use crate::panel::{Knob, Section};
 use crate::recognizer::{Heard, Order};
 use crate::selection::Selection;
 use crate::viewer::{
-    Channel, Frame, Info, Panel, PanelLayout, Picker, Pointer, RenderJob, Viewer, ZoomTo,
+    Channel, Frame, Info, Opened, Panel, PanelLayout, Picker, Pointer, RenderJob, Viewer, ZoomTo,
 };
 use crate::writer::Written;
 
@@ -451,7 +452,7 @@ pub enum Message {
     },
     Decoded {
         session: u64,
-        result: Result<Arc<Pyramid>, String>,
+        result: Result<Opened, String>,
     },
     Info {
         session: u64,
@@ -461,6 +462,8 @@ pub enum Message {
     Detailed {
         session: u64,
         rect: Window,
+        /// What the part was decoded with, which must be what the picture was.
+        lens: LensCorrection,
         result: Result<LinearImage, String>,
     },
     Rendered {
@@ -627,6 +630,7 @@ pub enum Effect {
         session: u64,
         path: PathBuf,
         next: Option<PathBuf>,
+        lens: LensCorrection,
     },
     Render(Box<RenderJob>),
     /// Decode `rect` of the upright picture at full resolution for the viewer.
@@ -634,6 +638,7 @@ pub enum Effect {
         session: u64,
         path: PathBuf,
         rect: Window,
+        lens: LensCorrection,
     },
     /// Have the renderer take `frame`'s image into memory, then hand it back to show.
     Present {
@@ -853,6 +858,7 @@ impl App {
 
     pub fn update(&mut self, message: Message) -> Vec<Effect> {
         let mut effects = self.handle(message);
+        effects.extend(self.sync_lens());
         effects.extend(self.continue_trash());
         if self.dialog.is_none()
             && self.trashing.is_none()

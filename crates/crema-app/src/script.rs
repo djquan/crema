@@ -80,6 +80,8 @@ pub enum Step {
     Keyword(KeywordStep),
     Zoom(ZoomTo),
     Expand(Section),
+    /// Flips the section's checkbox, as a click on it does.
+    Section(Section),
     /// Scrolls the wheel this many lines over the middle of the image.
     Wheel(f32),
     /// Saves the focused asset's thumbnail as a PNG and logs its mean value.
@@ -312,6 +314,9 @@ fn parse_step(word: &str) -> Result<Step, String> {
         }),
         "expand" => {
             Step::Expand(Section::parse(arg).ok_or_else(|| format!("{word}: unknown section"))?)
+        }
+        "section" => {
+            Step::Section(Section::parse(arg).ok_or_else(|| format!("{word}: unknown section"))?)
         }
         "wheel" => Step::Wheel(number(arg)?),
         "wait-export" => Step::WaitExport,
@@ -771,6 +776,7 @@ impl Script {
             },
             Step::Zoom(to) => vec![Op::Dispatch(Message::Zoom(to))],
             Step::Expand(section) => vec![Op::Dispatch(Message::Expand(section))],
+            Step::Section(section) => vec![Op::Dispatch(Message::ToggleSection(section))],
             Step::Wheel(lines) => {
                 let (w, h) = app.viewport_logical();
                 vec![Op::Dispatch(Message::Pointer(Pointer::Wheel(
@@ -1524,6 +1530,14 @@ mod tests {
     use iced::keyboard::key::Named;
 
     #[test]
+    fn a_section_step_flips_that_sections_checkbox() {
+        assert_eq!(
+            parse("section:lens").unwrap(),
+            [Step::Section(Section::Lens)]
+        );
+    }
+
+    #[test]
     fn parses_every_step() {
         let steps = parse(
             "wait-scan, wait-thumbs; wait-writes wait:250 key:3 key:shift+Right key:cmd+a \
@@ -1835,6 +1849,7 @@ mod tests {
             "toggle:sideways",
             "zoom:lots",
             "expand:nowhere",
+            "section:nowhere",
             "export",
             "export:go",
             "export:format=gif",

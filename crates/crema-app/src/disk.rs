@@ -8,7 +8,9 @@ use std::time::{Duration, Instant, SystemTime};
 use std::{fs, iter, thread};
 
 use crema_core::{Asset, AssetId, EditParams, LinearImage, WhiteBalance};
-use crema_io::{Extent, Region, decode_extent, embedded_preview, read_exif, xmp};
+use crema_io::{
+    Extent, LensCorrection, Parts, Region, decode_lens, embedded_preview, read_exif, xmp,
+};
 use crema_library::{DirBatch, ThumbError, Thumbnail, image_orientation};
 use crema_pipeline::{
     AutoAdjustments, OutputSpec, Pyramid, Window, auto_white_balance, frame_size,
@@ -116,35 +118,47 @@ pub const HELD_PIXELS: u64 = 64_000_000;
 
 /// The file decoded, turned upright, and built into the viewer's pyramid. A picture past
 /// `held` pixels is shrunk to a third of that, more than any screen fits, and
-/// `decode_detail` reads parts of it at full resolution for closer zooms.
-pub fn decode_pyramid(path: &Path, held: u64) -> Result<Pyramid, String> {
+/// `decode_detail` reads parts of it at full resolution for closer zooms. With `lens` on,
+/// the camera's own lens correction is applied; the parts the file carries data for come
+/// back either way.
+pub fn decode_pyramid(
+    path: &Path,
+    held: u64,
+    lens: LensCorrection,
+) -> Result<(Pyramid, Parts), String> {
     let extent = Extent::Pixels {
         whole: held,
         shrunk: held / 3,
     };
-    let decoded = decode_upright(path, extent)?;
-    Ok(Pyramid::shrunk(decoded.image, decoded.size))
+    let decoded = decode_upright(path, extent, lens)?;
+    Ok((Pyramid::shrunk(decoded.image, decoded.size), decoded.lens))
 }
 
 /// The pixels of `rect` of the upright picture at full resolution.
-pub fn decode_detail(path: &Path, rect: Window) -> Result<LinearImage, String> {
+pub fn decode_detail(
+    path: &Path,
+    rect: Window,
+    lens: LensCorrection,
+) -> Result<LinearImage, String> {
     let region = Region {
         x: rect.x,
         y: rect.y,
         width: rect.width,
         height: rect.height,
     };
-    Ok(decode_upright(path, Extent::Region(region))?.image)
+    Ok(decode_upright(path, Extent::Region(region), lens)?.image)
 }
 
 struct Upright {
     image: LinearImage,
     /// The whole picture's size, upright.
     size: (u32, u32),
+    /// What the file's own lens data corrects.
+    lens: Parts,
 }
 
-fn decode_upright(path: &Path, extent: Extent) -> Result<Upright, String> {
-    let decoded = decode_extent(path, extent).map_err(|e| e.to_string())?;
+fn decode_upright(path: &Path, extent: Extent, lens: LensCorrection) -> Result<Upright, String> {
+    let decoded = decode_lens(path, extent, lens).map_err(|e| e.to_string())?;
     let orientation = decoded.exif.orientation;
     let (w, h) = decoded
         .exif
@@ -160,6 +174,7 @@ fn decode_upright(path: &Path, extent: Extent) -> Result<Upright, String> {
             crema_core::Orientation::Normal => decoded.image,
             orientation => orient(&decoded.image, orientation),
         },
+        lens: decoded.lens,
     })
 }
 
@@ -543,7 +558,8 @@ mod tests {
     fn decoding_turns_the_image_upright() {
         let dir = TempDir::new("load");
         let jpeg = dir.copy("IMG_4002.JPG");
-        let pyramid = decode_pyramid(&jpeg, HELD_PIXELS).unwrap();
+        let (pyramid, parts) = decode_pyramid(&jpeg, HELD_PIXELS, LensCorrection::On).unwrap();
+        assert!(!parts.any(), "a JPEG carries no lens data");
         assert!(!pyramid.is_shrunk());
         let image = pyramid.top();
         let exif = read_exif(&jpeg).unwrap();
@@ -553,17 +569,24 @@ mod tests {
             _ => (w, h),
         };
         assert_eq!((image.width, image.height), upright);
-        assert!(decode_pyramid(&dir.path().join("missing.jpg"), HELD_PIXELS).is_err());
+        assert!(
+            decode_pyramid(
+                &dir.path().join("missing.jpg"),
+                HELD_PIXELS,
+                LensCorrection::On
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn a_picture_over_the_hold_is_shrunk_and_its_details_read_at_full_size() {
         let dir = TempDir::new("held");
         let dng = dir.copy("IMG_4103.DNG");
-        let whole = decode_pyramid(&dng, HELD_PIXELS).unwrap();
+        let (whole, _) = decode_pyramid(&dng, HELD_PIXELS, LensCorrection::On).unwrap();
         assert_eq!(whole.size(), (3024, 4032), "turned upright");
         assert!(!whole.is_shrunk(), "12 MP is held whole");
-        let shrunk = decode_pyramid(&dng, 3_100_000).unwrap();
+        let (shrunk, _) = decode_pyramid(&dng, 3_100_000, LensCorrection::On).unwrap();
         assert_eq!(
             shrunk.size(),
             (3024, 4032),
@@ -583,7 +606,7 @@ mod tests {
             width: 200,
             height: 100,
         };
-        let detail = decode_detail(&dng, rect).unwrap();
+        let detail = decode_detail(&dng, rect, LensCorrection::On).unwrap();
         assert_eq!((detail.width, detail.height), (200, 100));
         let full = whole.top();
         let mut worst = 0.0f32;

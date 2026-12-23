@@ -7,7 +7,9 @@ use std::thread;
 use std::time::UNIX_EPOCH;
 
 use crema_core::{Asset, EditParams, File, Format, Orientation};
-use crema_io::{DecodeError, Extent, decode_extent, embedded_preview, encoded_preview};
+use crema_io::{
+    DecodeError, Extent, LensCorrection, decode_lens, embedded_preview, encoded_preview,
+};
 use crema_pipeline::{OutputSpec, orient, render};
 use image::codecs::jpeg::JpegEncoder;
 use image::{DynamicImage, RgbImage, RgbaImage, metadata};
@@ -22,7 +24,7 @@ const JPEG_QUALITY: u8 = 85;
 /// photo takes.
 const BUDGET_BYTES: u64 = 4 << 30;
 /// Bumped whenever thumbnail rendering changes, so old cache entries stop matching.
-const KEY_VERSION: &str = "crema-thumb-6";
+const KEY_VERSION: &str = "crema-thumb-7";
 
 /// Where a thumbnail's pixels came from, cheapest first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -282,7 +284,8 @@ fn encoded(path: &Path, edge: u32) -> Result<RgbImage, ThumbError> {
 }
 
 fn developed(file: &File, edits: &EditParams, edge: u32) -> Result<RgbImage, ThumbError> {
-    let decoded = decode_extent(file.path(), Extent::LongEdge(edge * 2))?;
+    let lens = LensCorrection::when(edits.lens.enabled);
+    let decoded = decode_lens(file.path(), Extent::LongEdge(edge * 2), lens)?;
     let upright = orient(&decoded.image, decoded.exif.orientation);
     let out = render(&upright, edits, OutputSpec::LongEdge(edge));
     let rgba = RgbaImage::from_raw(out.width, out.height, out.rgba8)

@@ -24,7 +24,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crema_core::{AssetId, EditParams, History, LinearImage, Mask, Masks, Orientation};
-use crema_io::ExifSummary;
+use crema_io::{ExifSummary, LensCorrection, Parts};
 use crema_pipeline::{
     Histogram, OutputSpec, Part, Place, Pyramid, Window, frame_size, hue_saturation, render_part,
     render_window, show_mask, source_window, takes_paint,
@@ -79,6 +79,57 @@ pub enum Pointer {
 pub enum Side {
     Raw,
     Jpeg,
+}
+
+/// A decoded picture, and what its lens correction was.
+#[derive(Clone, Debug)]
+pub struct Opened {
+    pub pyramid: Arc<Pyramid>,
+    pub lens: LensCorrection,
+    /// What the file's own lens data corrects, applied or not.
+    pub parts: Parts,
+}
+
+/// The lens correction of the picture on screen, and of the one on its way to replace it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LensState {
+    /// What the source shown was decoded with; `None` until it is.
+    pub applied: Option<LensCorrection>,
+    /// What the file's own lens data corrects; `None` until it is known.
+    pub parts: Option<Parts>,
+    /// The decode asked for and not delivered yet.
+    pub asked: Option<LensCorrection>,
+}
+
+impl LensState {
+    /// The line the panel shows under the lens switch.
+    pub fn line(&self, on: bool) -> String {
+        let Some(parts) = self.parts else {
+            return String::new();
+        };
+        if !parts.any() {
+            return "This file carries no lens data.".to_owned();
+        }
+        let names: Vec<&str> = [
+            (parts.distortion, "distortion"),
+            (parts.dark_corners, "dark corners"),
+            (parts.fringing, "color fringing"),
+        ]
+        .into_iter()
+        .filter_map(|(held, name)| held.then_some(name))
+        .collect();
+        let names = match names[..] {
+            [one] => one.to_owned(),
+            [first, second] => format!("{first} and {second}"),
+            [first, second, third] => format!("{first}, {second}, and {third}"),
+            _ => names.join(", "),
+        };
+        if on {
+            format!("Corrected: {names}.")
+        } else {
+            format!("Not applied. The file carries data for {names}.")
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -594,6 +645,7 @@ pub struct Viewer {
     pub session: u64,
     pub side: Side,
     pub source: Source,
+    pub lens: LensState,
     /// A full-resolution part of a shrunk picture, for zooms the pyramid falls short of.
     pub detail: Option<Arc<Detail>>,
     /// The part asked for and not decoded yet.
@@ -646,6 +698,7 @@ impl Viewer {
             session,
             side,
             source: Source::Loading,
+            lens: LensState::default(),
             detail: None,
             asked: None,
             history,
@@ -819,6 +872,11 @@ impl Viewer {
         }
     }
 
+    /// The lens correction the edits shown ask the source to be decoded with.
+    pub fn wanted_lens(&self) -> LensCorrection {
+        LensCorrection::when(self.history.current().lens.enabled)
+    }
+
     /// The edited image's size at full resolution, once decoded.
     pub fn full(&self) -> Option<(u32, u32)> {
         let (width, height) = self.pyramid()?.size();
@@ -857,7 +915,7 @@ impl Viewer {
                 Some(d) if holds(d.rect, needed) => Some(Arc::clone(d)),
                 _ => {
                     let asked = self.asked.is_some_and(|a| holds(a, needed));
-                    if quality == Quality::Full && !asked {
+                    if quality == Quality::Full && !asked && self.lens.asked.is_none() {
                         let rect = widen(needed, source.size());
                         self.asked = Some(rect);
                         wanted = Some(rect);

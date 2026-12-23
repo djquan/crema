@@ -471,6 +471,12 @@ impl App {
                     .into(),
                 );
             }
+            Section::Lens => {
+                let line = viewer.lens.line(edits.lens.enabled);
+                if !line.is_empty() {
+                    parts.push(text(line).size(11).color(style::MUTED).into());
+                }
+            }
             Section::Masks => {
                 let ready = editable && viewer.source_size().is_some();
                 let held = edits.masks.params.list.len();

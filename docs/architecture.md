@@ -34,6 +34,8 @@ flowchart LR
     look --> out[sRGB output]
 ```
 
+A RAW's own lens data is applied inside `decode`, not in the pipeline, which knows nothing of lenses. `crema-io/src/lens/` parses a Sony ARW's tables, and `opcode.rs` a DNG's WarpRectilinear opcode, into one profile: for red, green, and blue how far from the center a pixel's light landed, by radius, and a gain for the dark corners. One bicubic warp of the developed picture reads each channel where its own curve says, so a picture is resampled once. A zoom keeps every pixel's source inside the picture, so corners stay filled. A decoded region reads a margin of the sensor around it, so a part is the same pixels as in the whole. `decode_lens` takes the switch and `decode_extent` is the picture without it; the app, export, thumbnails of edited pictures, and `crema render` all pass the `lens` module's switch. Changing the switch decodes the picture again, and the viewer keeps showing the old one until the new one lands.
+
 Everything meets in linear Rec.709. A RAW arrives scene-referred, marked `Referred::Scene`, and a JPEG or HEIC arrives display-referred. The base look is applied once, at output, because RAW files need a contrast curve that an already finished JPEG must not get twice. `crema lookcheck` is the tool for tuning that curve: it compares each develop with the camera's own preview.
 
 ## Why decoding is defended so heavily

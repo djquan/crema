@@ -52,6 +52,39 @@ fn develop_frames_the_resized_render() {
 }
 
 #[test]
+fn an_export_develops_a_raw_with_the_lens_correction_its_edits_ask_for() {
+    let dir = TempDir::new("develop-lens");
+    let source = dir.copy_fixture("DSC00294.ARW", "DSC00294.ARW");
+    let mut off = EditParams::default();
+    off.lens.enabled = false;
+    let edge = NonZeroU32::new(600);
+    let corrected = develop(&source, &EditParams::default(), edge, None).unwrap();
+    let plain = develop(&source, &off, edge, None).unwrap();
+    assert_eq!(
+        (corrected.width(), corrected.height()),
+        (plain.width(), plain.height())
+    );
+    assert_ne!(corrected, plain);
+    assert_eq!(
+        develop(&source, &EditParams::default(), edge, None).unwrap(),
+        corrected,
+        "the same edits give the same pixels"
+    );
+}
+
+#[test]
+fn an_export_of_a_jpeg_ignores_the_lens_switch() {
+    let dir = TempDir::new("develop-lens-jpeg");
+    let source = dir.copy_fixture("IMG_4002.JPG", "IMG_4002.JPG");
+    let mut off = brighter();
+    off.lens.enabled = false;
+    assert_eq!(
+        develop(&source, &brighter(), NonZeroU32::new(300), None).unwrap(),
+        develop(&source, &off, NonZeroU32::new(300), None).unwrap()
+    );
+}
+
+#[test]
 fn write_new_never_replaces_a_file() {
     let dir = TempDir::new("write-new");
     let taken = dir.write("out.jpg", b"first");

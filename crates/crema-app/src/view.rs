@@ -636,7 +636,7 @@ impl App {
         if self.pinned() == Some(id) {
             left.push(pin_badge());
         }
-        if meta.is_some_and(|m| m.edits.enabled().contains(&true)) {
+        if meta.is_some_and(|m| m.edits.any_enabled()) {
             left.push(badge("✎", Badge::Plain));
         }
         match meta.map(|m| m.flag) {

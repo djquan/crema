@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use crema_core::{AssetMeta, Flag, Rating, group_into_assets};
-use crema_io::xmp;
+use crema_io::{LensCorrection, xmp};
 use crema_library::{Config, JobPanicked, Root, Scanned};
 use iced::keyboard::key::Named;
 
@@ -13,6 +13,7 @@ use crate::disk;
 use crate::keymap::{KeySpec, Mods};
 use crate::shell::{ThumbJob, thumb_messages};
 use crate::testing::TempDir;
+use crate::viewer::LensState;
 use crate::writer::SidecarWriter;
 
 const WINDOW: Size = Size::new(1280.0, 860.0);
@@ -29,7 +30,7 @@ struct Harness {
     saved: Vec<Config>,
     scrolls: Vec<f32>,
     /// Decodes and renders wait here until a test runs them, so it can interleave them.
-    opens: Vec<(u64, PathBuf)>,
+    opens: Vec<(u64, PathBuf, LensCorrection)>,
     /// The file the latest open asked to decode ahead.
     next: Option<PathBuf>,
     renders: Vec<RenderJob>,
@@ -170,8 +171,9 @@ impl Harness {
                     session,
                     path,
                     next,
+                    lens,
                 } => {
-                    self.opens.push((session, path));
+                    self.opens.push((session, path, lens));
                     self.next = next;
                 }
                 Effect::Render(job) => self.renders.push(*job),
@@ -180,12 +182,14 @@ impl Harness {
                     session,
                     path,
                     rect,
+                    lens,
                 } => {
                     self.details.push(rect);
                     self.send(Message::Detailed {
                         session,
                         rect,
-                        result: disk::decode_detail(&path, rect),
+                        lens,
+                        result: disk::decode_detail(&path, rect, lens),
                     });
                 }
                 Effect::Present { session, frame } => {
@@ -292,14 +296,14 @@ impl Harness {
 
     /// Decodes what the viewer opened, for real.
     fn load(&mut self) {
-        for (session, path) in std::mem::take(&mut self.opens) {
+        for (session, path, lens) in std::mem::take(&mut self.opens) {
             self.send(Message::Info {
                 session,
                 result: disk::info(&path),
             });
             self.send(Message::Decoded {
                 session,
-                result: disk::decode_pyramid(&path, self.hold).map(Arc::new),
+                result: opened(&path, self.hold, lens),
             });
         }
     }
@@ -405,6 +409,16 @@ impl Harness {
     fn path(&self, name: &str) -> PathBuf {
         self.dir.path().join(name)
     }
+}
+
+/// The decode a worker would answer an open with, done for real.
+fn opened(path: &Path, held: u64, lens: LensCorrection) -> Result<Opened, String> {
+    let (pyramid, parts) = disk::decode_pyramid(path, held, lens)?;
+    Ok(Opened {
+        pyramid: Arc::new(pyramid),
+        lens,
+        parts,
+    })
 }
 
 fn ticket(app: &App, id: AssetId) -> u64 {
@@ -2043,11 +2057,11 @@ mod viewing {
         h.key("Right");
         assert_eq!(h.viewing().as_deref(), Some("IMG_4095.DNG"));
         assert_ne!(h.viewer().session, first);
-        let (old, path) = h.opens.remove(0);
+        let (old, path, lens) = h.opens.remove(0);
         assert_eq!(old, first);
         h.send(Message::Decoded {
             session: old,
-            result: disk::decode_pyramid(&path, disk::HELD_PIXELS).map(Arc::new),
+            result: opened(&path, disk::HELD_PIXELS, lens),
         });
         assert!(
             matches!(h.viewer().source, Source::Loading),
@@ -2669,6 +2683,7 @@ mod editing;
 mod exporting;
 mod heic;
 mod keywording;
+mod lensing;
 mod masking;
 mod notices;
 mod pasting;

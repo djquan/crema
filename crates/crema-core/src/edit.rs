@@ -3,14 +3,16 @@ use serde::{Deserialize, Serialize};
 use crate::Masks;
 
 /// The whole non-destructive edit of one asset, one module per panel section. The default
-/// is the identity: every module disabled, every parameter neutral. Modules equal to their
-/// default are not serialized, and missing fields deserialize to their defaults, so a stored
+/// is the unedited picture: every module disabled but the lens correction, every parameter
+/// neutral. Modules equal to their default are not serialized, and missing fields deserialize to their defaults, so a stored
 /// edit holds only what changed and documents written by older versions still load.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EditParams {
     #[serde(skip_serializing_if = "is_default")]
     pub geometry: Module<Geometry>,
+    #[serde(skip_serializing_if = "is_default")]
+    pub lens: Lens,
     #[serde(skip_serializing_if = "is_default")]
     pub white_balance: Module<WhiteBalance>,
     #[serde(skip_serializing_if = "is_default")]
@@ -39,8 +41,9 @@ impl EditParams {
     /// The stored name of each module, in panel order. A stored edit holds one table per
     /// module under these keys; anything else in it belongs to a newer Crema and is kept as
     /// it is when a module is rewritten.
-    pub const MODULE_KEYS: [&str; 12] = [
+    pub const MODULE_KEYS: [&str; 13] = [
         "geometry",
+        "lens",
         "white_balance",
         "tone",
         "enhance",
@@ -55,9 +58,10 @@ impl EditParams {
     ];
 
     /// Each module's enable checkbox, in panel order.
-    pub fn enabled(&self) -> [bool; 12] {
+    pub fn enabled(&self) -> [bool; 13] {
         [
             self.geometry.enabled,
+            self.lens.enabled,
             self.white_balance.enabled,
             self.tone.enabled,
             self.enhance.enabled,
@@ -72,14 +76,30 @@ impl EditParams {
         ]
     }
 
-    /// False when every module is disabled, so rendering leaves the image as decoded.
+    /// False when every checkbox is at its unedited setting (all off, the lens on), so the
+    /// picture is the one the camera's own preview stands for and rendering leaves it as
+    /// decoded.
     pub fn any_enabled(&self) -> bool {
-        self.enabled().contains(&true)
+        self.enabled() != Self::default().enabled()
     }
 }
 
 pub(crate) fn is_default<T: Default + PartialEq>(value: &T) -> bool {
     *value == T::default()
+}
+
+/// The lens correction a RAW's own data describes: distortion, dark corners, and color
+/// fringing undone when it is decoded. It has no parameters, and is on unless switched off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Lens {
+    pub enabled: bool,
+}
+
+impl Default for Lens {
+    fn default() -> Self {
+        Lens { enabled: true }
+    }
 }
 
 /// A panel section with its enable checkbox. Disabling keeps the parameters.
@@ -404,8 +424,44 @@ mod tests {
 
     #[test]
     fn default_disables_every_module() {
-        assert_eq!(EditParams::default().enabled(), [false; 12]);
+        let mut every_module_but_the_lens = [false; 13];
+        every_module_but_the_lens[1] = true;
+        assert_eq!(EditParams::default().enabled(), every_module_but_the_lens);
         assert!(!EditParams::default().any_enabled());
+    }
+
+    #[test]
+    fn the_lens_is_on_in_an_unedited_picture_and_switching_it_off_is_an_edit() {
+        let mut edits = EditParams::default();
+        assert!(edits.lens.enabled);
+        assert!(!edits.any_enabled());
+        edits.lens.enabled = false;
+        assert!(edits.any_enabled());
+        edits.tone.enabled = true;
+        edits.lens.enabled = true;
+        assert!(edits.any_enabled());
+    }
+
+    #[test]
+    fn a_switched_off_lens_is_stored_and_an_on_one_is_not() {
+        let mut edits = EditParams::default();
+        assert_eq!(toml::to_string(&edits).unwrap(), "");
+        edits.lens.enabled = false;
+        let text = toml::to_string(&edits).unwrap();
+        assert_eq!(text, "[lens]\nenabled = false\n");
+        assert_eq!(toml::from_str::<EditParams>(&text).unwrap(), edits);
+        assert!(
+            toml::from_str::<EditParams>("[tone]\nenabled = true\n")
+                .unwrap()
+                .lens
+                .enabled
+        );
+        assert!(
+            toml::from_str::<EditParams>("[lens]\n")
+                .unwrap()
+                .lens
+                .enabled
+        );
     }
 
     #[test]
@@ -415,8 +471,8 @@ mod tests {
         assert!(!edits.any_enabled());
         edits.vignette.enabled = true;
         assert!(edits.any_enabled());
-        assert_eq!(edits.enabled().iter().filter(|e| **e).count(), 1);
-        assert!(edits.enabled()[10]);
+        assert_eq!(edits.enabled().iter().filter(|e| **e).count(), 2);
+        assert!(edits.enabled()[11]);
     }
 
     #[test]
@@ -473,7 +529,8 @@ mod tests {
         every_module.split_toning.enabled = true;
         every_module.vignette.enabled = true;
         every_module.masks.enabled = true;
-        assert_eq!(every_module.enabled(), [true; 12]);
+        assert_eq!(every_module.enabled(), [true; 13]);
+        every_module.lens.enabled = false;
         let table = toml::Table::try_from(&every_module).unwrap();
         let mut keys: Vec<&str> = table.keys().map(String::as_str).collect();
         keys.sort_unstable();

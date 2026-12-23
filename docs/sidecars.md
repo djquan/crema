@@ -28,7 +28,7 @@ An existing file-specific sidecar takes precedence over the ambiguous stem sidec
 | `xmp:Rating` | Stars, 0 to 5 |
 | `crema:Flag` | Pick or reject state |
 | `crema:Edits` | `EditParams` as TOML |
-| `crema:Version` | The edit format version, currently 2 |
+| `crema:Version` | The edit format version, currently 3 |
 | `crema:SourceFile` | The primary file's normalized name, prefixed with `name:`. Non-UTF-8 names and names with control characters use `bytes:` followed by hex bytes |
 | `dc:subject` | Keyword leaf names |
 | `lr:hierarchicalSubject` | Full keyword paths, with levels joined by `\|` |
@@ -37,7 +37,7 @@ The `crema` namespace is `https://crema.photo/ns/1.0/`.
 
 ## Masks
 
-The `masks` module of `crema:Edits` lists each mask with its shape and the adjustments that differ from neutral. Positions are fractions of the upright picture's width and height, before crop, turn, and straighten, from its top-left corner. Lengths, such as a brush's radius, are fractions of its long side.
+The `masks` module of `crema:Edits` lists each mask with its shape and the adjustments that differ from neutral. Positions are fractions of the upright picture's width and height, before crop, turn, and straighten, from its top-left corner. Lengths, such as a brush's radius, are fractions of its long side. The upright picture is the one the lens correction has already straightened, so switching the correction changes what lies under a mask: the picture keeps its size, and content moves along the radius from the center, by up to 0.4% of the width and 0.75% of the height at the corner of the Sony A7 III fixture.
 
 ```toml
 [masks]
@@ -84,4 +84,12 @@ To confirm the renamed image owns those edits, rename `B.xmp` to `B.ORF.xmp` and
 The next changed write records `B.ORF` as the source.
 
 Do not assign a JPEG's edits to a RAW sidecar. Their parameters describe different decoded pixels.
-Older Crema builds treat version 2 edits as read-only.
+Crema builds from before the lens correction treat version 3 edits as read-only.
+
+## Lens correction and the version
+
+The `lens` module of `crema:Edits` holds one switch, `enabled`, for the whole lens correction (distortion, dark corners, and color fringing, from the data the camera wrote into the RAW). A picture with no `lens` entry has the correction on. Only an edit that turns it off stores `[lens]` with `enabled = false`.
+
+Edits saved before the correction existed were made without it, and Crema keeps those pictures looking as they did. So a sidecar with `crema:Edits` and no `lens` entry reads with the correction off when its `crema:Version` is 2 or lower or missing, and on when it is 3. An empty `crema:Edits`, and a sidecar with no edits at all, are an unedited picture, which has the correction on.
+
+`crema:Version` rises to 3 only when Crema writes `crema:Edits`, and the lens switch is written out with it. A flag, rating, keyword, or source write leaves the version where it was, with 2 as the least, so that a flag set on an old edit cannot make its lens read as on. The next write of that picture's edits stores the lens as the picture had it, so rewriting an old edit keeps the lens off until the user turns it on.

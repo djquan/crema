@@ -154,6 +154,69 @@ fn a_default_develop_matches_the_embedded_preview() {
     );
 }
 
+fn lens_off() -> EditParams {
+    let mut edits = EditParams::default();
+    edits.lens.enabled = false;
+    edits
+}
+
+#[test]
+fn a_raw_with_its_lens_switched_off_is_developed_not_shown_from_its_preview() {
+    let setup = Setup::new();
+    let cache = setup.cache();
+    let asset = setup.asset(&[("DSC00294.ARW", "DSC00294.ARW")]);
+    assert_eq!(
+        make(&cache, &asset, &EditParams::default()).source,
+        ThumbSource::EmbeddedPreview,
+        "an unedited picture keeps using the camera's preview"
+    );
+    let off = make(&cache, &asset, &lens_off());
+    assert_eq!(off.source, ThumbSource::Develop);
+    assert_ne!(
+        cache.path_for(&asset, &lens_off()).unwrap(),
+        cache.path_for(&asset, &EditParams::default()).unwrap(),
+        "the switch is part of the key"
+    );
+}
+
+#[test]
+fn the_lens_correction_lifts_the_dark_corner_of_a_developed_raw_thumbnail() {
+    let setup = Setup::new();
+    let cache = setup.cache();
+    let asset = setup.asset(&[("DSC00294.ARW", "DSC00294.ARW")]);
+    let on = make(&cache, &asset, &exposure(0.0));
+    let mut without = exposure(0.0);
+    without.lens.enabled = false;
+    let off = make(&cache, &asset, &without);
+    assert_eq!(on.image.dimensions(), off.image.dimensions());
+    assert_ne!(on.image, off.image, "the correction moves and lifts pixels");
+    let (w, h) = on.image.dimensions();
+    let corner = |image: &RgbImage| {
+        mean_luma(&image::imageops::crop_imm(image, 0, 0, w / 16, h / 16).to_image())
+    };
+    assert!(
+        corner(&on.image) > corner(&off.image),
+        "the dark corner is lifted: {} vs {}",
+        corner(&on.image),
+        corner(&off.image)
+    );
+}
+
+#[test]
+fn a_jpeg_has_no_lens_data_so_the_switch_changes_nothing_in_its_thumbnail() {
+    let setup = Setup::new();
+    let cache = setup.cache();
+    let asset = setup.asset(&[("IMG_4002.JPG", "IMG_4002.JPG")]);
+    let mut on = exposure(0.5);
+    let mut off = exposure(0.5);
+    on.lens.enabled = true;
+    off.lens.enabled = false;
+    assert_eq!(
+        make(&cache, &asset, &on).image,
+        make(&cache, &asset, &off).image
+    );
+}
+
 #[test]
 fn jpegs_are_decoded_upright() {
     let setup = Setup::new();

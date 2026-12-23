@@ -21,6 +21,21 @@ pub fn decode_edits(text: &str) -> Result<EditParams, EditsError> {
     Ok(toml::from_str(text)?)
 }
 
+/// `decode_edits` for an edit stored in a sidecar. An edit saved before Crema knew of the
+/// lens (`before_lens`) that says nothing of it was made without the correction, and keeps
+/// the picture as it looked: the lens reads as off. An empty edit is no edit, and has the
+/// lens on like any picture.
+pub(crate) fn decode_stored_edits(text: &str, before_lens: bool) -> Result<EditParams, EditsError> {
+    let mut edits = decode_edits(text)?;
+    if before_lens {
+        let table: toml::Table = toml::from_str(text)?;
+        if !table.is_empty() && !table.contains_key("lens") {
+            edits.lens.enabled = false;
+        }
+    }
+    Ok(edits)
+}
+
 /// The text that stores `ours` in place of `stored`. Each of Crema's modules is replaced
 /// whole; anything else in `stored`, a module a newer Crema added, is kept as it is. A
 /// `stored` this version cannot read is an error, since replacing it would lose the edit it

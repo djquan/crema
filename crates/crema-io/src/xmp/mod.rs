@@ -19,7 +19,7 @@ use crema_core::{Asset, EditParams, Flag, Keyword, KeywordPath, Rating, fold_nam
 
 pub use descriptive::{Descriptive, descriptive};
 pub use edits::{EditsError, decode_edits, encode_edits};
-use edits::{MergeError, merge_edits};
+use edits::{MergeError, decode_stored_edits, merge_edits};
 pub use scan::CREMA_NS;
 use scan::{Children, InsertionPoint, Item, Prop, RDF_NS, Site, Value, indent_at};
 
@@ -168,9 +168,15 @@ impl KeywordChange {
     }
 }
 
-/// The format version this build writes into `crema:Version`. A sidecar carrying a higher
-/// one was written by a newer Crema whose edits this build may read but must not rewrite.
-const CREMA_VERSION: u32 = 2;
+/// The format version this build writes into `crema:Version` with edits. A sidecar carrying
+/// a higher one was written by a newer Crema whose edits this build may read but must not
+/// rewrite.
+const CREMA_VERSION: u32 = 3;
+
+/// The last version whose edits say nothing of the lens. Their pictures were made without
+/// the correction, so a write that does not rewrite the edits must not raise the version
+/// past this, or the edits would read as having the lens on.
+const BEFORE_LENS_VERSION: u32 = 2;
 
 pub(crate) const MINIMAL_DOCUMENT: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="Crema">
  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
@@ -192,11 +198,26 @@ pub fn parse(doc: &str) -> Result<Sidecar, XmpError> {
         keywords: keywords(&scan),
         edits: match value(Prop::Edits) {
             None => Ok(EditParams::default()),
-            Some(Value::Text(text)) => decode_edits(text),
+            Some(Value::Text(text)) => decode_stored_edits(text, before_lens(&scan)),
             Some(Value::Markup | Value::Items(_)) => Err(EditsError::NotText),
         },
         newer_version: newer_version(&scan),
     })
+}
+
+/// Whether the sidecar's edits were written before the lens correction existed: it has no
+/// `crema:Version`, or one that old.
+fn before_lens(scan: &scan::Scan) -> bool {
+    scan.found
+        .iter()
+        .filter(|found| found.prop == Prop::Version)
+        .all(|found| match &found.value {
+            Value::Text(text) => text
+                .trim()
+                .parse::<u32>()
+                .is_ok_and(|n| n <= BEFORE_LENS_VERSION),
+            Value::Markup | Value::Items(_) => false,
+        })
 }
 
 /// `crema:Version` when it is not one this build or an older one wrote: a number above
@@ -368,11 +389,17 @@ fn patch_with_source(
     let touches_crema = (change.flag.is_some() || edits.is_some() || source.is_some())
         && newer_version(&scan).is_none();
     // Never below what is stored: a flag written by this build must not make a newer
-    // Crema's sidecar look like this build's.
+    // Crema's sidecar look like this build's. And only edits written now are of this build's
+    // version: a flag beside older edits leaves them the version they were made in.
+    let written = if edits.is_some() {
+        CREMA_VERSION
+    } else {
+        BEFORE_LENS_VERSION
+    };
     let new_version = match &version {
-        Some(Ok(n)) => n.max(&CREMA_VERSION).to_string(),
+        Some(Ok(n)) => n.max(&written).to_string(),
         Some(Err(text)) => text.clone(),
-        None => CREMA_VERSION.to_string(),
+        None => written.to_string(),
     };
     let has_hierarchical = scan
         .found

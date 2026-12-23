@@ -53,6 +53,12 @@ The photo fixtures stay off GitHub because they are personal and many carry GPS 
 
 `scripts/ci-smoke.sh` covers part of that gap. It downloads three public RAW samples from raw.pixls.us, checks their hashes, and drives `crema` through render, rate, flag, scan, and thumbnails. It also confirms that hostile HEICs are refused. The app window and the frame-rate scripts do not run on CI.
 
+## Lens correction tests
+
+`crates/crema-io/tests/lens.rs` builds DNGs with a WarpRectilinear opcode and checks the whole decode: a grid warped by a known lens comes back straight within half a pixel, a region is the same pixels as in the whole picture, a reduced decode is the full one shrunk, a warp no camera could write leaves the picture as it was, and switching the lens off gives the pixels of a file without the opcode. The Sony checks use `fixtures/raw/DSC00294.ARW`, which carries all three tables. The sidecar rules (version 3, edits saved before the lens existed read with it off, a flag leaves the version alone) are in `crates/crema-io/tests/xmp.rs`, and the viewer's re-decode on a switch, undo, or reset is in `crates/crema-app/src/app/tests/lensing.rs`.
+
+No fixture carries a lens opcode or an Olympus correction that can be checked against a camera JPEG, so those paths are tested on built files only. The units and signs of the Sony tables were fitted to the ARW fixture: dark corners against the camera's own preview, color fringing against the red and blue shift at the corners of the full-size picture, and distortion against a straight roof edge.
+
 ## Run the end-to-end scripts
 
 These scripts drive the real window on copies of the fixtures and fail on a bad result. They need a display. The sidecar, viewer, export, and Auto checks build the release app. The organization check uses an existing binary.
