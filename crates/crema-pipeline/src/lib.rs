@@ -5,6 +5,7 @@ mod auto;
 mod balance;
 mod color;
 pub mod crop;
+pub mod focus;
 mod geometry;
 mod kernel;
 mod local;
