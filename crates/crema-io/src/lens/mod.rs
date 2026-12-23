@@ -190,6 +190,8 @@ const SAMPLES: usize = 1024;
 const SCALE_RANGE: (f64, f64) = (0.5, 2.0);
 /// The most light a correction may add or remove, as a multiple.
 const GAIN_RANGE: (f64, f64) = (0.25, 8.0);
+/// Steps of the squared radius a warp tabulates its curves at.
+const TABLE: usize = 4096;
 /// Pixels past a read position that a bicubic kernel reaches, with one to spare.
 const REACH: f64 = 3.0;
 
@@ -408,6 +410,12 @@ impl Correction {
             return None;
         }
         let mut out = vec![[0.0f32; 3]; to.width.checked_mul(to.height)?];
+        let table = self.table();
+        let [red, green, blue] = &self.profile.scale;
+        let fringing = red != green || blue != green;
+        let per_step = (1.0 / from.step.0, 1.0 / from.step.1);
+        let source = source.as_flattened();
+        let per_square = (TABLE as f64) / (self.far * self.far);
         out.par_chunks_mut(to.width.max(1))
             .enumerate()
             .for_each(|(j, row)| {
@@ -415,23 +423,47 @@ impl Correction {
                 for (i, pixel) in row.iter_mut().enumerate() {
                     let x = to.x + (i as f64 + 0.5) * to.step.0;
                     let (dx, dy) = self.offset(self.zoom, x, y);
-                    let radius = dx.hypot(dy) / self.far;
-                    let mut scales = [0.0; 3];
-                    for (c, scale) in scales.iter_mut().enumerate() {
-                        *scale = self.profile.scale[c].at(radius);
-                        let (sx, sy) = self.at(dx * *scale, dy * *scale);
-                        let u = (sx - from.x) / from.step.0 - 0.5;
-                        let v = (sy - from.y) / from.step.1 - 0.5;
-                        pixel[c] = bicubic(source, from, c, u, v);
-                    }
-                    if let Some(gain) = &self.profile.gain {
-                        let lifted = gain.at(radius * scales[1]) as f32;
-                        pixel.iter_mut().for_each(|v| *v *= lifted);
-                    }
+                    let [red, green, blue, gain] =
+                        between(&table, (dx * dx + dy * dy) * per_square);
+                    let taps = |scale: f32| {
+                        let (sx, sy) = self.at(dx * f64::from(scale), dy * f64::from(scale));
+                        Taps::at(
+                            (sx - from.x) * per_step.0 - 0.5,
+                            (sy - from.y) * per_step.1 - 0.5,
+                        )
+                    };
+                    let taps = if fringing {
+                        [taps(red), taps(green), taps(blue)]
+                    } else {
+                        [taps(green); 3]
+                    };
+                    *pixel = std::array::from_fn(|c| taps[c].read(source, from, c) * gain);
                 }
             });
         Some(out)
     }
+
+    /// Each channel's scale and the gain, at `TABLE + 1` even steps of the squared radius,
+    /// in which lens curves are nearly straight.
+    fn table(&self) -> Vec<[f32; 4]> {
+        (0..=TABLE)
+            .map(|i| {
+                let radius = (i as f64 / TABLE as f64).sqrt();
+                let [red, green, blue] = [0, 1, 2].map(|c| self.profile.scale[c].at(radius));
+                let gain = self.profile.gain.as_ref();
+                let gain = gain.map_or(1.0, |gain| gain.at(radius * green));
+                [red, green, blue, gain].map(|v| v as f32)
+            })
+            .collect()
+    }
+}
+
+/// `table` at the fractional index `at`, joined by straight lines.
+fn between(table: &[[f32; 4]], at: f64) -> [f32; 4] {
+    let i = (at as usize).min(table.len() - 2);
+    let t = (at - i as f64).min(1.0) as f32;
+    let (a, b) = (&table[i], &table[i + 1]);
+    std::array::from_fn(|k| a[k] + (b[k] - a[k]) * t)
 }
 
 /// Catmull-Rom weights for the four samples around a position `t` past the second.
@@ -445,24 +477,69 @@ fn weights(t: f32) -> [f32; 4] {
     ]
 }
 
-/// Channel `c` of `source` at the continuous pixel index `(u, v)`, never below 0, taking the
-/// edge pixel for any beyond it.
-fn bicubic(source: &[[f32; 3]], grid: Grid, c: usize, u: f64, v: f64) -> f32 {
-    let (u0, v0) = (u.floor(), v.floor());
-    let (wx, wy) = (weights((u - u0) as f32), weights((v - v0) as f32));
-    let (last_x, last_y) = (grid.width as i64 - 1, grid.height as i64 - 1);
-    let (u0, v0) = (u0 as i64, v0 as i64);
-    let mut sum = 0.0;
-    for (dy, wy) in wy.iter().enumerate() {
-        let row = (v0 + dy as i64 - 1).clamp(0, last_y) as usize * grid.width;
-        let mut line = 0.0;
-        for (dx, wx) in wx.iter().enumerate() {
-            let col = (u0 + dx as i64 - 1).clamp(0, last_x) as usize;
-            line += wx * source[row + col][c];
+/// Where a bicubic read lands: its first row and column, and the weights from there on.
+#[derive(Clone, Copy)]
+struct Taps {
+    left: i64,
+    top: i64,
+    across: [f32; 4],
+    down: [f32; 4],
+}
+
+impl Taps {
+    /// At the continuous pixel index `(u, v)`.
+    fn at(u: f64, v: f64) -> Taps {
+        let ((left, across), (top, down)) = (split(u), split(v));
+        Taps {
+            left: left - 1,
+            top: top - 1,
+            across: weights(across),
+            down: weights(down),
         }
-        sum += wy * line;
     }
-    sum.max(0.0)
+
+    /// Channel `c` of `source`, whose samples lie on `grid`, never below 0.
+    #[inline(always)]
+    fn read(&self, source: &[f32], grid: Grid, c: usize) -> f32 {
+        let inside = self.left >= 0
+            && self.top >= 0
+            && self.left + 4 <= grid.width as i64
+            && self.top + 4 <= grid.height as i64;
+        if !inside {
+            return self.read_at_edge(source, grid, c);
+        }
+        let first = (self.top as usize * grid.width + self.left as usize) * 3 + c;
+        let mut sum = 0.0;
+        for (i, down) in self.down.iter().enumerate() {
+            let at = first + i * grid.width * 3;
+            let row = &source[at..at + 10];
+            let [a, b, c, d] = self.across;
+            sum += down * (a * row[0] + b * row[3] + c * row[6] + d * row[9]);
+        }
+        sum.max(0.0)
+    }
+
+    /// The same, taking the edge pixel for any beyond it.
+    #[cold]
+    fn read_at_edge(&self, source: &[f32], grid: Grid, c: usize) -> f32 {
+        let pixel = |v: i64, size: usize| v.clamp(0, size as i64 - 1) as usize;
+        let mut sum = 0.0;
+        for (y, down) in (self.top..).zip(self.down) {
+            let row = pixel(y, grid.height) * grid.width;
+            for (x, across) in (self.left..).zip(self.across) {
+                sum += down * across * source[(row + pixel(x, grid.width)) * 3 + c];
+            }
+        }
+        sum.max(0.0)
+    }
+}
+
+/// The whole and the fractional part of `at`. `f64::floor` is a library call on the oldest
+/// x86-64 the build allows, which costs more than the rest of a read.
+fn split(at: f64) -> (i64, f32) {
+    let cut = at as i64;
+    let whole = cut - i64::from(cut as f64 > at);
+    (whole, (at - whole as f64) as f32)
 }
 
 #[cfg(test)]
@@ -668,6 +745,45 @@ mod tests {
             ..profile([1.0, 0.01, 0.0, 0.0])
         };
         assert_eq!(Correction::new(off_centre, picture()), None);
+    }
+
+    #[test]
+    fn the_table_a_warp_reads_agrees_with_the_curves_it_was_made_from() {
+        let knots = |step: f64| Curve::Knots((0..16).map(|i| 1.0 + step * f64::from(i)).collect());
+        let mut profile = profile([1.0, 0.03, -0.02, 0.01]);
+        profile.scale[0] = knots(0.002);
+        profile.gain = Some(knots(0.02));
+        let correction = Correction::new(profile, picture()).unwrap();
+        let table = correction.table();
+        // A picture whose corner is this many pixels from its center.
+        let corner = 6000.0;
+        for i in 0..=5000 {
+            let radius = f64::from(i) / 5000.0;
+            let got = between(&table, radius * radius * TABLE as f64).map(f64::from);
+            let exact = [0, 1, 2].map(|c| correction.profile.scale[c].at(radius));
+            for (got, exact) in got.iter().zip(exact) {
+                assert!((got - exact).abs() * radius * corner < 0.02, "at {radius}");
+            }
+            let gain = correction.profile.gain.as_ref().unwrap();
+            assert!((got[3] - gain.at(radius * exact[1])).abs() < 2e-3);
+        }
+    }
+
+    #[test]
+    fn a_flat_color_keeps_its_color_to_the_very_edge() {
+        let color = [0.2, 0.5, 0.8];
+        let mut profile = profile([1.0, 0.04, 0.0, 0.0]);
+        profile.scale[0] = Curve::Even([1.0, 0.041, 0.0, 0.0]);
+        let correction = Correction::new(profile, picture()).unwrap();
+        let out = correction
+            .apply(&vec![color; W * H], whole(), whole())
+            .unwrap();
+        for pixel in out {
+            assert!(
+                (0..3).all(|c| (pixel[c] - color[c]).abs() < 1e-5),
+                "{pixel:?}"
+            );
+        }
     }
 
     #[test]
