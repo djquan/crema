@@ -953,7 +953,7 @@ fn undoing_album_removal_restores_real_files_and_persists_through_the_settings_w
     assert!(members(&h, id).is_empty());
     assert!(h.app.library.shown().is_empty());
     assert_eq!(h.app.removed_album_members.as_ref().unwrap().paths, paths);
-    h.send(Message::UndoAlbumRemoval);
+    h.send(Message::UndoAlbumChange);
     assert_eq!(members(&h, id), paths);
     assert_eq!(h.app.library.shown().len(), 2);
     assert_eq!(
@@ -1006,7 +1006,7 @@ fn background_undo_merges_later_members_and_keeps_the_current_name_and_browsing_
     h.send(Message::Action(Action::Confirm));
     let selected = h.app.selection.in_order(h.app.library.shown());
     let generation = h.app.scan_generation;
-    let effects = h.app.update(Message::UndoAlbumRemoval);
+    let effects = h.app.update(Message::UndoAlbumChange);
     assert!(
         effects
             .iter()
@@ -1046,9 +1046,9 @@ fn only_the_last_real_removal_is_recovered_and_a_noop_preserves_it() {
         h.app.removed_album_members.as_ref().unwrap().paths,
         BTreeSet::from([last.clone()])
     );
-    h.send(Message::UndoAlbumRemoval);
+    h.send(Message::UndoAlbumChange);
     assert_eq!(members(&h, id), BTreeSet::from([last]));
-    assert!(h.app.update(Message::UndoAlbumRemoval).is_empty());
+    assert!(h.app.update(Message::UndoAlbumChange).is_empty());
 }
 
 #[test]
@@ -1066,7 +1066,7 @@ fn undo_after_refresh_loads_restored_members_from_previously_unscanned_directori
         h.send(Message::Refresh);
         assert_eq!(h.app.library.shown().len(), if remove_all { 0 } else { 1 });
         let generation = h.app.scan_generation;
-        let effects = h.app.update(Message::UndoAlbumRemoval);
+        let effects = h.app.update(Message::UndoAlbumChange);
         assert!(effects.iter().any(|e| matches!(e, Effect::Scan { .. })));
         h.perform(effects);
         assert_eq!(h.app.source, Some(ActiveSource::Album(id)));
@@ -1088,7 +1088,7 @@ fn restoring_an_unavailable_directory_keeps_its_membership_until_the_photos_retu
     let away = TempDir::new("removed-album-away");
     fs::rename(h.dir.path().join("a"), away.path().join("a")).unwrap();
     h.send(Message::Refresh);
-    h.send(Message::UndoAlbumRemoval);
+    h.send(Message::UndoAlbumChange);
     assert_eq!(members(&h, id).len(), 2);
     assert!(members(&h, id).contains(&missing));
     assert_eq!(h.app.library.shown().len(), 1);
@@ -1126,7 +1126,7 @@ fn pair_recovery_restores_exactly_the_members_that_were_removed() {
         h.send(Message::RemoveFromAlbum);
         assert_eq!(h.app.removed_album_members.as_ref().unwrap().paths, before);
         assert!(members(&h, id).is_empty());
-        h.send(Message::UndoAlbumRemoval);
+        h.send(Message::UndoAlbumChange);
         assert_eq!(members(&h, id), before);
         assert_eq!(members(&h, id).len(), if both_members { 2 } else { 1 });
     }
@@ -1148,7 +1148,7 @@ fn recovery_never_resurrects_deleted_or_smart_albums_and_cancelled_deletion_keep
     assert!(h.app.removed_album_members.is_none());
     let replacement = create(&mut h, "Same name", false, false);
     assert_ne!(id, replacement);
-    assert!(h.app.update(Message::UndoAlbumRemoval).is_empty());
+    assert!(h.app.update(Message::UndoAlbumChange).is_empty());
     assert!(members(&h, replacement).is_empty());
     for target in [id, replacement] {
         h.app.removed_album_members = removed.clone().map(|mut r| {
@@ -1168,7 +1168,7 @@ fn recovery_never_resurrects_deleted_or_smart_albums_and_cancelled_deletion_keep
             };
         }
         let before = h.app.config.clone();
-        let effects = h.app.update(Message::UndoAlbumRemoval);
+        let effects = h.app.update(Message::UndoAlbumChange);
         assert!(
             !effects
                 .iter()
@@ -1189,11 +1189,11 @@ fn protected_settings_and_covered_controls_preserve_recovery_without_mutating_me
     let removed = h.app.removed_album_members.clone();
     h.send(Message::ChooseAlbum);
     let before = h.app.config.clone();
-    assert!(h.app.update(Message::UndoAlbumRemoval).is_empty());
+    assert!(h.app.update(Message::UndoAlbumChange).is_empty());
     assert_eq!(h.app.config, before);
     h.send(Message::Action(Action::Cancel));
     press_photo(&mut h, 0);
-    assert!(h.app.update(Message::UndoAlbumRemoval).is_empty());
+    assert!(h.app.update(Message::UndoAlbumChange).is_empty());
     assert!(h.app.update(Message::RemoveFromAlbum).is_empty());
     assert_eq!(h.app.removed_album_members, removed);
     h.send(Message::AlbumPointer(crate::widget::AlbumPointer::Cancel));
@@ -1208,7 +1208,7 @@ fn protected_settings_and_covered_controls_preserve_recovery_without_mutating_me
     .unwrap();
     h.app.config.organization = Config::load(&config).config.organization;
     let before = h.app.config.clone();
-    h.send(Message::UndoAlbumRemoval);
+    h.send(Message::UndoAlbumChange);
     assert_eq!(h.app.config, before);
     assert_eq!(h.app.removed_album_members, removed);
     assert!(h.app.config.organization.album(id).is_none());
@@ -1225,7 +1225,7 @@ fn already_readded_members_are_deduplicated_and_consume_recovery_without_another
     h.click(0, Mods::NONE);
     h.send(Message::AddToAlbum(id));
     let before = h.app.config.clone();
-    let effects = h.app.update(Message::UndoAlbumRemoval);
+    let effects = h.app.update(Message::UndoAlbumChange);
     assert!(
         !effects
             .iter()
@@ -1257,7 +1257,7 @@ fn retry_after_a_failed_removal_save_writes_the_current_restored_membership() {
     assert!(failure.is_err());
     h.send(Message::SettingsSaved(failure));
     assert!(h.app.removed_album_members.is_some());
-    h.send(Message::UndoAlbumRemoval);
+    h.send(Message::UndoAlbumChange);
     assert_eq!(members(&h, id), before);
     assert!(h.app.removed_album_members.is_none());
     assert!(h.app.settings_error.is_some());

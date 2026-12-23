@@ -17,6 +17,7 @@ mod mailbox;
 mod mask;
 mod panel;
 mod recognizer;
+mod relocator;
 mod script;
 mod selection;
 mod shelf;

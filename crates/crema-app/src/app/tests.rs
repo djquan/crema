@@ -11,6 +11,7 @@ use iced::keyboard::key::Named;
 use super::*;
 use crate::disk;
 use crate::keymap::{KeySpec, Mods};
+use crate::relocator;
 use crate::shell::{ThumbJob, thumb_messages};
 use crate::testing::TempDir;
 use crate::viewer::LensState;
@@ -67,6 +68,8 @@ struct Harness {
     journal: Journal,
     /// While set, looks at recovered changes wait here for `look`.
     looks: Option<Vec<Vec<Kept>>>,
+    /// What the look for moved album photos was asked for.
+    relocations: Vec<relocator::Order>,
 }
 
 impl Harness {
@@ -168,6 +171,7 @@ impl Harness {
             data,
             journal,
             looks,
+            relocations: Vec::new(),
         };
         harness.perform(effects);
         if !found.is_empty() || aside.is_some() {
@@ -283,6 +287,7 @@ impl Harness {
                     Some(looks) => looks.push(kept),
                     None => self.send(Message::KeptChecked(crema_library::check_kept(&kept))),
                 },
+                Effect::Relocate(order) => self.relocations.push(order),
                 Effect::CheckPick { id, asset } => self.send(Message::PickChecked {
                     id,
                     result: disk::check_pick(&asset),
@@ -2751,6 +2756,7 @@ mod notices;
 mod pasting;
 mod recognition;
 mod recovering;
+mod relocating;
 mod saving;
 mod screen;
 mod settings;

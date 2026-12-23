@@ -10,8 +10,8 @@ use iced::widget::{
 use iced::{Alignment, Color, ContentFit, Element, Fill, Point, Rectangle, Size, Theme};
 
 use crate::app::{
-    App, Ask, Dialog, EmptyGrid, FILTER_BAR_H, FilterItem, Message, PasteSheet, Quit, Route,
-    SIDEBAR_W, STATUS_H, SortChoice, TOOLBAR_H, Thumb,
+    AlbumUndo, App, Ask, Dialog, EmptyGrid, FILTER_BAR_H, FilterItem, Message, PasteSheet, Quit,
+    Route, SIDEBAR_W, STATUS_H, SortChoice, TOOLBAR_H, Thumb,
 };
 use crate::grid::{self, GAP, LABEL, Layout, PADDING};
 use crate::keymap::{self, Action};
@@ -285,17 +285,36 @@ impl App {
                     .style(style::flat),
             );
         }
-        if let Some(removed) = &self.removed_album_members
-            && let Some(album) = self.config.organization.album(removed.album)
-        {
+        let undo = self.album_undo().and_then(|undo| match undo {
+            AlbumUndo::Removed(removed) => {
+                self.config.organization.album(removed.album).map(|album| {
+                    (
+                        "Undo Remove from Album",
+                        format!("Restore removed photos to {}", album.name),
+                    )
+                })
+            }
+            AlbumUndo::Repaired(repaired) => {
+                let photos = repaired.photos();
+                Some((
+                    "Undo Album Repair",
+                    format!(
+                        "Put {photos} {} back where the albums had {}",
+                        if photos == 1 { "photo" } else { "photos" },
+                        if photos == 1 { "it" } else { "them" },
+                    ),
+                ))
+            }
+        });
+        if let Some((label, tip)) = undo {
             footer = footer.push(tooltip(
-                button(text("Undo Remove from Album").size(11))
+                button(text(label).size(11))
                     .on_press_maybe(
                         (!protected && self.album_drag.is_none() && self.dialog.is_none())
-                            .then_some(Message::UndoAlbumRemoval),
+                            .then_some(Message::UndoAlbumChange),
                     )
                     .style(style::flat),
-                text(format!("Restore removed photos to {}", album.name)).size(11),
+                text(tip).size(11),
                 tooltip::Position::Top,
             ));
         }

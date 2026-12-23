@@ -6,6 +6,7 @@ mod config;
 mod culling;
 mod export;
 mod journal;
+mod keybook;
 mod log;
 mod models;
 mod organization;
@@ -13,6 +14,7 @@ mod people;
 mod pool;
 mod private_dir;
 mod recognition;
+mod relocate;
 mod scan;
 mod sightings;
 mod stored_path;
@@ -31,6 +33,7 @@ pub use export::{
     export_batch, extension, write_new,
 };
 pub use journal::{Current, Journal, Kept, Note, OpenedJournal, Verdict, check_kept};
+pub use keybook::{Fingerprint, KeyBook};
 pub use models::{ModelError, ModelFile, ModelStore, PET_FILES, PeopleModel, Recognition};
 pub use people::{Being, People, PeopleError, Person, PersonId, Spot};
 pub use pool::{
@@ -39,6 +42,9 @@ pub use pool::{
 pub use recognition::{
     Cast, EyesError, Index, Known, Progress, Stranger, cut_out, look_through, open_eyes, photos,
     unseen,
+};
+pub use relocate::{
+    Bounds, LARGEST_HASHED, Learned, Left, Look, Repair, Report, Request, Searched, learn, look,
 };
 pub use scan::{
     BATCH_ASSETS, DirBatch, Listing, Problem, Root, ScanWarning, Scanned, Walk, asset_of, scan,

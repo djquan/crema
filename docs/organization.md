@@ -28,7 +28,7 @@ To use the keyboard or search a long album list, press **Cmd+Option+A** in the g
 
 ## Remove photos or an album
 
-Open a manual album, select photos, and choose **Remove from Album**. The photos stay on disk. The sidebar's **Undo Remove from Album** restores the last removal, even after a refresh or a source change.
+Open a manual album, select photos, and choose **Remove from Album**. The photos stay on disk. The sidebar's **Undo Remove from Album** restores the last removal, even after a refresh or a source change. The same button undoes a repair, as [Albums follow photos that move](#albums-follow-photos-that-move) describes, and takes back whichever of the two came last.
 
 This recovery lasts only for the current session and clears when you quit. Photo edit undo is separate.
 
@@ -46,12 +46,34 @@ Smart albums search the currently configured folders and respect each folder's *
 
 Grid filters further narrow the displayed photos without changing saved rules. Use **…** beside the smart album to edit its rules. Saving rules for the active album updates its visible photos.
 
+## Albums follow photos that move
+
+You can rename a folder, or move photos to another folder, in the Finder or a file manager, and a manual album still holds them. Crema repairs a path only when the content of the photo proves which photo it is. It never guesses.
+
+1. When a photo joins an album, and for members that are already there, Crema records in the background what the file holds: its length, its first and last 64 KB, and a hash of every byte. It reads one file at a time and saves each record as it goes. It does not read a file that is only kept online (a cloud placeholder) or one over 2 GiB, so such a photo cannot be followed.
+2. Crema checks where the members are when it starts, at **Refresh**, when the window comes to the front, when you open a source, and after you add photos to an album. It does not watch folders.
+3. A member is missing only when its folder can be read and the file is not in it, or when its folder is gone while a folder in **My Folders** above it is there. A drive that is ejected, a network share that cannot be reached, a folder in **My Folders** that is missing, and an empty folder left where a drive was mounted are not moves, and Crema changes nothing for the members on them. It knows the last one because it records the mount point each photo lived under and looks for that mount.
+4. For a missing member whose content was recorded, Crema searches the folders in **My Folders** (with each **Show Subfolders** setting) and the folders that members of the albums are in. It compares file length first and reads only the files of that length. The search runs in the background and stops when you ask for another one. It goes no further than 50,000 folders, 500,000 files, 30,000 files read at both ends, or two minutes. A folder that cannot be read stops it when it is one in **My Folders**, and is skipped when it is a subfolder you may not enter. A search that stops early repairs nothing.
+5. Exactly one file with the same length, the same ends, and the same hash of every byte repairs the path in every manual album that holds the old one. A file that is itself a member of an album does not count. Two or more such files, none, or two missing photos with one content and one file between them change nothing, and Crema says so.
+
+A copy beside the original never causes a repair, because the original is still there and no search starts. The ends alone are not enough to prove a photo: a retouched copy of an uncompressed file can share its length and both ends, so the hash of every byte decides.
+
+Crema announces a repair, for example "3 photos in 2 albums found in their new place", and **Undo Album Repair** puts the albums back. Crema does not look for those photos again until they are back where the albums have them. It does not look for a photo you moved to the Trash in Crema either, so a copy elsewhere does not take its place.
+
+A RAW and its JPEG are two paths, and each is judged by its own content. A pair that moved together is repaired together because both prove themselves in one folder. If only one is found, that one is repaired and the other is named as missing.
+
+A photo edited in place by another program keeps its path, so it stays in its album. Crema records what it holds now the next time it checks.
+
+A photo that went missing before Crema recorded it cannot be proven. The album's warning names it and, when a file of the same name is in the folders Crema looks at, says where, but nothing is changed. Add that file to the album yourself if it is the photo.
+
 ## Keep albums and settings safe
 
 Back up `config.toml` to keep your folder list, album definitions, and manual memberships. On macOS it is in `~/Library/Application Support/crema/`. On Linux it is in `$XDG_CONFIG_HOME/crema/`, or `~/.config/crema/` when that variable is unset. `CREMA_CONFIG_DIR` overrides this directory.
 
 Ratings, flags, keywords, and edits live in [XMP sidecars](sidecars.md). Back up those files with the photos too. Copying photos and sidecars alone does not transfer your albums.
 
-Manual membership uses file paths. External moves and renames do not repair membership automatically. Add the photo at its new location to the album. Missing members remain recorded and appear in scan warnings. A manual album can still open its remaining photos after you remove their parent folder from **My Folders**.
+Manual membership uses file paths, and Crema follows a photo that moved. A member that cannot be found stays recorded and appears in the album's warnings. A manual album can still open its remaining photos after you remove their parent folder from **My Folders**.
+
+Crema also keeps `album-keys.log` in its data folder (`~/.local/share/crema/` on Linux, `~/Library/Application Support/crema/` on macOS, or `CREMA_DATA_DIR`). It records what each album photo held, which is how Crema finds a photo again after it moves. Back it up with `config.toml`. Without it, photos that move later are not followed until Crema has recorded them again, which it does by itself while they are where the album says. A file that cannot be read whole is never emptied. Crema keeps it as `album-keys-unread-1.log`, starts a new one with whatever could be read, and tells you.
 
 Settings saves run in order. Crema reports failures and offers a retry, and waits for the settings writer when quitting normally. If organization data uses an unsupported format, Crema preserves it and disables album changes rather than overwriting it.

@@ -44,6 +44,8 @@ pub enum Step {
     WaitFaces,
     /// Waits until the Bursts page has measured every photo it was asked about.
     WaitBursts,
+    /// Waits until the look for moved album photos, and the recording after it, is over.
+    WaitRelocate,
     /// Writes each burst on the page: its frames, the suggested one, and their flags.
     BurstsDump(PathBuf),
     WaitScan,
@@ -244,6 +246,7 @@ fn parse_step(word: &str) -> Result<Step, String> {
         "wait-recognize" => Step::WaitRecognize,
         "wait-faces" => Step::WaitFaces,
         "wait-bursts" => Step::WaitBursts,
+        "wait-relocate" => Step::WaitRelocate,
         "bursts-dump" if !arg.is_empty() => Step::BurstsDump(arg.into()),
         "wait-scan" => Step::WaitScan,
         "wait-thumbs" => Step::WaitThumbs,
@@ -687,6 +690,7 @@ impl Script {
             Step::WaitRecognize => app.recognition.settled(),
             Step::WaitFaces => app.recognition.faces_settled(),
             Step::WaitBursts => app.bursts_settled(),
+            Step::WaitRelocate => app.relocation.settled(),
             Step::Wait(duration) => waited >= *duration,
             _ => true,
         };
@@ -813,6 +817,7 @@ impl Script {
             | Step::WaitRecognize
             | Step::WaitFaces
             | Step::WaitBursts
+            | Step::WaitRelocate
             | Step::Wait(_) => Vec::new(),
         };
         self.advance();
@@ -1359,7 +1364,7 @@ fn organization_step(app: &App, command: &str, arg: &str) -> Vec<Op> {
         "album-save" => vec![Message::Action(Action::Confirm)],
         "album-name" => vec![Message::AlbumEdit(AlbumEdit::Name(arg.into()))],
         "album-remove" => vec![Message::RemoveFromAlbum],
-        "album-undo-remove" => vec![Message::UndoAlbumRemoval],
+        "album-undo-remove" => vec![Message::UndoAlbumChange],
         "album-open" | "album-add" | "album-edit" | "album-delete" => {
             let Some(id) = album() else {
                 return vec![Op::Fail(format!("No album named {arg}"))];

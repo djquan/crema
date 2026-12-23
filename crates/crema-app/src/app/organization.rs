@@ -6,6 +6,7 @@ use crema_core::{AssetId, Flag, KeywordPath, Rating, RatingFilter};
 use crema_library::{ActiveSource, AlbumId, AlbumKind, SmartRules};
 use iced::Point;
 
+use super::relocating::Repaired;
 use super::{App, Dialog, Effect, Route, ScanNote, Severity};
 use crate::widget::AlbumPointer;
 
@@ -13,6 +14,13 @@ use crate::widget::AlbumPointer;
 pub(crate) struct RemovedAlbumMembers {
     pub album: AlbumId,
     pub paths: BTreeSet<PathBuf>,
+    /// Which of the two kinds of undo came last.
+    serial: u64,
+}
+
+pub(crate) enum AlbumUndo<'a> {
+    Removed(&'a RemovedAlbumMembers),
+    Repaired(&'a Repaired),
 }
 
 #[derive(Clone, Debug)]
@@ -301,7 +309,7 @@ impl App {
         Vec::new()
     }
 
-    fn organization_writable(&mut self) -> bool {
+    pub(super) fn organization_writable(&mut self) -> bool {
         if self.config.organization.protected() {
             self.tell(Severity::Error, "Album definitions cannot be changed because they contain unsupported data. The original definitions are preserved.");
             false
@@ -543,6 +551,7 @@ impl App {
         self.tell(Severity::Info, format!("Added {count} {noun} to {name}"));
         let mut effects = vec![self.save()];
         effects.extend(self.requery());
+        effects.extend(self.look_for_moves());
         effects
     }
 
@@ -581,6 +590,7 @@ impl App {
         self.removed_album_members = Some(RemovedAlbumMembers {
             album: id,
             paths: removed,
+            serial: self.relocation.tick(),
         });
         self.tell(
             Severity::Info,
@@ -591,7 +601,10 @@ impl App {
         effects
     }
 
-    pub(super) fn undo_album_removal(&mut self) -> Vec<Effect> {
+    pub(super) fn undo_album_change(&mut self) -> Vec<Effect> {
+        if matches!(self.album_undo(), Some(AlbumUndo::Repaired(_))) {
+            return self.undo_repair();
+        }
         if !self.organization_writable() {
             return Vec::new();
         }
@@ -640,6 +653,18 @@ impl App {
         effects
     }
 
+    /// What the sidebar's Undo takes back: the newest of a removal and a repair.
+    pub(crate) fn album_undo(&self) -> Option<AlbumUndo<'_>> {
+        match (&self.removed_album_members, &self.relocation.undo) {
+            (Some(removed), Some(repaired)) if repaired.serial > removed.serial => {
+                Some(AlbumUndo::Repaired(repaired))
+            }
+            (Some(removed), _) => Some(AlbumUndo::Removed(removed)),
+            (None, Some(repaired)) => Some(AlbumUndo::Repaired(repaired)),
+            (None, None) => None,
+        }
+    }
+
     pub(super) fn note_missing_members(&mut self) {
         let Some(ActiveSource::Album(id)) = self.source else {
             return;
@@ -659,10 +684,12 @@ impl App {
         self.scan_warnings
             .extend(members.difference(&found).map(|path| ScanNote {
                 path: path.clone(),
-                text: format!(
-                    "{} is unavailable. Album membership is retained.",
-                    path.display()
-                ),
+                text: self.relocation.words_for(path).unwrap_or_else(|| {
+                    format!(
+                        "{} is unavailable. Album membership is retained.",
+                        path.display()
+                    )
+                }),
             }));
     }
 }

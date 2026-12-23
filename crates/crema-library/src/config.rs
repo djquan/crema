@@ -60,6 +60,12 @@ impl Dirs {
     pub fn people_file(&self) -> PathBuf {
         self.data.join("people.toml")
     }
+
+    /// What each album photo held when it was last seen, which cannot be found again once
+    /// the photo has moved.
+    pub fn album_keys(&self) -> PathBuf {
+        self.data.join("album-keys.log")
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

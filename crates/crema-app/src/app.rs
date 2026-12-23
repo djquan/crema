@@ -32,6 +32,7 @@ use crate::library::{Arrival, Library};
 use crate::mask::Tip;
 use crate::panel::{Knob, Section};
 use crate::recognizer::{Heard, Order};
+use crate::relocator;
 use crate::selection::Selection;
 use crate::viewer::{
     Channel, Frame, Info, Opened, Panel, PanelLayout, Picker, Pointer, RenderJob, Viewer, ZoomTo,
@@ -50,6 +51,7 @@ mod keywording;
 mod masking;
 pub use masking::MaskEdit;
 mod organization;
+pub(crate) use organization::AlbumUndo;
 pub use organization::{AlbumEdit, AlbumSheet, RuleFlag, RuleRating};
 mod pasting;
 mod recognition;
@@ -58,6 +60,8 @@ pub use recognition::{
     Ask, Naming, PeoplePage, Recognizing, Who, cover, faces_shown, species_name, stranger_faces,
 };
 use recovering::Recovering;
+mod relocating;
+pub use relocating::Relocation;
 mod saving;
 mod trashing;
 use trashing::Trashing;
@@ -361,7 +365,8 @@ pub enum Message {
     AlbumSearch(String),
     AddToAlbum(AlbumId),
     RemoveFromAlbum,
-    UndoAlbumRemoval,
+    /// Undoes the newest album change that has an undo: a removal of photos or a repair.
+    UndoAlbumChange,
     PickFolder,
     OpenFolderSettings(PathBuf),
     FolderSettingsSubfolders(bool),
@@ -462,6 +467,8 @@ pub enum Message {
     KeptChecked(Vec<(u64, Verdict)>),
     ShowRecovered,
     Recovered(recovering::Choice),
+    /// Word from the look for album photos that moved.
+    Relocated(relocator::Heard),
     /// The button of a burst that picks its suggested frame and rejects the rest.
     PickSuggested(AssetId),
     /// Whether the suggested frame in `id` can take the pick just asked for.
@@ -703,6 +710,7 @@ pub enum Effect {
     Reveal(Vec<PathBuf>),
     Recognize(Order),
     Cull(culler::Order),
+    Relocate(relocator::Order),
     /// Send `Message::PickChecked` saying whether `asset` can take a pick.
     CheckPick {
         id: AssetId,
@@ -782,6 +790,7 @@ pub struct App {
     exporting: BTreeSet<u64>,
     pub(crate) recognition: Recognizing,
     pub(crate) culling: Culling,
+    pub(crate) relocation: Relocation,
 }
 
 impl App {
@@ -867,6 +876,7 @@ impl App {
             exporting: BTreeSet::new(),
             recognition: Recognizing::default(),
             culling: Culling::default(),
+            relocation: Relocation::default(),
         };
         app.grid_size = app.expected_grid_size();
         let source = first
@@ -984,10 +994,7 @@ impl App {
             self.dismiss_photo_context();
         }
         if self.album_drag.is_some()
-            && matches!(
-                message,
-                Message::RemoveFromAlbum | Message::UndoAlbumRemoval
-            )
+            && matches!(message, Message::RemoveFromAlbum | Message::UndoAlbumChange)
         {
             return Vec::new();
         }
@@ -1025,6 +1032,7 @@ impl App {
             Message::Recognize(ask) => self.ask(ask),
             Message::Heard(heard) => self.heard(heard),
             Message::Culled(heard) => self.heard_bursts(heard),
+            Message::Relocated(heard) => self.relocated(heard),
             Message::PickSuggested(id) => self.accept_suggestion_of(id),
             Message::PickChecked { id, result } => self.pick_checked(id, result),
             Message::NewAlbum {
@@ -1049,7 +1057,7 @@ impl App {
             }
             Message::AddToAlbum(id) => self.add_to_album(id),
             Message::RemoveFromAlbum => self.remove_from_album(),
-            Message::UndoAlbumRemoval => self.undo_album_removal(),
+            Message::UndoAlbumChange => self.undo_album_change(),
             Message::OpenFolderSettings(path) => {
                 if self.dialog.is_none()
                     && self.album_drag.is_none()
@@ -1277,6 +1285,12 @@ impl App {
                 self.saves.forget(&gone);
                 self.forget_recovered(&gone);
                 self.forget_changes(&gone);
+                let paths = gone
+                    .iter()
+                    .filter_map(|&id| self.library.asset(id))
+                    .flat_map(|asset| asset.files())
+                    .map(|file| file.path().to_path_buf())
+                    .collect();
                 self.library.remove(&gone);
                 if let Some(first) = failures.first() {
                     let words = match failures.len() {
@@ -1293,6 +1307,7 @@ impl App {
                     Some(source) if failures.iter().any(|f| f.partial) => self.open_source(source),
                     _ => self.requery(),
                 };
+                effects.extend(self.trashed_from_albums(paths));
                 // Leaving the viewer of a trashed picture keeps its history.
                 self.histories.forget(&gone);
                 if quit_after && failures.is_empty() {
@@ -1394,7 +1409,9 @@ impl App {
                     viewer.lens.failed = None;
                 }
                 self.recheck_recovery();
-                self.check_roots(RootCheck::Focus)
+                let mut effects = self.check_roots(RootCheck::Focus);
+                effects.extend(self.look_for_moves());
+                effects
             }
             Message::RootsChecked {
                 generation,
@@ -1848,6 +1865,7 @@ impl App {
             roots,
         });
         effects.extend(self.check_roots(RootCheck::Timer));
+        effects.extend(self.look_for_moves());
         effects
     }
 
@@ -2606,7 +2624,7 @@ fn acts_behind_a_dialog(message: &Message) -> bool {
             | Message::EditAlbum(_)
             | Message::ChooseAlbum
             | Message::RemoveFromAlbum
-            | Message::UndoAlbumRemoval
+            | Message::UndoAlbumChange
             | Message::PickFolder
             | Message::OpenFolderSettings(_)
             | Message::ToggleSubfolders(_)

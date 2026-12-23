@@ -64,6 +64,7 @@ Each kind of work has its own policy, because each has a different idea of what 
 | Recovery journal | One thread appends what is unsaved and syncs it to disk, then notes what was saved | `journaler.rs`, `crema-library/src/journal.rs` |
 | Settings and names | One writer that saves the newest queued snapshot, retains it for retry, and flushes it before normal exit | `latest_writer.rs` |
 | Recognition | One thread owns what was seen. It looks at photos on a third of the cores, saves as it goes, and stops for a newer order | `recognizer.rs`, `crema-library/src/recognition.rs` |
+| Album repair | One thread owns `album-keys.log`. It checks where album members are, searches only when one is missing, then records what present members hold. A newer order cancels the one running | `relocator.rs`, `crema-library/src/relocate.rs`, `crema-library/src/keybook.rs` |
 | Auto adjustment | Background analysis with bounded image statistics and trial renders; results apply only to the matching viewer session and request | `shell.rs`, `disk.rs`, `crema-pipeline/src/auto.rs` |
 | Export | A cancellable batch that publishes completed temps without replacing files, with exclusive streaming on filesystems without hard links | `crema-library/src/export.rs` |
 
@@ -106,6 +107,18 @@ Albums describe a collection across photos, so they live in `config.toml` rather
 Unknown settings and album fields survive a save. An unsupported or invalid organization section is retained as raw TOML and protected from album changes. This protection is separate from the XMP edit-version lock. The last active source also lives in the organization section, and an explicit launch folder overrides it.
 
 The native folder picker runs as a shell effect through `rfd` 0.15.4. Its Linux XDG portal backend keeps the dependency tree free of C libraries.
+
+## Why albums find their photos again
+
+Manual membership is a path, and a path stops meaning a photo when a folder is renamed outside Crema. Crema could have stored a content identity in `config.toml`, but `AlbumKind::Manual` denies unknown fields, so an older Crema would refuse the file. The identities live in their own file, `album-keys.log` in the data folder, and the albums stay paths.
+
+Each record holds the length and modified time that were seen, the existing `PhotoKey` (length plus the first and last 64 KB), a hash of every byte, and the mount point the file lived under. `PhotoKey` alone is not enough. A retouched copy of an uncompressed file can keep its length and both ends, and two such files would then pass for one photo, so a repair needs the key and the hash of every byte to agree. The file is the only memory of what an album held, so it is treated like the recovery journal and not like a cache: `log.rs` holds the format all of them share, and a file with anything unread in it stays under another name while what could be read goes on in a new one.
+
+`relocate.rs` has no threads and no UI. `look` takes the albums, the configured roots and a cancel flag, and returns a `Report` of repairs and of what it left alone and why. A member is missing only when its folder can be read and the file is not in it, or when its folder is gone while a readable configured root above it is there. A mount point that is not a mount, an unreadable root and a missing root leave the member unjudged. The search visits the configured folders and the folders the present members are in. It compares length first, reads the ends of same-length files, then every byte of those whose key matches. It stops early, and repairs nothing, at 50,000 folders, 500,000 files, 30,000 files read, or two minutes. Exactly one proven file that is not itself a member repairs a path.
+
+The reducer stays pure. `look_for_moves` returns `Effect::Relocate`, the relocator thread runs it, and `Message::Relocated` carries the report back. `apply_report` rewrites every album that holds the old path, saves, reopens the open album and tells the person. The sidebar undo button is shared with member removal. Both records carry a serial number, and the newest one is undone.
+
+A RAW and its JPEG are two files with two paths, and each is proven by its own content, so no code treats them as a pair. A pair that moved together is repaired together, and a pair where only one half is found repairs that half and names the other. A guess by file name is offered only as text in the member's warning.
 
 ## Why recognition keeps names apart from what it saw
 

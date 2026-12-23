@@ -31,6 +31,7 @@ use crate::keymap::{self, KeySpec, Mods};
 use crate::latest_writer::LatestWriter;
 use crate::library::Arrival;
 use crate::recognizer::Recognizer;
+use crate::relocator::Relocator;
 use crate::script::{Op, Script};
 use crate::style;
 use crate::view::GRID;
@@ -121,6 +122,7 @@ pub struct Shell {
     config_writer: Option<LatestWriter<Config>>,
     recognizer: Recognizer,
     culler: culler::Cull,
+    relocator: Relocator,
     window: Option<window::Id>,
     script: Option<Script>,
     view_time: Cell<Duration>,
@@ -191,6 +193,12 @@ impl Shell {
                 let _ = tx.unbounded_send(Message::Journal(heard));
             })
         };
+        let relocator = {
+            let tx = heard_tx.clone();
+            Relocator::new(&options.dirs, move |heard| {
+                let _ = tx.unbounded_send(Message::Relocated(heard));
+            })
+        };
         let recognizer = Recognizer::new(&options.dirs, move |heard| {
             let _ = heard_tx.unbounded_send(Message::Heard(heard));
         });
@@ -217,6 +225,7 @@ impl Shell {
             config_writer,
             recognizer,
             culler,
+            relocator,
             window: None,
             script: options.script,
             view_time: Cell::new(Duration::ZERO),
@@ -582,6 +591,10 @@ impl Shell {
             }
             Effect::Cull(order) => {
                 self.culler.run(order);
+                Task::none()
+            }
+            Effect::Relocate(order) => {
+                self.relocator.run(order);
                 Task::none()
             }
             Effect::Focus(id) => focus(id),

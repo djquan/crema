@@ -73,8 +73,13 @@ requested filename instead of silently choosing a suffix.
   stroke still in progress. If the journal cannot be written, Crema says so, and
   unsaved changes are then only in memory.
 - Albums live in the local configuration file, separately from sidecars. Back up
-  that configuration with the library. Membership uses absolute paths. External
-  moves and renames require repair, and no automatic relocation workflow exists.
+  that configuration, and `album-keys.log` beside it, with the library. Membership
+  uses absolute paths. Crema repairs them after a move or rename outside Crema
+  only when the content of exactly one file proves which photo it is, and it
+  checks at start, Refresh, window focus, opening a source, and joining an album.
+  It cannot follow a photo that was never recorded, one kept online only, one over
+  2 GiB, or one whose copies are ambiguous. A guess by file name is offered as
+  text only. An undone repair is made again at the next start.
 - JPEG, PNG, and TIFF decoding applies matrix-and-curve ICC profiles. Files with
   other profiles, or marked Adobe RGB only in EXIF, are read as sRGB without a
   warning. Check such files before relying on their output.
@@ -92,7 +97,7 @@ requested filename instead of silently choosing a suffix.
   Linux runtime behavior were not established by this macOS pass.
 
 These limits do not justify replacing the persistence design during this pass.
-A supported relocation workflow is the next durability investment. Color management needs a separate reference-pixel check before
+Color management needs a separate reference-pixel check before
 wide-gamut JPEG or TIFF editing is trusted.
 
 ## Verification and audit
