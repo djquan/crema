@@ -20,10 +20,11 @@ use crema_io::read_shot_info;
 use crema_pipeline::focus;
 use crema_vision::Rect;
 
+use crate::log::{Log, Record};
 use crate::models::Recognition;
 use crate::pool::caught;
 use crate::recognition::Progress;
-use crate::sightings::{Log, PhotoKey, PhotoKeys, Record, Subject, places};
+use crate::sightings::{PhotoKey, PhotoKeys, Subject, places};
 use crate::thumbs::{camera_file, camera_picture};
 
 /// Starts a new file whenever what is measured changes, so that old numbers are not mixed
@@ -69,7 +70,7 @@ impl Culler {
     /// Opens what was measured before in `dir`, creating it as needed.
     pub fn open(dir: &Path) -> io::Result<Culler> {
         let mut measures = HashMap::new();
-        let log = Log::open_as(&dir.join("measures.log"), MAGIC, |record| {
+        let log = Log::open(&dir.join("measures.log"), MAGIC, |record| {
             let (key, measure) = read_measure(record)?;
             measures.insert(key, measure);
             Some(())

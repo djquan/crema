@@ -7,18 +7,17 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use crema_vision::{Embedding, Kind, Rect, Sighting, Species};
 use serde::{Deserialize, Serialize};
 
+use crate::log::{Log, Record, read_all};
 use crate::models::PeopleModel;
-use crate::private_dir;
 
 /// A photo by its content: the hash of its length, its first block, and its last.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -104,16 +103,12 @@ impl Subject {
 /// is read and never opened for writing, so a torn end is left for the look to cut off.
 pub(crate) fn places(dir: &Path, subject: Subject) -> HashMap<PhotoKey, Vec<Rect>> {
     let mut places: HashMap<PhotoKey, Vec<Rect>> = HashMap::new();
-    let Ok(bytes) = fs::read(dir.join(subject.file())) else {
-        return places;
-    };
-    let mut rest = bytes.strip_prefix(MAGIC).unwrap_or_default();
-    while let Some((record, after)) = next_record(rest)
-        && let Some((key, seen)) = read_look(record)
-    {
+    // What cannot be read counts as not looked at yet.
+    let _ = read_all(&dir.join(subject.file()), MAGIC, |record| {
+        let (key, seen) = read_look(record)?;
         places.insert(key, seen.iter().map(|s| s.rect).collect());
-        rest = after;
-    }
+        Some(())
+    });
     places
 }
 
@@ -126,7 +121,7 @@ pub struct Sightings {
 impl Sightings {
     pub fn open(dir: &Path, subject: Subject) -> io::Result<Sightings> {
         let mut photos = HashMap::new();
-        let log = Log::open(&dir.join(subject.file()), |record| {
+        let log = Log::open(&dir.join(subject.file()), MAGIC, |record| {
             let (key, seen) = read_look(record)?;
             photos.insert(key, seen);
             Some(())
@@ -154,15 +149,18 @@ impl Sightings {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Stamp {
-    len: u64,
+pub(crate) struct Stamp {
+    pub(crate) len: u64,
     /// Since 1970, in nanoseconds; 0 for a time before that or one the disk does not keep.
-    modified: u64,
+    pub(crate) modified: u64,
 }
 
 impl Stamp {
-    fn of(path: &Path) -> io::Result<Stamp> {
-        let meta = fs::metadata(path)?;
+    pub(crate) fn of(path: &Path) -> io::Result<Stamp> {
+        Stamp::of_metadata(&fs::metadata(path)?)
+    }
+
+    pub(crate) fn of_metadata(meta: &fs::Metadata) -> io::Result<Stamp> {
         let modified = meta
             .modified()
             .ok()
@@ -184,7 +182,7 @@ pub struct PhotoKeys {
 impl PhotoKeys {
     pub fn open(dir: &Path) -> io::Result<PhotoKeys> {
         let mut paths = HashMap::new();
-        let log = Log::open(&dir.join("photos.log"), |record| {
+        let log = Log::open(&dir.join("photos.log"), MAGIC, |record| {
             let mut record = Record(record);
             let stamp = Stamp {
                 len: u64::from_le_bytes(record.take()?),
@@ -223,136 +221,7 @@ impl PhotoKeys {
     }
 }
 
-/// A file of records that only grows: a magic line, then for each record its length, a
-/// checksum, and its bytes. A crash can only tear the last one, which is cut off on opening.
-pub(crate) struct Log {
-    file: File,
-    /// Where the whole records end.
-    end: u64,
-}
-
 const MAGIC: &[u8; 16] = b"crema sightings1";
-/// More than any photo's sightings or any path takes.
-const MOST_RECORD: usize = 16 << 20;
-
-impl Log {
-    fn open(path: &Path, read: impl FnMut(&[u8]) -> Option<()>) -> io::Result<Log> {
-        Log::open_as(path, MAGIC, read)
-    }
-
-    /// Opens the file, handing each whole record to `read` until one is torn or `read`
-    /// refuses it. What follows is dropped, as it would be found again. A file that does
-    /// not begin with `magic` is started over.
-    pub(crate) fn open_as(
-        path: &Path,
-        magic: &[u8; 16],
-        mut read: impl FnMut(&[u8]) -> Option<()>,
-    ) -> io::Result<Log> {
-        if let Some(dir) = path.parent() {
-            private_dir::create(dir)?;
-        }
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(path)?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        let mut end = 0;
-        if let Some(mut rest) = bytes.strip_prefix(magic) {
-            while let Some((record, after)) = next_record(rest)
-                && read(record).is_some()
-            {
-                rest = after;
-            }
-            end = bytes.len() - rest.len();
-        }
-        let mut log = Log {
-            file,
-            end: end as u64,
-        };
-        log.file.set_len(log.end)?;
-        if log.end == 0 {
-            log.write(magic)?;
-        }
-        Ok(log)
-    }
-
-    pub(crate) fn append(&mut self, record: &[u8]) -> io::Result<()> {
-        if record.len() > MOST_RECORD {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "too much to record",
-            ));
-        }
-        let mut framed = Vec::with_capacity(record.len() + 8);
-        framed.extend((record.len() as u32).to_le_bytes());
-        framed.extend(checksum(record));
-        framed.extend(record);
-        self.write(&framed)
-    }
-
-    pub(crate) fn len(&self) -> u64 {
-        self.end
-    }
-
-    /// Forgets every record.
-    pub(crate) fn empty(&mut self) -> io::Result<()> {
-        let magic = MAGIC.len() as u64;
-        self.file.set_len(magic)?;
-        self.end = magic;
-        Ok(())
-    }
-
-    pub(crate) fn sync(&self) -> io::Result<()> {
-        self.file.sync_data()
-    }
-
-    /// Writes at the end of the whole records, over whatever a failed write left there.
-    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.file.seek(SeekFrom::Start(self.end))?;
-        self.file.write_all(bytes)?;
-        self.end += bytes.len() as u64;
-        Ok(())
-    }
-}
-
-fn checksum(record: &[u8]) -> [u8; 4] {
-    let hash = blake3::hash(record);
-    let [a, b, c, d, ..] = *hash.as_bytes();
-    [a, b, c, d]
-}
-
-pub(crate) fn next_record(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
-    let mut rest = Record(bytes);
-    let len = u32::from_le_bytes(rest.take()?) as usize;
-    let sum = rest.take()?;
-    let record = rest.slice(len)?;
-    (checksum(record) == sum).then_some((record, rest.0))
-}
-
-/// Bytes read from the front.
-pub(crate) struct Record<'a>(pub(crate) &'a [u8]);
-
-impl<'a> Record<'a> {
-    pub(crate) fn take<const N: usize>(&mut self) -> Option<[u8; N]> {
-        let (taken, rest) = self.0.split_first_chunk()?;
-        self.0 = rest;
-        Some(*taken)
-    }
-
-    pub(crate) fn slice(&mut self, len: usize) -> Option<&'a [u8]> {
-        let (taken, rest) = self.0.split_at_checked(len)?;
-        self.0 = rest;
-        Some(taken)
-    }
-
-    fn float(&mut self) -> Option<f32> {
-        Some(f32::from_le_bytes(self.take()?)).filter(|v| v.is_finite())
-    }
-}
 
 fn write_look(key: PhotoKey, seen: &[Sighting]) -> Vec<u8> {
     let mut record = key.0.to_vec();

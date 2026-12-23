@@ -3,7 +3,6 @@
 //! left the next time the journal is opened never reached its sidecar.
 
 use std::collections::{BTreeMap, HashMap};
-use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -13,8 +12,8 @@ use crema_core::Asset;
 use crema_io::xmp::{self, Sidecar, SidecarChange};
 use serde::{Deserialize, Serialize};
 
+use crate::log::{Log, read_all, set_aside};
 use crate::scan::assets_in;
-use crate::sightings::{Log, next_record};
 use crate::{caught, private_dir, stored_path};
 
 const MAGIC: &[u8; 16] = b"crema recovery 1";
@@ -155,11 +154,7 @@ impl Journal {
             Err(TryLockError::Error(e)) => return Err(e),
         }
         let path = dir.join("recovery.log");
-        let (live, whole) = match read(&path) {
-            Ok(read) => read,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (BTreeMap::new(), true),
-            Err(e) => return Err(e),
-        };
+        let (live, whole) = read(&path)?;
         let aside = if whole { None } else { Some(set_aside(&path)?) };
         let mut journal = Journal {
             log: start(&path, &live)?,
@@ -256,19 +251,13 @@ impl Journal {
 /// What the journal at `path` holds, and whether all of it could be read.
 fn read(path: &Path) -> io::Result<(BTreeMap<u64, Kept>, bool)> {
     let mut live = BTreeMap::new();
-    if fs::metadata(path)?.len() > MOST_BYTES {
+    if fs::metadata(path).is_ok_and(|meta| meta.len() > MOST_BYTES) {
         return Ok((live, false));
     }
-    let bytes = fs::read(path)?;
-    let Some(mut rest) = bytes.strip_prefix(MAGIC) else {
-        return Ok((live, bytes.is_empty()));
-    };
-    while let Some((record, after)) = next_record(rest) {
-        match record.split_first() {
-            Some((&KEEP, text)) => {
-                let Some(kept) = read_kept(text) else {
-                    return Ok((live, false));
-                };
+    let whole = read_all(path, MAGIC, |record| {
+        match record.split_first()? {
+            (&KEEP, text) => {
+                let kept = read_kept(text)?;
                 match live.get_mut(&kept.id) {
                     None => {
                         live.insert(kept.id, kept);
@@ -276,17 +265,14 @@ fn read(path: &Path) -> io::Result<(BTreeMap<u64, Kept>, bool)> {
                     Some(known) => known.update(kept),
                 }
             }
-            Some((&DONE, id)) => {
-                let Ok(id) = id.try_into() else {
-                    return Ok((live, false));
-                };
-                live.remove(&u64::from_le_bytes(id));
+            (&DONE, id) => {
+                live.remove(&u64::from_le_bytes(id.try_into().ok()?));
             }
-            _ => return Ok((live, false)),
+            _ => return None,
         }
-        rest = after;
-    }
-    Ok((live, rest.is_empty()))
+        Some(())
+    })?;
+    Ok((live, whole))
 }
 
 /// Edits that hold something this version does not know are refused: a write would leave it
@@ -325,38 +311,8 @@ fn done_record(id: u64) -> Vec<u8> {
     record
 }
 
-/// Puts a journal of `live` alone at `path`, in place of whatever is there.
 fn start(path: &Path, live: &BTreeMap<u64, Kept>) -> io::Result<Log> {
-    let new = path.with_extension("new");
-    match fs::remove_file(&new) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-        _ => {}
-    }
-    let mut log = Log::open_as(&new, MAGIC, |_| None)?;
-    for kept in live.values() {
-        log.append(&keep_record(kept)?)?;
-    }
-    log.sync()?;
-    fs::rename(&new, path)?;
-    if let Some(dir) = path.parent() {
-        File::open(dir)?.sync_all()?;
-    }
-    Ok(log)
-}
-
-/// Gives the journal a second name, one that nothing has yet.
-fn set_aside(path: &Path) -> io::Result<PathBuf> {
-    let mut n = 1;
-    loop {
-        let mut name = OsString::from(path.file_stem().unwrap_or_default());
-        name.push(format!("-unread-{n}.log"));
-        let aside = path.with_file_name(name);
-        match fs::hard_link(path, &aside) {
-            Ok(()) => return Ok(aside),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,
-            Err(e) => return Err(e),
-        }
-    }
+    Log::replace(path, MAGIC, live.values().map(keep_record))
 }
 
 /// A photo as it is on disk now.

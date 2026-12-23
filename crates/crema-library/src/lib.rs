@@ -6,6 +6,7 @@ mod config;
 mod culling;
 mod export;
 mod journal;
+mod log;
 mod models;
 mod organization;
 mod people;
