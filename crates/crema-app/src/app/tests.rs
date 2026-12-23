@@ -295,6 +295,10 @@ impl Harness {
                 Effect::Cull(order) => self.culls.push(order),
                 Effect::Journal(notes) => {
                     self.journal.note(notes).unwrap();
+                    let stranded = self.journal.take_stranded();
+                    if !stranded.is_empty() {
+                        self.send(Message::Journal(journaler::Heard::Found(stranded)));
+                    }
                     self.noted += 1;
                     if self.answers {
                         self.send(Message::Journal(journaler::Heard::Recording(
@@ -448,10 +452,11 @@ impl Harness {
                 id,
                 asset,
                 change,
+                file,
                 seq,
             } = effect
             {
-                writer.submit(id, asset, *change, seq);
+                writer.submit(id, asset, *change, file, seq);
             }
         }
         drop(writer);

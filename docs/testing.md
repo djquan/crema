@@ -6,6 +6,10 @@ The tests also need `exiftool` for metadata interoperability and `xmllint` for X
 well-formedness. On macOS, run `brew install exiftool`; `xmllint` ships with the OS.
 On Ubuntu, run `sudo apt-get install libimage-exiftool-perl libxml2-utils`.
 
+The tests in `crates/crema-library/tests/journal_full_disk.rs` mount small disks of their
+own and need Linux with `unshare` and unprivileged user namespaces. Elsewhere they pass
+without testing anything. Run them with `--nocapture` to see whether they were skipped.
+
 ## Get the fixtures
 
 Most tests need real photos, which are too large and too private for git.

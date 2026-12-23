@@ -2089,11 +2089,8 @@ fn later_changes_fold_into_earlier_ones() {
     );
     assert_eq!(first.clone().then(SidecarChange::default()), first);
     assert_eq!(
-        KeywordChange::between(&paths(&["A > D", "Beach"]), &paths(&["Beach", "Dog"])),
-        KeywordChange {
-            add: paths(&["Dog"]),
-            remove: paths(&["A > D"]),
-        }
+        folded.keywords.apply(paths(&["Beach", "Cat", "Tree"])),
+        paths(&["Beach", "Dog", "Tree"])
     );
 }
 

@@ -12,8 +12,8 @@ use crema_core::{LinearImage, WhiteBalance};
 use crema_io::LensCorrection;
 use crema_io::xmp::{EditsLock, SidecarChange};
 use crema_library::{
-    ActiveSource, AlbumId, AlbumKind, Config, ExportItem, ExportSettings, Kept, Note, Root,
-    Verdict, WindowPlacement,
+    ActiveSource, AlbumId, AlbumKind, Config, ExportItem, ExportSettings, FileStamp, Kept, Note,
+    Root, Verdict, WindowPlacement,
 };
 use crema_pipeline::crop::Field;
 use crema_pipeline::{AutoAdjustments, Pyramid, Window};
@@ -627,6 +627,8 @@ pub enum Effect {
         id: AssetId,
         asset: Asset,
         change: Box<SidecarChange>,
+        /// Refuse it if the photo is another file by then.
+        file: Option<FileStamp>,
         seq: u64,
     },
     Recheck {
@@ -2300,6 +2302,26 @@ impl App {
             generation: self.scan_generation,
             entries,
         }]
+    }
+
+    /// Shows what the photo `id` holds on disk, once something else than what was read has its
+    /// name.
+    fn read_again(&mut self, id: AssetId) -> Vec<Effect> {
+        let Some(asset) = self.library.asset(id).cloned() else {
+            return Vec::new();
+        };
+        let mut effects = self.forget_thumbs(&[id]);
+        effects.push(Effect::Recheck {
+            generation: self.scan_generation,
+            entries: vec![Recheck {
+                id,
+                revision: self.library.revision(id).unwrap(),
+                asset,
+                // No sidecar was written then, so it is read whatever its time.
+                known: Some(SystemTime::UNIX_EPOCH),
+            }],
+        });
+        effects
     }
 
     fn act(&mut self, action: Action) -> Vec<Effect> {

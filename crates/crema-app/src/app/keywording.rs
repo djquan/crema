@@ -34,6 +34,8 @@ pub enum KeywordEdit {
 pub struct KeywordSheet {
     pub ids: Vec<AssetId>,
     before: Vec<(AssetId, BTreeSet<KeywordPath>)>,
+    /// Every keyword that was added or removed in the sheet.
+    touched: BTreeSet<KeywordPath>,
     /// The rows: every keyword the assets had at the start or were given since, so one
     /// removed from all of them can be added back.
     pub listed: BTreeSet<KeywordPath>,
@@ -108,12 +110,10 @@ impl App {
                 self.keyword_entry.clear();
                 self.add_keyword(path)
             }
-            KeywordEdit::Remove(path) => {
-                let ids = self.keyword_targets();
-                self.retag(&ids, |keywords| {
-                    keywords.remove(&path);
-                })
-            }
+            KeywordEdit::Remove(path) => self.retag(KeywordChange {
+                remove: [path].into(),
+                ..KeywordChange::default()
+            }),
             KeywordEdit::Filter(path) => {
                 if self.config.last_query.keywords.insert(path) {
                     self.query_changed()
@@ -138,43 +138,45 @@ impl App {
         if let Some(Dialog::Keywords(sheet)) = &mut self.dialog {
             sheet.listed.insert(path.clone());
         }
-        let ids = self.keyword_targets();
-        self.retag(&ids, |keywords| {
-            keywords.insert(path.clone());
+        self.retag(KeywordChange {
+            add: [path].into(),
+            ..KeywordChange::default()
         })
     }
 
-    /// Edits each asset's keywords, in memory at once and in its sidecar through the
-    /// writer, skipping assets the edit leaves as they were.
-    fn retag(&mut self, ids: &[AssetId], edit: impl Fn(&mut BTreeSet<KeywordPath>)) -> Vec<Effect> {
-        let sets: Vec<(AssetId, BTreeSet<KeywordPath>)> = ids
-            .iter()
-            .filter_map(|&id| {
-                let mut keywords = self.library.meta(id)?.keywords.clone();
-                edit(&mut keywords);
-                Some((id, keywords))
-            })
-            .collect();
-        self.set_keywords(sets)
+    /// Makes `change` to the keywords of every target.
+    fn retag(&mut self, change: KeywordChange) -> Vec<Effect> {
+        if let Some(Dialog::Keywords(sheet)) = &mut self.dialog {
+            let touched = change.add.iter().chain(&change.remove);
+            sheet.touched.extend(touched.cloned());
+        }
+        let ids = self.keyword_targets();
+        self.change_keywords(ids.into_iter().map(|id| (id, change.clone())).collect())
     }
 
-    fn set_keywords(&mut self, sets: Vec<(AssetId, BTreeSet<KeywordPath>)>) -> Vec<Effect> {
+    /// Changes each asset's keywords, in memory at once and in its sidecar through the
+    /// writer, skipping assets that stay as they were.
+    fn change_keywords(&mut self, changes: Vec<(AssetId, KeywordChange)>) -> Vec<Effect> {
         let mut effects = Vec::new();
-        for (id, keywords) in sets {
+        for (id, keywords) in changes {
             let Some(asset) = self.library.asset(id).cloned() else {
                 continue;
             };
             let Some(meta) = self.library.meta_mut(id) else {
                 continue;
             };
-            if meta.keywords == keywords {
-                continue;
-            }
+            let after = keywords.apply(meta.keywords.clone());
             let change = SidecarChange {
-                keywords: KeywordChange::between(&meta.keywords, &keywords),
+                keywords,
                 ..SidecarChange::default()
             };
-            meta.keywords = keywords;
+            if meta.keywords == after {
+                // It is a decision all the same, which nothing recovered may undo.
+                let overtaken = self.recovering.overtake(&asset, &change);
+                self.saves.notes.extend(overtaken);
+                continue;
+            }
+            meta.keywords = after;
             effects.extend(self.write(id, asset, SidecarChange::default(), change));
         }
         if !effects.is_empty() {
@@ -208,18 +210,27 @@ impl App {
         self.dialog = Some(Dialog::Keywords(Box::new(KeywordSheet {
             ids,
             before,
+            touched: BTreeSet::new(),
             listed,
         })));
         vec![Effect::Focus(KEYWORD_FIELD)]
     }
 
-    /// Done keeps what the sheet did; Cancel puts every asset's keywords back.
+    /// Done keeps what the sheet did; Cancel puts every keyword it touched back.
     pub(super) fn close_keyword_sheet(&mut self, sheet: KeywordSheet, keep: bool) -> Vec<Effect> {
         self.keyword_entry.clear();
         if keep {
             Vec::new()
         } else {
-            self.set_keywords(sheet.before)
+            let back = |(id, before): (AssetId, BTreeSet<KeywordPath>)| {
+                let (add, remove) = sheet
+                    .touched
+                    .iter()
+                    .cloned()
+                    .partition(|k| before.contains(k));
+                (id, KeywordChange { add, remove })
+            };
+            self.change_keywords(sheet.before.into_iter().map(back).collect())
         }
     }
 
@@ -234,8 +245,10 @@ impl App {
         let Some(copied) = self.keyword_clipboard.clone() else {
             return Vec::new();
         };
-        let ids = self.keyword_targets();
-        self.retag(&ids, |keywords| keywords.extend(copied.iter().cloned()))
+        self.retag(KeywordChange {
+            add: copied,
+            ..KeywordChange::default()
+        })
     }
 
     pub(super) fn clear_filter(&mut self) -> Vec<Effect> {

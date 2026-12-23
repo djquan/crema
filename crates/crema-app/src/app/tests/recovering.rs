@@ -459,7 +459,7 @@ fn a_journal_that_cannot_be_read_in_full_is_named_and_the_rest_recovered() {
 }
 
 #[test]
-fn edits_the_sidecar_refuses_do_not_come_back_but_the_rating_does() {
+fn edits_the_sidecar_refuses_wait_and_the_rating_does_not() {
     let mut h = Harness::generated(&NAMES);
     h.view("a.jpg");
     h.send(Message::SetKnob(Knob::Exposure, 1.0));
@@ -471,14 +471,10 @@ fn edits_the_sidecar_refuses_do_not_come_back_but_the_rating_does() {
     h.flush_writes();
     assert!(h.app.saves().edits_locked(h.id("a.jpg")).is_some());
     let mut h = h.crash();
-    assert_eq!(
-        h.app.recovering().rows(),
-        [],
-        "the rating needs no question"
-    );
+    assert_eq!(what_waits(&h), ["Edits"], "the rating needs no question");
     h.flush_writes();
     assert_eq!(on_disk(&h, "a.jpg").rating.stars(), 4);
-    assert_eq!(journaled(h), 0);
+    assert_eq!(journaled(h), 1);
 }
 
 #[test]
@@ -948,7 +944,7 @@ fn many_changes_of_one_folder_come_back_in_one_go() {
     let notes = (0..MANY).map(|n| {
         Note::Keep(Box::new(crema_library::Unsaved {
             photo: photo(n),
-            file: crema_library::FileStamp {
+            file: FileStamp {
                 modified: SystemTime::UNIX_EPOCH,
                 size: 0,
             },
@@ -965,6 +961,10 @@ fn many_changes_of_one_folder_come_back_in_one_go() {
     let checked = found.iter().zip(assets).map(|(kept, asset)| {
         let current = crema_library::Current {
             asset,
+            file: FileStamp {
+                modified: SystemTime::UNIX_EPOCH,
+                size: 0,
+            },
             sidecar: xmp::Sidecar::default(),
             sidecar_mtime: None,
         };
@@ -1172,4 +1172,176 @@ fn recovered_edits_that_a_newer_crema_locked_out_at_the_last_moment_are_told() {
     h.flush_writes();
     let said = h.app.notice_words().unwrap();
     assert!(said.contains("Edits of a.jpg were not saved"), "{said}");
+    assert_eq!(what_waits(&h), ["Edits"], "and are not thrown away");
+    let h = h.crash();
+    assert_eq!(what_waits(&h), ["Edits"]);
+}
+
+/// What the dialog lists, by its changes.
+fn what_waits(h: &Harness) -> Vec<String> {
+    let rows = h.app.recovering().rows();
+    rows.into_iter().map(|row| row.what).collect()
+}
+
+/// Leaves edits of a newer Crema beside `name`.
+fn lock_edits(h: &Harness, name: &str) {
+    elsewhere(h, name, exposed(0.2));
+    let side = h.path(&format!("{name}.xmp"));
+    let text = fs::read_to_string(&side).unwrap();
+    let newer = text.replace("crema:Version=\"3\"", "crema:Version=\"99\"");
+    assert_ne!(newer, text);
+    fs::write(&side, newer).unwrap();
+}
+
+#[test]
+fn edits_locked_out_while_their_folder_is_not_open_are_named_and_kept() {
+    let mut h = Harness::generated(&["a.jpg"]);
+    edit(&mut h, "a.jpg", Knob::Exposure, 0.5);
+    h.key("Escape");
+    h.send(Message::CellPressed(h.id("a.jpg")));
+    h.key("3");
+    let away = h.dir.path().with_extension("away");
+    fs::rename(h.dir.path(), &away).unwrap();
+    h.flush_writes();
+    let other = TempDir::new("other");
+    let picked = other.path().to_path_buf();
+    h.send(Message::FolderPicked(Ok(Some(picked))));
+    fs::rename(&away, h.dir.path()).unwrap();
+    lock_edits(&h, "a.jpg");
+    let &(round, _) = h.retries.last().unwrap();
+    h.send(Message::RetryWrites(round));
+    h.flush_writes();
+    h.flush_writes();
+    let said = h.app.notice_words().unwrap();
+    assert!(said.contains("Edits of a.jpg were not saved"), "{said}");
+    assert!(h.app.saves().is_empty());
+    assert_eq!(on_disk(&h, "a.jpg").rating.stars(), 3, "the rest is saved");
+    assert_eq!(what_waits(&h), ["Edits"]);
+}
+
+/// Rates a.jpg while its folder is away, and puts another picture of its name there.
+fn rated_before_another_came() -> Harness {
+    let mut h = Harness::generated(&["a.jpg"]);
+    let away = h.dir.path().with_extension("away");
+    fs::rename(h.dir.path(), &away).unwrap();
+    h.send(Message::CellPressed(h.id("a.jpg")));
+    h.key("5");
+    h.flush_writes();
+    assert!(h.app.saves().failure(h.id("a.jpg")).is_some());
+    fs::create_dir(h.dir.path()).unwrap();
+    let red = image::RgbImage::from_pixel(64, 64, image::Rgb([200, 0, 0]));
+    red.save(h.path("a.jpg")).unwrap();
+    fs::remove_dir_all(&away).unwrap();
+    h
+}
+
+fn retry(h: &mut Harness) {
+    let &(round, _) = h.retries.last().unwrap();
+    h.send(Message::RetryWrites(round));
+    h.flush_writes();
+}
+
+#[test]
+fn a_rating_does_not_go_to_another_photo_that_took_the_name_meanwhile() {
+    let mut h = rated_before_another_came();
+    retry(&mut h);
+    assert_eq!(on_disk(&h, "a.jpg").rating.stars(), 0);
+    assert_eq!(h.meta("a.jpg").rating.stars(), 0, "and does not look rated");
+    assert!(h.app.saves().is_empty());
+    assert_eq!(h.app.dialog, Some(Dialog::Recovered));
+    assert_eq!(what_waits(&h), ["Rating"]);
+    h.send(Message::Recovered(Choice::UseAll));
+    h.flush_writes();
+    assert_eq!(on_disk(&h, "a.jpg").rating.stars(), 5, "it was asked for");
+    assert_eq!(what_waits(&h), [""; 0]);
+}
+
+#[test]
+fn another_photo_is_read_without_the_rating_that_waits_for_its_name() {
+    let mut h = rated_before_another_came();
+    h.send(Message::Refresh);
+    assert_eq!(h.meta("a.jpg").rating.stars(), 0);
+    assert_eq!(what_waits(&h), ["Rating"]);
+    retry(&mut h);
+    assert_eq!(on_disk(&h, "a.jpg").rating.stars(), 0);
+}
+
+#[test]
+fn a_rating_waits_for_its_own_photo_where_the_journal_cannot_take_it() {
+    let mut h = rated_before_another_came();
+    h.answers = false;
+    h.send(recording(Err("the disk is full")));
+    retry(&mut h);
+    assert_eq!(on_disk(&h, "a.jpg").rating.stars(), 0);
+    let failure = h.app.saves().failure(h.id("a.jpg"));
+    assert_eq!(failure, Some("another file has its name now"));
+}
+
+#[test]
+fn a_rating_given_to_a_photo_that_was_written_again_is_saved() {
+    let mut h = Harness::generated(&["a.jpg"]);
+    h.send(Message::CellPressed(h.id("a.jpg")));
+    let red = image::RgbImage::from_pixel(64, 64, image::Rgb([200, 0, 0]));
+    red.save(h.path("a.jpg")).unwrap();
+    h.key("5");
+    h.send(Message::Refresh);
+    h.flush_writes();
+    assert_eq!(on_disk(&h, "a.jpg").rating.stars(), 5, "the person sees it");
+    assert_eq!(what_waits(&h), [""; 0]);
+}
+
+#[test]
+fn a_change_the_person_chose_to_use_is_not_asked_about_again() {
+    let h = rated(&["a.jpg"], "4");
+    image::RgbImage::new(9, 9).save(h.path("a.jpg")).unwrap();
+    let mut h = h.crash();
+    assert_eq!(h.app.dialog, Some(Dialog::Recovered));
+    h.send(Message::Recovered(Choice::UseAll));
+    assert_eq!(h.writes.len(), 1);
+    let mut h = h.crash();
+    assert_eq!(h.app.dialog, None);
+    h.flush_writes();
+    assert_eq!(on_disk(&h, "a.jpg").rating.stars(), 4);
+}
+
+fn dog() -> KeywordPath {
+    KeywordPath::parse("Dog").unwrap()
+}
+
+#[test]
+fn a_keyword_the_photo_shows_given_again_before_the_look_is_the_last_word() {
+    let h = Harness::generated(&["a.jpg"]);
+    let mut tagged = SidecarChange::default();
+    tagged.keywords.add.insert(dog());
+    elsewhere(&h, "a.jpg", tagged);
+    let mut h = h.crash();
+    h.send(Message::CellPressed(h.id("a.jpg")));
+    h.send(Message::Keyword(KeywordEdit::Remove(dog())));
+    let mut h = h.crash_and_hold();
+    assert!(h.meta("a.jpg").keywords.contains(&dog()));
+    h.send(Message::CellPressed(h.id("a.jpg")));
+    h.send(Message::Keyword(KeywordEdit::Add(dog())));
+    h.look();
+    h.flush_writes();
+    assert!(on_disk(&h, "a.jpg").keywords.contains(&dog()));
+    let mut h = h.crash();
+    h.flush_writes();
+    assert!(on_disk(&h, "a.jpg").keywords.contains(&dog()));
+}
+
+#[test]
+fn cancel_in_the_keyword_sheet_takes_back_only_what_was_done_in_it() {
+    let mut h = Harness::generated(&["a.jpg"]);
+    h.send(Message::CellPressed(h.id("a.jpg")));
+    h.send(Message::Keyword(KeywordEdit::Add(dog())));
+    let mut h = h.crash_and_hold();
+    h.send(Message::CellPressed(h.id("a.jpg")));
+    h.send(Message::Action(Action::EditKeywords));
+    h.look();
+    let cat = KeywordPath::parse("Cat").unwrap();
+    h.send(Message::Keyword(KeywordEdit::Add(cat)));
+    h.key("Escape");
+    h.flush_writes();
+    assert_eq!(h.meta("a.jpg").keywords, [dog()].into());
+    assert_eq!(on_disk(&h, "a.jpg").keywords, [dog()].into());
 }

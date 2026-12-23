@@ -394,10 +394,11 @@ impl Shell {
                 id,
                 asset,
                 change,
+                file,
                 seq,
             } => {
                 if let Some(writer) = &self.writer {
-                    writer.submit(id, asset, *change, seq);
+                    writer.submit(id, asset, *change, file, seq);
                 }
                 Task::none()
             }

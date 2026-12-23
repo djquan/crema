@@ -298,13 +298,17 @@ fn species_code(species: Species) -> u8 {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use super::*;
 
     pub(crate) struct Folder(pub PathBuf);
 
     impl Folder {
         pub fn new(label: &str) -> Folder {
-            let name = format!("crema-seen-{label}-{}", std::process::id());
+            static MADE: AtomicU64 = AtomicU64::new(0);
+            let made = MADE.fetch_add(1, Ordering::Relaxed);
+            let name = format!("crema-seen-{label}-{}-{made}", std::process::id());
             let path = std::env::temp_dir().join(name);
             let _ = fs::remove_dir_all(&path);
             fs::create_dir_all(&path).unwrap();

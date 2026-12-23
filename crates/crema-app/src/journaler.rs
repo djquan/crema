@@ -23,7 +23,8 @@ const SYNCING: Duration = Duration::from_secs(1);
 /// What comes back.
 #[derive(Clone, Debug)]
 pub enum Heard {
-    /// The journal was read, and the last session left this.
+    /// What the last session left, once the journal was read, and later what this one could
+    /// not save because another file took the photo's name.
     Found(Vec<Kept>),
     /// Part of the last session's journal cannot be read. The whole of it is here.
     Unread(PathBuf),
@@ -103,6 +104,10 @@ fn run(dir: &Path, rx: &Receiver<Order>, tell: &impl Fn(Heard)) {
             }
             if trouble.is_none() {
                 trouble = journal.note(std::mem::take(&mut notes)).err();
+            }
+            let stranded = journal.take_stranded();
+            if !stranded.is_empty() {
+                tell(Heard::Found(stranded));
             }
             if let Some(path) = journal.take_aside() {
                 tell(Heard::Unread(path));
@@ -270,6 +275,23 @@ mod tests {
         ended(journaler, heard);
         let (_journaler, heard) = started(dir.path());
         assert_eq!(found(&heard).len(), 2);
+    }
+
+    #[test]
+    fn what_is_stranded_comes_back_as_found_in_this_session_and_the_next() {
+        let dir = TempDir::new("journaler-stranded");
+        let (journaler, heard) = started(dir.path());
+        assert!(found(&heard).is_empty());
+        journaler.note(vec![rated("a.jpg", 3), rated("b.jpg", 4)]);
+        assert_eq!(recording(&heard), Ok(1));
+        let stranded = Path::new("/p/a.jpg").to_path_buf();
+        journaler.note(vec![Note::Stranded(stranded.clone())]);
+        assert_eq!(found(&heard), std::slice::from_ref(&stranded));
+        // What is said of the name from here on is about the other file.
+        journaler.note(vec![Note::Saved(stranded.clone())]);
+        ended(journaler, heard);
+        let (_journaler, heard) = started(dir.path());
+        assert_eq!(found(&heard), [stranded, "/p/b.jpg".into()]);
     }
 
     #[test]

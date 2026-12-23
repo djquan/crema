@@ -385,6 +385,7 @@ impl App {
             }
             Heard::Recording(Ok(recorded)) => {
                 self.recovering.trouble = None;
+                self.saves.unjournaled = false;
                 self.recovering.recorded = recorded;
                 if self.quit == Some(Quit::Recording) && recorded >= self.recovering.sent {
                     return self.exit();
@@ -398,6 +399,7 @@ impl App {
                     );
                 }
                 self.recovering.trouble = Some(reason);
+                self.saves.unjournaled = true;
                 if self.quit == Some(Quit::Recording) {
                     self.quit = Some(Quit::Asking);
                     self.dialog = Some(Dialog::Unsaved);
@@ -550,7 +552,10 @@ impl App {
                 self.saves
                     .newest(asset, current.sidecar, current.sidecar_mtime);
             let was = entry.kept.change.held_by(&sidecar);
-            writes.extend(self.saves.recover(asset, photo, was, entry.kept));
+            writes.extend(
+                self.saves
+                    .recover(asset, photo, current.file, was, entry.kept),
+            );
             self.saves.settle(id);
             self.recovering.landing.insert(asset);
             let (sidecar, _) = self.saves.newest(asset, sidecar, sidecar_mtime);

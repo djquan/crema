@@ -1,13 +1,14 @@
 //! The recovery journal, and what albums hold, on a disk that is full. These tests start processes, which for an
 //! instant share every lock that is held here, so the ones that hold one are not beside them.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::time::SystemTime;
 
-use crema_core::{Flag, Rating};
+use crema_core::{Flag, KeywordPath, Rating};
 use crema_io::xmp::SidecarChange;
 use crema_library::{
     AlbumId, FileStamp, Journal, Kept, KeyBook, Left, Membership, Note, Past, Request, Unsaved,
@@ -16,6 +17,11 @@ use crema_library::{
 
 mod common;
 use common::TempDir;
+
+const NOWHERE: FileStamp = FileStamp {
+    modified: SystemTime::UNIX_EPOCH,
+    size: 0,
+};
 
 fn rate(stars: u8) -> SidecarChange {
     SidecarChange {
@@ -27,10 +33,7 @@ fn rate(stars: u8) -> SidecarChange {
 fn keep(photo: usize, was: u8, now: u8) -> Note {
     Note::Keep(Box::new(Unsaved {
         photo: path(photo),
-        file: FileStamp {
-            modified: SystemTime::UNIX_EPOCH,
-            size: 0,
-        },
+        file: NOWHERE,
         past: Past::default(),
         was: rate(was),
         change: rate(now),
@@ -42,9 +45,13 @@ fn path(photo: usize) -> PathBuf {
 }
 
 fn small_disk(label: &str) -> TempDir {
+    disk(label, "256k")
+}
+
+fn disk(label: &str, size: &str) -> TempDir {
     let dir = TempDir::new(label);
     let mount = Command::new("mount")
-        .args(["-t", "tmpfs", "-o", "size=256k", "tmpfs"])
+        .args(["-t", "tmpfs", "-o", &format!("size={size}"), "tmpfs"])
         .arg(dir.path())
         .status();
     assert!(mount.unwrap().success());
@@ -147,6 +154,105 @@ fn what_the_first_notes_a_full_disk_refuses_call_saved_does_not_come_back() {
     assert_eq!(left(&dir).len(), 0);
 }
 
+/// What the app says as it takes over what was found: each is unsaved work of its own now.
+fn taken_over(found: &[Kept]) -> Vec<Note> {
+    let anew = |kept: &Kept| {
+        let change = Unsaved {
+            photo: kept.photo.clone(),
+            file: kept.file(),
+            past: kept.past.clone(),
+            was: rate(0),
+            change: kept.change.clone(),
+        };
+        [Note::Keep(Box::new(change)), Note::Settled(kept.id)]
+    };
+    found.iter().flat_map(anew).collect()
+}
+
+#[test]
+fn a_start_on_a_full_disk_loses_nothing_that_the_last_session_kept() {
+    if !common::may_mount("a_start_on_a_full_disk_loses_nothing_that_the_last_session_kept") {
+        return;
+    }
+    let dir = small_disk("journal-again");
+    let mut journal = Journal::open(dir.path()).unwrap().journal;
+    journal
+        .note((0..100).map(|n| keep(n, 0, 4)).collect())
+        .unwrap();
+    drop(journal);
+    assert!(fs::write(filler(&dir), vec![0; 1 << 20]).is_err());
+
+    let mut opened = Journal::open(dir.path()).unwrap();
+    let notes = taken_over(&opened.found);
+    assert!(opened.journal.note(notes).is_err());
+    // One is changed again, and one is saved.
+    assert!(opened.journal.note(vec![keep(98, 4, 2)]).is_err());
+    assert!(opened.journal.note(vec![Note::Saved(path(99))]).is_err());
+    drop(opened);
+    let found = left(&dir);
+    let photos: BTreeSet<&PathBuf> = found.iter().map(|kept| &kept.photo).collect();
+    assert_eq!(
+        photos,
+        (0..99).map(path).collect::<BTreeSet<_>>().iter().collect()
+    );
+    for kept in &found {
+        assert_eq!(kept.change, rate(4));
+        assert_eq!(kept.overtaken, kept.photo == path(98), "{:?}", kept.photo);
+    }
+}
+
+#[test]
+fn a_value_taken_back_on_a_full_disk_is_only_offered() {
+    if !common::may_mount("a_value_taken_back_on_a_full_disk_is_only_offered") {
+        return;
+    }
+    let dir = small_disk("journal-back");
+    let mut journal = Journal::open(dir.path()).unwrap().journal;
+    journal.note(vec![keep(0, 0, 3), keep(500, 0, 3)]).unwrap();
+    fill(&dir, &mut journal);
+    assert!(journal.note(vec![keep(0, 3, 0)]).is_err());
+    let Note::Keep(mut more) = keep(500, 3, 3) else {
+        unreachable!()
+    };
+    more.change.flag = Some(Flag::Picked);
+    assert!(journal.note(vec![Note::Keep(more)]).is_err());
+    drop(journal);
+    let found = left(&dir);
+    let of = |n: usize| found.iter().find(|kept| kept.photo == path(n)).unwrap();
+    assert!(of(0).overtaken);
+    assert!(!of(500).overtaken, "it was not taken back");
+}
+
+#[test]
+fn a_journal_that_cannot_be_written_anew_leaves_the_room_there_was() {
+    if !common::may_mount("a_journal_that_cannot_be_written_anew_leaves_the_room_there_was") {
+        return;
+    }
+    let dir = disk("journal-room", "7m");
+    let mut journal = Journal::open(dir.path()).unwrap().journal;
+    let long = |n: usize, was: u8, now: u8| {
+        let Note::Keep(mut note) = keep(n, was, now) else {
+            unreachable!()
+        };
+        note.photo = PathBuf::from(format!("/p/{n}{}.jpg", "a".repeat(3000)));
+        Note::Keep(note)
+    };
+    // 3 MB of changes, and then one made over and over until the file is looked at for waste.
+    let all = (0..1000).map(|n| long(n, 0, 3)).collect();
+    journal.note(all).unwrap();
+    let size = || fs::metadata(dir.path().join("recovery.log")).unwrap().len();
+    for step in (0..5u8).cycle() {
+        journal.note(vec![long(0, step, (step + 1) % 5)]).unwrap();
+        if size() > 4 << 20 {
+            break;
+        }
+    }
+    let sidecar = fs::write(dir.path().join("a.jpg.xmp"), vec![b'x'; 16 << 10]);
+    assert!(sidecar.is_ok(), "{sidecar:?}");
+    drop(journal);
+    assert_eq!(left(&dir).len(), 1000);
+}
+
 #[test]
 fn a_look_says_when_it_cannot_write_down_what_a_photo_holds_and_the_next_one_does() {
     let test = "a_look_says_when_it_cannot_write_down_what_a_photo_holds_and_the_next_one_does";
@@ -196,4 +302,99 @@ fn a_look_says_when_it_cannot_write_down_what_a_photo_holds_and_the_next_one_doe
         let report = look(&mut book, &request(path), &no);
         assert_eq!(report.left[member], Left::Declined);
     }
+}
+
+/// Changes, saves, crashes, and disks that fill up and empty again, in any order. What a new
+/// session would save unasked is always part of what was last unsaved, and all of that is
+/// there whenever the last note was called written.
+#[test]
+fn no_order_of_events_on_a_full_disk_brings_back_what_is_no_longer_so() {
+    if !common::may_mount("no_order_of_events_on_a_full_disk_brings_back_what_is_no_longer_so") {
+        return;
+    }
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut roll = move |sides: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 33) % sides
+    };
+    let (mut full, mut crashes, mut offers) = (0, 0, 0);
+    for round in 0..60 {
+        let dir = disk("journal-any", "64k");
+        let mut opened = Journal::open(dir.path()).unwrap();
+        let mut unsaved: BTreeMap<PathBuf, SidecarChange> = BTreeMap::new();
+        let mut written = true;
+        for step in 0..120 {
+            let photo = path(roll(6) as usize);
+            let notes = match roll(12) {
+                0 => {
+                    let _ = fs::write(filler(&dir), vec![0; 1 << 20]);
+                    continue;
+                }
+                1 => {
+                    let _ = fs::remove_file(filler(&dir));
+                    continue;
+                }
+                2 => {
+                    drop(opened);
+                    crashes += 1;
+                    opened = Journal::open(dir.path()).unwrap();
+                    let (offered, ready): (Vec<Kept>, Vec<Kept>) = opened
+                        .found
+                        .iter()
+                        .cloned()
+                        .partition(|kept| kept.overtaken);
+                    let at = format!("round {round}, step {step}");
+                    let mut found: BTreeMap<PathBuf, SidecarChange> = BTreeMap::new();
+                    for kept in &ready {
+                        let known = unsaved.get(&kept.photo);
+                        let holds =
+                            known.is_some_and(|c| c.clone().then(kept.change.clone()) == *c);
+                        assert!(holds, "{at}: {:?} after {known:?}", kept.change);
+                        let change = found.entry(kept.photo.clone()).or_default();
+                        *change = change.clone().then(kept.change.clone());
+                    }
+                    if written {
+                        assert_eq!(found, unsaved, "{at}");
+                        assert!(offered.is_empty(), "{at}");
+                    }
+                    offers += offered.len();
+                    unsaved = found;
+                    let mut notes = taken_over(&ready);
+                    notes.extend(offered.iter().map(|kept| Note::Settled(kept.id)));
+                    notes
+                }
+                3 | 4 => {
+                    unsaved.remove(&photo);
+                    vec![Note::Saved(photo)]
+                }
+                _ => {
+                    let mut change = rate(roll(6) as u8);
+                    if roll(3) == 0 {
+                        change.flag = Some([Flag::Picked, Flag::Rejected][roll(2) as usize]);
+                    }
+                    if roll(4) == 0 {
+                        let word = "a".repeat(roll(3000) as usize + 1);
+                        change.keywords.add.extend(KeywordPath::parse(&word));
+                    }
+                    let all = unsaved.entry(photo.clone()).or_default();
+                    *all = all.clone().then(change);
+                    vec![Note::Keep(Box::new(Unsaved {
+                        photo,
+                        file: NOWHERE,
+                        past: Past::default(),
+                        was: rate(0),
+                        change: all.clone(),
+                    }))]
+                }
+            };
+            written = opened.journal.note(notes).is_ok();
+            full += usize::from(!written);
+        }
+    }
+    assert!(
+        full > 500 && crashes > 300 && offers > 20,
+        "{full} {crashes} {offers}"
+    );
 }

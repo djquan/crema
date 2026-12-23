@@ -191,6 +191,7 @@ pub fn may_mount(test: &str) -> bool {
             .output()
     };
     if !apart(&["true"]).is_ok_and(|out| out.status.success()) {
+        eprintln!("skipped {test}: drives cannot be mounted here");
         return false;
     }
     let me = std::env::current_exe().unwrap();

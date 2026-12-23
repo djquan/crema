@@ -162,14 +162,6 @@ pub struct KeywordChange {
 }
 
 impl KeywordChange {
-    /// The change that takes `before` to `after`.
-    pub fn between(before: &BTreeSet<KeywordPath>, after: &BTreeSet<KeywordPath>) -> KeywordChange {
-        KeywordChange {
-            add: after.difference(before).cloned().collect(),
-            remove: before.difference(after).cloned().collect(),
-        }
-    }
-
     pub fn is_empty(&self) -> bool {
         self.add.is_empty() && self.remove.is_empty()
     }
@@ -190,7 +182,8 @@ impl KeywordChange {
         KeywordChange { add, remove }
     }
 
-    fn apply(&self, mut keywords: BTreeSet<KeywordPath>) -> BTreeSet<KeywordPath> {
+    /// `keywords` with this change made to them.
+    pub fn apply(&self, mut keywords: BTreeSet<KeywordPath>) -> BTreeSet<KeywordPath> {
         keywords.retain(|k| !self.remove.contains(k));
         keywords.extend(self.add.iter().cloned());
         keywords

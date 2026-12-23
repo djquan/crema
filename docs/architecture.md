@@ -90,13 +90,15 @@ flowchart LR
     wait --> look
 ```
 
+A change of this session can end up there too. When its folder was away and another file has the photo's name on its return, the retry writes nothing: the photo's file has another size or time than when the change was made. The change goes back to the journal and is looked at like one from before. So do edits whose sidecar turns out to hold those of a newer Crema. While the journal cannot be written, the change stays unsaved instead.
+
 For that check, each record holds the change, the values its properties had before, and the values Crema gave them on the way. A value from the way counts as Crema's own only while the sidecar is no newer than the record. It also holds the size of the photo's file and when it was last written, because a memory card used again puts another photo under the same name. Two uncompressed RAWs of one size, written in the same moment under the same name, are not told apart. Keywords are added and removed one by one, so they merge with whatever is there. A rating or flag decided anew in this session drops the recovered one, and new edits make the recovered ones an offer. Looks run a few folders at a time, and a folder that does not answer within five seconds gives up its place, so a dead share holds up nothing else.
 
-A write that fails is made up for: the journal keeps in memory what is live and writes all of it anew at the next try, every 30 seconds or with the next change. Until then the file must not say anything untrue, or the next start would put a value back over a newer one that was saved while the disk was full. So the journal overwrites, in place, the records of changes that are settled, which takes no room. A copy-on-write file system may need some even for that.
+A write that fails is made up for: the journal keeps in memory what is live and writes all of it anew at the next try, every 30 seconds or with the next change. Until then the file must not say anything untrue, or the next start would put a value back over a newer one that was saved while the disk was full. So the journal overwrites records in place, which takes no room. A settled change is struck out. A changed one is replaced if the new record fits, and otherwise marked, so that the next start only offers it. A change that a new session took over keeps its old record until the new one is written. A copy-on-write file system may need some room even for that.
 
-The file grows with every change and is written anew when it has doubled, and at least 4 MB. It is cut to nothing once nothing is unsaved.
+The file grows with every change and is written anew when it has doubled, and at least 4 MB. It is cut to nothing once nothing is unsaved. A file of more than 512 MB would not be read, so none is written: past that, Crema says that a crash could lose changes.
 
-The journal is refused, not repaired. If any of it cannot be read, or its edits hold something this version does not know, the whole file stays under another name and the person is told where.
+A journal that cannot be read in full, or holds something this version does not know, stays under another name, and the person is told where. What can be read of it counts. A lost record may have settled any change before it, so those are only offered. The exception is a last record that was cut short, as a crash leaves it: nothing had been called recorded that depends on it.
 
 ## Why albums live in settings
 

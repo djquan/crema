@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use crema_core::{Asset, AssetId};
+use crema_core::{Asset, AssetId, AssetMeta};
 use crema_io::xmp::{EditsLock, Sidecar, SidecarChange};
 use crema_library::{FileStamp, Kept, Note, Past, Unsaved as Noted};
 
@@ -22,12 +22,39 @@ pub struct Unsaved {
     pub asset: Asset,
     /// Every property changed since the sidecar last saved, newest value of each.
     change: SidecarChange,
-    /// The photo's file, by which the journal knows it again.
-    file: FileStamp,
+    /// The photo's file, by which the photo is known again when it was away.
+    file: Option<FileStamp>,
+    /// A write of it failed, so another file may have the photo's name by the next one.
+    waited: bool,
     /// The newest request sent for it.
     seq: u64,
     /// Why the last write failed. `None` while a write is on its way.
     pub failure: Option<String>,
+}
+
+impl Unsaved {
+    fn write(&self, id: AssetId) -> Effect {
+        Effect::Write {
+            id,
+            asset: self.asset.clone(),
+            change: Box::new(self.change.clone()),
+            file: self.file.filter(|_| self.waited),
+            seq: self.seq,
+        }
+    }
+}
+
+/// No photo's file.
+const UNKNOWN: FileStamp = FileStamp {
+    modified: SystemTime::UNIX_EPOCH,
+    size: 0,
+};
+
+fn stamp_of(meta: &AssetMeta) -> FileStamp {
+    FileStamp {
+        modified: meta.modified,
+        size: meta.size,
+    }
 }
 
 /// The quit the user asked for, which waits for every change to save.
@@ -66,6 +93,8 @@ pub struct Saves {
     saved: HashMap<AssetId, (Sidecar, Option<SystemTime>)>,
     /// What the recovery journal has not been told yet.
     pub(super) notes: Vec<Note>,
+    /// The journal cannot be written, so no change can be left to it.
+    pub(super) unjournaled: bool,
 }
 
 impl Saves {
@@ -132,27 +161,31 @@ impl Saves {
         &mut self,
         id: AssetId,
         asset: Asset,
-        file: FileStamp,
+        file: Option<FileStamp>,
         past: Past,
         was: SidecarChange,
         change: SidecarChange,
     ) -> Option<Effect> {
+        if let Some(file) = file {
+            self.strand_unless(id, file);
+        }
         self.next_seq += 1;
         let seq = self.next_seq;
         let unsaved = self.unsaved.entry(id).or_insert_with(|| Unsaved {
             asset: asset.clone(),
             change: SidecarChange::default(),
             file,
+            waited: false,
             seq,
             failure: None,
         });
         unsaved.asset = asset.clone();
         unsaved.change = std::mem::take(&mut unsaved.change).then(change.clone());
-        unsaved.file = file;
+        unsaved.file = file.or(unsaved.file);
         unsaved.seq = seq;
         self.notes.push(Note::Keep(Box::new(Noted {
             photo: asset.primary().path().to_path_buf(),
-            file,
+            file: unsaved.file.unwrap_or(UNKNOWN),
             past,
             was,
             change: unsaved.change.clone(),
@@ -163,15 +196,52 @@ impl Saves {
             .any(|folder| asset.primary().path().starts_with(folder))
         {
             unsaved.failure = Some(folder_missing_reason());
+            unsaved.waited = true;
             return None;
         }
         unsaved.failure = None;
-        Some(Effect::Write {
-            id,
-            asset,
-            change: Box::new(unsaved.change.clone()),
-            seq,
-        })
+        Some(unsaved.write(id))
+    }
+
+    /// Leaves what waits for `id` to the journal if the photo's file is not `now`: another
+    /// photo took its name, or something rewrote it. The user chooses, as after a restart.
+    fn strand_unless(&mut self, id: AssetId, now: FileStamp) {
+        let another = |unsaved: &Unsaved| unsaved.file.is_some_and(|file| file != now);
+        if self
+            .unsaved
+            .get(&id)
+            .is_some_and(|u| u.waited && another(u))
+        {
+            self.strand(id);
+        }
+    }
+
+    /// Leaves the edits of `id`, which its sidecar must not be given, to the journal. Returns
+    /// the write of the rest.
+    fn strand_edits(&mut self, id: AssetId) -> Option<Effect> {
+        let unsaved = self.unsaved.get_mut(&id)?;
+        let photo = unsaved.asset.primary().path().to_path_buf();
+        self.notes.push(Note::StrandedEdits(photo));
+        unsaved.change.edits = None;
+        let (asset, file) = (unsaved.asset.clone(), unsaved.file);
+        if unsaved.change == SidecarChange::default() {
+            self.remove(id);
+            return None;
+        }
+        let nothing = SidecarChange::default();
+        self.change(id, asset, file, Past::default(), nothing.clone(), nothing)
+    }
+
+    /// Returns whether the change is the journal's now. It stays while that cannot be written.
+    fn strand(&mut self, id: AssetId) -> bool {
+        if self.unjournaled {
+            return false;
+        }
+        let gone = self.unsaved.remove(&id);
+        let photo = gone.map(|unsaved| unsaved.asset.primary().path().to_path_buf());
+        self.saved.remove(&id);
+        self.notes.extend(photo.map(Note::Stranded));
+        true
     }
 
     /// Writes every failed change again, with everything it holds.
@@ -190,12 +260,7 @@ impl Saves {
             }
             self.next_seq += 1;
             unsaved.seq = self.next_seq;
-            effects.push(Effect::Write {
-                id,
-                asset: unsaved.asset.clone(),
-                change: Box::new(unsaved.change.clone()),
-                seq: unsaved.seq,
-            });
+            effects.push(unsaved.write(id));
         }
         effects
     }
@@ -222,8 +287,9 @@ impl Saves {
             .collect();
     }
 
-    pub(super) fn overlay(&self, arrival: &mut crate::library::Arrival) {
+    pub(super) fn overlay(&mut self, arrival: &mut crate::library::Arrival) {
         let id = arrival.scanned.asset.id();
+        self.strand_unless(id, stamp_of(&arrival.scanned.meta));
         if let Some((sidecar, mtime)) = self.saved.get(&id)
             && arrival.sidecar_mtime <= *mtime
         {
@@ -264,15 +330,20 @@ impl Saves {
         let Some(unsaved) = self.unsaved.get_mut(&id) else {
             return (written.result.is_ok(), None);
         };
+        let newest = unsaved.seq;
+        let cause = written.result.as_ref().err().map(|failure| failure.cause);
+        if !matches!(cause, Some(Cause::FolderMissing | Cause::Failed)) {
+            // The write reached the folder.
+            let path = unsaved.asset.primary().path();
+            self.missing_folders
+                .retain(|folder| !path.starts_with(folder));
+        }
         let failure = match &written.result {
             Ok(_) => {
-                let path = unsaved.asset.primary().path().to_path_buf();
-                if written.seq >= unsaved.seq {
+                if written.seq >= newest {
                     self.remove(id);
                 }
                 self.round = 0;
-                self.missing_folders
-                    .retain(|folder| !path.starts_with(folder));
                 return (true, None);
             }
             Err(failure) => failure,
@@ -280,20 +351,14 @@ impl Saves {
         match failure.cause {
             Cause::EditsLocked => {
                 self.locked.insert(id, failure.reason.clone());
-                unsaved.change.edits = None;
-                let rest = unsaved.change.clone();
-                let asset = unsaved.asset.clone();
-                let file = unsaved.file;
-                if rest == SidecarChange::default() {
-                    self.remove(id);
-                    return (false, None);
-                }
-                self.unsaved.remove(&id);
-                let was = SidecarChange::default();
-                let resend = self.change(id, asset, file, Past::default(), was, rest);
-                (false, resend)
+                (false, self.strand_edits(id))
             }
-            Cause::FolderMissing | Cause::Failed => {
+            Cause::Replaced if written.seq >= newest && self.strand(id) => (false, None),
+            Cause::FolderMissing | Cause::Failed | Cause::Replaced => {
+                let Some(unsaved) = self.unsaved.get_mut(&id) else {
+                    return (false, None);
+                };
+                unsaved.waited = true;
                 if written.seq >= unsaved.seq {
                     unsaved.failure = Some(failure.reason.clone());
                 }
@@ -318,6 +383,8 @@ impl Saves {
     ) -> Option<Effect> {
         let (asset, meta) = (&arrival.scanned.asset, &arrival.scanned.meta);
         let id = asset.id();
+        let file = stamp_of(meta);
+        self.strand_unless(there, file);
         self.saved.remove(&old);
         if let Some(saved) = self.saved.remove(&there) {
             self.saved.insert(id, saved);
@@ -338,11 +405,7 @@ impl Saves {
             edits: change.edits.as_ref().map(|_| meta.edits.clone()),
             ..SidecarChange::default()
         };
-        let file = FileStamp {
-            modified: meta.modified,
-            size: meta.size,
-        };
-        self.change(id, asset.clone(), file, Past::default(), was, change)
+        self.change(id, asset.clone(), Some(file), Past::default(), was, change)
     }
 
     pub(super) fn asset(&self, id: AssetId) -> Option<&Asset> {
@@ -368,11 +431,11 @@ impl Saves {
         &mut self,
         id: AssetId,
         asset: Asset,
+        file: FileStamp,
         was: SidecarChange,
         kept: Kept,
     ) -> Option<Effect> {
-        let file = kept.file();
-        self.change(id, asset, file, kept.past, was, kept.change)
+        self.change(id, asset, Some(file), kept.past, was, kept.change)
     }
 
     /// What `id` holds, given its sidecar as it was read at some moment: with what was saved
@@ -442,16 +505,7 @@ impl App {
         was: SidecarChange,
         change: SidecarChange,
     ) -> Vec<Effect> {
-        let file = match self.library.meta(id) {
-            Some(meta) => FileStamp {
-                modified: meta.modified,
-                size: meta.size,
-            },
-            None => FileStamp {
-                modified: SystemTime::UNIX_EPOCH,
-                size: 0,
-            },
-        };
+        let file = self.library.meta(id).map(stamp_of);
         let overtaken = self.recovering.overtake(&asset, &change);
         let write = self
             .saves
@@ -465,14 +519,18 @@ impl App {
     pub(super) fn written(&mut self, written: Written) -> Vec<Effect> {
         if let Err(failure) = &written.result
             && failure.cause == Cause::EditsLocked
-            && let Some(asset) = self.library.asset(written.id)
+            && let Some(asset) = self.saves.asset(written.id)
         {
             let name = asset.primary().name().display();
             let words = format!("Edits of {name} were not saved: {}", failure.reason);
             self.tell(Severity::Error, words);
         }
+        let known = self.saves.contains(written.id);
         let (saved, resend) = self.saves.landed(&written);
         let mut effects: Vec<Effect> = resend.into_iter().collect();
+        if known && !saved && !self.saves.contains(written.id) {
+            effects.extend(self.read_again(written.id));
+        }
         if saved && !self.saves.contains(written.id) {
             self.recovering.landed(written.id);
         }

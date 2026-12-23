@@ -23,6 +23,8 @@ pub(crate) struct Log {
 
 /// Every kind of log begins with a name of this length.
 const NAME: usize = 16;
+/// What a record takes besides its bytes.
+const FRAME: usize = 8;
 /// More than any photo's sightings, any path, or any edits take.
 pub(crate) const MOST_RECORD: usize = 64 << 20;
 
@@ -67,7 +69,8 @@ impl Log {
         Ok(log)
     }
 
-    /// Puts a log of `records` alone at `path`, in place of whatever is there.
+    /// Puts a log of `records` alone at `path`, in place of whatever is there. On an error that
+    /// stays, and nothing else does: half a log could take the last room on a disk.
     pub(crate) fn replace(
         path: &Path,
         magic: &[u8; NAME],
@@ -78,14 +81,23 @@ impl Log {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             _ => {}
         }
-        let mut log = Log::open(&new, magic, |_| None)?;
-        for record in records {
-            log.append(&record?)?;
-        }
-        log.sync()?;
-        fs::rename(&new, path)?;
+        let write = || -> io::Result<Log> {
+            let mut log = Log::open(&new, magic, |_| None)?;
+            for record in records {
+                log.append(&record?)?;
+            }
+            log.sync()?;
+            fs::rename(&new, path)?;
+            Ok(log)
+        };
+        let log = write().inspect_err(|_| {
+            let _ = fs::remove_file(&new);
+        })?;
+        // The new log has its name, so this is no reason to go on with the old one. Until the
+        // folder is synced a power cut may bring that back, which is whole too, and some
+        // drives cannot sync a folder at all.
         if let Some(dir) = path.parent() {
-            File::open(dir)?.sync_all()?;
+            let _ = File::open(dir).and_then(|dir| dir.sync_all());
         }
         Ok(log)
     }
@@ -117,7 +129,7 @@ impl Log {
 
     /// How many bytes a record of `len` takes.
     pub(crate) fn taken(len: usize) -> u64 {
-        len as u64 + 8
+        (len + FRAME) as u64
     }
 
     /// Returns where the record starts.
@@ -132,6 +144,17 @@ impl Log {
     pub(crate) fn overwrite(&mut self, at: u64, record: &[u8]) -> io::Result<()> {
         self.file.seek(SeekFrom::Start(at))?;
         self.file.write_all(&frame(record)?)
+    }
+
+    /// The record of `len` bytes that starts at `at`.
+    pub(crate) fn read(&mut self, at: u64, len: usize) -> io::Result<Vec<u8>> {
+        let mut framed = vec![0; len + FRAME];
+        self.file.seek(SeekFrom::Start(at))?;
+        self.file.read_exact(&mut framed)?;
+        match next_record(&framed) {
+            Some((record, [])) => Ok(record.to_vec()),
+            _ => Err(io::ErrorKind::InvalidData.into()),
+        }
     }
 
     pub(crate) fn len(&self) -> u64 {
@@ -176,7 +199,7 @@ fn frame(record: &[u8]) -> io::Result<Vec<u8>> {
             "too much to record",
         ));
     }
-    let mut framed = Vec::with_capacity(record.len() + 8);
+    let mut framed = Vec::with_capacity(record.len() + FRAME);
     framed.extend((record.len() as u32).to_le_bytes());
     framed.extend(checksum(record));
     framed.extend(record);
@@ -240,6 +263,57 @@ pub(crate) fn read_all(
     Ok(rest.is_empty())
 }
 
+/// What [`salvage`] comes upon.
+pub(crate) enum Piece<T> {
+    /// A whole record, where it starts, and its length.
+    Record(T, u64, usize),
+    /// Something that cannot be read, and whether it is only the start of a last record, as a
+    /// crash leaves behind.
+    Lost { torn: bool },
+}
+
+/// Hands every piece of the file to `read`, going on after what is damaged wherever a whole
+/// record that `parse` knows starts again. Returns whether nothing was lost.
+pub(crate) fn salvage<T>(
+    path: &Path,
+    magic: &[u8; NAME],
+    parse: impl Fn(&[u8]) -> Option<T>,
+    mut read: impl FnMut(Piece<T>),
+) -> io::Result<bool> {
+    let bytes = match fs::read(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
+        read => read?,
+    };
+    if !bytes.starts_with(magic) {
+        return Ok(bytes.is_empty());
+    }
+    let record_at = |at: usize| {
+        let (record, _) = next_record(&bytes[at..])?;
+        Some((parse(record)?, record.len()))
+    };
+    let mut whole = true;
+    let mut at = NAME;
+    while at < bytes.len() {
+        if let Some((record, len)) = record_at(at) {
+            read(Piece::Record(record, at as u64, len));
+            at += len + FRAME;
+            continue;
+        }
+        whole = false;
+        let next = (at + 1..bytes.len()).find(|&at| record_at(at).is_some());
+        let torn = next.is_none() && !holds_a_frame(&bytes[at..]);
+        read(Piece::Lost { torn });
+        at = next.unwrap_or(bytes.len());
+    }
+    Ok(whole)
+}
+
+/// Whether there is as much of `bytes` as its first record says it takes.
+fn holds_a_frame(bytes: &[u8]) -> bool {
+    let len = bytes.first_chunk().map(|len| u32::from_le_bytes(*len));
+    len.is_some_and(|len| bytes.len() >= len as usize + FRAME)
+}
+
 fn one_file(a: &Path, b: &Path) -> bool {
     match (fs::metadata(a), fs::metadata(b)) {
         (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
@@ -282,6 +356,41 @@ mod tests {
             assert!(aside.is_dir() && !path.exists());
         }
         assert!(set_aside(&path).is_err(), "nothing is there");
+    }
+
+    #[test]
+    fn a_log_that_cannot_be_written_anew_leaves_the_old_one_and_no_other() {
+        let folder = Folder::new("log-replace");
+        let path = folder.0.join("keys.log");
+        let magic = b"sixteen of these";
+        let mut log = Log::replace(&path, magic, [Ok(b"one".to_vec())]).unwrap();
+        let before = fs::read(&path).unwrap();
+        let records = [Ok(vec![0; 3000]), Err(io::ErrorKind::StorageFull.into())];
+        assert!(Log::replace(&path, magic, records).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(fs::read_dir(&folder.0).unwrap().count(), 1);
+        assert_eq!(log.read(Log::START, 3).unwrap(), b"one");
+    }
+
+    #[test]
+    fn a_new_log_is_the_one_in_use_even_where_the_folder_cannot_be_synced() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = Folder::new("log-unsynced");
+        let path = folder.0.join("keys.log");
+        let magic = b"sixteen of these";
+        // Files can be made in it, but it cannot be opened.
+        let allow = |mode| fs::set_permissions(&folder.0, fs::Permissions::from_mode(mode));
+        allow(0o300).unwrap();
+        let log = Log::replace(&path, magic, [Ok(b"one".to_vec())]);
+        allow(0o700).unwrap();
+        log.unwrap().append(b"two").unwrap();
+        let mut held = Vec::new();
+        let whole = read_all(&path, magic, |record| {
+            held.push(record.to_vec());
+            Some(())
+        });
+        assert!(whole.unwrap());
+        assert_eq!(held, [b"one", b"two"]);
     }
 
     #[test]

@@ -12,13 +12,13 @@ use crema_core::{Asset, EditParams, Flag, KeywordPath, Rating};
 use crema_io::xmp::{self, Sidecar, SidecarChange};
 use serde::{Deserialize, Serialize};
 
-use crate::log::{Log, MOST_RECORD, read_all};
+use crate::log::{Log, MOST_RECORD, Piece, salvage};
 use crate::scan::assets_in;
 use crate::{caught, private_dir, stored_path};
 
 const MAGIC: &[u8; 16] = b"crema recovery 1";
-/// Far more than unsaved work can take. A larger file is not read.
-const MOST_BYTES: u64 = 512 << 20;
+/// Far more than unsaved work takes. A larger file is neither read nor written.
+const MOST_BYTES: u64 = if cfg!(test) { 1 << 20 } else { 512 << 20 };
 /// The journal is not rewritten to save space before it takes this much.
 const ROOMY: u64 = 4 << 20;
 /// The values one property may have had on the way. Past it, the newest count.
@@ -38,6 +38,16 @@ pub struct FileStamp {
     /// When it was last written.
     pub modified: SystemTime,
     pub size: u64,
+}
+
+impl FileStamp {
+    pub fn read(photo: &Path) -> io::Result<FileStamp> {
+        let file = fs::metadata(photo)?;
+        Ok(FileStamp {
+            modified: file.modified()?,
+            size: file.len(),
+        })
+    }
 }
 
 /// A change to one photo that its sidecar is not known to hold.
@@ -208,6 +218,11 @@ pub enum Note {
     Keep(Box<Unsaved>),
     /// Nothing noted for this photo since the journal was opened is unsaved any more.
     Saved(PathBuf),
+    /// What was noted for this photo cannot go to the file that has its name now. It is like
+    /// one found on opening from here on.
+    Stranded(PathBuf),
+    /// The same for its edits alone, which its sidecar must not be given.
+    StrandedEdits(PathBuf),
     /// A change found on opening is now this.
     Amend(Box<Kept>),
     /// A change found on opening is settled.
@@ -230,6 +245,7 @@ pub struct Journal {
     ours: HashMap<PathBuf, u64>,
     next_id: u64,
     aside: Option<PathBuf>,
+    stranded: Vec<Kept>,
     /// Photos whose newest change is larger than a record can be.
     refused: BTreeSet<PathBuf>,
     /// Something was added since the file was last synced.
@@ -280,6 +296,7 @@ impl Journal {
             distrusted: false,
             ours: HashMap::new(),
             aside: None,
+            stranded: Vec::new(),
             refused: BTreeSet::new(),
             unsynced: false,
             roomy: ROOMY,
@@ -295,6 +312,11 @@ impl Journal {
     /// Where the file was put because part of it could not be read, once.
     pub fn take_aside(&mut self) -> Option<PathBuf> {
         self.aside.take()
+    }
+
+    /// What was [`Note::Stranded`] or [`Note::StrandedEdits`], once.
+    pub fn take_stranded(&mut self) -> Vec<Kept> {
+        std::mem::take(&mut self.stranded)
     }
 
     /// Takes `notes` down. They outlive Crema from here on, and the computer once
@@ -341,6 +363,28 @@ impl Journal {
                     self.live.remove(&id);
                     (id, done_record(id))
                 })
+            }
+            Note::Stranded(photo) => {
+                let id = self.ours.remove(&photo);
+                let kept = id.and_then(|id| self.live.get(&id));
+                self.stranded.extend(kept.cloned());
+                None
+            }
+            Note::StrandedEdits(photo) => {
+                let noted = self.ours.get(&photo).and_then(|id| self.live.get(id));
+                let Some(mut kept) = noted.cloned() else {
+                    return Ok(None);
+                };
+                kept.change = SidecarChange {
+                    edits: kept.change.edits,
+                    ..SidecarChange::default()
+                };
+                kept.id = self.next_id;
+                self.next_id += 1;
+                let record = keep_record(&kept)?;
+                self.stranded.push(kept.clone());
+                self.live.insert(kept.id, kept.clone());
+                Some((kept.id, record))
             }
             Note::Amend(kept) => match self.live.get_mut(&kept.id) {
                 Some(live) => {
@@ -392,7 +436,9 @@ impl Journal {
             self.distrusted = false;
             return Ok(());
         }
-        if self.log.is_none() || self.distrusted || !self.behind.is_empty() {
+        let more: u64 = records.iter().map(|(_, r)| Log::taken(r.len())).sum();
+        let full = |log: &Log| log.len() + more > MOST_BYTES;
+        if self.log.as_ref().is_none_or(full) || self.distrusted || !self.behind.is_empty() {
             self.behind.extend(records.iter().map(|(id, _)| *id));
             return self.renew().inspect_err(|_| self.strike_out());
         }
@@ -425,6 +471,16 @@ impl Journal {
     /// Writes the file anew with what is live, giving another name to one that could not be
     /// read.
     fn renew(&mut self) -> io::Result<()> {
+        let mut takes = Log::START;
+        for kept in self.live.values() {
+            takes += Log::taken(keep_record(kept)?.len());
+            if takes > MOST_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::FileTooLarge,
+                    "there is more of them than the recovery file can hold",
+                ));
+            }
+        }
         let mut places = Places::new();
         let mut at = Log::START;
         let records = self.live.iter().map(|(&id, kept)| {
@@ -449,34 +505,47 @@ impl Journal {
         Ok(())
     }
 
-    /// Makes the file say nothing untrue while there is no room to write more. What is
-    /// settled is struck out where it stands, or the next start would bring it back over
-    /// something newer. What changed takes the place of its older record if it fits.
+    /// Makes the file say nothing untrue while there is no room to write more. What changed
+    /// takes the place of its older record if it fits, and else that one is only offered,
+    /// unless it still holds. What is settled is struck out where it stands, or the next start
+    /// would bring it back over something newer. It stays while the change that took it over
+    /// is not in the file.
     fn strike_out(&mut self) {
         let Some(log) = &mut self.log else {
             return;
         };
-        self.behind.retain(|id| {
-            let Some(places) = self.places.get_mut(id) else {
-                return true;
-            };
+        let mut unwritten: HashMap<&Path, &Kept> = HashMap::new();
+        for id in &self.behind {
             let Some(kept) = self.live.get(id) else {
-                places.retain(|place| {
-                    let mut void = vec![b' '; place.len];
-                    void[0] = VOID;
-                    log.overwrite(place.at, &void).is_err()
-                });
-                return true;
+                continue;
             };
-            if let (Some(newest), Ok(mut record)) = (places.last(), keep_record(kept))
-                && record.len() <= newest.len
-            {
-                // Spaces at the end of a line mean nothing in TOML.
-                record.resize(newest.len, b' ');
-                let _ = log.overwrite(newest.at, &record);
+            let place = self.places.get(id).and_then(|places| places.last());
+            let written = place.is_some_and(|&place| {
+                keep_record(kept).is_ok_and(|record| put(log, place, record).is_ok())
+            });
+            if !written {
+                unwritten.insert(&kept.photo, kept);
+                if let Some(&place) = place {
+                    let _ = outdate(log, place, kept);
+                }
             }
-            true
-        });
+        }
+        for id in &self.behind {
+            if self.live.contains_key(id) {
+                continue;
+            }
+            let Some(places) = self.places.get_mut(id) else {
+                continue;
+            };
+            if let Some(&newest) = places.last()
+                && let Ok(old) = kept_at(log, newest)
+                && let Some(heir) = unwritten.get(old.photo.as_path())
+            {
+                let _ = outdate(log, newest, heir);
+                continue;
+            }
+            places.retain(|&place| put(log, place, vec![VOID]).is_err());
+        }
         self.unsynced = true;
     }
 
@@ -509,6 +578,31 @@ struct Place {
 
 type Places = HashMap<u64, Vec<Place>>;
 
+/// Puts `record` at `place`, if it fits. Spaces at the end of a line mean nothing in TOML.
+fn put(log: &mut Log, place: Place, mut record: Vec<u8>) -> io::Result<()> {
+    if record.len() > place.len {
+        return Err(io::ErrorKind::StorageFull.into());
+    }
+    record.resize(place.len, b' ');
+    log.overwrite(place.at, &record)
+}
+
+fn kept_at(log: &mut Log, place: Place) -> io::Result<Kept> {
+    let record = log.read(place.at, place.len)?;
+    let kept = record.strip_prefix(&[KEEP]).and_then(read_kept);
+    kept.ok_or_else(|| io::ErrorKind::InvalidData.into())
+}
+
+/// Marks the change at `place` as one to be offered only, unless `newer` still has all of it.
+fn outdate(log: &mut Log, place: Place, newer: &Kept) -> io::Result<()> {
+    let mut old = kept_at(log, place)?;
+    if newer.change.clone().then(old.change.clone()) == newer.change {
+        return Ok(());
+    }
+    old.overtaken = true;
+    put(log, place, keep_record(&old)?)
+}
+
 /// What the journal at `path` holds and where, and the file to go on with unless part of it
 /// could not be read.
 fn read(path: &Path) -> io::Result<(BTreeMap<u64, Kept>, Places, Option<Log>)> {
@@ -516,24 +610,19 @@ fn read(path: &Path) -> io::Result<(BTreeMap<u64, Kept>, Places, Option<Log>)> {
     if fs::metadata(path).is_ok_and(|meta| meta.len() > MOST_BYTES) {
         return Ok((live, places, None));
     }
-    let mut at = Log::START;
-    let whole = read_all(path, MAGIC, |record| {
-        let len = record.len();
-        let place = Place { at, len };
-        at += Log::taken(len);
-        match record.split_first()? {
-            (&KEEP, text) => {
-                let kept = read_kept(text)?;
-                places.entry(kept.id).or_default().push(place);
-                live.insert(kept.id, kept);
-            }
-            (&DONE, id) => {
-                live.remove(&u64::from_le_bytes(id.try_into().ok()?));
-            }
-            (&VOID, _) => {}
-            _ => return None,
+    let whole = salvage(path, MAGIC, Entry::of, |piece| match piece {
+        Piece::Record(Entry::Keep(kept), at, len) => {
+            places.entry(kept.id).or_default().push(Place { at, len });
+            live.insert(kept.id, *kept);
         }
-        Some(())
+        Piece::Record(Entry::Done(id), ..) => {
+            live.remove(&id);
+        }
+        Piece::Record(Entry::Void, ..) | Piece::Lost { torn: true } => {}
+        // It may have settled any of them.
+        Piece::Lost { torn: false } => {
+            live.values_mut().for_each(|kept| kept.overtaken = true);
+        }
     })?;
     let log = if whole {
         Some(Log::open(path, MAGIC, |_| Some(()))?)
@@ -541,6 +630,24 @@ fn read(path: &Path) -> io::Result<(BTreeMap<u64, Kept>, Places, Option<Log>)> {
         None
     };
     Ok((live, places, log))
+}
+
+/// What a record says.
+enum Entry {
+    Keep(Box<Kept>),
+    Done(u64),
+    Void,
+}
+
+impl Entry {
+    fn of(record: &[u8]) -> Option<Entry> {
+        Some(match record.split_first()? {
+            (&KEEP, text) => Entry::Keep(Box::new(read_kept(text)?)),
+            (&DONE, id) => Entry::Done(u64::from_le_bytes(id.try_into().ok()?)),
+            (&VOID, _) => Entry::Void,
+            _ => return None,
+        })
+    }
 }
 
 /// Edits that hold something this version does not know are refused: a write would leave it
@@ -583,6 +690,7 @@ fn done_record(id: u64) -> Vec<u8> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Current {
     pub asset: Asset,
+    pub file: FileStamp,
     pub sidecar: Sidecar,
     pub sidecar_mtime: Option<SystemTime>,
 }
@@ -633,9 +741,9 @@ fn look(kept: &Kept, assets: &[Asset]) -> Result<Verdict, String> {
             "a RAW with its name joined it, and edits of the one do not fit the other".into(),
         );
     }
-    let file = fs::metadata(&kept.photo).map_err(|e| e.to_string())?;
-    let modified = file.modified().map_err(|e| e.to_string())?;
-    let one_file = micros(modified) == kept.modified && file.len() == kept.size;
+    let one_file = FileStamp::read(&kept.photo)
+        .is_ok_and(|now| micros(now.modified) == kept.modified && now.size == kept.size);
+    let file = FileStamp::read(asset.primary().path()).map_err(|e| e.to_string())?;
     // Taken before the sidecar is read, so a write in between makes the next reread see it.
     let sidecar_mtime = fs::metadata(asset.sidecar_path())
         .and_then(|meta| meta.modified())
@@ -655,6 +763,7 @@ fn look(kept: &Kept, assets: &[Asset]) -> Result<Verdict, String> {
     let ready = !joined && !kept.overtaken && untouched && one_file;
     let current = Box::new(Current {
         asset: asset.clone(),
+        file,
         sidecar,
         sidecar_mtime,
     });
@@ -663,4 +772,51 @@ fn look(kept: &Kept, assets: &[Asset]) -> Result<Verdict, String> {
     } else {
         Verdict::Changed(current)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sightings::tests::Folder;
+
+    fn tagged(n: usize) -> Note {
+        let mut change = SidecarChange::default();
+        let long = format!("{n}{}", "a".repeat(5000));
+        change.keywords.add.extend(KeywordPath::parse(&long));
+        Note::Keep(Box::new(Unsaved {
+            photo: format!("/p/{n}.jpg").into(),
+            file: FileStamp {
+                modified: UNIX_EPOCH,
+                size: 0,
+            },
+            past: Past::default(),
+            was: SidecarChange::default(),
+            change,
+        }))
+    }
+
+    #[test]
+    fn nothing_is_called_written_that_the_next_start_would_not_read() {
+        let folder = Folder::new("journal-limit");
+        let mut journal = Journal::open(&folder.0).unwrap().journal;
+        let size = || fs::metadata(folder.0.join("recovery.log")).unwrap().len();
+        // One change made over and over is written anew rather than past the limit.
+        for _ in 0..500 {
+            journal.note(vec![tagged(0)]).unwrap();
+            assert!(size() <= MOST_BYTES);
+        }
+        let refused = (1..500)
+            .find(|&n| journal.note(vec![tagged(n)]).is_err())
+            .expect("there is a limit");
+        assert!(size() > MOST_BYTES / 2 && size() <= MOST_BYTES);
+
+        // Once others are saved there is room for it.
+        let saved = |n: usize| Note::Saved(format!("/p/{n}.jpg").into());
+        journal.note(vec![saved(1), saved(2)]).unwrap();
+        drop(journal);
+        let opened = Journal::open(&folder.0).unwrap();
+        let ids: Vec<&Path> = opened.found.iter().map(|k| k.photo.as_path()).collect();
+        assert_eq!(ids.len(), refused - 1);
+        assert!(ids.contains(&Path::new(&format!("/p/{refused}.jpg"))));
+    }
 }

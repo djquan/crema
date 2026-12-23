@@ -268,7 +268,9 @@ fn a_damaged_byte_never_changes_what_is_recovered_and_the_file_is_kept() {
     let dir = TempDir::new("journal-damage");
     let mut journal = Journal::open(dir.path()).unwrap().journal;
     let names = ["/p/a.jpg", "/p/b.jpg", "/p/c.jpg"];
+    let mut ends = Vec::new();
     for name in names {
+        ends.push(fs::metadata(log(&dir)).unwrap().len() as usize);
         journal
             .note(vec![keep(Path::new(name), rate(0), rate(3))])
             .unwrap();
@@ -281,13 +283,94 @@ fn a_damaged_byte_never_changes_what_is_recovered_and_the_file_is_kept() {
         let dir = TempDir::new("journal-damage-one");
         fs::write(log(&dir), &bytes).unwrap();
         let mut opened = Journal::open(dir.path()).unwrap();
-        assert!(opened.found.len() < 3, "byte {at}");
-        for (kept, name) in opened.found.iter().zip(names) {
-            assert_eq!(kept.photo, Path::new(name));
-            assert_eq!(kept.change, rate(3));
+        let hit = ends.iter().filter(|&&end| end <= at).count();
+        let mut whole = names.to_vec();
+        if hit == 0 {
+            whole.clear();
+        } else {
+            whole.remove(hit - 1);
         }
+        let photos: Vec<&Path> = opened.found.iter().map(|k| k.photo.as_path()).collect();
+        assert_eq!(photos, whole.iter().map(Path::new).collect::<Vec<_>>());
+        assert!(opened.found.iter().all(|kept| kept.change == rate(3)));
         assert_eq!(fs::read(aside(&mut opened).unwrap()).unwrap(), bytes);
     }
+}
+
+/// A rating given and saved, and then taken back and saved, beside one that waits all along.
+/// Returns where each record starts.
+fn rated_and_taken_back(dir: &TempDir, a: &Path, waiting: &Path) -> Vec<usize> {
+    let mut journal = Journal::open(dir.path()).unwrap().journal;
+    let steps = [
+        keep(waiting, rate(0), rate(1)),
+        keep(a, rate(0), rate(4)),
+        Note::Saved(a.to_path_buf()),
+        keep(a, rate(4), rate(0)),
+        Note::Saved(a.to_path_buf()),
+    ];
+    let mut starts = Vec::new();
+    for step in steps {
+        starts.push(fs::metadata(log(dir)).unwrap().len() as usize);
+        journal.note(vec![step]).unwrap();
+    }
+    write(a, &rate(0));
+    starts
+}
+
+#[test]
+fn damage_never_brings_a_settled_value_back_over_a_newer_one_unasked() {
+    let (dir, photos) = (
+        TempDir::new("journal-gap"),
+        TempDir::new("journal-gap-photos"),
+    );
+    let (a, waiting) = (photo(&photos, "a.png"), photo(&photos, "b.png"));
+    let starts = rated_and_taken_back(&dir, &a, &waiting);
+    let whole = fs::read(log(&dir)).unwrap();
+    for (record, &start) in starts.iter().enumerate() {
+        // The length, the checksum, and the text.
+        for at in [start, start + 1, start + 3, start + 5, start + 9] {
+            let mut bytes = whole.clone();
+            bytes[at] ^= 1;
+            fs::write(log(&dir), bytes).unwrap();
+            let found = Journal::open(dir.path()).unwrap().found;
+            let looked = check_kept(&found);
+            assert_eq!(found.iter().any(|k| k.photo == waiting), record != 0);
+            for (kept, (_, verdict)) in found.iter().zip(looked) {
+                let ready = matches!(verdict, Verdict::Ready(_));
+                assert!(
+                    !ready || kept.photo == waiting,
+                    "record {record}, byte {at}"
+                );
+                // Only a last record that seems cut short is what a crash leaves.
+                // A higher length makes it seem so, and a lower one does not.
+                let longer = [start + 1, start + 3].contains(&at);
+                let cut_short = record + 1 == starts.len() && longer;
+                assert_eq!(kept.overtaken, !cut_short, "record {record}, byte {at}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_record_of_a_newer_version_leaves_those_after_it_readable() {
+    let (dir, photos) = (
+        TempDir::new("journal-mixed"),
+        TempDir::new("journal-mixed-photos"),
+    );
+    let (a, waiting) = (photo(&photos, "a.png"), photo(&photos, "b.png"));
+    let starts = rated_and_taken_back(&dir, &a, &waiting);
+    let mut bytes = fs::read(log(&dir)).unwrap();
+    let theirs = framed("K something newer");
+    bytes.splice(starts[2]..starts[2], theirs[16..].iter().copied());
+    fs::write(log(&dir), &bytes).unwrap();
+    let mut opened = Journal::open(dir.path()).unwrap();
+    assert_eq!(fs::read(aside(&mut opened).unwrap()).unwrap(), bytes);
+    assert_eq!(opened.found.len(), 1, "the rest is settled");
+    assert_eq!(opened.found[0].photo, waiting);
+    assert!(
+        opened.found[0].overtaken,
+        "what is lost may have settled it"
+    );
 }
 
 #[test]

@@ -34,11 +34,16 @@ fn on_disk(h: &Harness, name: &str) -> Vec<String> {
 /// Leaves exactly `keywords` in `name`'s sidecar, as another app would.
 fn tag_on_disk(dir: &TempDir, name: &str, keywords: &[&str]) {
     let asset = crate::testing::asset_at(&dir.path().join(name));
-    let before = xmp::read(&asset).unwrap().keywords;
+    let mut before = xmp::read(&asset).unwrap().keywords;
+    let add = set(keywords);
+    before.retain(|keyword| !add.contains(keyword));
     xmp::write(
         &asset,
         &SidecarChange {
-            keywords: KeywordChange::between(&before, &set(keywords)),
+            keywords: KeywordChange {
+                add,
+                remove: before,
+            },
             ..SidecarChange::default()
         },
     )
