@@ -254,3 +254,32 @@ fn the_shot_given_is_kept() {
         Some(shot)
     );
 }
+
+#[test]
+fn a_third_of_the_pixels_are_picked_along_edges_of_every_direction() {
+    let picked = |points: &[(usize, usize)]| {
+        points
+            .iter()
+            .filter(|&&(x, y)| scatter(x, y).is_multiple_of(ONE_IN))
+            .count() as f32
+            / points.len() as f32
+    };
+    let line = |step: fn(usize) -> (usize, usize)| -> Vec<(usize, usize)> {
+        (100..1100).map(step).collect()
+    };
+    let directions = [
+        line(|i| (i, 300)),
+        line(|i| (300, i)),
+        line(|i| (i, i)),
+        line(|i| (i, 2000 - i)),
+        line(|i| (i, i / 2)),
+        line(|i| (i / 3, i)),
+    ];
+    for (at, points) in directions.iter().enumerate() {
+        let share = picked(points);
+        assert!(
+            (0.25..0.42).contains(&share),
+            "direction {at} picks {share} of its pixels"
+        );
+    }
+}

@@ -36,7 +36,7 @@ The camera is told by its make and model, so two bodies of one model look like o
 
 ## How frames are ranked
 
-Sharpness is read from edges. For each edge, Crema takes the steepest change across it relative to its height. That ratio does not move when exposure or contrast changes, and noise has no edge height, so grain does not read as detail. The picture is cut into 24 by 24 cells, and each cell keeps one edge value, the sharper end of its edges, so that a few strong edges decide and the many weak ones do not.
+Sharpness is read from edges. For each edge, Crema takes the steepest change across it relative to its height. That ratio does not move when exposure or contrast changes, and grain is smoothed away and what is left of it is too low to count as an edge, so it does not read as detail. The picture is cut into 24 by 24 cells, and each cell keeps one edge value, the sharper end of its edges, so that a few strong edges decide and the many weak ones do not.
 
 - **Faces.** When People & Pets is on and has found a face of at least 48 pixels in at least two frames, a frame's score is the sharpness of the cells its faces cover, so a sharp background cannot win over a soft face. This needs faces already found: Crema never starts recognition for this, and faces found after you open the page count the next time.
 - **Sharpest regions.** Otherwise a frame's score is the mean of its 24 sharpest cells, and the page says so. Nothing needs to be turned on.

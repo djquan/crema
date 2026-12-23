@@ -3,7 +3,7 @@
 //!
 //! Sharpness is read from edges, not from detail. An edge's acuity is its steepest slope over
 //! its height, in edges per pixel of width, so a change of exposure or contrast leaves it as
-//! it was, and noise is not an edge: it has no height. A picture of soft skin and a picture
+//! it was, and noise is not an edge: it is smoothed away, and what is left is too low. A picture of soft skin and a picture
 //! of gravel can be compared only with themselves, which is what a burst is.
 
 use crema_core::cull::{Acuity, COLOR_SIDE, GRID, LOOK_SIDE, Look, Measure, Shot, encode};
@@ -20,8 +20,6 @@ const REACH: usize = 5;
 const TANGENT: usize = 2;
 /// The smallest height of an edge, as a fraction of white.
 const LEAST_HEIGHT: f32 = 0.06;
-/// How many times the noise an edge's height must be.
-const HEIGHT_PER_NOISE: f32 = 6.0;
 /// The slope below which a pixel is not looked at as an edge.
 const LEAST_SLOPE: f32 = 0.01;
 /// How many of the edge pixels are measured: one in this many, picked by a fixed scatter so
@@ -141,9 +139,6 @@ fn acuity(luma: &[f32], width: usize, height: usize) -> Acuity {
         return Acuity([0; GRID * GRID]);
     }
     let soft = smoothed(luma, width, height);
-    let noise = noise(&soft, width, height);
-    let height_least = LEAST_HEIGHT.max(HEIGHT_PER_NOISE * noise);
-    let slope_least = LEAST_SLOPE.max(4.0 * noise);
     let mut slope = vec![(0.0f32, 0.0f32, 0.0f32); width * height];
     for y in 1..height - 1 {
         for x in 1..width - 1 {
@@ -156,7 +151,7 @@ fn acuity(luma: &[f32], width: usize, height: usize) -> Acuity {
     for y in edge..height - edge {
         for x in edge..width - edge {
             let (gx, gy, g) = slope[y * width + x];
-            if g < slope_least {
+            if g < LEAST_SLOPE {
                 continue;
             }
             let (dx, dy) = (gx / g, gy / g);
@@ -177,7 +172,7 @@ fn acuity(luma: &[f32], width: usize, height: usize) -> Acuity {
                 .iter()
                 .fold((f32::MAX, f32::MIN), |(l, h), &v| (l.min(v), h.max(v)));
             let rise = high - low;
-            if rise < height_least {
+            if rise < LEAST_HEIGHT {
                 continue;
             }
             let middle = REACH;
@@ -247,35 +242,6 @@ fn smoothed(luma: &[f32], width: usize, height: usize) -> Vec<f32> {
         }
     }
     out
-}
-
-/// How much noise `soft` holds, as the spread of its flattest parts: the median size of the
-/// response of a mask that flat ground and slopes both give nothing, over the 6 that white
-/// noise is multiplied by, and by 0.6745 for what a median of a bell is.
-fn noise(soft: &[f32], width: usize, height: usize) -> f32 {
-    const BINS: usize = 4096;
-    const TOP: f32 = 0.5;
-    let mut counts = vec![0u32; BINS];
-    let mut total = 0u32;
-    for y in (1..height - 1).step_by(2) {
-        for x in (1..width - 1).step_by(2) {
-            let at = |dx: usize, dy: usize| soft[(y + dy - 1) * width + x + dx - 1];
-            let response = at(0, 0) + at(2, 0) + at(0, 2) + at(2, 2)
-                - 2.0 * (at(1, 0) + at(0, 1) + at(2, 1) + at(1, 2))
-                + 4.0 * at(1, 1);
-            let bin = ((response.abs() / TOP) * BINS as f32) as usize;
-            counts[bin.min(BINS - 1)] += 1;
-            total += 1;
-        }
-    }
-    let mut seen = 0;
-    for (bin, &count) in counts.iter().enumerate() {
-        seen += count;
-        if seen * 2 >= total {
-            return (bin as f32 + 0.5) / BINS as f32 * TOP / 0.6745 / 6.0;
-        }
-    }
-    0.0
 }
 
 /// The picture at a point between pixels, by the four around it.
