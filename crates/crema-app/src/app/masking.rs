@@ -2,11 +2,12 @@
 //! picture. Each drag or stroke is one history entry.
 
 use crema_core::{Mask, MaskShape, Masks};
-use crema_pipeline::MOST_POINTS;
 
 use super::{App, Effect, Severity};
 use crate::mask::{self, Kind, MaskSession, Tip};
 use crate::viewer::{Drag, Panel, Pointer, Quality, Viewer};
+
+const NO_ROOM: &str = "This picture's masks hold all the paint they can";
 
 /// What the mask panel asks for.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -85,7 +86,7 @@ impl App {
         };
         let held = viewer.history().current().masks.params.list.len();
         viewer.mask = Some(MaskSession {
-            selected: held.checked_sub(1),
+            selected: held.min(Masks::MOST).checked_sub(1),
         });
         viewer.picker = None;
         viewer.before = false;
@@ -145,20 +146,30 @@ impl App {
     /// A press, move, or release on the stage while a mask is selected. `None` leaves it to
     /// the stage: a press on nothing pans.
     pub(super) fn mask_pointer(&mut self, pointer: Pointer) -> Option<Vec<Effect>> {
+        let dragging = matches!(self.viewer()?.drag(), Some(Drag::Paint | Drag::Mask { .. }));
+        if dragging && pointer == Pointer::Released {
+            return Some(self.release());
+        }
+        let done = self.mask_drag(pointer);
+        done.or_else(|| (dragging && matches!(pointer, Pointer::Moved(..))).then(Vec::new))
+    }
+
+    fn mask_drag(&mut self, pointer: Pointer) -> Option<Vec<Effect>> {
         let (viewport, k) = (self.viewport(), self.scale_factor);
         let tip = self.brush(self.viewer()?);
         let viewer = self.editor()?;
         let screen = viewer.screen(viewport, k)?;
+        let room = viewer.takes_paint();
         let (index, selected) = viewer.selected_mask()?;
         match (pointer, viewer.drag()) {
             (Pointer::Pressed(x, y), _) => {
                 let at = screen.on_picture((x, y));
-                if let MaskShape::Brush(brush) = &selected.shape {
-                    if mask::paint_held(brush) >= MOST_POINTS {
-                        self.tell(
-                            Severity::Info,
-                            "This mask holds all the paint it can. Add another Brush mask",
-                        );
+                if let MaskShape::Brush(_) = &selected.shape {
+                    if !screen.reaches((x, y), tip.radius) {
+                        return None;
+                    }
+                    if !room {
+                        self.tell(Severity::Info, NO_ROOM);
                         return Some(Vec::new());
                     }
                     let mut edits = viewer.history().current().clone();
@@ -174,10 +185,14 @@ impl App {
                 viewer.preview(Drag::Mask { grip, from: at }, edits);
                 Some(Vec::new())
             }
+            (Pointer::Moved(..), Some(Drag::Paint)) if !room => {
+                self.tell(Severity::Info, NO_ROOM);
+                Some(self.release())
+            }
             (Pointer::Moved(x, y), Some(Drag::Paint)) => {
                 let mut edits = viewer.history().current().clone();
                 let far = match &mut edits.masks.params.list[index].shape {
-                    MaskShape::Brush(brush) if mask::paint_held(brush) < MOST_POINTS => {
+                    MaskShape::Brush(brush) => {
                         mask::extend_stroke(brush, screen.on_picture((x, y)), &screen)
                     }
                     _ => false,
@@ -196,7 +211,6 @@ impl App {
                 viewer.preview(drag, edits);
                 Some(self.render(Quality::Draft))
             }
-            (Pointer::Released, Some(Drag::Paint | Drag::Mask { .. })) => Some(self.release()),
             _ => None,
         }
     }

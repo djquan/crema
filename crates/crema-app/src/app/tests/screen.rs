@@ -11,6 +11,15 @@ use crate::view::GRID;
 
 type Root<'a> = Element<'a, Message, Theme, iced::Renderer>;
 
+fn software() -> iced::Renderer {
+    iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+        Font::DEFAULT,
+        Pixels(13.0),
+        Some("tiny-skia"),
+    ))
+    .expect("the software renderer needs no display")
+}
+
 /// Drives `App::view` and `App::update` in turn, keeping the widget tree between them.
 struct Screen {
     app: App,
@@ -20,12 +29,7 @@ struct Screen {
 
 impl Screen {
     fn new(app: App) -> Screen {
-        let renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
-            Font::DEFAULT,
-            Pixels(13.0),
-            Some("tiny-skia"),
-        ))
-        .expect("the software renderer needs no display");
+        let renderer = software();
         let mut screen = Screen {
             app,
             tree: Tree::empty(),
@@ -96,6 +100,26 @@ impl Screen {
                 });
             }
         }
+    }
+
+    /// Draws every widget, as showing the window does.
+    fn paint(&mut self) {
+        let window = self.app.window;
+        self.with(|root, tree, layout, _| {
+            let mut renderer = software();
+            root.as_widget().draw(
+                tree,
+                &mut renderer,
+                &Theme::Dark,
+                &advanced::renderer::Style::default(),
+                layout,
+                mouse::Cursor::Unavailable,
+                &Rectangle::with_size(window),
+            );
+            let size = Size::new(window.width as u32, window.height as u32);
+            let pixels = renderer.screenshot(size, 1.0, iced::Color::BLACK);
+            assert!(pixels.iter().any(|v| *v > 0), "something was drawn");
+        });
     }
 
     fn act(&mut self, action: Action) {
@@ -501,4 +525,28 @@ fn a_mouse_moves_a_masks_handle_and_paints() {
         panic!("the button adds a brush");
     };
     assert_eq!(brush.strokes.len(), 1);
+}
+
+#[test]
+fn a_mask_no_picture_could_have_is_listed_and_drawn_around() {
+    for mask in masking::damaged() {
+        let mut h = masking::stored(vec![mask]);
+        h.key("m");
+        let mut screen = Screen::new(h.app);
+        assert!(screen.texts().iter().any(|t| t.ends_with(" 1")));
+        screen.paint();
+    }
+}
+
+#[test]
+fn the_mask_panel_says_what_is_off_or_unused() {
+    let mask = masking::damaged().remove(0);
+    let mut h = masking::stored(vec![mask; 300]);
+    h.key("m");
+    h.send(Message::ToggleSection(Section::Masks));
+    let words = Screen::new(h.app).texts().join("\n");
+    assert!(words.contains("Radial 16"), "{words}");
+    assert!(!words.contains("Radial 17"), "{words}");
+    assert!(words.contains("284 more past the 16"), "{words}");
+    assert!(words.contains("Masks are switched off here"), "{words}");
 }

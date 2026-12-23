@@ -23,11 +23,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crema_core::{AssetId, EditParams, History, LinearImage, Mask, Orientation};
+use crema_core::{AssetId, EditParams, History, LinearImage, Mask, Masks, Orientation};
 use crema_io::ExifSummary;
 use crema_pipeline::{
     Histogram, OutputSpec, Part, Place, Pyramid, Window, frame_size, hue_saturation, render_part,
-    render_window, show_mask, source_window,
+    render_window, show_mask, source_window, takes_paint,
 };
 use iced::Rectangle;
 use iced::widget::canvas;
@@ -719,22 +719,33 @@ impl Viewer {
     /// Records `edits` as one entry. A drag in progress is over: its preview is dropped.
     pub fn record(&mut self, edits: EditParams) {
         self.auto_request = None;
-        self.history.push(edits);
+        self.keeping_the_mask(|history| history.push(edits));
         self.drag = None;
+    }
+
+    /// Runs `step` on the history, keeping the selection on the mask it is on.
+    fn keeping_the_mask<T>(&mut self, step: impl FnOnce(&mut History) -> T) -> T {
+        let Some(session) = &mut self.mask else {
+            return step(&mut self.history);
+        };
+        let before = self.history.current().masks.params.list.clone();
+        let done = step(&mut self.history);
+        session.follow(&before, &self.history.current().masks.params.list);
+        done
     }
 
     /// Steps back, dropping a drag in progress. Returns whether the edits changed.
     pub fn undo(&mut self) -> bool {
         self.auto_request = None;
         self.drag = None;
-        self.history.undo()
+        self.keeping_the_mask(History::undo)
     }
 
     /// Steps forward. Never during a drag, whose preview would discard the redo tail.
     /// Returns whether the edits changed.
     pub fn redo(&mut self) -> bool {
         self.auto_request = None;
-        self.history.redo()
+        self.keeping_the_mask(History::redo)
     }
 
     /// The edits the picture shows: none for the before view or a pair's JPEG, and the
@@ -770,9 +781,18 @@ impl Viewer {
     /// The mask in hand and its place in the list. An index past the list's end, as after
     /// undoing the mask it named, is no mask.
     pub fn selected_mask(&self) -> Option<(usize, &Mask)> {
-        let index = self.mask?.selected?;
+        let index = self.mask?.selected.filter(|i| *i < Masks::MOST)?;
         let mask = self.history.current().masks.params.list.get(index)?;
         Some((index, mask))
+    }
+
+    /// Whether the selected mask has room for more paint.
+    pub fn takes_paint(&self) -> bool {
+        self.selected_mask()
+            .zip(self.source_size())
+            .is_some_and(|((index, _), source)| {
+                takes_paint(&self.history.current().masks.params, index, source)
+            })
     }
 
     /// The mask to tint: the one in hand, when asked to and while it would otherwise not

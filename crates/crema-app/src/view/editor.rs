@@ -617,44 +617,65 @@ impl App {
                     .color(style::MUTED),
             );
         }
-        let rows = list.iter().enumerate().map(|(index, mask)| {
-            let title = format!("{} {}", Kind::of(&mask.shape).title(), index + 1);
-            let color = if mask.enabled {
-                style::TEXT
-            } else {
-                style::MUTED
-            };
-            let mut enable = checkbox(mask.enabled).size(13);
-            if editable {
-                enable = enable.on_toggle(move |_| Message::Mask(MaskEdit::Toggle(index)));
-            }
-            row![
-                button(text(title).size(12).color(color))
-                    .on_press(Message::Mask(MaskEdit::Select(index)))
-                    .width(Fill)
-                    .padding([5, 8])
-                    .style(style::segment(selected.is_some_and(|(i, _)| i == index))),
-                hinted(
-                    button(text("◩").size(12).center())
-                        .on_press_maybe(ask(MaskEdit::Invert(index)))
-                        .width(26)
-                        .padding([4, 0])
-                        .style(style::segment(mask.inverted)),
-                    "Apply everywhere else instead".to_owned(),
-                    Position::Top,
-                ),
-                hinted(
-                    small_button("✕", ask(MaskEdit::Remove(index))),
-                    "Delete this mask".to_owned(),
-                    Position::Top,
-                ),
-                enable,
-            ]
-            .spacing(4)
-            .align_y(Alignment::Center)
-            .into()
-        });
+        if !viewer.history().current().masks.enabled && !list.is_empty() {
+            body = body.push(
+                text("Masks are switched off here. Changing one switches them back on.")
+                    .size(11)
+                    .color(style::PICK),
+            );
+        }
+        let rows = list
+            .iter()
+            .take(Masks::MOST)
+            .enumerate()
+            .map(|(index, mask)| {
+                let title = format!("{} {}", Kind::of(&mask.shape).title(), index + 1);
+                let color = if mask.enabled {
+                    style::TEXT
+                } else {
+                    style::MUTED
+                };
+                let mut enable = checkbox(mask.enabled).size(13);
+                if editable {
+                    enable = enable.on_toggle(move |_| Message::Mask(MaskEdit::Toggle(index)));
+                }
+                row![
+                    button(text(title).size(12).color(color))
+                        .on_press(Message::Mask(MaskEdit::Select(index)))
+                        .width(Fill)
+                        .padding([5, 8])
+                        .style(style::segment(selected.is_some_and(|(i, _)| i == index))),
+                    hinted(
+                        button(text("◩").size(12).center())
+                            .on_press_maybe(ask(MaskEdit::Invert(index)))
+                            .width(26)
+                            .padding([4, 0])
+                            .style(style::segment(mask.inverted)),
+                        "Apply everywhere else instead".to_owned(),
+                        Position::Top,
+                    ),
+                    hinted(
+                        small_button("✕", ask(MaskEdit::Remove(index))),
+                        "Delete this mask".to_owned(),
+                        Position::Top,
+                    ),
+                    enable,
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center)
+                .into()
+            });
         body = body.push(Column::with_children(rows).spacing(3));
+        if let Some(extra) = list.len().checked_sub(Masks::MOST).filter(|n| *n > 0) {
+            body = body.push(
+                text(format!(
+                    "{extra} more past the {} a picture can use. They do nothing.",
+                    Masks::MOST
+                ))
+                .size(11)
+                .color(style::MUTED),
+            );
+        }
         if let Some((index, mask)) = selected {
             if let MaskShape::Brush(_) = mask.shape {
                 body = body.push(brush_controls(viewer.tip, editable));

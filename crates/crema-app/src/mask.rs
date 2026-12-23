@@ -14,6 +14,9 @@ const TURN_ARM: f32 = 26.0;
 const POINT_SPACING: f64 = 0.15;
 /// Shapes may reach this far outside the picture, in picture widths and heights.
 const OUTSIDE: f32 = 2.0;
+/// The farthest from the stage's corner an outline is drawn, in logical pixels. A shape
+/// placed by hand stays within it at any zoom.
+const FARTHEST: f32 = 1e7;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -109,6 +112,31 @@ pub struct MaskSession {
     pub selected: Option<usize>,
 }
 
+impl MaskSession {
+    /// Keeps the same mask selected when the list goes from `before` to `after` by undo,
+    /// redo, or an edit from outside, and none when that mask is gone.
+    pub fn follow(&mut self, before: &[Mask], after: &[Mask]) {
+        let Some(selected) = self.selected.filter(|i| *i < before.len()) else {
+            return;
+        };
+        if before.len() == after.len() {
+            return;
+        }
+        let alike = |pairs: &mut dyn Iterator<Item = (&Mask, &Mask)>| {
+            pairs.take_while(|(a, b)| a == b).count()
+        };
+        let first = alike(&mut before.iter().zip(after));
+        let last = alike(&mut before.iter().rev().zip(after.iter().rev()));
+        self.selected = if selected < first {
+            Some(selected)
+        } else if before.len() - selected <= last {
+            Some(selected + after.len() - before.len())
+        } else {
+            None
+        };
+    }
+}
+
 /// A mask that would not change the picture wherever it lies.
 pub fn is_neutral(mask: &Mask) -> bool {
     *mask
@@ -166,6 +194,13 @@ impl Screen {
             f64::from(at.0 * self.scale_factor - v.offset.0 + v.window.x as f32),
             f64::from(at.1 * self.scale_factor - v.offset.1 + v.window.y as f32),
         ])
+    }
+
+    /// Whether a brush of `radius` long sides at `at` reaches the picture on screen.
+    pub fn reaches(&self, at: (f32, f32), radius: f32) -> bool {
+        let ((left, top), (width, height)) = self.shown();
+        let beside = |v: f32, low: f32, size: f32| (low - v).max(v - low - size).max(0.0);
+        beside(at.0, left, width).hypot(beside(at.1, top, height)) < radius * self.long_side()
     }
 
     /// Logical pixels in the picture's long side.
@@ -280,8 +315,20 @@ pub struct Outline {
 }
 
 /// A linear gradient's two ends as lines across it, joined; a radial one's edge and, where
-/// its feather starts, a fainter one inside.
+/// its feather starts, a fainter one inside. Nothing for a shape from a damaged sidecar
+/// that lies nowhere near the picture, which the renderer cannot draw.
 pub fn outline(shape: &MaskShape, screen: &Screen) -> Outline {
+    let outline = lines_and_dots(shape, screen);
+    let drawable = |&(x, y): &(f32, f32)| x.abs() < FARTHEST && y.abs() < FARTHEST;
+    let points = outline.lines.iter().flat_map(|(points, _)| points);
+    if points.chain(&outline.dots).all(drawable) {
+        outline
+    } else {
+        Outline::default()
+    }
+}
+
+fn lines_and_dots(shape: &MaskShape, screen: &Screen) -> Outline {
     let dots: Vec<(f32, f32)> = handles(shape, screen).into_iter().map(|(_, p)| p).collect();
     let lines = match shape {
         MaskShape::Linear(_) => {
@@ -410,11 +457,6 @@ pub fn extend_stroke(brush: &mut Brush, p: [f64; 2], screen: &Screen) -> bool {
     far
 }
 
-/// How many points a brush mask holds.
-pub fn paint_held(brush: &Brush) -> usize {
-    brush.strokes.iter().map(|s| s.points.len()).sum()
-}
-
 #[cfg(test)]
 mod tests {
     use crema_core::{EditParams, Geometry, Module, Rotation, Tone};
@@ -533,9 +575,64 @@ mod tests {
         for i in 1..=1000 {
             extend_stroke(&mut brush, [0.1 + 0.0005 * f64::from(i), 0.1], &screen);
         }
-        let held = paint_held(&brush);
+        let held = brush.strokes[0].points.len();
         assert!((50..80).contains(&held), "{held} points for ten radii");
         assert_eq!(brush.strokes[0].points[0], [0.1, 0.1]);
+    }
+
+    #[test]
+    fn the_selection_stays_on_its_mask_while_others_come_and_go() {
+        let mask = |x: f32| {
+            Mask::new(MaskShape::Linear(LinearGradient {
+                full: [x, 0.0],
+                none: [x, 1.0],
+            }))
+        };
+        let [a, b, c] = [0.1, 0.2, 0.3].map(mask);
+        let after = |selected, before: &[&Mask], now: &[&Mask]| {
+            let list = |masks: &[&Mask]| masks.iter().map(|m| (*m).clone()).collect::<Vec<_>>();
+            let mut session = MaskSession { selected };
+            session.follow(&list(before), &list(now));
+            session.selected
+        };
+        assert_eq!(after(Some(0), &[&b], &[&a, &b]), Some(1));
+        assert_eq!(after(Some(1), &[&a, &b], &[&b]), Some(0));
+        assert_eq!(after(Some(0), &[&a, &c], &[&a, &b, &c]), Some(0));
+        assert_eq!(after(Some(1), &[&a, &c], &[&a, &b, &c]), Some(2));
+        assert_eq!(after(Some(1), &[&a, &b, &c], &[&a, &c]), None);
+        assert_eq!(after(Some(1), &[&a, &b], &[&a, &c]), Some(1), "it changed");
+        assert_eq!(after(Some(0), &[&a], &[]), None);
+        assert_eq!(after(None, &[&a], &[&a, &b]), None);
+    }
+
+    #[test]
+    fn a_shape_too_far_away_to_draw_has_no_outline() {
+        let screen = turned();
+        let good = RadialGradient {
+            center: [0.5, 0.5],
+            radius: [0.1, 0.1],
+            angle_deg: 0.0,
+            feather: 0.5,
+        };
+        assert!(!outline(&MaskShape::Radial(good), &screen).lines.is_empty());
+        for bad in [f32::NAN, f32::INFINITY, 1e38] {
+            for shape in [
+                MaskShape::Radial(RadialGradient {
+                    center: [bad, 0.5],
+                    ..good
+                }),
+                MaskShape::Radial(RadialGradient {
+                    radius: [0.1, bad],
+                    ..good
+                }),
+                MaskShape::Linear(LinearGradient {
+                    full: [0.5, bad],
+                    none: [0.5, 0.5],
+                }),
+            ] {
+                assert_eq!(outline(&shape, &screen), Outline::default(), "{shape:?}");
+            }
+        }
     }
 
     #[test]
