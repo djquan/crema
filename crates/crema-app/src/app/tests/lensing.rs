@@ -221,3 +221,25 @@ fn what_the_panel_says_is_in_words_for_one_two_and_three_parts() {
     assert_eq!(line(false, false, false), "This file carries no lens data.");
     assert_eq!(LensState::default().line(true), "");
 }
+
+#[test]
+fn a_decode_that_fails_for_the_switch_keeps_the_picture_says_why_and_does_not_try_again() {
+    let mut h = Harness::fixtures();
+    small(&mut h);
+    h.view(RAW);
+    h.opens.clear();
+    h.send(Message::ToggleSection(Section::Lens));
+    let session = h.viewer().session;
+    h.opens.clear();
+    h.send(Message::Decoded {
+        session,
+        result: Err("the file went away".into()),
+    });
+    assert!(matches!(h.viewer().source, Source::Ready(_)));
+    assert!(h.opens.is_empty(), "no endless retry");
+    assert!(
+        h.app
+            .notice_words()
+            .is_some_and(|words| words.contains("the file went away"))
+    );
+}

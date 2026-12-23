@@ -96,3 +96,44 @@ fn table(root: &IFD, tag: u16, count: usize) -> Option<Option<Vec<i16>>> {
     (usize::try_from(first).ok()? == count && rest.len() >= count)
         .then(|| Some(rest[..count].to_vec()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile() -> Profile {
+        let source = RawSource::new(&crate::fixture("DSC00294.ARW")).unwrap();
+        sony_profile(&source).expect("the fixture carries all three tables")
+    }
+
+    #[test]
+    fn the_distortion_table_puts_light_about_two_and_a_half_percent_out_at_the_corner() {
+        let green = &profile().scale[1];
+        assert!((green.at(1.0) - 1.0254).abs() < 0.001, "{}", green.at(1.0));
+        assert!((1.0..1.01).contains(&green.at(0.5)), "{}", green.at(0.5));
+    }
+
+    #[test]
+    fn the_shading_table_lifts_the_corner_about_a_fifteenth_and_leaves_the_center() {
+        let profile = profile();
+        let gain = profile.gain.as_ref().unwrap();
+        assert_eq!(gain.at(0.0), 1.0);
+        assert!((1.05..1.09).contains(&gain.at(1.0)), "{}", gain.at(1.0));
+    }
+
+    #[test]
+    fn the_fringing_table_moves_red_out_and_blue_in_by_about_a_pixel_at_the_corner() {
+        let profile = profile();
+        let [red, green, blue] = &profile.scale;
+        let far = 3600.0;
+        let red_out = (red.at(1.0) / green.at(1.0) - 1.0) * far;
+        let blue_in = (blue.at(1.0) / green.at(1.0) - 1.0) * far;
+        assert!((0.1..2.0).contains(&red_out), "{red_out}");
+        assert!((-2.0..-0.1).contains(&blue_in), "{blue_in}");
+    }
+
+    #[test]
+    fn a_file_with_no_tables_has_no_profile() {
+        assert!(sony_profile(&RawSource::new_from_slice(&[])).is_none());
+    }
+}
