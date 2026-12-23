@@ -161,6 +161,14 @@ Follow recognition with `wait-recognize`, and use `wait-faces` before a screensh
 
 The tests run without the models, on made-up networks and recorded sightings, so they do not show whether a face is recognized. After changing `crema-vision`, a model, or a threshold in `crema-library/src/recognition.rs`, also run the app on a folder with several photos each of a few people, using the steps above, and look at the groups. The figures in [Find people and pets](recognition.md) must be measured again when a model or a threshold changes.
 
+## Check a change to culling
+
+The tests build their own bursts: scenes drawn from a seed, blurred by known amounts, with capture times written into real JPEGs. They show that the grouping and the ranking behave, not that they are right about your photos. After changing `crates/crema-pipeline/src/focus.rs` or a threshold in `crates/crema-core/src/cull.rs`, run `cargo run --release -p crema-cli --example cull_review -- <photos>` on a few RAW or JPEG photos. It cuts scenes out of their previews, makes worse copies of known strength, and prints how often the sharp original comes first, how often the answer is too close to call, and how often a worse copy wins. The figures in [Pick the best of a burst](culling.md) must be measured again when they change.
+
+Follow the Bursts page in a script with `key:g`, `wait-bursts`, and `bursts-dump:/tmp/bursts.txt`, which lists each burst, its suggestion, the mark of each frame, and each frame's flag. `wait-bursts` ends when the page has measured everything it was given.
+
+Tests in `app/tests/screen.rs` click the page's tiles and buttons in the laid-out window, because scripts send messages directly and cannot tell whether a mouse reaches them.
+
 ## Check a change to HEIC decoding
 
 Unit tests cover the fixtures only. After changing `heic.rs`, `sps.rs`, or the `heic-rs` pin, also compare a library against Apple's decoder on macOS:

@@ -94,6 +94,14 @@ A name points at places in photos, not at a model's numbers. Switching models, o
 
 `Cast` is worked out from scratch each time, on the recognizer's thread. The reducer holds the latest one and never compares faces itself. While a name is being typed it holds back a new one, so that no card moves under the cursor.
 
+## Why culling is split into numbers kept per photo and a grouping made each time
+
+Whether two frames belong to one burst, and which is sharpest, depends on the other frames. So `crema-library` keeps only what is true of one photo alone: when it was taken and by which camera, a small sketch of how it looks, and a 24 by 24 grid of how sharp each cell is. They are keyed by the photo's content like sightings are, and kept in their own append-only log under `cache/cull`, apart from the recognizer's logs because two writers must not share a file. A rename or a move keeps them, a changed file is measured again, and deleting them loses nothing.
+
+`crema_core::cull` turns those numbers into bursts and a ranking with no I/O, in time linear in the number of photos. The culler thread in `crema-app` measures in chunks, and after each chunk it groups what is known and tells the reducer, so bursts appear while a pass runs. A pass belongs to the page that asked for it: leaving the page stops it, and `turn` numbers hide what an older pass still says. Faces come from the People & Pets sightings, read without opening them for writing, so culling never starts a recognition run and works with the models off.
+
+The Bursts page is a route of its own over the same selection, flags, and Undo steps as the grid. Rating and flagging go through the same function the grid uses, which also says what each photo was before, so one Undo takes back the suggested pick and the rejects together.
+
 ## Why album dragging tracks event positions
 
 Iced 0.14 can deliver several pointer events with the final cursor position attached to every event. Hit-testing that final position can send a photo's initial press to the destination album instead.

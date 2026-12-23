@@ -13,6 +13,7 @@ Use Crema on a library whose originals, sidecars, and settings are backed up. Cr
 - **Browse.** Scans folder roots and shows a thumbnail grid. Sort by name, capture date, or modified date. Filter by rating, flag, and keyword, or search for any part of a file name.
 - **Organize.** Add folders through the native folder picker. Collect photos across folders in manual albums, or create smart albums with saved rules. Albums survive restarts without copying photos.
 - **Cull.** Rate 0 to 5 stars, flag, reject, and move to Trash. Every action applies to the whole selection. In compare, ratings, flags, keywords, copying edits, and Trash apply to the focused side.
+- **Find the best of a burst.** The Bursts page shows photos shot in a run as one group each, suggests the sharpest frame, and marks the ones that missed focus. Crema only suggests; you pick. See [Pick the best of a burst](docs/culling.md).
 - **Edit.** One-click Auto adjusts tone, contrast, and vibrancy. Crop and rotate, white balance, tone, enhance, detail, levels, curves, HSL, black and white, split toning, and vignette remain available. [Masks](#masks) adjust one part of a picture. Undo works per picture, and you can copy and paste edits across a selection. Undo in the grid takes back the last paste.
 - **Compare.** Shows two pictures side by side with synchronized zoom and pan.
 - **Find people and pets.** Optional, and off by default. Models you choose to download run on your computer and group photos by who is in them. Photos never leave it. See [Find people and pets](docs/recognition.md).
@@ -70,6 +71,7 @@ Crema keeps its files here, using your platform's standard directories:
 | Settings and albums | `~/Library/Application Support/crema/config.toml` | `$XDG_CONFIG_HOME/crema/config.toml`, usually `~/.config/crema/` |
 | Thumbnail cache | `~/Library/Caches/crema/thumbs/` | `$XDG_CACHE_HOME/crema/thumbs/`, usually `~/.cache/crema/` |
 | Names of people and pets, and recognition models | `~/Library/Application Support/crema/` | `$XDG_DATA_HOME/crema/`, usually `~/.local/share/crema/` |
+| What the Bursts page measured of each photo | `~/Library/Caches/crema/cull/` | `$XDG_CACHE_HOME/crema/cull/`, usually `~/.cache/crema/cull/` |
 
 Crema trims the thumbnail cache to 4 GiB once a run, dropping the thumbnails used longest ago.
 
@@ -103,6 +105,13 @@ Press `?` in the app for the full list. `Cmd` means Ctrl outside macOS.
 | Grid | `Cmd+=`, `Cmd+-` | Larger, smaller thumbnails |
 | Grid | `Cmd+Option+A` | Add the selection to an album |
 | Grid | `O`, `Shift+O` | Next sort, reverse sort |
+| Grid | `G` | Show the bursts among the photos shown, or among the selected photos |
+| Bursts | Left, Right | Previous, next frame |
+| Bursts | Up, Down | Same frame of the previous, next burst |
+| Bursts | `A` | Pick the suggested frame and reject the rest of its burst |
+| Bursts | `0` to `5`, `P`, `X`, `U` | Rate, pick, reject, unflag the frame in focus |
+| Bursts | `Enter`, `Esc` | Open the frame, back to the grid |
+| Bursts | `Cmd+Z` | Undo the last pick or reject made here |
 | Viewer | `Enter`, `Esc` | Back to the grid |
 | Viewer | `C` | Crop tool. `Enter` or `C` finishes, `Esc` cancels, `X` swaps orientation |
 | Viewer | `[`, `]` | Rotate a quarter turn |
@@ -197,6 +206,7 @@ The workspace has seven crates:
 
 - [Architecture](docs/architecture.md) explains how the crates fit together and why.
 - [Organize your photos](docs/organization.md) covers folders, manual albums, smart albums, and backups.
+- [Pick the best of a burst](docs/culling.md) explains how bursts are found and ranked, and what the ranking cannot judge.
 - [Sidecars](docs/sidecars.md) is the on-disk format reference.
 - [Testing](docs/testing.md) covers the test suite and the scripts that drive the real app.
 - [Production readiness](docs/production-readiness.md) records the safety fixes, sidecar migration, and remaining adoption limits.
