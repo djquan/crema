@@ -100,18 +100,27 @@ impl Recognized {
 
     /// Carries out what the app ordered, and hands it the answers until it is quiet.
     fn settle(&mut self) {
+        let mut deleting = false;
         loop {
             for order in std::mem::take(&mut self.h.orders) {
+                deleting |= matches!(order, Order::DeleteData);
                 self.recognizer.run(order);
             }
-            let wait = if self.h.app.recognition.is_looking() {
+            let wait = if deleting || self.h.app.recognition.is_looking() {
                 Duration::from_secs(30)
             } else {
                 Duration::from_millis(150)
             };
             match self.heard.recv_timeout(wait) {
-                Ok(word) => self.h.send(Message::Heard(word)),
-                Err(RecvTimeoutError::Timeout) if !self.h.app.recognition.is_looking() => return,
+                Ok(word) => {
+                    deleting &= !matches!(word, Heard::Deleted(_));
+                    self.h.send(Message::Heard(word));
+                }
+                Err(RecvTimeoutError::Timeout)
+                    if !deleting && !self.h.app.recognition.is_looking() =>
+                {
+                    return;
+                }
                 Err(e) => panic!("the look never ended: {e}"),
             }
         }
