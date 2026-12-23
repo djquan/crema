@@ -19,7 +19,8 @@ pub const MOST_GAP_MS: i64 = 2_000;
 /// The most frames one burst holds. A longer run, a time-lapse say, is cut into bursts of
 /// this many.
 pub const MOST_FRAMES: usize = 48;
-/// How alike two neighbouring frames must look to be one burst, by `Look::alike`.
+/// How alike a frame must look to the one before it and to the first of its burst, by
+/// `Look::alike`. Against the one before alone, a slow pan joins views that share nothing.
 pub const LEAST_ALIKE: f32 = 0.85;
 
 /// Steps in an octave of the acuity a cell is stored as.
@@ -129,6 +130,7 @@ pub fn bursts(measures: &[&Measure]) -> Vec<Vec<usize>> {
     let mut found = Vec::new();
     let mut current: Vec<usize> = Vec::new();
     for (shot, at) in timed {
+        let alike = |other: &Measure| other.look.alike(&measures[at].look) >= LEAST_ALIKE;
         let follows = current.last().is_some_and(|&last| {
             let before = measures[last];
             let Some(then) = before.shot else {
@@ -138,7 +140,8 @@ pub fn bursts(measures: &[&Measure]) -> Vec<Vec<usize>> {
                 && current.len() < MOST_FRAMES
                 && shot.at_ms.saturating_sub(then.at_ms) <= MOST_GAP_MS
                 && before.size == measures[at].size
-                && before.look.alike(&measures[at].look) >= LEAST_ALIKE
+                && alike(before)
+                && alike(measures[current[0]])
         });
         if !follows && current.len() > 1 {
             found.push(std::mem::take(&mut current));

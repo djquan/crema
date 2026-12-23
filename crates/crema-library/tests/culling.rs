@@ -159,6 +159,48 @@ fn two_bursts_of_different_scenes_a_moment_apart_are_two_groups_and_a_lone_shot_
     );
 }
 
+/// Frames of one scene seen through a window that moves by these pixels between shots.
+fn moving(roll: &Roll, across: &[u32]) {
+    let scene = shoot::scene(11);
+    for (i, &x) in across.iter().enumerate() {
+        let view = image::imageops::crop_imm(&scene, x, x / 3, 760, 600).to_image();
+        roll.shoot(
+            &format!("v{i:02}"),
+            &view,
+            CANON,
+            &format!("2026:10:04 08:04:{:02}", 10 + i / 5),
+            &format!("{}", i % 5 * 2),
+        );
+    }
+}
+
+#[test]
+fn a_burst_held_by_hand_stays_whole() {
+    let roll = Roll::new("cull-handheld");
+    moving(
+        &roll,
+        &[9, 6, 4, 7, 11, 14, 12, 9, 5, 2, 0, 3, 8, 12, 15, 13],
+    );
+    roll.measured();
+    let found = roll.bursts(&Faces::default());
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].frames.len(), 16);
+}
+
+#[test]
+fn a_slow_pan_is_cut_before_the_view_is_another_one() {
+    let roll = Roll::new("cull-pan");
+    let across: Vec<u32> = (0..24).map(|i| i * 10).collect();
+    moving(&roll, &across);
+    roll.measured();
+    let found = roll.bursts(&Faces::default());
+    assert!(found.len() > 1);
+    for burst in &found {
+        let seen = across[*burst.frames.last().unwrap()] - across[burst.frames[0]];
+        assert!(seen <= 76, "a burst went {seen} of 760 pixels");
+    }
+}
+
 #[test]
 fn the_sub_second_decides_the_order_of_frames_that_share_a_second() {
     let roll = Roll::new("cull-subsec");

@@ -134,6 +134,43 @@ fn a_long_slow_sequence_of_one_scene_is_one_burst_while_each_gap_is_short() {
     assert_eq!(groups(&frames), vec![(0..12).collect::<Vec<_>>()]);
 }
 
+/// A look `share` of the way from one scene to another.
+fn between(from: u64, to: u64, share: f32) -> Look {
+    let (from, to) = (look(from), look(to));
+    let mut cells = from.0;
+    for (cell, end) in cells.iter_mut().zip(to.0) {
+        *cell = (f32::from(*cell) * (1.0 - share) + f32::from(end) * share) as u8;
+    }
+    Look(cells)
+}
+
+#[test]
+fn a_slow_pan_does_not_join_views_that_share_nothing() {
+    let frames: Vec<Measure> = (0..=20)
+        .map(|i| Measure {
+            look: between(1, 2, i as f32 / 20.0),
+            ..frame(1, CAMERA, Some(i * 200))
+        })
+        .collect();
+    assert!(
+        frames
+            .windows(2)
+            .all(|pair| pair[0].look.alike(&pair[1].look) >= LEAST_ALIKE),
+        "each view is like the one before it"
+    );
+    let found = groups(&frames);
+    assert!(found.len() > 1, "{found:?}");
+    for burst in &found {
+        let first = &frames[burst[0]].look;
+        assert!(
+            burst
+                .iter()
+                .all(|&at| first.alike(&frames[at].look) >= LEAST_ALIKE),
+            "{burst:?}"
+        );
+    }
+}
+
 #[test]
 fn pictures_of_different_sizes_are_not_one_burst() {
     let mut other = frame(1, CAMERA, Some(100));
