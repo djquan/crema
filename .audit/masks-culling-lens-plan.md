@@ -63,7 +63,15 @@ Asked for on 2026-12-22, to start once masks, lens correction, and culling are r
 
 Open details are decided without stopping, and each decision is a row in `masks-culling-lens.tsv` with the phase `safety`. Pushing, new dependencies, and downloads still need a yes.
 
-### Design, from reading the code (nothing built yet)
+Built. [Architecture](../docs/architecture.md) describes what it became. It differs from the design below in these points:
+
+- Album photos match only when every byte does. `PhotoKey` finds candidates and proves nothing.
+- A match by file name is shown as text, not offered.
+- A photo keeps its id when an album follows it, so a change that waits for it goes along.
+- A photo's size and time are recorded with a change, so another photo that takes its name does not get it.
+- A damaged journal is still set aside, and what can be read of it is offered.
+
+### Design, as it was before the work
 
 Recovery journal:
 
@@ -84,7 +92,7 @@ Album repair:
 - A repair is announced and can be undone. A RAW and JPEG pair moves together when both match.
 - A member that went missing before its key was recorded can only be matched by file name. That is a guess, so it is offered and never applied alone.
 
-Done when:
+Done when (all four are met):
 
 - The app is killed with SIGKILL right after an edit, and again with the photo folder away, and the edit is there on the next start in both.
 - A journal that is cut short, corrupt, or from a newer Crema never blocks the start and never replaces a sidecar.
