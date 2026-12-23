@@ -184,7 +184,11 @@ impl Screen {
         let at = self.find(words).center();
         let cursor = mouse::Cursor::Available(at);
         let button = mouse::Button::Left;
-        let mut messages = self.event(Event::Mouse(mouse::Event::ButtonPressed(button)), cursor);
+        let mut messages = self.event(
+            Event::Mouse(mouse::Event::CursorMoved { position: at }),
+            cursor,
+        );
+        messages.extend(self.event(Event::Mouse(mouse::Event::ButtonPressed(button)), cursor));
         messages.extend(self.event(Event::Mouse(mouse::Event::ButtonReleased(button)), cursor));
         messages.retain(|message| !matches!(message, Message::AlbumPointer(_)));
         messages
@@ -453,4 +457,48 @@ fn a_mouse_drags_the_crop_through_what_is_drawn_over_the_picture() {
         after.width < before.width && after.height < before.height,
         "{before:?} is still {after:?}"
     );
+}
+
+#[test]
+fn a_mouse_moves_a_masks_handle_and_paints() {
+    use crate::mask::{Grip, Kind, handles};
+    use crema_core::MaskShape;
+
+    let mut h = Harness::fixtures();
+    h.view("IMG_4002.JPG");
+    h.key("m");
+    h.send(Message::Mask(MaskEdit::Add(Kind::Linear)));
+    let mut screen = Screen::new(h.app);
+    let corner = stage_corner(&screen.app);
+    let grip = |app: &App| {
+        let viewer = app.viewer().unwrap();
+        let on = viewer.screen(app.viewport(), app.scale_factor).unwrap();
+        let (_, mask) = viewer.selected_mask().unwrap();
+        let (grip, (x, y)) = handles(&mask.shape, &on)[0];
+        assert_eq!(grip, Grip::Full);
+        Point::new(x, y)
+    };
+    let from = grip(&screen.app);
+    let to = from + Vector::new(30.0, -25.0);
+    screen.drag(from + corner, to + corner);
+    assert!(
+        grip(&screen.app).distance(to) < 0.1,
+        "the dot is at the mouse"
+    );
+
+    screen.click("+ Brush");
+    screen.drag(from + corner, to + corner);
+    let list = &screen
+        .app
+        .viewer()
+        .unwrap()
+        .history()
+        .current()
+        .masks
+        .params
+        .list;
+    let MaskShape::Brush(brush) = &list[1].shape else {
+        panic!("the button adds a brush");
+    };
+    assert_eq!(brush.strokes.len(), 1);
 }

@@ -152,7 +152,8 @@ impl Mods {
 }
 
 /// Where a binding applies. `Browse` covers the grid, the viewer, and compare. `Crop` is
-/// the viewer with the crop tool open, which takes the keyboard to itself.
+/// the viewer with the crop tool open and `Mask` with the mask tool open; each takes the
+/// keyboard to itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
     Grid,
@@ -160,6 +161,7 @@ pub enum Scope {
     Compare,
     Browse,
     Crop,
+    Mask,
     People,
     Dialog,
 }
@@ -231,6 +233,16 @@ pub enum Action {
     FinishCrop,
     /// Closes the crop tool, dropping what it did.
     CancelCrop,
+    /// Opens the mask tool.
+    OpenMasks,
+    CloseMasks,
+    DeleteMask,
+    /// Shows or hides the red tint where the selected mask applies.
+    ShowMask,
+    ToggleEraser,
+    ResizeBrush {
+        larger: bool,
+    },
     /// A quarter turn of the picture.
     Rotate {
         clockwise: bool,
@@ -316,6 +328,13 @@ impl Action {
             Action::OpenCrop => "Crop and straighten".into(),
             Action::FinishCrop => "Finish crop".into(),
             Action::CancelCrop => "Cancel crop".into(),
+            Action::OpenMasks => "Masks".into(),
+            Action::CloseMasks => "Close masks".into(),
+            Action::DeleteMask => "Delete the selected mask".into(),
+            Action::ShowMask => "Show where the mask applies".into(),
+            Action::ToggleEraser => "Paint or erase".into(),
+            Action::ResizeBrush { larger: true } => "Larger brush".into(),
+            Action::ResizeBrush { larger: false } => "Smaller brush".into(),
             Action::Rotate { clockwise: false } => "Rotate left".into(),
             Action::Rotate { clockwise: true } => "Rotate right".into(),
             Action::SwapAspect => "Swap crop orientation".into(),
@@ -458,6 +477,25 @@ pub const KEYMAP: &[Binding] = {
         bind(ch('['), M::NONE, Crop, Rotate { clockwise: false }),
         bind(ch(']'), M::NONE, Crop, Rotate { clockwise: true }),
         bind(ch('x'), M::NONE, Crop, SwapAspect),
+        bind(ch('m'), M::NONE, Viewer, OpenMasks),
+        bind(ch('m'), M::NONE, Mask, CloseMasks),
+        bind(named(Named::Escape), M::NONE, Mask, CloseMasks),
+        bind(named(Named::Enter), M::NONE, Mask, CloseMasks),
+        bind(named(Named::Delete), M::NONE, Mask, DeleteMask),
+        bind(named(Named::Backspace), M::NONE, Mask, DeleteMask),
+        bind(ch('o'), M::NONE, Mask, ShowMask),
+        bind(ch('x'), M::NONE, Mask, ToggleEraser),
+        bind(ch(']'), M::NONE, Mask, ResizeBrush { larger: true }),
+        bind(ch('['), M::NONE, Mask, ResizeBrush { larger: false }),
+        bind(ch('z'), M::COMMAND, Mask, Undo),
+        bind(ch('z'), M::SHIFT_COMMAND, Mask, Redo),
+        bind(ch('y'), M::COMMAND, Mask, Redo),
+        bind(ch('\\'), M::NONE, Mask, ShowOriginal),
+        bind(ch('0'), M::COMMAND, Mask, Zoom(ZoomTo::Fit)),
+        bind(ch('1'), M::COMMAND, Mask, Zoom(ZoomTo::Scale(1.0))),
+        bind(ch('2'), M::COMMAND, Mask, Zoom(ZoomTo::Scale(2.0))),
+        bind(ch('='), M::COMMAND, Mask, Zoom(ZoomTo::In)),
+        bind(ch('-'), M::COMMAND, Mask, Zoom(ZoomTo::Out)),
         bind(ch('k'), M::NONE, Browse, ToggleCompare),
         bind(named(Named::Escape), M::NONE, Compare, LeaveCompare),
         bind(ch('s'), M::ALT_COMMAND, Browse, ToggleSidebar),
@@ -486,6 +524,7 @@ pub const KEYMAP: &[Binding] = {
         bind(ch('/'), M::COMMAND, Dialog, Help),
         bind(ch('q'), M::COMMAND, Browse, Quit),
         bind(ch('q'), M::COMMAND, Crop, Quit),
+        bind(ch('q'), M::COMMAND, Mask, Quit),
         bind(ch('q'), M::COMMAND, People, Quit),
         bind(ch('q'), M::COMMAND, Dialog, Quit),
     ]
@@ -505,11 +544,12 @@ pub struct HelpSection {
 }
 
 impl Scope {
-    pub const ALL: [Scope; 7] = [
+    pub const ALL: [Scope; 8] = [
         Scope::Browse,
         Scope::Grid,
         Scope::Viewer,
         Scope::Crop,
+        Scope::Mask,
         Scope::Compare,
         Scope::People,
         Scope::Dialog,
@@ -521,6 +561,7 @@ impl Scope {
             Scope::Grid => "Grid",
             Scope::Viewer => "Viewer",
             Scope::Crop => "Crop",
+            Scope::Mask => "Masks",
             Scope::Compare => "Compare",
             Scope::People => "People & Pets",
             Scope::Dialog => "Sheets and Dialogs",
@@ -771,6 +812,7 @@ mod tests {
                 "Grid",
                 "Viewer",
                 "Crop",
+                "Masks",
                 "Compare",
                 "People & Pets",
                 "Sheets and Dialogs"

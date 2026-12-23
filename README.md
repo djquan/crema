@@ -13,7 +13,7 @@ Use Crema on a library whose originals, sidecars, and settings are backed up. Cr
 - **Browse.** Scans folder roots and shows a thumbnail grid. Sort by name, capture date, or modified date. Filter by rating, flag, and keyword, or search for any part of a file name.
 - **Organize.** Add folders through the native folder picker. Collect photos across folders in manual albums, or create smart albums with saved rules. Albums survive restarts without copying photos.
 - **Cull.** Rate 0 to 5 stars, flag, reject, and move to Trash. Every action applies to the whole selection. In compare, ratings, flags, keywords, copying edits, and Trash apply to the focused side.
-- **Edit.** One-click Auto adjusts tone, contrast, and vibrancy. Crop and rotate, white balance, tone, enhance, detail, levels, curves, HSL, black and white, split toning, and vignette remain available. Undo works per picture, and you can copy and paste edits across a selection. Undo in the grid takes back the last paste.
+- **Edit.** One-click Auto adjusts tone, contrast, and vibrancy. Crop and rotate, white balance, tone, enhance, detail, levels, curves, HSL, black and white, split toning, and vignette remain available. [Masks](#masks) adjust one part of a picture. Undo works per picture, and you can copy and paste edits across a selection. Undo in the grid takes back the last paste.
 - **Compare.** Shows two pictures side by side with synchronized zoom and pan.
 - **Find people and pets.** Optional, and off by default. Models you choose to download run on your computer and group photos by who is in them. Photos never leave it. See [Find people and pets](docs/recognition.md).
 - **Keyword.** Hierarchical keywords, written the way Lightroom reads them.
@@ -106,6 +106,12 @@ Press `?` in the app for the full list. `Cmd` means Ctrl outside macOS.
 | Viewer | `Enter`, `Esc` | Back to the grid |
 | Viewer | `C` | Crop tool. `Enter` or `C` finishes, `Esc` cancels, `X` swaps orientation |
 | Viewer | `[`, `]` | Rotate a quarter turn |
+| Viewer | `M` | Masks |
+| Masks | `[`, `]` | Smaller, larger brush |
+| Masks | `X`, or hold `Option` or `Alt` | Switch between painting and erasing |
+| Masks | `O` | Show where the mask applies |
+| Masks | `Delete` | Delete the selected mask |
+| Masks | `Esc`, `Enter`, or `M` | Close the masks |
 | Viewer | `\` | Show the original while held |
 | Viewer | `J` | Show clipping |
 | Viewer | `I` | Switch between the Info and Edit panels |
@@ -122,6 +128,18 @@ Press `?` in the app for the full list. `Cmd` means Ctrl outside macOS.
 Click **Auto** above the edit sections for a starting edit of the current photo. Auto replaces the Tone and Enhance settings and leaves their sliders editable. It uses the current crop and white balance, preserving all other edits. Use **Auto WB** separately to take out a color cast. It judges the light by the edges in the photo, so a large lawn or sky does not mislead it, but it cannot tell a sunset from a cast. Undo reverses Auto in one step. Applying Auto again with the same crop, white balance, and other edits gives the same result.
 
 Auto runs locally. It looks at how the photo's tones are spread, works out where a professional retoucher would put them, and tries slider settings until the result comes close. The targets were fitted to 141 photos and a professional's edit of each. Night scenes stay dark, snow stays bright, and a photo that already looks finished changes little. It does not detect faces or subjects, and it cannot reconstruct detail missing from a clipped original.
+
+## Masks
+
+A mask limits an adjustment to part of the picture. Press `M`, or click **Masks…** in the Masks section, and add one:
+
+- **Linear** fades from full to nothing between two lines, for skies and foregrounds.
+- **Radial** covers an ellipse with a soft edge, for a face or a pool of light. Invert it to change everything around it.
+- **Brush** covers what you paint.
+
+Each mask has its own exposure, highlights, shadows, midtones, contrast, saturation, vibrancy, temperature, and tint. The covered part shows in red until you move a slider, and whenever **Show where it applies** is on. A mask stays on its part of the picture when you crop, turn, or straighten afterward.
+
+A picture holds up to 16 masks. Auto ignores them. **Paste** leaves them out, because they belong to what is in each picture; Paste Special can include them.
 
 ## Command line
 
@@ -172,7 +190,7 @@ The workspace has seven crates:
 - **Color.** Output is sRGB only. A P3 export is not available. A JPEG, PNG, or TIFF whose profile is not a matrix and curves is read as sRGB, so its colors can be wrong. So is an Adobe RGB file marked only in EXIF.
 - **Albums.** Membership is stored by absolute path. Moving or renaming photos outside Crema breaks it, and there is no relocation tool yet.
 - **Crashes.** Changes that could not be saved yet, such as to an unavailable drive, live only in memory. A normal quit waits or asks, but a crash loses them.
-- **Not built.** Masks, spot removal, presets, LUTs, lens correction, a native menu bar, and compare beyond two pictures.
+- **Not built.** Selecting a subject or sky for a mask, spot removal, presets, LUTs, lens correction, a native menu bar, and compare beyond two pictures.
 
 ## Documentation
 

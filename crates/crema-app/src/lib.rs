@@ -12,6 +12,7 @@ mod keymap;
 mod latest_writer;
 mod library;
 mod mailbox;
+mod mask;
 mod panel;
 mod recognizer;
 mod script;

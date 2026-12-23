@@ -35,6 +35,26 @@ An existing file-specific sidecar takes precedence over the ambiguous stem sidec
 
 The `crema` namespace is `https://crema.photo/ns/1.0/`.
 
+## Masks
+
+The `masks` module of `crema:Edits` lists each mask with its shape and the adjustments that differ from neutral. Positions are fractions of the upright picture's width and height, before crop, turn, and straighten, from its top-left corner. Lengths, such as a brush's radius, are fractions of its long side.
+
+```toml
+[masks]
+enabled = true
+
+[[masks.params.list]]
+
+[masks.params.list.shape.linear]
+full = [0.5, 0.1]
+none = [0.5, 0.45]
+
+[masks.params.list.tone]
+exposure_ev = -0.7
+```
+
+A Crema from before masks shows the picture without them and keeps them when it saves. A kind of mask this Crema does not know locks the picture's edits instead of dropping the mask.
+
 ## Write behavior
 
 - A write changes only the properties above. Every other byte of the document stays as it was.

@@ -3,3 +3,6 @@ ts	phase	decision	why	evidence	result
 2026-12-23T01:49:09Z	design	Masks are a module of EditParams reusing Tone, Enhance, WhiteBalance	Sidecar merge, paste, and reset already walk modules	crates/crema-core/src/edit.rs	chosen over a top-level list
 2026-12-23T01:49:09Z	design	No new sidecar version for masks	merge_edits keeps modules it does not know	crates/crema-io/src/xmp/edits.rs	chosen
 2026-12-23T01:49:09Z	design	Lens correction at decode, not in the pipeline	It is on by default, so a pipeline warp would cost every slider step	crates/crema-io/src/decode.rs correct_shading	chosen
+2026-12-23T02:19:24Z	masks	Engine done	Three masks cost 1.6 to 1.7 times a draft; limit was 2	crates/crema-pipeline/tests/bench.rs; tests/masks.rs	VERIFIED: six planted faults all caught
+2026-12-23T02:19:24Z	masks	Mask panel replaces the edit panel, as crop does	Handles, brush, and keys need the stage and keyboard to themselves	crates/crema-app/src/app/masking.rs	VERIFIED in the window with real mouse events; 80 renders a second while painting
+2026-12-23T02:19:24Z	masks	Fixed: crop handles ignored a real mouse	The overlay shaped the pointer and iced hid the mouse from the stage; scripts bypassed the mouse	crates/crema-app/src/app/tests/screen.rs	VERIFIED: test failed before, passes after; real mouse run before and after

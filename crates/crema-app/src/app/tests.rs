@@ -2669,6 +2669,7 @@ mod editing;
 mod exporting;
 mod heic;
 mod keywording;
+mod masking;
 mod notices;
 mod pasting;
 mod recognition;

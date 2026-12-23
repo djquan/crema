@@ -1,6 +1,6 @@
 //! The one-up viewer: left rail, image stage, edit, info, or keywords panel, and filmstrip.
 
-use crema_core::{Asset, Flag, Format};
+use crema_core::{Asset, Flag, Format, MaskShape, Masks};
 use crema_pipeline::{BAND_CENTERS, curve_values};
 use iced::widget::text::Wrapping;
 use iced::widget::tooltip::Position;
@@ -10,11 +10,14 @@ use iced::widget::{
 };
 use iced::{Alignment, Color, ContentFit, Element, Fill, Point, Rectangle};
 
-use crate::app::{App, CropEdit, FILM_H, Message, PANEL_W, RAIL_W, STATUS_H, TOOLBAR_H, Thumb};
-use crate::canvas::{CropOverlay, CurveEditor, HistogramChart, Stage, Tool};
+use crate::app::{
+    App, CropEdit, FILM_H, MaskEdit, Message, PANEL_W, RAIL_W, STATUS_H, TOOLBAR_H, Thumb,
+};
+use crate::canvas::{CropOverlay, CurveEditor, HistogramChart, MaskOverlay, Stage, Tool};
 use crate::crop::{CropSession, Guides, MAX_ANGLE, Preset};
 use crate::keymap::{self, Action};
-use crate::panel::{BANDS, Knob, Section};
+use crate::mask::{self, Kind, Tip};
+use crate::panel::{BANDS, Knob, MaskPart, Section};
 use crate::style;
 use crate::viewer::{
     Channel, Panel, Picker, Side, Source, Viewer, Zoom, ZoomTo, film_range, info_rows, shutter,
@@ -126,12 +129,24 @@ impl App {
             .crop
             .as_ref()
             .zip(viewer.crop_mapping(self.viewport(), k));
-        let tool = match (&crop, viewer.picker) {
-            (Some((session, mapping)), _) => Tool::Crop(mapping.rect(session.rect())),
-            (None, Some(_)) => Tool::Pick,
-            (None, None) => Tool::Pan {
-                zoomed: viewer.zoom != Zoom::Fit,
+        let masked = viewer
+            .selected_mask()
+            .zip(viewer.screen(self.viewport(), k));
+        let zoomed = viewer.zoom != Zoom::Fit;
+        let tool = match (&crop, viewer.picker, &masked) {
+            (Some((session, mapping)), _, _) => Tool::Crop(mapping.rect(session.rect())),
+            (None, Some(_), _) => Tool::Pick,
+            (None, None, Some(((_, mask), screen))) => match &mask.shape {
+                MaskShape::Brush(_) => Tool::Paint,
+                shape => Tool::Mask {
+                    handles: mask::handles(shape, screen)
+                        .into_iter()
+                        .map(|(_, (x, y))| Point::new(x, y))
+                        .collect(),
+                    zoomed,
+                },
             },
+            (None, None, None) => Tool::Pan { zoomed },
         };
         let stage = canvas(Stage {
             image: image.map(|(f, rect)| (&f.image, rect)),
@@ -140,8 +155,8 @@ impl App {
         })
         .width(Fill)
         .height(Fill);
-        let overlay: Element<'_, Message> = match crop {
-            Some((session, mapping)) => canvas(CropOverlay {
+        let overlay: Element<'_, Message> = match (crop, masked) {
+            (Some((session, mapping)), _) => canvas(CropOverlay {
                 rect: mapping.rect(session.rect()),
                 picture: session.canvas().corners().map(|p| {
                     let (x, y) = mapping.on_screen(p);
@@ -153,7 +168,22 @@ impl App {
             .width(Fill)
             .height(Fill)
             .into(),
-            None => Space::new().into(),
+            (None, Some(((_, mask), screen))) => canvas(match &mask.shape {
+                MaskShape::Brush(_) => {
+                    let tip = self.brush(viewer);
+                    let radius = tip.radius * screen.long_side();
+                    MaskOverlay::Brush {
+                        radius,
+                        core: radius * (1.0 - tip.feather),
+                        erase: tip.erase,
+                    }
+                }
+                shape => MaskOverlay::Shape(mask::outline(shape, &screen)),
+            })
+            .width(Fill)
+            .height(Fill)
+            .into(),
+            (None, None) => Space::new().into(),
         };
         let note = match (&viewer.source, viewer.before, viewer.picker) {
             (Source::Failed(reason), _, _) => Some(reason.clone()),
@@ -184,7 +214,10 @@ impl App {
     fn panel<'a>(&'a self, viewer: &'a Viewer) -> Element<'a, Message> {
         let tab = |label: &'static str, panel: Panel| {
             button(text(label).size(12).center())
-                .on_press_maybe(viewer.crop.is_none().then_some(Message::Panel(panel)))
+                .on_press_maybe(
+                    (viewer.crop.is_none() && viewer.mask.is_none())
+                        .then_some(Message::Panel(panel)),
+                )
                 .width(Fill)
                 .padding([4, 0])
                 .style(style::segment(viewer.panel == panel))
@@ -197,6 +230,7 @@ impl App {
         .spacing(2);
         let body = match (&viewer.crop, viewer.panel) {
             (Some(session), _) => crop_panel(session),
+            (None, _) if viewer.mask.is_some() => self.mask_panel(viewer),
             (None, Panel::Edit) => self.edit_panel(viewer),
             (None, Panel::Info) => self.info_panel(viewer),
             (None, Panel::Keywords) => self.keywords_panel(),
@@ -437,6 +471,28 @@ impl App {
                     .into(),
                 );
             }
+            Section::Masks => {
+                let ready = editable && viewer.source_size().is_some();
+                let held = edits.masks.params.list.len();
+                parts.push(
+                    row![
+                        small_button(
+                            "Masks…",
+                            ready.then_some(Message::Action(Action::OpenMasks))
+                        ),
+                        Space::new().width(Fill),
+                        text(match held {
+                            0 => "None".to_owned(),
+                            1 => "1 mask".to_owned(),
+                            n => format!("{n} masks"),
+                        })
+                        .size(11)
+                        .color(style::MUTED),
+                    ]
+                    .align_y(Alignment::Center)
+                    .into(),
+                );
+            }
             Section::WhiteBalance => parts.push(
                 row![
                     small_button("Auto WB", editable.then_some(Message::AutoWhiteBalance)),
@@ -529,6 +585,122 @@ impl App {
             .spacing(6)
             .padding(iced::Padding::from([2, 4]).bottom(6))
             .into()
+    }
+
+    /// The mask tool's controls, in place of the edit panel while it is open.
+    fn mask_panel<'a>(&'a self, viewer: &'a Viewer) -> Element<'a, Message> {
+        let blocked = self.edit_block(viewer);
+        let editable = blocked.is_none();
+        let ask = |edit: MaskEdit| editable.then_some(Message::Mask(edit));
+        let list = &viewer.history().current().masks.params.list;
+        let selected = viewer.selected_mask();
+        let room = editable && list.len() < Masks::MOST && viewer.source_size().is_some();
+        let add = Row::with_children(Kind::ALL.map(|kind| {
+            button(text(format!("+ {}", kind.title())).size(11).center())
+                .on_press_maybe(room.then_some(Message::Mask(MaskEdit::Add(kind))))
+                .width(Fill)
+                .padding([5, 0])
+                .style(style::segment(false))
+                .into()
+        }))
+        .spacing(3);
+        let mut body = column![text("Masks").size(13), add]
+            .spacing(8)
+            .padding([4, 6]);
+        if let Some(why) = blocked {
+            body = body.push(text(why).size(11).color(style::PICK));
+        }
+        if list.is_empty() {
+            body = body.push(
+                text("Add a mask to adjust one part of the picture.")
+                    .size(11)
+                    .color(style::MUTED),
+            );
+        }
+        let rows = list.iter().enumerate().map(|(index, mask)| {
+            let title = format!("{} {}", Kind::of(&mask.shape).title(), index + 1);
+            let color = if mask.enabled {
+                style::TEXT
+            } else {
+                style::MUTED
+            };
+            let mut enable = checkbox(mask.enabled).size(13);
+            if editable {
+                enable = enable.on_toggle(move |_| Message::Mask(MaskEdit::Toggle(index)));
+            }
+            row![
+                button(text(title).size(12).color(color))
+                    .on_press(Message::Mask(MaskEdit::Select(index)))
+                    .width(Fill)
+                    .padding([5, 8])
+                    .style(style::segment(selected.is_some_and(|(i, _)| i == index))),
+                hinted(
+                    button(text("◩").size(12).center())
+                        .on_press_maybe(ask(MaskEdit::Invert(index)))
+                        .width(26)
+                        .padding([4, 0])
+                        .style(style::segment(mask.inverted)),
+                    "Apply everywhere else instead".to_owned(),
+                    Position::Top,
+                ),
+                hinted(
+                    small_button("✕", ask(MaskEdit::Remove(index))),
+                    "Delete this mask".to_owned(),
+                    Position::Top,
+                ),
+                enable,
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center)
+            .into()
+        });
+        body = body.push(Column::with_children(rows).spacing(3));
+        if let Some((index, mask)) = selected {
+            if let MaskShape::Brush(_) = mask.shape {
+                body = body.push(brush_controls(viewer.tip, editable));
+            }
+            body = body.push(
+                checkbox(viewer.show_mask)
+                    .label("Show where it applies (O)")
+                    .on_toggle(|on| Message::Mask(MaskEdit::Show(on)))
+                    .text_size(11)
+                    .size(13),
+            );
+            let edits = viewer.history().current();
+            for part in MaskPart::of(mask) {
+                let knob = Knob::Mask(index as u8, part);
+                body = body.push(knob_row(knob, knob.get(edits), editable));
+            }
+            body = body.push(
+                text(match mask.shape {
+                    MaskShape::Linear(_) => {
+                        "Drag the dots. The effect is full at one line and gone at the other."
+                    }
+                    MaskShape::Radial(_) => {
+                        "Drag the middle to move, the edge to resize, the outer dot to turn."
+                    }
+                    MaskShape::Brush(_) => {
+                        "Drag to paint. Hold Alt to erase. [ and ] size the brush."
+                    }
+                })
+                .size(11)
+                .color(style::MUTED),
+            );
+        }
+        let finish = row![
+            action_button("↶", Action::Undo, editable && viewer.history().can_undo()),
+            action_button("↷", Action::Redo, editable && viewer.history().can_redo()),
+            Space::new().width(Fill),
+            button(text("Done").size(11))
+                .on_press(Message::Action(Action::CloseMasks))
+                .padding([4, 12])
+                .style(style::primary),
+        ]
+        .spacing(6)
+        .padding([4, 6])
+        .align_y(Alignment::Center);
+        let body = body.padding(iced::Padding::from([4, 6]).right(12));
+        column![scrollable(body).height(Fill), finish].into()
     }
 
     pub(super) fn filmstrip<'a>(&'a self, viewer: &'a Viewer) -> Element<'a, Message> {
@@ -680,6 +852,55 @@ fn crop_panel(session: &CropSession) -> Element<'_, Message> {
     .padding([4, 6])
     .align_y(Alignment::Center);
     column![scrollable(body).height(Fill), finish].into()
+}
+
+/// What the brush paints with: painting or erasing, its size, softness, and strength.
+fn brush_controls<'a>(tip: Tip, editable: bool) -> Element<'a, Message> {
+    let mode = |label: &'static str, erase: bool| {
+        button(text(label).size(11).center())
+            .on_press_maybe(editable.then_some(Message::Mask(MaskEdit::Tip(Tip { erase, ..tip }))))
+            .width(Fill)
+            .padding([4, 0])
+            .style(style::segment(tip.erase == erase))
+    };
+    let control = |label: &'static str, position: f32, shown: String, at: fn(Tip, f32) -> Tip| {
+        column![
+            row![
+                text(label).size(11).width(Fill),
+                text(shown).size(11).color(style::MUTED)
+            ],
+            slider(0.0..=1.0, position, move |t| {
+                Message::Mask(MaskEdit::Tip(at(tip, t)))
+            })
+            .step(0.005_f32)
+            .height(14),
+        ]
+        .spacing(1)
+    };
+    let percent = |v: f32| format!("{:.0}", v * 100.0);
+    column![
+        row![mode("Paint", false), mode("Erase", true)].spacing(2),
+        control(
+            "Brush Size",
+            tip.size_position(),
+            format!("{:.1}", tip.radius * 100.0),
+            Tip::sized,
+        ),
+        control(
+            "Brush Feather",
+            tip.feather,
+            percent(tip.feather),
+            |tip, feather| Tip { feather, ..tip },
+        ),
+        control(
+            "Brush Strength",
+            tip.strength,
+            percent(tip.strength),
+            |tip, strength| Tip { strength, ..tip },
+        ),
+    ]
+    .spacing(6)
+    .into()
 }
 
 /// What kind of file the viewer shows: a pair's JPEG side is a JPEG whatever its RAW is.

@@ -8,11 +8,12 @@ use iced::mouse::{self, Button, Cursor, Interaction, ScrollDelta};
 use iced::widget::canvas::{
     Action, Cache, Event, Fill, Frame, Geometry, Image, Path, Program, Stroke, fill,
 };
-use iced::{Color, Point, Rectangle, Renderer, Size, Theme};
+use iced::{Color, Point, Rectangle, Renderer, Size, Theme, Vector};
 
 use crate::app::Message;
 use crate::compare::Pane;
 use crate::crop::{Grip, Guides, grip_at, handle_point};
+use crate::mask::{self, Outline};
 use crate::viewer::{Channel, Pointer};
 
 /// The picture.
@@ -24,7 +25,7 @@ pub struct Stage<'a> {
 }
 
 /// What a press on the stage does, and so the shape the pointer takes over it.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Tool {
     /// Pans, once there is more picture than room.
     Pan {
@@ -33,16 +34,28 @@ pub enum Tool {
     Pick,
     /// Holds the crop, drawn as this rectangle.
     Crop(Rectangle),
+    /// Holds a mask's handles, and pans beside them.
+    Mask {
+        handles: Vec<Point>,
+        zoomed: bool,
+    },
+    Paint,
 }
 
 impl Tool {
-    fn shape(self, at: (f32, f32), pressed: bool) -> Interaction {
+    fn shape(&self, at: Point, pressed: bool) -> Interaction {
+        let held = |held: bool| match (held, pressed) {
+            (false, _) => Interaction::default(),
+            (true, true) => Interaction::Grabbing,
+            (true, false) => Interaction::Grab,
+        };
         match self {
-            Tool::Pick => Interaction::Crosshair,
-            Tool::Pan { zoomed: false } => Interaction::default(),
-            Tool::Pan { .. } if pressed => Interaction::Grabbing,
-            Tool::Pan { .. } => Interaction::Grab,
-            Tool::Crop(rect) => match grip_at(rect, at) {
+            Tool::Pick | Tool::Paint => Interaction::Crosshair,
+            Tool::Pan { zoomed } => held(*zoomed),
+            Tool::Mask { handles, zoomed } => {
+                held(*zoomed || handles.iter().any(|h| h.distance(at) <= mask::REACH))
+            }
+            Tool::Crop(rect) => match grip_at(*rect, (at.x, at.y)) {
                 Grip::Handle(Handle::TopLeft | Handle::BottomRight) => {
                     Interaction::ResizingDiagonallyDown
                 }
@@ -84,6 +97,17 @@ fn dot_center(rect: Rectangle, handle: Handle, size: Size) -> Point {
     let reach = DOT_RADIUS + 1.0;
     let keep = |v: f32, len: f32| v.clamp(reach, (len - reach).max(reach));
     Point::new(keep(x, size.width), keep(y, size.height))
+}
+
+fn draw_dot(frame: &mut Frame, center: Point) {
+    let dot = Path::circle(center, DOT_RADIUS);
+    frame.fill(&dot, Color::WHITE);
+    frame.stroke(
+        &dot,
+        Stroke::default()
+            .with_color(Color::from_rgba(0.0, 0.0, 0.0, 0.6))
+            .with_width(1.0),
+    );
 }
 
 impl CropOverlay {
@@ -137,14 +161,7 @@ impl CropOverlay {
             Stroke::default().with_color(Color::WHITE).with_width(1.0),
         );
         for handle in Handle::ALL {
-            let dot = Path::circle(dot_center(r, handle, size), DOT_RADIUS);
-            frame.fill(&dot, Color::WHITE);
-            frame.stroke(
-                &dot,
-                Stroke::default()
-                    .with_color(Color::from_rgba(0.0, 0.0, 0.0, 0.6))
-                    .with_width(1.0),
-            );
+            draw_dot(frame, dot_center(r, handle, size));
         }
     }
 }
@@ -162,6 +179,85 @@ impl Program<Message> for CropOverlay {
     ) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
         self.paint(&mut frame, bounds.size());
+        vec![frame.into_geometry()]
+    }
+}
+
+/// The selected mask's outline over the picture, or the brush under the pointer. As the
+/// crop's, it must not shape the pointer.
+pub enum MaskOverlay {
+    Shape(Outline),
+    /// The brush's radius and the part of it at full strength, and whether it erases.
+    Brush {
+        radius: f32,
+        core: f32,
+        erase: bool,
+    },
+}
+
+impl MaskOverlay {
+    fn paint(&self, frame: &mut Frame, at: Option<Point>) {
+        let line = |frame: &mut Frame, path: &Path, alpha: f32| {
+            for (color, width) in [(Color::BLACK, 3.0), (Color::WHITE, 1.2)] {
+                let color = Color {
+                    a: alpha * if width > 2.0 { 0.35 } else { 1.0 },
+                    ..color
+                };
+                frame.stroke(path, Stroke::default().with_color(color).with_width(width));
+            }
+        };
+        match self {
+            MaskOverlay::Shape(outline) => {
+                for (points, alpha) in &outline.lines {
+                    let path = Path::new(|p| {
+                        for (i, &(x, y)) in points.iter().enumerate() {
+                            match i {
+                                0 => p.move_to(Point::new(x, y)),
+                                _ => p.line_to(Point::new(x, y)),
+                            }
+                        }
+                    });
+                    line(frame, &path, *alpha);
+                }
+                for &(x, y) in &outline.dots {
+                    draw_dot(frame, Point::new(x, y));
+                }
+            }
+            MaskOverlay::Brush {
+                radius,
+                core,
+                erase,
+            } => {
+                let Some(at) = at else {
+                    return;
+                };
+                line(frame, &Path::circle(at, *radius), 0.9);
+                line(frame, &Path::circle(at, *core), 0.45);
+                let arm = 4.0;
+                let across = Path::line(at - Vector::new(arm, 0.0), at + Vector::new(arm, 0.0));
+                line(frame, &across, 0.9);
+                if !erase {
+                    let down = Path::line(at - Vector::new(0.0, arm), at + Vector::new(0.0, arm));
+                    line(frame, &down, 0.9);
+                }
+            }
+        }
+    }
+}
+
+impl Program<Message> for MaskOverlay {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &(),
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        cursor: Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        self.paint(&mut frame, cursor.position_in(bounds));
         vec![frame.into_geometry()]
     }
 }
@@ -202,6 +298,9 @@ impl Program<Message> for Stage<'_> {
                 let (x, y) = relative(p);
                 Pointer::Wheel(lines, x, y)
             }
+            Event::Mouse(mouse::Event::CursorMoved { .. }) if self.tool == Tool::Paint => {
+                return Some(Action::request_redraw());
+            }
             _ => return None,
         };
         let message = match self.pane {
@@ -229,7 +328,7 @@ impl Program<Message> for Stage<'_> {
     fn mouse_interaction(&self, pressed: &bool, bounds: Rectangle, cursor: Cursor) -> Interaction {
         cursor
             .position_in(bounds)
-            .map(|at| self.tool.shape((at.x, at.y), *pressed))
+            .map(|at| self.tool.shape(at, *pressed))
             .unwrap_or_default()
     }
 }

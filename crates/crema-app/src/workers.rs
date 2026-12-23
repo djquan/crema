@@ -809,6 +809,7 @@ mod tests {
             edits,
             quality: Quality::Full,
             clipping: false,
+            show_mask: None,
         })
     }
 

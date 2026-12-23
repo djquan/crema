@@ -16,13 +16,14 @@ use crema_pipeline::crop::Handle;
 use crema_core::KeywordPath;
 
 use crate::app::{
-    AlbumEdit, App, Ask, CropEdit, KeywordEdit, Message, Naming, Route, RuleFlag, RuleRating,
-    Thumb, Who,
+    AlbumEdit, App, Ask, CropEdit, KeywordEdit, MaskEdit, Message, Naming, Route, RuleFlag,
+    RuleRating, Thumb, Who,
 };
 use crate::compare::Pane;
 use crate::crop::{Grip, Guides, Mapping, Preset};
 use crate::export::{BorderColor, FormEdit, Phase};
 use crate::keymap::{self, Action, KeySpec, Mods};
+use crate::mask::Kind;
 use crate::panel::{Knob, Section};
 use crate::viewer::{Channel, Panel, Picker, Pointer, Quality, Source, Viewer, ZoomTo};
 
@@ -91,6 +92,14 @@ pub enum Step {
     /// the full render, and logs the frame rate.
     CropDrag {
         grip: CropGrip,
+        frames: u32,
+    },
+    Mask(MaskEdit),
+    /// Presses at one fraction of the picture on screen, moves to the other over this many
+    /// frames, lets go, waits for the full render, and logs the frame rate.
+    MaskDrag {
+        from: (f32, f32),
+        to: (f32, f32),
         frames: u32,
     },
     /// Drags one side of compare by this many logical pixels over this many frames, then
@@ -363,6 +372,21 @@ fn parse_step(word: &str) -> Result<Step, String> {
                 frames: (number(frames)? as u32).max(1),
             }
         }
+        "mask" => Step::Mask(mask_edit(word, arg)?),
+        "mask-drag" => {
+            let bad = || format!("{word}: expected X:Y=X:Y/FRAMES");
+            let (from, rest) = arg.split_once('=').ok_or_else(bad)?;
+            let (to, frames) = rest.split_once('/').ok_or_else(bad)?;
+            let point = |text: &str| {
+                let (x, y) = text.split_once(':').ok_or_else(bad)?;
+                Ok::<_, String>((number(x)?, number(y)?))
+            };
+            Step::MaskDrag {
+                from: point(from)?,
+                to: point(to)?,
+                frames: (number(frames)? as u32).max(1),
+            }
+        }
         "crop-drag" => {
             let bad = || format!("{word}: expected GRIP=DX:DY/FRAMES or rotate=DEGREES/FRAMES");
             let (name, rest) = arg.split_once('=').ok_or_else(bad)?;
@@ -382,6 +406,26 @@ fn parse_step(word: &str) -> Result<Step, String> {
         }
         "export" => Step::Export(export_step(word, arg)?),
         _ => return Err(format!("unknown step {word}")),
+    })
+}
+
+/// `open`, `close`, `add=linear`, `add=radial`, `add=brush`, `show=on`, `show=off`, or
+/// `select`, `toggle`, `invert`, or `remove` with a mask's number from 0.
+fn mask_edit(word: &str, arg: &str) -> Result<MaskEdit, String> {
+    let bad = || format!("{word}: unknown mask step");
+    let (name, value) = arg.split_once('=').unwrap_or((arg, ""));
+    let index = || value.parse::<usize>().map_err(|_| bad());
+    Ok(match (name, value) {
+        ("open", "") => MaskEdit::Panel(true),
+        ("close", "") => MaskEdit::Panel(false),
+        ("add", kind) => MaskEdit::Add(Kind::parse(kind).ok_or_else(bad)?),
+        ("show", "on") => MaskEdit::Show(true),
+        ("show", "off") => MaskEdit::Show(false),
+        ("select", _) => MaskEdit::Select(index()?),
+        ("toggle", _) => MaskEdit::Toggle(index()?),
+        ("invert", _) => MaskEdit::Invert(index()?),
+        ("remove", _) => MaskEdit::Remove(index()?),
+        _ => return Err(bad()),
     })
 }
 
@@ -740,6 +784,10 @@ impl Script {
             Step::WaitExport => exported(app),
             Step::Crop(edit) => vec![Op::Dispatch(Message::Crop(edit))],
             Step::CropDrag { grip, frames } => return self.crop_drag(app, now, grip, frames),
+            Step::Mask(edit) => vec![Op::Dispatch(Message::Mask(edit))],
+            Step::MaskDrag { from, to, frames } => {
+                return self.mask_drag(app, now, from, to, frames);
+            }
             Step::Pan { pane, by, frames } => return self.pan(app, now, pane, by, frames),
             Step::WaitScan
             | Step::WaitThumbs
@@ -869,6 +917,49 @@ impl Script {
 }
 
 impl Script {
+    fn mask_drag(
+        &mut self,
+        app: &App,
+        now: Instant,
+        from: (f32, f32),
+        to: (f32, f32),
+        frames: u32,
+    ) -> Vec<Op> {
+        let Some(rect) = app
+            .viewer()
+            .filter(|v| v.selected_mask().is_some())
+            .and_then(|v| v.frame_rect(app.viewport()))
+        else {
+            return vec![Op::Fail("mask-drag: no mask is selected".into())];
+        };
+        let k = app.scale_factor;
+        let log = self.stage_drag.get_or_insert_with(|| StageDragLog {
+            path: (0..=frames)
+                .map(|i| {
+                    let t = i as f32 / frames as f32;
+                    let x = from.0 + (to.0 - from.0) * t;
+                    let y = from.1 + (to.1 - from.1) * t;
+                    (
+                        (rect.x + rect.width * x) / k,
+                        (rect.y + rect.height * y) / k,
+                    )
+                })
+                .collect(),
+            sent: 0,
+            released: None,
+            ticks: Vec::new(),
+            seen: on_screen(app),
+            shown: Vec::new(),
+            rendering: Vec::new(),
+        });
+        let (ops, done) = stage_drag(log, app, now, Message::Pointer, "mask-drag");
+        if done {
+            self.stage_drag = None;
+            self.advance();
+        }
+        ops
+    }
+
     fn pan(&mut self, app: &App, now: Instant, pane: Pane, by: (f32, f32), frames: u32) -> Vec<Op> {
         if app.compare().is_none() {
             return vec![Op::Fail("pan: compare is not open".into())];
@@ -1429,6 +1520,7 @@ fn organization_dump(app: &App) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::panel::MaskPart;
     use iced::keyboard::key::Named;
 
     #[test]
@@ -1626,6 +1718,37 @@ mod tests {
             "crop-drag:rotate=8",
             "pan:middle=1:1/3",
             "pan:left=1/3",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn parses_mask_steps() {
+        assert_eq!(
+            parse("mask:open mask:add=radial mask:invert=2 mask:show=off mask:close edit:masks.0.exposure=-1 mask-drag:0.1:0.2=0.3:0.4/30")
+                .unwrap(),
+            [
+                Step::Mask(MaskEdit::Panel(true)),
+                Step::Mask(MaskEdit::Add(Kind::Radial)),
+                Step::Mask(MaskEdit::Invert(2)),
+                Step::Mask(MaskEdit::Show(false)),
+                Step::Mask(MaskEdit::Panel(false)),
+                Step::Edit(Knob::Mask(0, MaskPart::Exposure), -1.0),
+                Step::MaskDrag {
+                    from: (0.1, 0.2),
+                    to: (0.3, 0.4),
+                    frames: 30
+                },
+            ]
+        );
+        for bad in [
+            "mask:add=lasso",
+            "mask:select",
+            "mask:show=maybe",
+            "mask:open=1",
+            "mask-drag:0.1:0.2=0.3:0.4",
+            "edit:masks.16.exposure=1",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }

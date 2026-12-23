@@ -23,17 +23,18 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crema_core::{AssetId, EditParams, History, LinearImage, Orientation};
+use crema_core::{AssetId, EditParams, History, LinearImage, Mask, Orientation};
 use crema_io::ExifSummary;
 use crema_pipeline::{
-    Histogram, OutputSpec, Part, Pyramid, Window, frame_size, hue_saturation, render_part,
-    render_window, source_window,
+    Histogram, OutputSpec, Part, Place, Pyramid, Window, frame_size, hue_saturation, render_part,
+    render_window, show_mask, source_window,
 };
 use iced::Rectangle;
 use iced::widget::canvas;
 use iced::widget::image::{Allocation, Handle};
 
 use crate::crop::{CropSession, Mapping};
+use crate::mask::{self, MaskSession, Screen, Tip};
 use crate::panel::{Section, nearest_band};
 
 pub const MAX_SCALE: f32 = 8.0;
@@ -390,6 +391,8 @@ pub struct RenderJob {
     pub quality: Quality,
     /// Paint clipped highlights red and crushed shadows blue into the picture.
     pub clipping: bool,
+    /// Tint where this mask applies.
+    pub show_mask: Option<usize>,
 }
 
 impl RenderJob {
@@ -397,7 +400,7 @@ impl RenderJob {
     pub fn run(&self) -> Frame {
         let started = std::time::Instant::now();
         let (frame, window) = (self.plan.frame, self.plan.window);
-        let out = match &self.detail {
+        let mut out = match &self.detail {
             Some(detail) => {
                 let part = Part {
                     image: &detail.image,
@@ -412,6 +415,16 @@ impl RenderJob {
                 render_window(level, &self.edits, frame, window, self.clipping)
             }
         };
+        if let Some(index) = self.show_mask {
+            show_mask(
+                &mut out,
+                self.source.size(),
+                &self.edits,
+                index,
+                frame,
+                window,
+            );
+        }
         Frame {
             generation: self.generation,
             image: Handle::from_rgba(out.width, out.height, out.rgba8),
@@ -510,12 +523,13 @@ pub enum Panel {
     Keywords,
 }
 
-/// How the side panel was left: its tab and which edit sections are open. The next
-/// picture opens with the panel the same way.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How the side panel was left: its tab, which edit sections are open, and the brush. The
+/// next picture opens with the panel the same way.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PanelLayout {
     pub panel: Panel,
     pub expanded: [bool; Section::ALL.len()],
+    pub tip: Tip,
 }
 
 impl Default for PanelLayout {
@@ -525,6 +539,7 @@ impl Default for PanelLayout {
         PanelLayout {
             panel: Panel::Edit,
             expanded,
+            tip: Tip::default(),
         }
     }
 }
@@ -549,12 +564,19 @@ pub enum Picker {
     HslBand,
 }
 
-/// A slider or curve point moving. What it shows is the history's preview until it ends.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A slider, a curve point, or a mask moving, or a brush stroke. What it shows is the
+/// history's preview until it ends.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Drag {
     Slider,
     /// The index of the curve point.
     CurvePoint(usize),
+    /// The selected mask, held since a press at this source fraction.
+    Mask {
+        grip: mask::Grip,
+        from: [f64; 2],
+    },
+    Paint,
 }
 
 /// The file facts the info panel lists.
@@ -602,6 +624,11 @@ pub struct Viewer {
     /// the picture under a still pointer; measuring with the mapping of the press keeps
     /// the turn from chasing its own rescaling.
     pub crop_press: Option<Mapping>,
+    /// The mask tool, while it is open.
+    pub mask: Option<MaskSession>,
+    /// Tint where the selected mask applies.
+    pub show_mask: bool,
+    pub tip: Tip,
 }
 
 impl Viewer {
@@ -641,6 +668,9 @@ impl Viewer {
             panning: None,
             crop: None,
             crop_press: None,
+            mask: None,
+            show_mask: false,
+            tip: layout.tip,
         }
     }
 
@@ -648,6 +678,7 @@ impl Viewer {
         PanelLayout {
             panel: self.panel,
             expanded: self.expanded,
+            tip: self.tip,
         }
     }
 
@@ -736,6 +767,31 @@ impl Viewer {
         ))
     }
 
+    /// The mask in hand and its place in the list. An index past the list's end, as after
+    /// undoing the mask it named, is no mask.
+    pub fn selected_mask(&self) -> Option<(usize, &Mask)> {
+        let index = self.mask?.selected?;
+        let mask = self.history.current().masks.params.list.get(index)?;
+        Some((index, mask))
+    }
+
+    /// The mask to tint: the one in hand, when asked to and while it would otherwise not
+    /// show at all.
+    pub fn tinted_mask(&self) -> Option<usize> {
+        let (index, mask) = self.selected_mask()?;
+        (!self.before && (self.show_mask || mask::is_neutral(mask))).then_some(index)
+    }
+
+    /// Between the edited picture and the stage, for the mask tool's handles.
+    pub fn screen(&self, viewport: (f32, f32), scale_factor: f32) -> Option<Screen> {
+        if self.before || self.crop.is_some() {
+            return None;
+        }
+        let view = self.view(viewport)?;
+        let place = Place::new(self.source_size()?, &self.shown_edits(), view.frame)?;
+        Some(Screen::new(place, view, scale_factor))
+    }
+
     pub fn pyramid(&self) -> Option<&Arc<Pyramid>> {
         match &self.source {
             Source::Ready(pyramid) => Some(pyramid),
@@ -805,6 +861,7 @@ impl Viewer {
             edits,
             quality,
             clipping: self.clipping,
+            show_mask: self.tinted_mask(),
         };
         Some(Asked {
             job: self.renders.submit(job),
@@ -1290,6 +1347,7 @@ mod tests {
             ),
             quality: Quality::Full,
             clipping: false,
+            show_mask: None,
         }
     }
 

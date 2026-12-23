@@ -139,6 +139,16 @@ Run `crema-app --help` for the general steps. Organization steps are listed belo
 | `people-confirm:NAME`, `people-rename:NAME` | Confirm every match, or rename whoever is open |
 | `people-dump:PATH` | Write everyone named, the strangers, and the animals, with counts |
 
+| Steps | Purpose |
+| --- | --- |
+| `mask:open`, `mask:close`, `mask:add=linear\|radial\|brush` | Open or close the mask tool, or add a mask |
+| `mask:select=N`, `mask:toggle=N`, `mask:invert=N`, `mask:remove=N` | Act on the Nth mask from zero |
+| `mask:show=on\|off` | Show where the selected mask applies |
+| `mask-drag:X:Y=X:Y/FRAMES` | Drag from one fraction of the picture on screen to another: a handle, or a brush stroke |
+| `edit:masks.N.exposure=VALUE` | Set a slider of the Nth mask |
+
+Script steps send the picture's messages themselves, so they cannot tell whether a mouse reaches it. The tests in `app/tests/screen.rs` press and move a mouse over the laid-out window. Add one there for any tool that takes the mouse on the picture.
+
 Follow recognition with `wait-recognize`, and use `wait-faces` before a screenshot of the page. Follow source changes with `wait-scan`, metadata writes with `wait-writes`, and screenshot preparation with `wait-thumbs`.
 
 ## Check a change to recognition

@@ -199,6 +199,7 @@ impl App {
                 Vec::new()
             }
             Message::Crop(edit) => self.update_crop(edit),
+            Message::Mask(edit) => self.update_mask(edit),
             Message::AutoWhiteBalance => self.sample_white(None),
             Message::Auto => self.auto_adjust(),
             Message::AutoAdjusted {
@@ -544,8 +545,8 @@ impl App {
         self.edited()
     }
 
-    /// The end of a slider or curve drag: one history entry for the whole drag.
-    fn release(&mut self) -> Vec<Effect> {
+    /// The end of a slider, curve, or mask drag: one history entry for the whole drag.
+    pub(super) fn release(&mut self) -> Vec<Effect> {
         let Some(viewer) = self.viewer_mut() else {
             return Vec::new();
         };
@@ -677,6 +678,9 @@ impl App {
         if self.viewer().is_some_and(|v| v.crop.is_some()) && !matches!(pointer, Pointer::Wheel(..))
         {
             return self.crop_pointer(pointer);
+        }
+        if let Some(effects) = self.mask_pointer(pointer) {
+            return effects;
         }
         let k = self.scale_factor;
         let viewport = self.viewport();

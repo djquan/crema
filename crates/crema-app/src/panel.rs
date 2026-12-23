@@ -1,7 +1,7 @@
 //! The edit panel as data: its sections in order, and every slider as a `Knob` that knows
 //! its range, its step, how it reads and writes `EditParams`, and how it prints.
 
-use crema_core::EditParams;
+use crema_core::{EditParams, Mask, MaskShape, Masks};
 use crema_pipeline::BAND_CENTERS;
 
 /// The module `$section` edits, borrowed as `$borrow` and bound to `$m` for `$body`.
@@ -250,6 +250,93 @@ impl HslPart {
     ];
 }
 
+/// A mask's slider.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MaskPart {
+    Exposure,
+    Highlights,
+    Shadows,
+    Midtones,
+    Contrast,
+    Saturation,
+    Vibrancy,
+    Temperature,
+    Tint,
+    /// The softness of a radial mask's edge; no other shape has it.
+    Feather,
+}
+
+/// The field of `$mask` a part moves, borrowed as `$borrow`, or `None` when its shape has
+/// none.
+macro_rules! mask_field {
+    ($part:expr, $mask:expr, $($borrow:tt)+) => {
+        Some(match $part {
+            MaskPart::Exposure => $($borrow)+ $mask.tone.exposure_ev,
+            MaskPart::Highlights => $($borrow)+ $mask.tone.highlights,
+            MaskPart::Shadows => $($borrow)+ $mask.tone.shadows,
+            MaskPart::Midtones => $($borrow)+ $mask.tone.midtones,
+            MaskPart::Contrast => $($borrow)+ $mask.enhance.contrast,
+            MaskPart::Saturation => $($borrow)+ $mask.enhance.saturation,
+            MaskPart::Vibrancy => $($borrow)+ $mask.enhance.vibrancy,
+            MaskPart::Temperature => $($borrow)+ $mask.white_balance.temperature_k,
+            MaskPart::Tint => $($borrow)+ $mask.white_balance.tint,
+            MaskPart::Feather => match $($borrow)+ $mask.shape {
+                MaskShape::Radial(radial) => $($borrow)+ radial.feather,
+                _ => return None,
+            },
+        })
+    };
+}
+
+impl MaskPart {
+    pub const ALL: [MaskPart; 10] = [
+        MaskPart::Exposure,
+        MaskPart::Highlights,
+        MaskPart::Shadows,
+        MaskPart::Midtones,
+        MaskPart::Contrast,
+        MaskPart::Saturation,
+        MaskPart::Vibrancy,
+        MaskPart::Temperature,
+        MaskPart::Tint,
+        MaskPart::Feather,
+    ];
+
+    /// The whole picture's slider that does the same, whose range and format it shares.
+    fn whole(self) -> Knob {
+        match self {
+            MaskPart::Exposure => Knob::Exposure,
+            MaskPart::Highlights => Knob::Highlights,
+            MaskPart::Shadows => Knob::Shadows,
+            MaskPart::Midtones => Knob::Midtones,
+            MaskPart::Contrast => Knob::Contrast,
+            MaskPart::Saturation => Knob::Saturation,
+            MaskPart::Vibrancy => Knob::Vibrancy,
+            MaskPart::Temperature => Knob::Temperature,
+            MaskPart::Tint => Knob::Tint,
+            MaskPart::Feather => Knob::Feather,
+        }
+    }
+
+    fn get(self, mask: &Mask) -> Option<f32> {
+        fn field(part: MaskPart, mask: &Mask) -> Option<&f32> {
+            mask_field!(part, mask, &)
+        }
+        field(self, mask).copied()
+    }
+
+    fn slot(self, mask: &mut Mask) -> Option<&mut f32> {
+        mask_field!(self, mask, &mut)
+    }
+
+    /// The sliders `mask` has.
+    pub fn of(mask: &Mask) -> impl Iterator<Item = MaskPart> {
+        MaskPart::ALL
+            .into_iter()
+            .filter(|part| part.get(mask).is_some())
+    }
+}
+
 /// One slider.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Knob {
@@ -284,6 +371,8 @@ pub enum Knob {
     Midpoint,
     Roundness,
     Feather,
+    /// A slider of the mask at this place in the list.
+    Mask(u8, MaskPart),
 }
 
 /// How a value prints.
@@ -325,11 +414,13 @@ const fn spec(label: &'static str, min: f32, max: f32, step: f32, unit: Unit) ->
 const SIGNED: (f32, f32) = (-1.0, 1.0);
 
 /// The field a knob reads and writes, borrowed as `$borrow` (`&` or `&mut`), so one table
-/// serves both without cloning the edits to read one value.
+/// serves both without cloning the edits to read one value. `None` for a mask that is not
+/// there.
 macro_rules! knob_field {
     ($knob:expr, $e:expr, $($borrow:tt)+) => {{
         use Knob::*;
-        match $knob {
+        Some(match $knob {
+            Mask(..) => return None,
             Straighten => $($borrow)+ $e.geometry.params.straighten_deg,
             Temperature => $($borrow)+ $e.white_balance.params.temperature_k,
             Tint => $($borrow)+ $e.white_balance.params.tint,
@@ -367,11 +458,12 @@ macro_rules! knob_field {
             Midpoint => $($borrow)+ $e.vignette.params.midpoint,
             Roundness => $($borrow)+ $e.vignette.params.roundness,
             Feather => $($borrow)+ $e.vignette.params.feather,
-        }
+        })
     }};
 }
 
 impl Knob {
+    /// Every slider of the picture as a whole.
     pub fn all() -> Vec<Knob> {
         Section::ALL
             .iter()
@@ -397,6 +489,7 @@ impl Knob {
                 Section::SplitToning
             }
             Amount | Midpoint | Roundness | Feather => Section::Vignette,
+            Mask(..) => Section::Masks,
         }
     }
 
@@ -444,10 +537,12 @@ impl Knob {
             Midpoint => spec("Midpoint", 0.0, 1.0, 0.01, Percent),
             Roundness => spec("Roundness", 0.0, 1.0, 0.01, Percent),
             Feather => spec("Feather", 0.0, 1.0, 0.01, Percent),
+            Mask(_, part) => part.whole().spec(),
         }
     }
 
-    /// `tone.exposure`, `hsl.blue.saturation`, `bw.red`, as scripts write them.
+    /// `tone.exposure`, `hsl.blue.saturation`, `bw.red`, or `masks.0.exposure` for the first
+    /// mask, as scripts write them.
     pub fn name(self) -> String {
         let field = match self {
             Knob::Hsl(band, part) => format!(
@@ -461,25 +556,45 @@ impl Knob {
                 }
             ),
             Knob::Mix(band) => BANDS[band as usize % 8].name.to_string(),
+            Knob::Mask(index, _) => {
+                format!("{index}.{}", self.spec().label.to_lowercase())
+            }
             _ => self.spec().label.to_lowercase().replace(' ', "_"),
         };
         format!("{}.{field}", self.section().name())
     }
 
     pub fn parse(name: &str) -> Option<Knob> {
-        Knob::all().into_iter().find(|k| k.name() == name)
+        let masks = (0..Masks::MOST as u8)
+            .flat_map(|index| MaskPart::ALL.map(|part| Knob::Mask(index, part)));
+        Knob::all()
+            .into_iter()
+            .chain(masks)
+            .find(|k| k.name() == name)
     }
 
-    fn slot(self, e: &mut EditParams) -> &mut f32 {
+    fn slot(self, e: &mut EditParams) -> Option<&mut f32> {
+        if let Knob::Mask(index, part) = self {
+            return part.slot(e.masks.params.list.get_mut(usize::from(index))?);
+        }
         knob_field!(self, e, &mut)
     }
 
+    /// The slider's value, or its default when `e` has no such mask.
     pub fn get(self, e: &EditParams) -> f32 {
-        *knob_field!(self, e, &)
+        fn field(knob: Knob, e: &EditParams) -> Option<&f32> {
+            knob_field!(knob, e, &)
+        }
+        let Knob::Mask(index, part) = self else {
+            return field(self, e).copied().unwrap_or_default();
+        };
+        let mask = e.masks.params.list.get(usize::from(index));
+        mask.and_then(|mask| part.get(mask))
+            .unwrap_or_else(|| part.whole().get(&EditParams::default()))
     }
 
     /// Stores `value` clamped to the knob's range and checks its section, since moving a
-    /// slider means wanting its effect.
+    /// slider means wanting its effect. Does nothing to a mask that is not there.
     pub fn set(self, e: &mut EditParams, value: f32) {
         let spec = self.spec();
         let value = if value.is_finite() {
@@ -487,8 +602,14 @@ impl Knob {
         } else {
             self.get(&EditParams::default())
         };
-        *self.slot(e) = value;
+        let Some(slot) = self.slot(e) else {
+            return;
+        };
+        *slot = value;
         self.section().set_enabled(e, true);
+        if let Knob::Mask(index, _) = self {
+            e.masks.params.list[usize::from(index)].enabled = true;
+        }
     }
 
     /// Where `value` sits on the slider, 0 to 1.
@@ -601,6 +722,47 @@ mod tests {
         assert_eq!(Knob::parse("bw.red"), Some(Knob::Mix(0)));
         assert_eq!(Knob::parse("split.shadow_hue"), Some(Knob::ShadowHue));
         assert_eq!(Knob::parse("tone.nope"), None);
+    }
+
+    #[test]
+    fn a_masks_sliders_move_only_that_mask() {
+        let shape = MaskShape::Radial(crema_core::RadialGradient {
+            center: [0.5, 0.5],
+            radius: [0.2, 0.2],
+            angle_deg: 0.0,
+            feather: 0.5,
+        });
+        let mut two = EditParams::default();
+        two.masks.params.list = vec![Mask::new(shape.clone()), Mask::new(shape)];
+        for part in MaskPart::ALL {
+            let knob = Knob::Mask(1, part);
+            assert_eq!(Knob::parse(&knob.name()), Some(knob));
+            let s = knob.spec();
+            let value = s.min + (s.max - s.min) * 0.3;
+            let mut e = two.clone();
+            e.masks.params.list[1].enabled = false;
+            knob.set(&mut e, value);
+            assert_eq!(knob.get(&e), value, "{part:?}");
+            assert!(e.masks.enabled && e.masks.params.list[1].enabled);
+            assert_eq!(e.masks.params.list[0], two.masks.params.list[0]);
+            assert_eq!(e.tone, two.tone, "{part:?} left the whole picture alone");
+        }
+    }
+
+    #[test]
+    fn a_slider_of_a_mask_that_is_not_there_reads_its_default_and_changes_nothing() {
+        let mut e = EditParams::default();
+        let knob = Knob::Mask(3, MaskPart::Temperature);
+        assert_eq!(knob.get(&e), 6500.0);
+        knob.set(&mut e, 3000.0);
+        assert_eq!(e, EditParams::default());
+    }
+
+    #[test]
+    fn only_a_radial_mask_has_a_feather_slider() {
+        let brush = Mask::new(MaskShape::Brush(crema_core::Brush::default()));
+        assert!(!MaskPart::of(&brush).any(|part| part == MaskPart::Feather));
+        assert_eq!(MaskPart::of(&brush).count(), 9);
     }
 
     #[test]

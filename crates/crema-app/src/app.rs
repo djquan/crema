@@ -25,6 +25,7 @@ use crate::export::{ExportSheet, FormEdit};
 use crate::grid::{self, Layout};
 use crate::keymap::{self, Action, KeySpec, Mods, Scope, Step};
 use crate::library::{Arrival, Library};
+use crate::mask::Tip;
 use crate::panel::{Knob, Section};
 use crate::recognizer::{Heard, Order};
 use crate::selection::Selection;
@@ -39,6 +40,8 @@ pub use comparing::{CAPTION_H, COMPARE_BAR_H, PANE_GAP};
 mod cropping;
 mod exporting;
 mod keywording;
+mod masking;
+pub use masking::MaskEdit;
 mod organization;
 pub use organization::{AlbumEdit, AlbumSheet, RuleFlag, RuleRating};
 mod pasting;
@@ -487,6 +490,7 @@ pub enum Message {
     ResetAll,
     Expand(Section),
     Crop(CropEdit),
+    Mask(MaskEdit),
     AutoWhiteBalance,
     Auto,
     AutoAdjusted {
@@ -1448,6 +1452,7 @@ impl App {
             | Message::ResetAll
             | Message::Expand(_)
             | Message::Crop(_)
+            | Message::Mask(_)
             | Message::AutoWhiteBalance
             | Message::Auto
             | Message::AutoAdjusted { .. }
@@ -1517,6 +1522,7 @@ impl App {
             (None, _) if self.quit_card() => Scope::Dialog,
             (None, Route::Grid) => Scope::Grid,
             (None, Route::Viewer(viewer)) if viewer.crop.is_some() => Scope::Crop,
+            (None, Route::Viewer(viewer)) if viewer.mask.is_some() => Scope::Mask,
             (None, Route::Viewer(_)) => Scope::Viewer,
             (None, Route::Compare(_)) => Scope::Compare,
             (None, Route::People(_)) => Scope::People,
@@ -2286,6 +2292,29 @@ impl App {
             Action::ToggleClipping => self.update_viewer(Message::ToggleClipping),
             Action::OpenCrop => self.start_crop(),
             Action::FinishCrop => self.finish_crop(),
+            Action::OpenMasks => self.update_mask(MaskEdit::Panel(true)),
+            Action::CloseMasks => self.update_mask(MaskEdit::Panel(false)),
+            Action::DeleteMask => match self.viewer().and_then(Viewer::selected_mask) {
+                Some((index, _)) => self.update_mask(MaskEdit::Remove(index)),
+                None => Vec::new(),
+            },
+            Action::ShowMask => match self.viewer() {
+                Some(viewer) => self.update_mask(MaskEdit::Show(!viewer.show_mask)),
+                None => Vec::new(),
+            },
+            Action::ToggleEraser | Action::ResizeBrush { .. } => match self.viewer() {
+                Some(viewer) => {
+                    let tip = match action {
+                        Action::ResizeBrush { larger } => viewer.tip.resized(larger),
+                        _ => Tip {
+                            erase: !viewer.tip.erase,
+                            ..viewer.tip
+                        },
+                    };
+                    self.update_mask(MaskEdit::Tip(tip))
+                }
+                None => Vec::new(),
+            },
             Action::CancelCrop => self.cancel_crop(),
             Action::Rotate { clockwise } => self.rotate(clockwise),
             Action::SwapAspect => self.update_viewer(Message::Crop(CropEdit::Swap)),
