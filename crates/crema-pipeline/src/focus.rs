@@ -24,8 +24,12 @@ const LEAST_HEIGHT: f32 = 0.06;
 const HEIGHT_PER_NOISE: f32 = 6.0;
 /// The slope below which a pixel is not looked at as an edge.
 const LEAST_SLOPE: f32 = 0.01;
-/// How many edge pixels a cell needs for its sharpness to be told.
-const LEAST_EDGES: usize = 24;
+/// How many of the edge pixels are measured: one in this many, picked by a fixed scatter so
+/// that no direction of edge is favoured. Reading them all costs most of the time and tells
+/// no more about a cell that has hundreds.
+const ONE_IN: u32 = 3;
+/// How many measured edge pixels a cell needs for its sharpness to be told.
+const LEAST_EDGES: usize = 8;
 /// Which edge of a cell stands for it, in eighths from the softest to the sharpest.
 const KEPT_EIGHTH: usize = 5;
 
@@ -165,6 +169,9 @@ fn acuity(luma: &[f32], width: usize, height: usize) -> Acuity {
             if g < beyond(1.0) || g <= beyond(-1.0) {
                 continue;
             }
+            if !scatter(x, y).is_multiple_of(ONE_IN) {
+                continue;
+            }
             let profile = profile(&soft, width, x as f32, y as f32, dx, dy);
             let (low, high) = profile
                 .iter()
@@ -189,6 +196,12 @@ fn acuity(luma: &[f32], width: usize, height: usize) -> Acuity {
         }
     }
     Acuity(stored)
+}
+
+/// A number that looks random and is the same for the same pixel.
+fn scatter(x: usize, y: usize) -> u32 {
+    let mixed = (x as u32).wrapping_mul(0x9e37_79b1) ^ (y as u32).wrapping_mul(0x85eb_ca77);
+    (mixed ^ mixed >> 15).wrapping_mul(0x2c1b_3c6d) >> 16
 }
 
 /// The picture across an edge at `(x, y)` whose direction of steepest change is `(dx, dy)`,
