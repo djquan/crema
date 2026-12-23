@@ -131,6 +131,19 @@ impl Screen {
         offset.0.expect("the grid is on screen")
     }
 
+    /// Presses the left button at `from`, moves to `to`, and lets go.
+    fn drag(&mut self, from: Point, to: Point) {
+        use mouse::{Button, Event as Mouse};
+        for (event, at) in [
+            (Mouse::CursorMoved { position: from }, from),
+            (Mouse::ButtonPressed(Button::Left), from),
+            (Mouse::CursorMoved { position: to }, to),
+            (Mouse::ButtonReleased(Button::Left), to),
+        ] {
+            self.event(Event::Mouse(event), mouse::Cursor::Available(at));
+        }
+    }
+
     /// Every line of text laid out, in order.
     fn texts(&mut self) -> Vec<String> {
         self.labels().into_iter().map(|(words, _)| words).collect()
@@ -410,4 +423,34 @@ fn an_empty_grid_offers_the_button_that_fills_it() {
     assert!(button.y > below, "the button is under the words");
     screen.click("Clear Filter");
     assert_eq!(screen.app.library.shown().len(), 20);
+}
+
+/// Where the stage's top-left corner is in the window.
+fn stage_corner(app: &App) -> Vector {
+    let sidebar = app.window.width - app.main_width();
+    Vector::new(sidebar + RAIL_W, TOOLBAR_H)
+}
+
+#[test]
+fn a_mouse_drags_the_crop_through_what_is_drawn_over_the_picture() {
+    let mut h = Harness::fixtures();
+    h.view("IMG_4002.JPG");
+    h.key("c");
+    let mut screen = Screen::new(h.app);
+    let (app, corner) = (&screen.app, stage_corner(&screen.app));
+    let viewer = app.viewer().unwrap();
+    let before = viewer.crop.as_ref().unwrap().rect();
+    let mapping = viewer
+        .crop_mapping(app.viewport(), app.scale_factor)
+        .unwrap();
+    let (x, y) = mapping.on_screen((before.x + before.width, before.y + before.height));
+    screen.drag(
+        Point::new(x - 1.0, y - 1.0) + corner,
+        Point::new(x - 101.0, y - 81.0) + corner,
+    );
+    let after = screen.app.viewer().unwrap().crop.as_ref().unwrap().rect();
+    assert!(
+        after.width < before.width && after.height < before.height,
+        "{before:?} is still {after:?}"
+    );
 }

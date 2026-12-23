@@ -18,16 +18,52 @@ use crate::viewer::{Channel, Pointer};
 /// The picture.
 pub struct Stage<'a> {
     pub image: Option<(&'a iced::widget::image::Handle, Rectangle)>,
-    pub picking: bool,
-    pub zoomed: bool,
+    pub tool: Tool,
     /// Which side of compare this stage is, if it is one.
     pub pane: Option<Pane>,
 }
 
+/// What a press on the stage does, and so the shape the pointer takes over it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Tool {
+    /// Pans, once there is more picture than room.
+    Pan {
+        zoomed: bool,
+    },
+    Pick,
+    /// Holds the crop, drawn as this rectangle.
+    Crop(Rectangle),
+}
+
+impl Tool {
+    fn shape(self, at: (f32, f32), pressed: bool) -> Interaction {
+        match self {
+            Tool::Pick => Interaction::Crosshair,
+            Tool::Pan { zoomed: false } => Interaction::default(),
+            Tool::Pan { .. } if pressed => Interaction::Grabbing,
+            Tool::Pan { .. } => Interaction::Grab,
+            Tool::Crop(rect) => match grip_at(rect, at) {
+                Grip::Handle(Handle::TopLeft | Handle::BottomRight) => {
+                    Interaction::ResizingDiagonallyDown
+                }
+                Grip::Handle(Handle::TopRight | Handle::BottomLeft) => {
+                    Interaction::ResizingDiagonallyUp
+                }
+                Grip::Handle(Handle::Left | Handle::Right) => Interaction::ResizingHorizontally,
+                Grip::Handle(Handle::Top | Handle::Bottom) => Interaction::ResizingVertically,
+                Grip::Move if pressed => Interaction::Grabbing,
+                Grip::Move => Interaction::Grab,
+                Grip::Rotate => Interaction::Crosshair,
+            },
+        }
+    }
+}
+
 /// The crop tool's rectangle over the picture, in logical pixels from the stage's corner.
 /// A canvas of its own stacked over the stage: iced draws a frame's images above its
-/// shapes, so drawn into the stage's frame it would sit under the picture. It takes no
-/// input; presses fall through to the stage.
+/// shapes, so drawn into the stage's frame it would sit under the picture. It must not
+/// shape the pointer, which is the stage's to do: iced takes the mouse away from every
+/// layer under one that does.
 pub struct CropOverlay {
     pub rect: Rectangle,
     /// The tilted picture's corners. Past them is empty canvas, drawn in a tone of its
@@ -128,25 +164,6 @@ impl Program<Message> for CropOverlay {
         self.paint(&mut frame, bounds.size());
         vec![frame.into_geometry()]
     }
-
-    fn mouse_interaction(&self, _state: &(), bounds: Rectangle, cursor: Cursor) -> Interaction {
-        let Some(at) = cursor.position_in(bounds) else {
-            return Interaction::default();
-        };
-        match grip_at(self.rect, (at.x, at.y)) {
-            Grip::Handle(Handle::TopLeft | Handle::BottomRight) => {
-                Interaction::ResizingDiagonallyDown
-            }
-            Grip::Handle(Handle::TopRight | Handle::BottomLeft) => {
-                Interaction::ResizingDiagonallyUp
-            }
-            Grip::Handle(Handle::Left | Handle::Right) => Interaction::ResizingHorizontally,
-            Grip::Handle(Handle::Top | Handle::Bottom) => Interaction::ResizingVertically,
-            Grip::Move if self.pressed => Interaction::Grabbing,
-            Grip::Move => Interaction::Grab,
-            Grip::Rotate => Interaction::Crosshair,
-        }
-    }
 }
 
 impl Program<Message> for Stage<'_> {
@@ -210,17 +227,10 @@ impl Program<Message> for Stage<'_> {
     }
 
     fn mouse_interaction(&self, pressed: &bool, bounds: Rectangle, cursor: Cursor) -> Interaction {
-        if !cursor.is_over(bounds) {
-            Interaction::default()
-        } else if self.picking {
-            Interaction::Crosshair
-        } else if self.zoomed && *pressed {
-            Interaction::Grabbing
-        } else if self.zoomed {
-            Interaction::Grab
-        } else {
-            Interaction::default()
-        }
+        cursor
+            .position_in(bounds)
+            .map(|at| self.tool.shape((at.x, at.y), *pressed))
+            .unwrap_or_default()
     }
 }
 

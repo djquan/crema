@@ -11,7 +11,7 @@ use iced::widget::{
 use iced::{Alignment, Color, ContentFit, Element, Fill, Point, Rectangle};
 
 use crate::app::{App, CropEdit, FILM_H, Message, PANEL_W, RAIL_W, STATUS_H, TOOLBAR_H, Thumb};
-use crate::canvas::{CropOverlay, CurveEditor, HistogramChart, Stage};
+use crate::canvas::{CropOverlay, CurveEditor, HistogramChart, Stage, Tool};
 use crate::crop::{CropSession, Guides, MAX_ANGLE, Preset};
 use crate::keymap::{self, Action};
 use crate::panel::{BANDS, Knob, Section};
@@ -122,35 +122,39 @@ impl App {
         };
         let frame = viewer.frame.as_ref();
         let image = frame.zip(viewer.frame_rect(self.viewport()).map(logical));
+        let crop = viewer
+            .crop
+            .as_ref()
+            .zip(viewer.crop_mapping(self.viewport(), k));
+        let tool = match (&crop, viewer.picker) {
+            (Some((session, mapping)), _) => Tool::Crop(mapping.rect(session.rect())),
+            (None, Some(_)) => Tool::Pick,
+            (None, None) => Tool::Pan {
+                zoomed: viewer.zoom != Zoom::Fit,
+            },
+        };
         let stage = canvas(Stage {
             image: image.map(|(f, rect)| (&f.image, rect)),
-            picking: viewer.picker.is_some(),
-            zoomed: viewer.zoom != Zoom::Fit,
+            tool,
             pane: None,
         })
         .width(Fill)
         .height(Fill);
-        let overlay: Element<'_, Message> = viewer
-            .crop
-            .as_ref()
-            .and_then(|session| {
-                let mapping = viewer.crop_mapping(self.viewport(), k)?;
-                Some(
-                    canvas(CropOverlay {
-                        rect: mapping.rect(session.rect()),
-                        picture: session.canvas().corners().map(|p| {
-                            let (x, y) = mapping.on_screen(p);
-                            Point::new(x, y)
-                        }),
-                        guides: session.guides,
-                        pressed: session.grabbed().is_some(),
-                    })
-                    .width(Fill)
-                    .height(Fill)
-                    .into(),
-                )
+        let overlay: Element<'_, Message> = match crop {
+            Some((session, mapping)) => canvas(CropOverlay {
+                rect: mapping.rect(session.rect()),
+                picture: session.canvas().corners().map(|p| {
+                    let (x, y) = mapping.on_screen(p);
+                    Point::new(x, y)
+                }),
+                guides: session.guides,
+                pressed: session.grabbed().is_some(),
             })
-            .unwrap_or_else(|| Space::new().into());
+            .width(Fill)
+            .height(Fill)
+            .into(),
+            None => Space::new().into(),
+        };
         let note = match (&viewer.source, viewer.before, viewer.picker) {
             (Source::Failed(reason), _, _) => Some(reason.clone()),
             (Source::Loading, _, _) => Some("Decoding…".to_string()),

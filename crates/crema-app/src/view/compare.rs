@@ -6,7 +6,7 @@ use iced::widget::{Space, button, canvas, column, container, row, stack, text, t
 use iced::{Alignment, Element, Fill, Rectangle};
 
 use crate::app::{App, CAPTION_H, COMPARE_BAR_H, Message, PANE_GAP};
-use crate::canvas::Stage;
+use crate::canvas::{Stage, Tool};
 use crate::compare::{Compare, Pane};
 use crate::keymap::Action;
 use crate::style;
@@ -62,8 +62,9 @@ impl App {
         let image = frame.zip(viewer.frame_rect(self.pane_viewport()).map(logical));
         let stage = canvas(Stage {
             image: image.map(|(f, rect)| (&f.image, rect)),
-            picking: false,
-            zoomed: viewer.zoom != Zoom::Fit,
+            tool: Tool::Pan {
+                zoomed: viewer.zoom != Zoom::Fit,
+            },
             pane: Some(pane),
         })
         .width(Fill)
