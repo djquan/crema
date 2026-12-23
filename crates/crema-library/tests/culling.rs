@@ -363,8 +363,12 @@ fn face_at(x: f32) -> Sighting {
 /// Tells the sightings of `dir` that every photo of `roll` has a face where the sharp one
 /// has its detail.
 fn see_faces(roll: &Roll, dir: &Path, model: PeopleModel) {
+    see(roll, dir, Subject::People(model));
+}
+
+fn see(roll: &Roll, dir: &Path, subject: Subject) {
     let mut keys = PhotoKeys::open(dir).unwrap();
-    let mut seen = Sightings::open(dir, Subject::People(model)).unwrap();
+    let mut seen = Sightings::open(dir, subject).unwrap();
     for photo in roll.photos() {
         let key = keys.key(photo.primary().path()).unwrap();
         seen.insert(key, vec![face_at(0.1)]).unwrap();
@@ -396,6 +400,23 @@ fn faces_found_by_people_recognition_are_what_the_burst_is_judged_by() {
         Basis::Regions,
         "that model saw nothing"
     );
+}
+
+#[test]
+fn animals_found_by_pet_recognition_count_only_while_pets_are_on() {
+    let roll = Roll::new("cull-pets");
+    burst_of_five(&roll, 1, "a", CANON, "2026:10:04 08:04:58");
+    roll.measured();
+    let sightings = roll.dir.path().join("sightings");
+    see(&roll, &sightings, Subject::Pets);
+    let on = Recognition {
+        pets: true,
+        ..Recognition::default()
+    };
+    let found = roll.bursts(&Faces::read(&sightings, &on));
+    assert_eq!(found[0].ranking.basis, Basis::Faces);
+    let off = roll.bursts(&Faces::read(&sightings, &Recognition::default()));
+    assert_eq!(off[0].ranking.basis, Basis::Regions, "pets are off");
 }
 
 #[test]
