@@ -15,10 +15,10 @@ Masks
 
 Smart culling
 
-- [ ] Bursts group by capture time and likeness, never by either alone.
-- [ ] A frame blurred from a sharp one ranks below it, measured on faces where faces are known.
-- [ ] Crema suggests. No flag or rating changes without a click or key.
-- [ ] Closed eyes are judged only if a check on real pictures shows it can be done. Otherwise it is left out and said so.
+- [x] Bursts group by capture time and likeness, never by either alone.
+- [x] A frame blurred from a sharp one ranks below it, measured on faces where faces are known.
+- [x] Crema suggests. No flag or rating changes without a click or key.
+- [x] Closed eyes are left out, and the docs say so: the face model finds too few points to tell, and another model is a download to ask for.
 
 Lens correction
 
@@ -67,12 +67,14 @@ Open details are decided without stopping, and each decision is a row in `masks-
 
 Recovery journal:
 
-- `Saves` already holds every change not yet seen on disk, and forgets it when its write lands. The journal mirrors that map in the data folder: an entry when a change is made, gone when it lands.
-- It is written off the UI thread, debounced shorter than the sidecar write, through a temp file and a rename. It covers the slow cases too: an ejected drive, a full disk, a lock held elsewhere.
-- On start, entries whose photo is there go through the normal sidecar write, which merges with what is on disk. Entries whose drive is away wait, as failed writes do now. A notice says how many changes came back.
-- An entry records what the sidecar held when the change was made. If the sidecar's edits changed since, the entry is offered, not applied, so an old crash never overwrites newer work.
-- "Quit anyway" means dropping the changes, so it clears the journal.
+- `Saves` already holds every change not yet seen on disk, and forgets it when its write lands. The journal mirrors that map in the data folder: a record when a change is made, and another when it lands. With nothing left unsaved it is cut back to empty.
+- It is an append-only log with checksums, the one `sightings.rs` has, so recording a change costs one small write and a crash can tear only the last record. A thread of its own writes it.
+- A record holds the photo, the change, and the value of each touched property before it. On the next start a photo's change is applied when each of those properties on disk is the old value or one that Crema itself was writing. Otherwise something else changed it since, and the change is offered, not applied. Keywords are added and removed one by one, so they always merge.
+- The check runs right before the write, also for a photo whose drive comes back later. A recovered change therefore stays apart from ordinary unsaved ones until it has passed.
+- A file that does not begin as this version's journal, or has a damaged part, is set aside under another name and never emptied: what it holds cannot be found again.
+- "Quit Anyway" keeps the changes in the journal, and the dialog says that they are saved the next time their folder is there. Before, it had to lose them. Only a change the journal could not record is still lost, and the dialog says that instead.
 - An open slider drag, crop session, or brush stroke is not in it. Only recorded changes are.
+- A photo that is gone from its folder keeps its change waiting until the person discards it. Crema does not look for where it went.
 
 Album repair:
 
