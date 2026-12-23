@@ -69,7 +69,7 @@ Run these from the repository root.
 | Edit parameters | `crates/crema-core/src/edit.rs` |
 | File naming and pairing | `crates/crema-core/src/asset.rs` |
 | Image math | `crates/crema-pipeline/src/` |
-| Recognition | `crates/crema-vision/src/`, `crates/crema-library/src/models.rs` |
+| Recognition | `crates/crema-vision/src/`, `crates/crema-library/src/models.rs`, `sightings.rs`, `people.rs` |
 | Decoding | `crates/crema-io/src/decode.rs`, `heic.rs`, `sps.rs` |
 | Sidecars | `crates/crema-io/src/xmp/` |
 | Export encoding | `crates/crema-io/src/export.rs`, `crates/crema-library/src/export.rs` |

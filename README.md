@@ -151,7 +151,7 @@ cargo fmt --all
 
 Most tests need the photos in `fixtures/raw/` and `fixtures/heic/`. The fetch script copies them by name from the owner's library, so on another machine edit its list or supply files with the same names. The tests also need `exiftool` and `xmllint`. [Testing](docs/testing.md) explains what CI runs, the scripts that drive the real window, and `scripts/readiness-check.sh`, the full gate before a release.
 
-The workspace has six crates:
+The workspace has seven crates:
 
 | Crate | Holds |
 | --- | --- |

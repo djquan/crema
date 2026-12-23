@@ -1,6 +1,6 @@
 # About Crema's architecture
 
-Crema is six crates with one idea behind them: the picture on disk never changes, so everything the user does is a small set of parameters, and every view of a picture is computed from the file plus those parameters.
+Crema is seven crates with one idea behind them: the picture on disk never changes, so everything the user does is a small set of parameters, and every view of a picture is computed from the file plus those parameters.
 
 ```mermaid
 flowchart TD
