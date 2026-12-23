@@ -297,6 +297,7 @@ fn reason(error: &XmpError) -> String {
             }
             ErrorKind::ReadOnlyFilesystem => "the volume is read-only".into(),
             ErrorKind::StorageFull => "the disk is full".into(),
+            ErrorKind::NotFound => "the photo is not there any more".into(),
             _ => source.to_string(),
         },
         XmpError::NotUtf8(_) => "the sidecar is not UTF-8 text".into(),

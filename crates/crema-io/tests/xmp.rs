@@ -108,6 +108,13 @@ fn single(path: PathBuf) -> Asset {
     }
 }
 
+/// A photo with nothing inside that Crema could read.
+fn photo(dir: &TempDir, name: &str) -> PathBuf {
+    let path = dir.path().join(name);
+    fs::write(&path, b"").unwrap();
+    path
+}
+
 fn bound_to_source(doc: &str, asset: &Asset) -> String {
     let name = String::from_utf8(crema_core::fold_name(asset.primary().name())).unwrap();
     doc.replacen(
@@ -324,7 +331,7 @@ fn a_document_opening_with_a_byte_order_mark_reads_and_patches() {
 #[test]
 fn a_sidecar_opening_with_a_byte_order_mark_takes_a_write() {
     let dir = TempDir::new("bom");
-    let asset = single(dir.path().join("B.ORF"));
+    let asset = single(photo(&dir, "B.ORF"));
     fs::write(
         asset.sidecar_path(),
         format!("\u{FEFF}{}", bound_to_source(ELEMENT_FORM, &asset)),
@@ -572,7 +579,7 @@ fn every_patched_document_is_well_formed() {
     }
 
     let dir = TempDir::new("well-formed");
-    let asset = single(dir.path().join("fresh.png"));
+    let asset = single(photo(&dir, "fresh.png"));
     xmp::write(&asset, &full_change()).unwrap();
     assert_well_formed(&fs::read_to_string(asset.sidecar_path()).unwrap());
 }
@@ -644,12 +651,16 @@ fn write_patches_an_existing_sidecar_and_leaves_the_pair_untouched() {
 fn writing_twice_gives_the_same_bytes() {
     let dir = TempDir::new("twice");
     let sidecar = dir.copy_raw_fixture("DSC00294.xmp");
-    let asset = single(dir.path().join("DSC00294.ARW"));
+    let asset = single(photo(&dir, "DSC00294.ARW"));
     xmp::write(&asset, &full_change()).unwrap();
     let once = fs::read(&sidecar).unwrap();
     xmp::write(&asset, &full_change()).unwrap();
     assert_eq!(fs::read(&sidecar).unwrap(), once);
-    assert_eq!(dir.entries(), ["DSC00294.xmp"], "no temp files left behind");
+    assert_eq!(
+        dir.entries(),
+        ["DSC00294.ARW", "DSC00294.xmp"],
+        "no temp files left behind"
+    );
 }
 
 #[test]
@@ -953,7 +964,7 @@ fn a_read_only_sidecar_is_left_alone_with_an_error() {
     let sidecar = dir.copy_raw_fixture("DSC00294.xmp");
     let before = fs::read(&sidecar).unwrap();
     fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o444)).unwrap();
-    let refused = xmp::write(&single(dir.path().join("DSC00294.ARW")), &full_change()).unwrap_err();
+    let refused = xmp::write(&single(photo(&dir, "DSC00294.ARW")), &full_change()).unwrap_err();
     assert!(
         matches!(&refused, XmpError::Io { path, source } if *path == sidecar && source.kind() == std::io::ErrorKind::PermissionDenied),
         "{refused}"
@@ -963,7 +974,11 @@ fn a_read_only_sidecar_is_left_alone_with_an_error() {
         fs::metadata(&sidecar).unwrap().permissions().mode() & 0o777,
         0o444
     );
-    assert_eq!(dir.entries(), ["DSC00294.xmp"], "no temp left");
+    assert_eq!(
+        dir.entries(),
+        ["DSC00294.ARW", "DSC00294.xmp"],
+        "no temp left"
+    );
     fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o644)).unwrap();
 }
 
@@ -973,17 +988,21 @@ fn asking_whether_a_write_would_succeed_changes_nothing_and_answers_as_the_write
     use std::os::unix::fs::PermissionsExt;
     let dir = TempDir::new("check-write");
     let sidecar = dir.copy_raw_fixture("DSC00294.xmp");
-    let asset = single(dir.path().join("DSC00294.ARW"));
+    let asset = single(photo(&dir, "DSC00294.ARW"));
     let before = fs::read(&sidecar).unwrap();
     xmp::check_write(&asset, &full_change()).unwrap();
     assert_eq!(fs::read(&sidecar).unwrap(), before);
-    assert_eq!(dir.entries(), ["DSC00294.xmp"], "no temp left");
+    assert_eq!(
+        dir.entries(),
+        ["DSC00294.ARW", "DSC00294.xmp"],
+        "no temp left"
+    );
 
     let bare = single(dir.copy_raw_fixture("P8020007.ORF"));
     xmp::check_write(&bare, &full_change()).unwrap();
     assert_eq!(
         dir.entries(),
-        ["DSC00294.xmp", "P8020007.ORF"],
+        ["DSC00294.ARW", "DSC00294.xmp", "P8020007.ORF"],
         "no sidecar made"
     );
 
@@ -1763,6 +1782,27 @@ fn a_dangling_sidecar_link_creates_its_target() {
     assert_eq!(target.rating, rating(4));
 }
 
+#[test]
+fn a_change_to_a_photo_that_is_gone_is_refused_and_leaves_the_sidecar_as_it_was() {
+    for has_sidecar in [false, true] {
+        let dir = TempDir::new("gone");
+        let asset = single(photo(&dir, "DSC00294.ARW"));
+        let sidecar = has_sidecar.then(|| dir.copy_raw_fixture("DSC00294.xmp"));
+        fs::remove_file(asset.primary().path()).unwrap();
+        let before = dir.entries();
+        let error = xmp::write(&asset, &full_change()).unwrap_err();
+        assert!(
+            matches!(&error, XmpError::Io { path, .. } if path == asset.primary().path()),
+            "{error}"
+        );
+        assert_eq!(dir.entries(), before);
+        if let Some(sidecar) = sidecar {
+            let original = fs::read(raw_fixture("DSC00294.xmp")).unwrap();
+            assert_eq!(fs::read(sidecar).unwrap(), original);
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn write_keeps_the_sidecar_permissions() {
@@ -1770,7 +1810,7 @@ fn write_keeps_the_sidecar_permissions() {
     let dir = TempDir::new("perms");
     let sidecar = dir.copy_raw_fixture("DSC00294.xmp");
     fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o640)).unwrap();
-    xmp::write(&single(dir.path().join("DSC00294.ARW")), &full_change()).unwrap();
+    xmp::write(&single(photo(&dir, "DSC00294.ARW")), &full_change()).unwrap();
     let mode = fs::metadata(&sidecar).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o640);
 }
@@ -1793,7 +1833,7 @@ fn crema_properties_survive_an_exiftool_rewrite() {
     let dir = TempDir::new("exiftool");
     let sidecar = dir.path().join("lr.xmp");
     fs::write(&sidecar, xmp_fixture(LIGHTROOM)).unwrap();
-    let asset = single(dir.path().join("lr.ARW"));
+    let asset = single(photo(&dir, "lr.ARW"));
     xmp::write(&asset, &full_change()).unwrap();
     let crema_written = fs::read_to_string(&sidecar).unwrap();
 
@@ -2457,7 +2497,7 @@ fn exiftool_keywords(file: &Path) -> (Vec<String>, Vec<String>) {
 #[test]
 fn exiftool_reads_back_the_keywords_crema_writes() {
     let dir = TempDir::new("exiftool-keywords");
-    let asset = single(dir.path().join("lr.ARW"));
+    let asset = single(photo(&dir, "lr.ARW"));
     fs::write(asset.sidecar_path(), xmp_fixture(LIGHTROOM)).unwrap();
     xmp::write(
         &asset,
@@ -2496,7 +2536,7 @@ fn exiftool_reads_back_the_keywords_crema_writes() {
 #[test]
 fn keywords_exiftool_writes_read_and_patch_in_place() {
     let dir = TempDir::new("exiftool-written");
-    let asset = single(dir.path().join("lr.ARW"));
+    let asset = single(photo(&dir, "lr.ARW"));
     fs::write(asset.sidecar_path(), xmp_fixture(LIGHTROOM)).unwrap();
     xmp::write(&asset, &full_change()).unwrap();
     exiftool(

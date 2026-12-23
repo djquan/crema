@@ -803,6 +803,14 @@ fn stage(
     path: PathBuf,
     staged: &mut Vec<Staged>,
 ) -> Option<Result<Sidecar, XmpError>> {
+    // Changes to a photo that moved away would be left behind in a sidecar of nothing.
+    let photo = asset.primary().path();
+    if let Err(source) = fs::metadata(photo)
+        && source.kind() == io::ErrorKind::NotFound
+    {
+        let path = photo.to_path_buf();
+        return Some(Err(XmpError::Io { path, source }));
+    }
     let current = match current_document_for_write(asset) {
         Ok(current) => current,
         Err(e) => return Some(Err(e)),
