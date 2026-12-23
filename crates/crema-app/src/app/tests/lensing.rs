@@ -265,16 +265,31 @@ fn a_decode_that_fails_for_the_switch_keeps_the_picture_says_why_and_does_not_tr
 }
 
 #[test]
-fn pasting_edits_from_a_picture_with_the_lens_off_switches_it_off_on_the_target() {
-    let mut h = Harness::fixtures();
-    small(&mut h);
-    h.view(RAW);
-    h.send(Message::ToggleSection(Section::Lens));
-    h.load();
-    h.key("Escape");
-    h.key("shift+cmd+c");
-    assert!(h.meta(JPEG).edits.lens.enabled);
-    h.send(Message::CellPressed(h.id(JPEG)));
-    h.key("shift+cmd+v");
-    assert!(!h.meta(JPEG).edits.lens.enabled);
+fn paste_leaves_each_pictures_lens_alone_and_paste_special_can_carry_it() {
+    for off_in_the_copy in [true, false] {
+        let mut h = Harness::fixtures();
+        small(&mut h);
+        let set = |h: &mut Harness, name: &str, off: bool| {
+            h.view(name);
+            h.send(Message::SetKnob(Knob::Exposure, 0.5));
+            if off {
+                h.send(Message::ToggleSection(Section::Lens));
+            }
+            h.load();
+            h.key("Escape");
+        };
+        set(&mut h, JPEG, !off_in_the_copy);
+        set(&mut h, RAW, off_in_the_copy);
+        h.key("shift+cmd+c");
+        h.send(Message::CellPressed(h.id(JPEG)));
+        h.key("shift+cmd+v");
+        assert_eq!(h.meta(JPEG).edits.lens.enabled, off_in_the_copy);
+
+        h.key("alt+shift+cmd+v");
+        let sheet = h.app.paste_sheet().unwrap();
+        assert!(!sheet.sections[Section::Lens as usize], "starts unchecked");
+        h.send(Message::PasteSection(Section::Lens));
+        h.key("Enter");
+        assert_eq!(h.meta(JPEG).edits.lens.enabled, !off_in_the_copy);
+    }
 }

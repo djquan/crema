@@ -139,7 +139,7 @@ A mask limits an adjustment to part of the picture. Press `M`, or click **Masksâ
 
 Each mask has its own exposure, highlights, shadows, midtones, contrast, saturation, vibrancy, temperature, and tint. The covered part shows in red until you move a slider, and whenever **Show where it applies** is on. A mask stays on its part of the picture when you crop, turn, or straighten afterward.
 
-A picture holds up to 16 masks. Auto ignores them. **Paste** leaves them out, because they belong to what is in each picture; Paste Special can include them.
+A picture holds up to 16 masks. Auto ignores them. **Paste** leaves them out, because they belong to what is in each picture; Paste Special can include them. It leaves the lens correction out too, because switching it moves what lies under a crop or a mask.
 
 ## Command line
 

@@ -151,8 +151,8 @@ fn paste_special_ticks_only_what_the_copy_has_on() {
     for section in Section::ALL {
         assert_eq!(
             sheet.sections[section as usize],
-            section == Section::Tone || section == Section::Lens,
-            "{section:?}: Lens is on in every unedited picture, so it is ticked too"
+            section == Section::Tone,
+            "{section:?}: Lens is on in every unedited picture, and stays each picture's own"
         );
     }
     assert_eq!(sheet.note, None, "no White Balance to leave out");
