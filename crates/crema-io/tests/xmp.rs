@@ -1215,29 +1215,24 @@ fn a_batch_holds_the_folders_turn_until_its_last_job() {
         rating: Some(rating(3)),
         ..SidecarChange::default()
     };
-    let jobs: Vec<(&Asset, &SidecarChange)> = assets.iter().map(|a| (a, &change)).collect();
     let holder = fs::File::open(dir.path()).unwrap();
     holder.lock().unwrap();
     let batch = thread::spawn({
         let assets = assets.clone();
-        let change = change.clone();
         move || {
             let jobs: Vec<(&Asset, &SidecarChange)> = assets.iter().map(|a| (a, &change)).collect();
-            let started = Instant::now();
             let results = xmp::write_batch(&jobs);
             assert!(results.iter().all(Result::is_ok), "{results:?}");
-            started.elapsed()
         }
     });
     thread::sleep(Duration::from_millis(300));
+    assert!(!batch.is_finished(), "it waits for its turn");
     assert!(
         assets.iter().all(|a| !a.sidecar_path().exists()),
         "nothing written while the folder is held"
     );
     drop(holder);
-    let took = batch.join().unwrap();
-    assert!(took >= Duration::from_millis(300), "{took:?}");
-    assert_eq!(jobs.len(), 6);
+    batch.join().unwrap();
     for asset in &assets {
         assert_eq!(xmp::read(asset).unwrap().rating, rating(3));
     }

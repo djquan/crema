@@ -1,4 +1,5 @@
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::time::Instant;
 
 use crema_library::{
     ActiveSource, Being, Dirs, People, PeopleModel, PhotoKeys, Sightings, Species, Subject,
@@ -350,11 +351,16 @@ fn faces_arrive_for_the_page() {
     let mut r = family();
     r.turn_on();
     r.ask(Ask::OpenPage);
-    let recognition = r.recognition();
-    for stranger in recognition.strangers_shown() {
-        for spot in stranger_faces(stranger) {
-            assert!(recognition.face(spot).is_some(), "{spot:?}");
-        }
+    let started = Instant::now();
+    loop {
+        let recognition = r.recognition();
+        let strangers = recognition.strangers_shown().iter();
+        let mut spots = strangers.flat_map(stranger_faces);
+        let Some(missing) = spots.find(|spot| recognition.face(spot).is_none()) else {
+            break;
+        };
+        assert!(started.elapsed() < Duration::from_secs(30), "{missing:?}");
+        r.settle();
     }
 }
 
