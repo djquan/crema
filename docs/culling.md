@@ -62,25 +62,44 @@ There is no absolute "blurry" mark, because what is sharp enough depends on the 
 
 The review harness (`cargo run --release -p crema-cli --example cull_review -- <photos>`) cuts 36 scenes of 1000 by 667 pixels out of the previews of four real photos, makes worse copies of known strength, and ranks each copy against the original. The figures below are from the settings in this release.
 
-| Worse copy | Sharp original first | Too close to call | Worse copy first |
-| --- | --- | --- | --- |
-| Focus blur of 1 px | 97% | 3% | 0% |
-| Focus blur of 1.5 to 3 px | 100% | 0% | 0% |
-| Focus blur of 5 px | 94% | 6% | 0% |
-| Focus blur under 1 px | 0% | 100% | 0% |
-| Camera shake of 3 px | 39% | 61% | 0% |
-| Camera shake of 9 px | 78% | 22% | 0% |
-| Camera shake of 15 px | 83% | 17% | 0% |
-| Noise of 2 to 8 levels | 0% | 100% | 0% |
-| Noise of 16 levels | 3% | 97% | 0% |
-| Noise of 32 levels | 0% | 83% | 17% |
-| 1 EV darker, or 0.5 EV either way | 0% | 100% | 0% |
-| 1 EV brighter | 0% | 94% | 6% |
-| 2 EV brighter | 0% | 75% | 25% |
+| Worse copy | Sharp original first | Too close to call | Focus differs | Worse copy first |
+| --- | --- | --- | --- | --- |
+| Focus blur under 1 px | 0% | 100% | 0% | 0% |
+| Focus blur of 1 px | 97% | 3% | 0% | 0% |
+| Focus blur of 1.5 to 3 px | 100% | 0% | 0% | 0% |
+| Focus blur of 5 px | 94% | 6% | 0% | 0% |
+| Camera shake of 3 px | 31% | 69% | 0% | 0% |
+| Camera shake of 5 px | 67% | 33% | 0% | 0% |
+| Camera shake of 9 px | 81% | 19% | 0% | 0% |
+| Camera shake of 15 px | 89% | 11% | 0% | 0% |
+| Noise of 2 to 8 levels | 0% | 100% | 0% | 0% |
+| Noise of 16 levels | 3% | 92% | 3% | 3% |
+| Noise of 32 levels | 0% | 83% | 0% | 17% |
+| 0.5 EV either way, or 2 EV darker | 0% | 100% | 0% | 0% |
+| 1 EV darker | 0% | 97% | 3% | 0% |
+| 1 EV brighter | 0% | 92% | 3% | 6% |
+| 2 EV brighter | 0% | 64% | 25% | 11% |
+
+The harness also sets a frame with focus on a subject against one with focus behind it, with no faces known. The right answer is that focus differs, or a tie when the miss is small.
+
+| Subject | Focus missed by | Focus differs | Too close to call | Focus behind it first |
+| --- | --- | --- | --- | --- |
+| Half the width | 1.5 to 3 px | 36 of 36 | 0 | 0 |
+| A third of the width | 1.5 to 3 px | 34 of 36 | 0 | 2 |
+| A sixth of the width | 1 px | 1 of 36 | 10 | 25 |
+| A sixth of the width | 1.5 px | 30 of 36 | 0 | 6 |
+| A sixth of the width | 2 px | 31 of 36 | 0 | 5 |
+| A sixth of the width | 3 px | 29 of 36 | 0 | 7 |
+| A tenth of the width | 1.5 px | 19 of 36 | 0 | 17 |
+| A tenth of the width | 2 to 3 px | 26 to 28 of 36 | 0 | 8 to 10 |
+
+Most of the wrong answers from 1.5 px on are scenes with nothing to see where the subject was put, such as sky: both of the 2 for a third of the width, and 5 of the 5 to 7 for a sixth. A subject that is small and missed by a pixel is still often lost to a sharp background.
 
 - A sharp frame with noise of 8 to 32 levels beat a clean frame blurred by 1.5 to 3 px in every one of 36 scenes.
 - Of 36 sets of five near-identical frames (a pixel or two apart, new noise, different JPEG quality, up to 0.1 EV), none got a suggestion and none had a frame marked soft.
-- A soft face on a sharp background lost to a sharp face on a soft background in 36 of 36 scenes when judged by faces. Judged by the sharpest regions, the soft face won in 30 of 36, which is why faces come first when they are known.
+- A soft face on a sharp background lost to a sharp face on a soft background in 36 of 36 scenes when judged by faces. Judged by the sharpest regions, the soft face won in none: the burst says that focus differs and suggests nothing, which is why faces come first when they are known.
+- Of 36 bursts of 16 frames whose view drifted by up to a tenth of its width and height and back, 35 stayed whole.
+- A slow pan of 41 to 48 frames, 10 to 20 pixels a frame, came out as bursts that cover 130 to 480 pixels of a view 800 to 1,000 pixels wide. At 40 pixels a frame a burst covered up to 960, along a level horizon.
 - Two scenes from different photos looked at least 0.85 alike in a few percent of pairs, mostly plain sky. Those join a burst only when they are also within 2 seconds, from one camera, and the same size.
 
 These are copies made from real pictures, not frames a photographer would call missed focus. They show how the ranking behaves, not how often it agrees with you.
@@ -94,7 +113,7 @@ On a 24-core machine with three measuring threads, in a release build, 600 diffe
 - **Eyes.** Closed eyes are not judged. The face model finds five points on a face, too few to tell an open eye from a closed one, and Crema keeps no model for it.
 - **Softness that shows only at 100%.** The preview is a few thousand pixels at most, and a frame a little soft at full size can look as sharp as its neighbours here. The shake and blur rows above show where the ranking starts to see a difference.
 - **Which part you cared about.** Without faces, Crema cannot know the subject. It holds back when focus moved, but a subject with no detail of its own, such as a plain wall, or one smaller than three cells (an eighth of the picture's width by a twenty-fourth of its height), can be soft without a sign, and then the frame with the sharper background is suggested.
-- **Shake in some directions.** Shake along an edge's own direction blurs nothing across it. Three pixels of shake is told from sharp in two cases of five.
+- **Shake in some directions.** Shake along an edge's own direction blurs nothing across it. Three pixels of shake is told from sharp in three cases of ten.
 - **Exposure.** A much brighter frame, with highlights clipped, can have steeper edges and win or tie wrongly.
 - **Subjects that moved.** Without faces, a subject that moved across a soft background can read as focus that moved, and then nothing is suggested.
 - **Frames with no face.** When faces are used, a frame without one is not compared and says so.
