@@ -574,26 +574,23 @@ impl App {
             ..SidecarChange::default()
         };
         let (mut effects, mut before) = self.tag_ids(&[id], flag(Flag::Picked));
+        let picked = !before.is_empty();
         let (more, others) = self.tag_ids(&free, flag(Flag::Rejected));
         effects.extend(more);
         before.extend(others);
-        let mut words = match (before.is_empty(), free.len()) {
-            (true, _) => "Nothing left to change in this burst".to_owned(),
-            (false, 0) => "Picked the suggested frame".to_owned(),
-            (false, rejected) => {
-                format!("Picked the suggested frame, rejected {rejected}")
-            }
+        // Short, so that the count of what was left fits the status bar.
+        let mut words = match (picked, free.len()) {
+            (false, 0) => "Nothing left to change".to_owned(),
+            (false, rejected) => format!("Rejected {rejected}"),
+            (true, rejected) => format!("Picked 1, rejected {rejected}"),
         };
-        let left: Vec<String> = [
-            (marked, "you had flagged or rated"),
-            (unjudged, "that could not be judged"),
-        ]
-        .into_iter()
-        .filter(|&(count, _)| count > 0)
-        .map(|(count, why)| format!("{count} {why}"))
-        .collect();
+        let left: Vec<String> = [(marked, "you marked"), (unjudged, "not judged")]
+            .into_iter()
+            .filter(|&(count, _)| count > 0)
+            .map(|(count, why)| format!("{count} {why}"))
+            .collect();
         if !left.is_empty() {
-            words += &format!("; left alone {}", left.join(" and "));
+            words += &format!("; left alone {}", left.join(", "));
         }
         self.tell(Severity::Info, words);
         self.keep_tags(before);

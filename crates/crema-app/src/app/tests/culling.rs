@@ -248,6 +248,7 @@ fn a_frame_already_picked_is_not_written_again_and_comes_back_as_it_was() {
     let written = h.writes.len();
     h.key("a");
     assert_eq!(h.writes.len(), written + 2, "only the two rejects are new");
+    assert_eq!(h.app.notice_words(), Some("Rejected 2"));
     h.key("cmd+z");
     assert_eq!(
         h.meta("b.jpg").flag,
@@ -663,7 +664,7 @@ fn frames_marked_by_hand_keep_their_marks_when_the_suggestion_is_picked() {
     assert_eq!(h.meta("d.jpg").rating.stars(), 4);
     assert_eq!(
         h.app.notice_words(),
-        Some("Picked the suggested frame, rejected 2; left alone 2 you had flagged or rated")
+        Some("Picked 1, rejected 2; left alone 2 you marked")
     );
     h.key("cmd+z");
     assert_eq!(h.meta("c.jpg").flag, Flag::Picked);
@@ -671,7 +672,7 @@ fn frames_marked_by_hand_keep_their_marks_when_the_suggestion_is_picked() {
     h.key("a");
     assert_eq!(
         h.app.notice_words(),
-        Some("Nothing left to change in this burst; left alone 4 you had flagged or rated")
+        Some("Nothing left to change; left alone 4 you marked")
     );
 }
 
@@ -693,7 +694,7 @@ fn frames_that_could_not_be_judged_are_left_when_the_suggestion_is_picked() {
     );
     assert_eq!(
         h.app.notice_words(),
-        Some("Picked the suggested frame, rejected 1; left alone 2 that could not be judged")
+        Some("Picked 1, rejected 1; left alone 2 not judged")
     );
 }
 
