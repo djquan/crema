@@ -183,14 +183,13 @@ fn view(x: usize, y: usize) -> Look {
 
 #[test]
 fn a_view_moved_a_little_any_way_is_still_the_view_of_the_first_frame() {
+    let first = view(10, 10);
     for (x, y) in [(8, 10), (12, 10), (10, 8), (10, 12), (8, 12), (12, 8)] {
-        let alike = view(10, 10).alike_moved(&view(x, y));
-        assert!(alike > 0.99, "{x}, {y}: {alike}");
-        assert!(view(10, 10).alike(&view(x, y)) < LEAST_ALIKE);
+        assert!(first.shows_view_of(&view(x, y)), "{x}, {y}");
+        assert!(first.alike(&view(x, y)) < LEAST_ALIKE);
     }
     for (x, y) in [(7, 10), (13, 10), (10, 7), (10, 13), (10, 26)] {
-        let alike = view(10, 10).alike_moved(&view(x, y));
-        assert!(alike < LEAST_ALIKE_MOVED, "{x}, {y}: {alike}");
+        assert!(!first.shows_view_of(&view(x, y)), "{x}, {y}");
     }
 }
 
@@ -323,6 +322,31 @@ fn frames_that_cannot_be_told_apart_are_a_tie_and_nothing_is_suggested() {
     let ranking = rank(&contend(&frames));
     assert_eq!(ranking.verdict, Verdict::Tie(vec![0, 1]));
     assert_eq!(ranking.marks, vec![Mark::Tied, Mark::Tied, Mark::Soft]);
+}
+
+/// The settings the docs give, so that they do not change without the tables made with them.
+#[test]
+fn a_tenth_of_an_octave_ties_a_quarter_wins_and_half_is_soft() {
+    let judged = |below: f32| {
+        let ranking = rank(&contend(&[sharp(4.0), sharp(4.0 - below)]));
+        (ranking.verdict, ranking.marks[1])
+    };
+    assert_eq!(judged(0.1), (Verdict::Tie(vec![0, 1]), Mark::Tied));
+    assert_eq!(judged(0.25), (Verdict::Suggest(0), Mark::Fine));
+    assert_eq!(judged(0.35), (Verdict::Suggest(0), Mark::Fine));
+    assert_eq!(judged(0.5), (Verdict::Suggest(0), Mark::Soft));
+}
+
+#[test]
+fn looks_that_have_only_much_in_common_are_not_one_burst() {
+    let near = Measure {
+        look: between(1, 2, 0.45),
+        ..frame(1, CAMERA, Some(300))
+    };
+    let first = frame(1, CAMERA, Some(0));
+    let alike = first.look.alike(&near.look);
+    assert!((0.6..0.8).contains(&alike), "{alike}");
+    assert!(groups(&[first, near]).is_empty());
 }
 
 #[test]

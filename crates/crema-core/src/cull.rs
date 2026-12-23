@@ -19,15 +19,13 @@ pub const MOST_GAP_MS: i64 = 2_000;
 /// The most frames one burst holds. A longer run, a time-lapse say, is cut into bursts of
 /// this many.
 pub const MOST_FRAMES: usize = 48;
-/// How alike a frame must look to the one before it, by `Look::alike`.
+/// How alike a frame must look to the one before it, by `Look::alike`, and to the first of
+/// its burst, by `Look::shows_view_of`.
 pub const LEAST_ALIKE: f32 = 0.85;
-/// How alike a frame must look to the first of its burst, by `Look::alike_moved`. Against
-/// the one before alone, a slow pan joins views that share nothing. A view that moved by part
-/// of a cell never matches in full, so this asks for a little less.
-const LEAST_ALIKE_MOVED: f32 = 0.8;
 /// How far a hand may move the view between the first frame of a burst and any other, in
-/// cells of the grid of brightness: an eighth of the picture.
-const MOST_DRIFT: usize = 2;
+/// halves of a cell of the grid of brightness: an eighth of the picture. Against the frame
+/// before alone, a slow pan joins views that share nothing.
+const MOST_DRIFT: i32 = 4;
 
 /// Steps in an octave of the acuity a cell is stored as.
 pub const STEPS: f32 = 24.0;
@@ -79,45 +77,59 @@ impl Look {
         0.75 * correlation(light, other_light) + 0.25 * correlation(color, other_color)
     }
 
-    /// Whether two looks are of one view, held by hand. The view may have moved a little.
+    /// Whether two looks are of one view, which may have moved by up to `MOST_DRIFT` either
+    /// way: whether what both of them show is alike. Each look is read half way toward the
+    /// other, so that what reading between cells smooths away is the same in both.
     fn shows_view_of(&self, other: &Look) -> bool {
-        self.alike(other) >= LEAST_ALIKE || self.alike_moved(other) >= LEAST_ALIKE_MOVED
-    }
-
-    /// How alike two looks are where the view may have moved by up to `MOST_DRIFT` cells
-    /// either way, judged by what both of them show.
-    fn alike_moved(&self, other: &Look) -> f32 {
+        if self.alike(other) >= LEAST_ALIKE {
+            return true;
+        }
         let (light, color) = self.0.split_at(LOOK_SIDE * LOOK_SIDE);
         let (other_light, other_color) = other.0.split_at(LOOK_SIDE * LOOK_SIDE);
-        let mut best = f32::MIN;
-        for down in 0..=2 * MOST_DRIFT {
-            for across in 0..=2 * MOST_DRIFT {
-                let here = shared(light, across, down);
-                let there = shared(other_light, 2 * MOST_DRIFT - across, 2 * MOST_DRIFT - down);
-                best = best.max(correlation(&here, &there));
-            }
-        }
-        0.75 * best + 0.25 * correlation(color, other_color)
+        let color = 0.25 * correlation(color, other_color);
+        let drifts = -MOST_DRIFT..=MOST_DRIFT;
+        drifts.clone().any(|down| {
+            drifts.clone().any(|across| {
+                let here = moved(light, across, down);
+                let there = moved(other_light, -across, -down);
+                0.75 * correlation(&here, &there) + color >= LEAST_ALIKE
+            })
+        })
     }
 }
 
-/// The cells of a grid of brightness that are also in one moved against it by
-/// `across - MOST_DRIFT` columns and `down - MOST_DRIFT` rows.
-fn shared(light: &[u8], across: usize, down: usize) -> Vec<u8> {
-    let part = |by: usize| by.saturating_sub(MOST_DRIFT)..LOOK_SIDE - MOST_DRIFT.saturating_sub(by);
-    part(down)
-        .flat_map(|y| part(across).map(move |x| light[y * LOOK_SIDE + x]))
+/// A grid of brightness read `across` and `down` quarters of a cell further on, at the cells
+/// that stay on the grid when it is read as far the other way too.
+fn moved(light: &[u8], across: i32, down: i32) -> Vec<f32> {
+    let last = LOOK_SIDE as i32 - 1;
+    let inside = |by: i32| {
+        let edge = (by.abs() + 3) / 4;
+        edge..=last - edge
+    };
+    let at =
+        |x: i32, y: i32| f32::from(light[(y.min(last) * LOOK_SIDE as i32 + x.min(last)) as usize]);
+    let split = |cell: i32, by: i32| {
+        let quarters = cell * 4 + by;
+        (quarters / 4, (quarters % 4) as f32 / 4.0)
+    };
+    inside(down)
+        .flat_map(|y| inside(across).map(move |x| (x, y)))
+        .map(|(x, y)| {
+            let ((x, right), (y, lower)) = (split(x, across), split(y, down));
+            let row = |y| at(x, y) * (1.0 - right) + at(x + 1, y) * right;
+            row(y) * (1.0 - lower) + row(y + 1) * lower
+        })
         .collect()
 }
 
 /// The correlation of two lists of numbers. Two flat ones are alike when they have one level.
-fn correlation(a: &[u8], b: &[u8]) -> f32 {
+fn correlation<T: Copy + Into<f32>>(a: &[T], b: &[T]) -> f32 {
     let n = a.len() as f32;
-    let mean = |v: &[u8]| v.iter().map(|&x| f32::from(x)).sum::<f32>() / n;
+    let mean = |v: &[T]| v.iter().map(|&x| x.into()).sum::<f32>() / n;
     let (ma, mb) = (mean(a), mean(b));
     let (mut cov, mut va, mut vb) = (0.0, 0.0, 0.0);
     for (&x, &y) in a.iter().zip(b) {
-        let (x, y) = (f32::from(x) - ma, f32::from(y) - mb);
+        let (x, y) = (x.into() - ma, y.into() - mb);
         cov += x * y;
         va += x * x;
         vb += y * y;
