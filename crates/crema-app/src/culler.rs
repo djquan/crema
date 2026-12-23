@@ -109,7 +109,7 @@ fn run(cache: &Path, sightings: &Path, orders: &Receiver<Job>, tell: &Tell) {
         if job.cancel.load(Ordering::Relaxed) {
             continue;
         }
-        finish(&job, tell, || pass(cache, sightings, &job, tell));
+        finish(&job, tell, || pass(cache, sightings, &job, tell, EVERY));
     }
 }
 
@@ -125,7 +125,15 @@ fn finish(job: &Job, tell: &Tell, pass: impl FnOnce() -> Result<Progress, String
     }
 }
 
-fn pass(cache: &Path, sightings: &Path, job: &Job, tell: &Tell) -> Result<Progress, String> {
+/// Measures the photos of `job`, telling the bursts found so far after a chunk when `every`
+/// has gone by, and all of them at the end.
+fn pass(
+    cache: &Path,
+    sightings: &Path,
+    job: &Job,
+    tell: &Tell,
+    every: Duration,
+) -> Result<Progress, String> {
     let io = |e: std::io::Error| format!("{}: {e}", cache.display());
     let mut culler = Culler::open(cache).map_err(io)?;
     let Job {
@@ -141,7 +149,7 @@ fn pass(cache: &Path, sightings: &Path, job: &Job, tell: &Tell) -> Result<Progre
     };
     let mut told = Instant::now();
     let mut tell_bursts = |culler: &Culler, force: bool| {
-        if (force || told.elapsed() >= EVERY) && !cancel.load(Ordering::Relaxed) {
+        if (force || told.elapsed() >= every) && !cancel.load(Ordering::Relaxed) {
             let faces = Faces::read(sightings, recognition);
             tell(Heard::Bursts {
                 turn: *turn,
@@ -177,7 +185,10 @@ fn pass(cache: &Path, sightings: &Path, job: &Job, tell: &Tell) -> Result<Progre
 
 #[cfg(test)]
 mod tests {
+    use crema_core::group_into_assets;
+
     use super::*;
+    use crate::testing::TempDir;
 
     #[test]
     fn a_pass_that_panics_is_told_as_a_pass_that_failed() {
@@ -200,5 +211,46 @@ mod tests {
         job.cancel.store(true, Ordering::Relaxed);
         finish(&job, &tell, || Ok(Progress::default()));
         assert!(heard.try_recv().is_err(), "a stopped pass says nothing");
+    }
+
+    #[test]
+    fn the_bursts_found_so_far_are_told_while_the_rest_is_measured() {
+        let dir = TempDir::new("culler");
+        let files: Vec<_> = (0..CHUNK + 1)
+            .map(|i| dir.path().join(format!("{i:03}.jpg")))
+            .collect();
+        for (i, file) in files.iter().enumerate() {
+            std::fs::write(file, format!("not a picture {i}")).unwrap();
+        }
+        let job = Job {
+            turn: 1,
+            photos: group_into_assets(files),
+            recognition: Recognition::default(),
+            cancel: Arc::default(),
+        };
+        let measured_when_told = |every| {
+            let (sender, heard) = mpsc::channel();
+            let tell: Tell = Arc::new(move |word| {
+                let _ = sender.send(word);
+            });
+            let (cache, sightings) = (dir.path().join("cache"), dir.path().join("sightings"));
+            let end = pass(&cache, &sightings, &job, &tell, every).unwrap();
+            assert_eq!(end.failed, CHUNK + 1);
+            drop(tell);
+            let (mut done, mut at) = (0, Vec::new());
+            for word in heard {
+                match word {
+                    Heard::Measuring { progress, .. } => done = progress.done,
+                    Heard::Bursts { .. } => at.push(done),
+                    Heard::Measured { .. } => {}
+                }
+            }
+            at
+        };
+        assert_eq!(
+            measured_when_told(Duration::ZERO),
+            [CHUNK, CHUNK + 1, CHUNK + 1]
+        );
+        assert_eq!(measured_when_told(Duration::MAX), [CHUNK + 1]);
     }
 }

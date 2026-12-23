@@ -1297,13 +1297,16 @@ fn a_picture_opened_from_the_page_goes_back_to_where_the_page_was() {
     let mut h = Harness::generated(&NAMES);
     h.send(Message::Scrolled {
         offset_y: 0.0,
-        viewport: Size::new(1000.0, 300.0),
+        viewport: Size::new(1000.0, 500.0),
     });
     h.key("g");
-    tell(&mut h, two_bursts());
-    h.key("End");
-    let was = h.app.scroll_y;
-    assert!(was > 0.0, "the last burst is below the first screen");
+    let bursts = [[0, 1], [2, 3], [4, 5]].map(|frames| burst(&frames, Verdict::Suggest(0)));
+    tell(&mut h, bursts.to_vec());
+    h.key("Down");
+    let was = h.app.scroll_y + 20.0;
+    assert!(was > 20.0, "the second burst is below the first screen");
+    h.send(Message::ScrollTo(was));
+    assert_eq!(h.app.scroll_y, was);
     h.key("Enter");
     h.key("Escape");
     assert!(matches!(h.app.route, Route::Cull));
