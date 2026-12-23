@@ -57,6 +57,7 @@ def check_case(name, work):
     env.update(
         CREMA_CONFIG_DIR=str(case / "config"),
         CREMA_CACHE_DIR=str(case / "cache"),
+        CREMA_DATA_DIR=str(case / "data"),
         CREMA_WINDOW="1280x860",
         CREMA_SCREENSHOT=str(case / "auto.png"),
     )

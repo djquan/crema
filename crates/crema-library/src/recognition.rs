@@ -5,16 +5,18 @@ use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crema_core::{Asset, group_into_assets};
-use crema_vision::{Embedding, Eyes, Kind, LOOK_EDGE, Species, Thresholds, group};
+use crema_vision::{
+    Embedding, Eyes, Kind, LOOK_EDGE, Rect, Species, Thresholds, VisionError, group,
+};
+use image::{RgbImage, imageops};
 
-use crate::models::{PeopleModel, Recognition};
+use crate::models::{ModelError, ModelStore, PeopleModel, Recognition};
 use crate::people::{Being, People, PersonId, Spot};
-use crate::scan::{Root, walk};
+use crate::scan::{Root, asset_of, walk};
 use crate::sightings::{PhotoKey, PhotoKeys, Sightings, Subject};
-use crate::thumbs::unedited;
+use crate::thumbs::{ThumbError, unedited};
 
 /// Everything seen so far for the subjects that are turned on.
 pub struct Index {
@@ -36,12 +38,6 @@ impl Index {
                 .collect::<io::Result<_>>()?,
         })
     }
-
-    fn lacks(&self, subject: Subject, key: PhotoKey) -> bool {
-        self.seen
-            .iter()
-            .any(|(s, seen)| *s == subject && seen.get(key).is_none())
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -52,79 +48,156 @@ pub struct Progress {
     pub failed: usize,
 }
 
-/// Looks at every photo under `roots` that `index` lacks, with the models in `eyes`, telling
-/// `progress` after each. Stops early once `cancel` is set; the next call goes on from there.
-/// `index` is held only between photos.
-pub fn look_through(
-    index: &Mutex<Index>,
-    eyes: &[(Subject, Eyes)],
-    roots: &[Root],
-    cancel: &AtomicBool,
-    mut progress: impl FnMut(Progress),
-) -> io::Result<Progress> {
-    let mut assets = Vec::new();
-    for listing in walk(roots) {
-        if cancel.load(Ordering::Relaxed) {
-            return Ok(Progress::default());
-        }
-        // The library scan reports folders that cannot be listed.
-        if let Ok(listing) = listing {
-            assets.extend(group_into_assets(listing.files));
-        }
+/// The photos under `roots`. Folders that cannot be listed are left out; the library scan
+/// reports them.
+pub fn photos(roots: &[Root], cancel: &AtomicBool) -> Vec<Asset> {
+    walk(roots)
+        .take_while(|_| !cancel.load(Ordering::Relaxed))
+        .flatten()
+        .flat_map(|listing| group_into_assets(listing.files))
+        .collect()
+}
+
+/// Those of `photos` that `index` lacks something of. A file that cannot be read is among
+/// them, so that a look counts it. This opens every file not known yet.
+pub fn unseen(index: &mut Index, photos: Vec<Asset>, cancel: &AtomicBool) -> Vec<Asset> {
+    let lacking = |photo: &Asset| {
+        let Ok(key) = index.keys.key(photo.primary().path()) else {
+            return true;
+        };
+        index.seen.iter().any(|(_, seen)| seen.get(key).is_none())
+    };
+    photos
+        .into_iter()
+        .take_while(|_| !cancel.load(Ordering::Relaxed))
+        .filter(lacking)
+        .collect()
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum EyesError {
+    #[error(transparent)]
+    Model(#[from] ModelError),
+    #[error(transparent)]
+    Vision(#[from] VisionError),
+}
+
+/// Loads the models for what is `wanted`, each to run on `threads` threads. They take a few
+/// hundred megabytes, so they are not kept once a look is over.
+pub fn open_eyes(
+    models: &ModelStore,
+    wanted: &Recognition,
+    threads: usize,
+) -> Result<Vec<(Subject, Eyes)>, EyesError> {
+    let mut eyes = Vec::new();
+    if let Some(model) = wanted.people {
+        let people = Eyes::open(Some(models.people(model)?), None, threads)?;
+        eyes.push((Subject::People(model), people));
     }
+    if wanted.pets {
+        eyes.push((
+            Subject::Pets,
+            Eyes::open(None, Some(models.pets()?), threads)?,
+        ));
+    }
+    Ok(eyes)
+}
+
+/// Looks at each of `photos` with the models in `eyes`, telling `progress` after each how far
+/// it is and what is seen by then. Stops early once `cancel` is set.
+pub fn look_through(
+    index: &mut Index,
+    eyes: &[(Subject, Eyes)],
+    photos: &[Asset],
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(Progress, &Index),
+) -> io::Result<Progress> {
     let mut at = Progress {
-        total: assets.len(),
+        total: photos.len(),
         ..Progress::default()
     };
-    progress(at);
-    for asset in &assets {
+    progress(at, index);
+    for photo in photos {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        if !look(index, eyes, asset)? {
+        if !look(index, eyes, photo)? {
             at.failed += 1;
         }
         at.done += 1;
-        progress(at);
+        progress(at, index);
     }
     Ok(at)
 }
 
 /// Looks at one photo. `false` when it could not be read; an error when what was seen could
 /// not be saved, which would fail for every other photo too.
-fn look(index: &Mutex<Index>, eyes: &[(Subject, Eyes)], asset: &Asset) -> io::Result<bool> {
+fn look(index: &mut Index, eyes: &[(Subject, Eyes)], asset: &Asset) -> io::Result<bool> {
     let path = asset.primary().path();
-    let Ok(key) = locked(index).keys.key(path) else {
+    let Ok(key) = index.keys.key(path) else {
         return Ok(false);
     };
-    let wanted: Vec<_> = {
-        let index = locked(index);
-        eyes.iter()
-            .filter(|(subject, _)| index.lacks(*subject, key))
-            .collect()
-    };
-    if wanted.is_empty() {
+    let mut lacking: Vec<_> = index
+        .seen
+        .iter_mut()
+        .filter(|(_, seen)| seen.get(key).is_none())
+        .filter_map(|(subject, seen)| {
+            let (_, eyes) = eyes.iter().find(|(s, _)| s == subject)?;
+            Some((eyes, seen))
+        })
+        .collect();
+    if lacking.is_empty() {
         return Ok(true);
     }
     let Ok(picture) = unedited(asset, LOOK_EDGE) else {
         return Ok(false);
     };
-    for (subject, eyes) in wanted {
+    for (eyes, seen) in &mut lacking {
         // The models run on whatever a file holds, and one bad photo must not end the scan.
         let Ok(Ok(found)) = catch_unwind(AssertUnwindSafe(|| eyes.look(&picture))) else {
             return Ok(false);
         };
-        let mut index = locked(index);
-        if let Some((_, seen)) = index.seen.iter_mut().find(|(s, _)| s == subject) {
-            seen.insert(key, found)?;
-        }
+        seen.insert(key, found)?;
     }
     Ok(true)
 }
 
-/// Both files are whole after every step, so a holder that panicked left nothing half done.
-fn locked(index: &Mutex<Index>) -> MutexGuard<'_, Index> {
-    index.lock().unwrap_or_else(PoisonError::into_inner)
+/// The part of the photo at `path` around `spot`, square and `edge` pixels a side at most.
+pub fn cut_out(path: &Path, spot: &Spot, edge: u32) -> Result<RgbImage, ThumbError> {
+    let io_error = |source| ThumbError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let asset = asset_of(path)
+        .and_then(|asset| asset.ok_or_else(|| io::ErrorKind::NotFound.into()))
+        .map_err(io_error)?;
+    let picture = unedited(&asset, LOOK_EDGE)?;
+    let (x, y, side) = around(spot.rect, picture.width(), picture.height());
+    let part = imageops::crop_imm(&picture, x, y, side, side).to_image();
+    Ok(if side > edge {
+        imageops::thumbnail(&part, edge, edge)
+    } else {
+        part
+    })
+}
+
+/// The corner and side of a square in a `width` by `height` picture that shows `rect` with
+/// some room around it.
+fn around(rect: Rect, width: u32, height: u32) -> (u32, u32, u32) {
+    const ROOM: f32 = 1.5;
+    let (w, h) = (width as f32, height as f32);
+    let side = (rect.width * w).max(rect.height * h) * ROOM;
+    let side = side.round().clamp(1.0, w.min(h).max(1.0));
+    let corner = |at: f32, length: f32, limit: f32| {
+        ((at + length / 2.0) * limit - side / 2.0)
+            .round()
+            .clamp(0.0, limit - side)
+    };
+    (
+        corner(rect.x, rect.width, w) as u32,
+        corner(rect.y, rect.height, h) as u32,
+        side as u32,
+    )
 }
 
 /// Someone with a name, and where they are.
@@ -159,11 +232,11 @@ pub struct Cast {
 impl Cast {
     /// Works out who is in the photos at `paths` from what has been seen so far. This
     /// compares every face with every other, so it belongs on a thread of its own.
-    pub fn of(index: &Index, people: &People, paths: impl IntoIterator<Item = PathBuf>) -> Cast {
+    pub fn of(index: &Index, people: &People, paths: &[PathBuf]) -> Cast {
         let mut cast = Cast::default();
         for path in paths {
-            if let Some(key) = index.keys.known(&path) {
-                cast.paths.entry(key).or_default().push(path);
+            if let Some(key) = index.keys.known(path) {
+                cast.paths.entry(key).or_default().push(path.clone());
             }
         }
         let mut photos: Vec<PhotoKey> = cast.paths.keys().copied().collect();
@@ -266,23 +339,29 @@ impl Faces<'_> {
 }
 
 /// How alike two sightings must be under each model.
+///
+/// People were tuned on 9,164 photos of 1,680 people from Labeled Faces in the Wild. With one
+/// confirmed face each, the small model found 96% of the others and 1.1% of its names were
+/// wrong; the large one found 87% and 0.5%.
+///
+/// Pets were tuned on DogFaceNet, 7,904 photos of 1,392 dogs. Among three dogs, 88% were found
+/// and 5% of the names were wrong; among ten, 83% and 15%. So a pet's name is only ever
+/// offered, for the user to confirm.
 fn limits(subject: Subject) -> Thresholds {
     match subject {
-        // SFace's authors take two faces for one person from 0.363. A group compares many
-        // pairs, so a chance likeness is far more frequent and the bar is higher.
         Subject::People(PeopleModel::Small) => Thresholds {
             name: 0.45,
             join: 0.45,
             lead: 0.05,
         },
         Subject::People(PeopleModel::Large) => Thresholds {
-            name: 0.4,
+            name: 0.45,
             join: 0.4,
             lead: 0.05,
         },
         Subject::Pets => Thresholds {
-            name: 0.6,
-            join: 0.65,
+            name: 0.58,
+            join: 0.75,
             lead: 0.05,
         },
     }
@@ -342,7 +421,7 @@ mod tests {
             ],
         );
         let mut people = People::default();
-        let before = Cast::of(&index, &people, paths.clone());
+        let before = Cast::of(&index, &people, &paths);
         assert_eq!(before.strangers.len(), 3, "{before:?}");
         assert!(before.strangers.iter().all(|s| s.spots.len() == 2));
         assert_eq!(before.animals[&Species::Bird].len(), 1, "once a photo");
@@ -354,7 +433,7 @@ mod tests {
             rect: face(0.1, &ANA).rect,
         };
         let id = people.name(Being::Person, "Ana", &[ana]).unwrap();
-        let cast = Cast::of(&index, &people, paths.clone());
+        let cast = Cast::of(&index, &people, &paths);
         assert_eq!(cast.known.len(), 1);
         assert_eq!(
             (cast.known[0].id, &cast.known[0].confirmed),
@@ -365,7 +444,7 @@ mod tests {
         assert_eq!(cast.strangers.len(), 2, "the dog and the other person");
 
         people.refuse(id, cast.known[0].alike[0]);
-        let cast = Cast::of(&index, &people, paths);
+        let cast = Cast::of(&index, &people, &paths);
         assert!(
             cast.known[0].alike.is_empty(),
             "the user said it is not her"
@@ -384,7 +463,7 @@ mod tests {
                 ("3.jpg", vec![one(Species::Cat)]),
             ],
         );
-        let cast = Cast::of(&index, &People::default(), paths);
+        let cast = Cast::of(&index, &People::default(), &paths);
         assert!(cast.strangers.is_empty(), "{cast:?}");
     }
 
@@ -402,12 +481,12 @@ mod tests {
         index.keys.key(&copy).unwrap();
         paths.push(copy);
         paths.push(folder.0.join("never-seen.jpg"));
-        let cast = Cast::of(&index, &People::default(), paths.clone());
+        let cast = Cast::of(&index, &People::default(), &paths);
         assert_eq!(cast.strangers[0].spots.len(), 2, "a copy is the same photo");
         assert_eq!(cast.paths.len(), 2);
         assert_eq!(cast.paths.values().map(Vec::len).sum::<usize>(), 3);
         paths.remove(1);
-        let cast = Cast::of(&index, &People::default(), paths);
+        let cast = Cast::of(&index, &People::default(), &paths);
         assert!(
             cast.strangers.is_empty(),
             "seen in one photo of the library"
@@ -417,33 +496,87 @@ mod tests {
     #[test]
     fn a_scan_counts_photos_it_cannot_read_and_goes_on() {
         let folder = Folder::new("scan");
-        let photos = folder.0.join("photos");
-        std::fs::create_dir(&photos).unwrap();
-        image::RgbImage::new(64, 48)
-            .save(photos.join("a.png"))
-            .unwrap();
-        std::fs::write(photos.join("b.jpg"), b"not a photo").unwrap();
+        let dir = folder.0.join("photos");
+        std::fs::create_dir(&dir).unwrap();
+        RgbImage::new(64, 48).save(dir.join("a.png")).unwrap();
+        std::fs::write(dir.join("b.jpg"), b"not a photo").unwrap();
+        let photos_of = |roots: &[Root]| photos(roots, &AtomicBool::new(false));
         let roots = [Root {
-            path: photos,
+            path: dir,
             subfolders: true,
         }];
-        let index = Mutex::new(Index::open(&folder.0.join("data"), &wanted()).unwrap());
+        let pets = Recognition {
+            people: None,
+            ..wanted()
+        };
+        let mut index = Index::open(&folder.0.join("data"), &pets).unwrap();
         let nothing = Eyes::open(None, None, 1).unwrap();
         let eyes = [(Subject::Pets, nothing)];
         let mut told = Vec::new();
         let go = AtomicBool::new(false);
-        let end = look_through(&index, &eyes, &roots, &go, |p| told.push(p)).unwrap();
+        let todo = unseen(&mut index, photos_of(&roots), &go);
+        assert_eq!(todo.len(), 2);
+        let end = look_through(&mut index, &eyes, &todo, &go, |at, index| {
+            told.push((at.done, index.seen[0].1.iter().count()));
+        })
+        .unwrap();
         let whole = Progress {
             done: 2,
             total: 2,
             failed: 1,
         };
         assert_eq!(end, whole);
-        assert_eq!(told.len(), 3);
-        assert_eq!(locked(&index).seen[1].1.iter().count(), 1);
+        assert_eq!(told, [(0, 0), (1, 1), (2, 1)]);
+        let again = unseen(&mut index, photos_of(&roots), &go);
+        assert_eq!(again.len(), 1, "only the unreadable one is tried again");
 
         go.store(true, Ordering::Relaxed);
-        let end = look_through(&index, &eyes, &roots, &go, |_| {}).unwrap();
+        let end = look_through(&mut index, &eyes, &todo, &go, |_, _| {}).unwrap();
         assert_eq!(end.done, 0, "cancelled");
+        assert!(unseen(&mut index, todo, &go).is_empty());
+        assert!(photos(&roots, &go).is_empty());
+    }
+
+    #[test]
+    fn a_face_is_cut_out_square_and_inside_the_picture() {
+        let rect = |x, y, width, height| Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        assert_eq!(around(rect(0.4, 0.4, 0.1, 0.2), 1000, 500), (375, 175, 150));
+        let (x, y, side) = around(rect(0.9, 0.0, 0.1, 0.1), 1000, 500);
+        assert_eq!((x, y, side), (850, 0, 150), "moved in from the corner");
+        assert_eq!(around(rect(0.0, 0.0, 1.0, 1.0), 300, 200), (50, 0, 200));
+        assert_eq!(around(rect(0.5, 0.5, 0.0, 0.0), 1, 1), (0, 0, 1));
+    }
+
+    #[test]
+    fn a_cut_out_shows_the_face_and_nothing_far_from_it() {
+        let folder = Folder::new("cut-out");
+        let mut picture = RgbImage::from_pixel(400, 300, image::Rgb([0, 0, 200]));
+        for (_, _, pixel) in picture
+            .enumerate_pixels_mut()
+            .filter(|(x, y, _)| (100..200).contains(x) && (100..200).contains(y))
+        {
+            *pixel = image::Rgb([200, 0, 0]);
+        }
+        let path = folder.0.join("a.png");
+        picture.save(&path).unwrap();
+        let spot = Spot {
+            photo: PhotoKey::of(&path).unwrap(),
+            rect: Rect {
+                x: 0.25,
+                y: 1.0 / 3.0,
+                width: 0.25,
+                height: 1.0 / 3.0,
+            },
+        };
+        let cut = cut_out(&path, &spot, 50).unwrap();
+        assert_eq!(cut.dimensions(), (50, 50));
+        assert_eq!(cut.get_pixel(25, 25).0, [200, 0, 0]);
+        assert_eq!(cut.get_pixel(1, 1).0, [0, 0, 200]);
+        assert!(cut_out(&folder.0.join("gone.png"), &spot, 50).is_err());
     }
 }

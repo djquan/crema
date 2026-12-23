@@ -90,6 +90,7 @@ impl PeopleModel {
 }
 
 pub const PET_FILES: [ModelFile; 2] = [ANIMAL_DETECTOR, PETS];
+const EVERY_FILE: [ModelFile; 5] = [FACE_DETECTOR, SFACE, AURAFACE, ANIMAL_DETECTOR, PETS];
 
 /// What the user turned on. Everything is off until they do.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -162,11 +163,13 @@ impl ModelStore {
         fs::metadata(self.path(file)).is_ok_and(|m| m.is_file() && m.len() == file.bytes)
     }
 
-    pub fn missing(&self, files: &[ModelFile]) -> Vec<ModelFile> {
-        files.iter().filter(|f| !self.has(f)).copied().collect()
+    /// Every model file that is here.
+    pub fn here(&self) -> Vec<ModelFile> {
+        EVERY_FILE.into_iter().filter(|f| self.has(f)).collect()
     }
 
-    /// The model's bytes, when they are the ones published.
+    /// The model's bytes, when they are the ones published. A file that is not is deleted, so
+    /// that it counts as missing.
     pub fn read(&self, file: &ModelFile) -> Result<Vec<u8>, ModelError> {
         let path = self.path(file);
         let io_error = |source| ModelError::Io {
@@ -180,31 +183,32 @@ impl ModelStore {
             .read_to_end(&mut bytes)
             .map_err(io_error)?;
         if blake3::hash(&bytes).to_hex().as_str() != file.blake3 {
+            remove(&path)?;
             return Err(ModelError::Different { name: file.name });
         }
         Ok(bytes)
     }
 
     pub fn people(&self, model: PeopleModel) -> Result<PeopleModels, ModelError> {
-        let [detector, recogniser] = model.files();
+        let [detector, recognizer] = model.files();
         Ok(PeopleModels {
             detector: self.read(&detector)?,
-            recogniser: self.read(&recogniser)?,
-            recogniser_kind: model.kind(),
+            recognizer: self.read(&recognizer)?,
+            recognizer_kind: model.kind(),
         })
     }
 
     pub fn pets(&self) -> Result<PetModels, ModelError> {
-        let [detector, recogniser] = PET_FILES;
+        let [detector, recognizer] = PET_FILES;
         Ok(PetModels {
             detector: self.read(&detector)?,
-            recogniser: self.read(&recogniser)?,
+            recognizer: self.read(&recognizer)?,
         })
     }
 
     /// Deletes the models that are not among `kept`, and any unfinished download.
     pub fn keep_only(&self, kept: &[ModelFile]) -> Result<(), ModelError> {
-        for file in [FACE_DETECTOR, SFACE, AURAFACE, ANIMAL_DETECTOR, PETS] {
+        for file in EVERY_FILE {
             let whole = (!kept.contains(&file)).then(|| self.path(&file));
             for path in whole.into_iter().chain([self.part(&file)]) {
                 remove(&path)?;

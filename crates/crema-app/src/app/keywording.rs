@@ -244,6 +244,7 @@ impl App {
         query.flag = None;
         query.keywords.clear();
         query.name_contains.clear();
+        self.recognition.who = None;
         self.query_changed()
     }
 }

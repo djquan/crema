@@ -28,7 +28,7 @@ fail() { echo "export-check: FAIL: $*" >&2; exit 1; }
 copyright="©2026-Crema-Check"
 exif_copyright="(C)2026-Crema-Check"
 
-CREMA_CONFIG_DIR="$work/config" CREMA_CACHE_DIR="$work/cache" CREMA_WINDOW=1280x860 \
+CREMA_CONFIG_DIR="$work/config" CREMA_CACHE_DIR="$work/cache" CREMA_DATA_DIR="$work/data" CREMA_WINDOW=1280x860 \
     CREMA_SCREENSHOT="$shots/export-check.png" CREMA_SCRIPT="
         wait-scan key:Home key:4 open wait-render
         edit:tone.exposure=0.7 edit:wb.temperature=6200 edit:enhance.contrast=0.25

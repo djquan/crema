@@ -26,7 +26,7 @@ originals() { (cd "$photos" && shasum -a 256 $(ls | grep -v '\.xmp$')); }
 originals >"$work/originals.sha"
 
 crema() {
-    CREMA_CONFIG_DIR="$work/config" CREMA_CACHE_DIR="$work/cache" CREMA_WINDOW=1280x860 \
+    CREMA_CONFIG_DIR="$work/config" CREMA_CACHE_DIR="$work/cache" CREMA_DATA_DIR="$work/data" CREMA_WINDOW=1280x860 \
         CREMA_SCREENSHOT="$1" CREMA_SCRIPT="$2" "$app" "$photos"
 }
 

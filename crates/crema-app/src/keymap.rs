@@ -160,6 +160,7 @@ pub enum Scope {
     Compare,
     Browse,
     Crop,
+    People,
     Dialog,
 }
 
@@ -291,7 +292,7 @@ impl Action {
             Action::FocusSearch => "Search file names".into(),
             Action::NextFilter => "Next Quick Filter".into(),
             Action::Open => "Open in viewer".into(),
-            Action::Close => "Back to grid".into(),
+            Action::Close => "Back".into(),
             Action::Trash => "Move to Trash".into(),
             Action::Confirm => "Confirm".into(),
             Action::Cancel => "Cancel or close".into(),
@@ -429,6 +430,7 @@ pub const KEYMAP: &[Binding] = {
         bind(ch('-'), M::COMMAND, Grid, Smaller),
         bind(named(Named::Enter), M::NONE, Dialog, Confirm),
         bind(named(Named::Escape), M::NONE, Dialog, Cancel),
+        bind(named(Named::Escape), M::NONE, People, Close),
         bind(ch('d'), M::COMMAND, Dialog, QuitAnyway),
         bind(ch('u'), M::COMMAND, Viewer, Auto),
         bind(ch('z'), M::COMMAND, Grid, UndoPaste),
@@ -459,6 +461,7 @@ pub const KEYMAP: &[Binding] = {
         bind(ch('k'), M::NONE, Browse, ToggleCompare),
         bind(named(Named::Escape), M::NONE, Compare, LeaveCompare),
         bind(ch('s'), M::ALT_COMMAND, Browse, ToggleSidebar),
+        bind(ch('s'), M::ALT_COMMAND, People, ToggleSidebar),
         bind(ch('r'), M::NONE, Viewer, ToggleSide),
         bind(ch('l'), M::COMMAND, Grid, ClearFilter),
         bind(ch('o'), M::NONE, Grid, NextSort),
@@ -477,10 +480,13 @@ pub const KEYMAP: &[Binding] = {
         bind(ch('v'), M::ALT_COMMAND, Browse, PasteKeywords),
         bind(ch('?'), M::SHIFT, Browse, Help),
         bind(ch('/'), M::COMMAND, Browse, Help),
+        bind(ch('?'), M::SHIFT, People, Help),
+        bind(ch('/'), M::COMMAND, People, Help),
         bind(ch('?'), M::SHIFT, Dialog, Help),
         bind(ch('/'), M::COMMAND, Dialog, Help),
         bind(ch('q'), M::COMMAND, Browse, Quit),
         bind(ch('q'), M::COMMAND, Crop, Quit),
+        bind(ch('q'), M::COMMAND, People, Quit),
         bind(ch('q'), M::COMMAND, Dialog, Quit),
     ]
 };
@@ -499,12 +505,13 @@ pub struct HelpSection {
 }
 
 impl Scope {
-    pub const ALL: [Scope; 6] = [
+    pub const ALL: [Scope; 7] = [
         Scope::Browse,
         Scope::Grid,
         Scope::Viewer,
         Scope::Crop,
         Scope::Compare,
+        Scope::People,
         Scope::Dialog,
     ];
 
@@ -515,6 +522,7 @@ impl Scope {
             Scope::Viewer => "Viewer",
             Scope::Crop => "Crop",
             Scope::Compare => "Compare",
+            Scope::People => "People & Pets",
             Scope::Dialog => "Sheets and Dialogs",
         }
     }
@@ -764,6 +772,7 @@ mod tests {
                 "Viewer",
                 "Crop",
                 "Compare",
+                "People & Pets",
                 "Sheets and Dialogs"
             ]
         );

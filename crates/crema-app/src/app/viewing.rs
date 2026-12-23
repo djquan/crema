@@ -353,7 +353,7 @@ impl App {
         match &mut self.route {
             Route::Viewer(viewer) => vec![viewer.as_mut()],
             Route::Compare(compare) => vec![&mut compare.left, &mut compare.right],
-            Route::Grid => Vec::new(),
+            Route::Grid | Route::People(_) => Vec::new(),
         }
     }
 
@@ -459,7 +459,8 @@ impl App {
     /// Leaves the viewer, recording a drag still in progress and what the crop tool
     /// shows.
     pub(super) fn close_viewer(&mut self) -> Vec<Effect> {
-        let mut effects = self.end_drag();
+        let mut effects = self.leave_people();
+        effects.extend(self.end_drag());
         effects.extend(self.finish_crop());
         if let Some(viewer) = self.viewer() {
             self.panel_layout = viewer.layout();

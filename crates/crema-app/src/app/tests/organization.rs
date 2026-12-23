@@ -972,7 +972,7 @@ fn undoing_album_removal_restores_real_files_and_persists_through_the_settings_w
     );
     assert!(!h.dir.path().join("b/two.xmp").exists());
     let config = h.dir.path().join("writer/config.toml");
-    let writer = crate::config_writer::ConfigWriter::new(
+    let writer = crate::latest_writer::LatestWriter::settings(
         crema_library::ConfigLease::acquire(&config).unwrap(),
         |_| {},
     );
@@ -1249,7 +1249,7 @@ fn retry_after_a_failed_removal_save_writes_the_current_restored_membership() {
     let lease = crema_library::ConfigLease::acquire(&path).unwrap();
     fs::create_dir(&path).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
-    let writer = crate::config_writer::ConfigWriter::new(lease, move |result| {
+    let writer = crate::latest_writer::LatestWriter::settings(lease, move |result| {
         tx.send(result).unwrap();
     });
     writer.submit(Box::new(h.app.config.clone()));

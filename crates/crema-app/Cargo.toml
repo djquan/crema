@@ -16,5 +16,8 @@ image.workspace = true
 trash.workspace = true
 rfd = "=0.15.4"
 
+[dev-dependencies]
+crema-vision.workspace = true
+
 [lints]
 workspace = true

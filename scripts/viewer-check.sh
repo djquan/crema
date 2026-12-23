@@ -27,7 +27,7 @@ original=$(shasum -a 256 "$photos/DSC00294.ARW")
 
 fail() { echo "viewer-check: FAIL: $*" >&2; exit 1; }
 
-CREMA_CONFIG_DIR="$work/config" CREMA_CACHE_DIR="$work/cache" CREMA_WINDOW=1280x860 \
+CREMA_CONFIG_DIR="$work/config" CREMA_CACHE_DIR="$work/cache" CREMA_DATA_DIR="$work/data" CREMA_WINDOW=1280x860 \
     CREMA_SCREENSHOT="$shots/viewer-check.png" CREMA_SCRIPT="
         wait-scan key:Home wait-thumbs thumb:$work/before.png
         open wait-render
@@ -65,7 +65,7 @@ pair="$work/pair"
 mkdir -p "$pair"
 cp "$root/fixtures/raw/DSC00294.ARW" "$pair/DSC00294.ARW"
 cp "$root/fixtures/raw/DSC00294.ARW" "$pair/DSC00295.ARW"
-CREMA_CONFIG_DIR="$work/config" CREMA_CACHE_DIR="$work/cache" CREMA_WINDOW=1280x860 \
+CREMA_CONFIG_DIR="$work/config" CREMA_CACHE_DIR="$work/cache" CREMA_DATA_DIR="$work/data" CREMA_WINDOW=1280x860 \
     CREMA_SCREENSHOT="$shots/viewer-check-compare.png" CREMA_SCRIPT="
         wait-scan key:Home wait-thumbs open wait-render key:c wait-render
         crop:3:2 crop-drag:br=-1800:-1200/120 crop-drag:move=600:300/120

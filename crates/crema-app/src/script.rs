@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use crema_io::Dpi;
 use crema_library::{
-    ActiveSource, AfterExport, AlbumKind, BorderWidth, ExportKind, MetadataPolicy,
+    ActiveSource, AfterExport, AlbumKind, BorderWidth, ExportKind, MetadataPolicy, PeopleModel,
 };
 
 use crema_pipeline::crop::Handle;
@@ -16,7 +16,8 @@ use crema_pipeline::crop::Handle;
 use crema_core::KeywordPath;
 
 use crate::app::{
-    AlbumEdit, App, CropEdit, KeywordEdit, Message, Route, RuleFlag, RuleRating, Thumb,
+    AlbumEdit, App, Ask, CropEdit, KeywordEdit, Message, Naming, Route, RuleFlag, RuleRating,
+    Thumb, Who,
 };
 use crate::compare::Pane;
 use crate::crop::{Grip, Guides, Mapping, Preset};
@@ -32,6 +33,13 @@ const TIMEOUT: Duration = Duration::from_secs(180);
 pub enum Step {
     Organization(String, String),
     OrganizationDump(PathBuf),
+    People(String, String),
+    /// Writes everyone named, everyone not, and the animals, with how many photos each is in.
+    PeopleDump(PathBuf),
+    /// Waits until every photo has been looked at.
+    WaitRecognize,
+    /// Waits until the faces on the People page have arrived.
+    WaitFaces,
     WaitScan,
     WaitThumbs,
     WaitWrites,
@@ -212,6 +220,13 @@ fn parse_step(word: &str) -> Result<Step, String> {
         | "smart-prefix"
         | "smart-keyword"
         | "folder-open" => Step::Organization(name.into(), arg.replace('_', " ")),
+        "people-dump" if !arg.is_empty() => Step::PeopleDump(arg.into()),
+        "settings" | "recognize" | "people" | "people-type" | "people-name" | "people-open"
+        | "people-show" | "people-confirm" | "people-rename" => {
+            Step::People(name.into(), arg.replace('_', " "))
+        }
+        "wait-recognize" => Step::WaitRecognize,
+        "wait-faces" => Step::WaitFaces,
         "wait-scan" => Step::WaitScan,
         "wait-thumbs" => Step::WaitThumbs,
         "wait-writes" => Step::WaitWrites,
@@ -518,6 +533,7 @@ fn wait_state(app: &App) -> String {
             app.writes_pending()
         ),
         Route::Viewer(v) => viewer(v),
+        Route::People(_) => "people".into(),
         Route::Compare(compare) => format!(
             "left [{}] right [{}]",
             viewer(&compare.left),
@@ -611,6 +627,8 @@ impl Script {
             Step::WaitExport => app
                 .export_sheet()
                 .is_some_and(|s| matches!(s.phase, Phase::Finished { .. })),
+            Step::WaitRecognize => app.recognition.settled(),
+            Step::WaitFaces => app.recognition.faces_settled(),
             Step::Wait(duration) => waited >= *duration,
             _ => true,
         };
@@ -627,6 +645,8 @@ impl Script {
         let ops = match step {
             Step::Organization(command, arg) => organization_step(app, &command, &arg),
             Step::OrganizationDump(path) => vec![Op::Dump(path, organization_dump(app))],
+            Step::People(command, arg) => people_step(app, &command, &arg),
+            Step::PeopleDump(path) => vec![Op::Dump(path, people_dump(app))],
             Step::Key(key, mods) => vec![Op::Dispatch(Message::Key(key, mods))],
             Step::Click(index) => match app.library.shown().get(index) {
                 Some(&id) => vec![Op::Dispatch(Message::CellPressed(id))],
@@ -726,6 +746,8 @@ impl Script {
             | Step::WaitWrites
             | Step::WaitRender
             | Step::WaitAuto
+            | Step::WaitRecognize
+            | Step::WaitFaces
             | Step::Wait(_) => Vec::new(),
         };
         self.advance();
@@ -1281,6 +1303,100 @@ fn organization_step(app: &App, command: &str, arg: &str) -> Vec<Op> {
     messages.into_iter().map(Op::Dispatch).collect()
 }
 
+fn people_step(app: &App, command: &str, arg: &str) -> Vec<Op> {
+    let recognition = &app.recognition;
+    let called = |name: &str| {
+        let person = recognition.people.all().iter().find(|p| p.name == name);
+        person.map(|person| person.id)
+    };
+    let stranger = |at: &str| {
+        let stranger = recognition.cast.strangers.get(at.parse::<usize>().ok()?)?;
+        stranger.spots.first().copied()
+    };
+    let asks = match command {
+        "settings" => vec![Ask::OpenSettings],
+        "recognize" => match arg {
+            "people=small" => vec![Ask::People(Some(PeopleModel::Small))],
+            "people=large" => vec![Ask::People(Some(PeopleModel::Large))],
+            "people=off" => vec![Ask::People(None)],
+            "pets=on" => vec![Ask::Pets(true)],
+            "pets=off" => vec![Ask::Pets(false)],
+            "download" => vec![Ask::Download],
+            "delete" => vec![Ask::DeleteData],
+            _ => return vec![Op::Fail(format!("unknown recognize:{arg}"))],
+        },
+        "people" => vec![Ask::OpenPage],
+        "people-type" | "people-name" => {
+            let Some((spot, name)) = arg
+                .split_once('=')
+                .and_then(|(at, name)| Some((stranger(at)?, name)))
+            else {
+                return vec![Op::Fail(format!("no stranger for {command}:{arg}"))];
+            };
+            let named = Naming::Stranger(spot);
+            let mut asks = vec![Ask::Draft(named, name.into())];
+            if command == "people-name" {
+                asks.push(Ask::Submit(named));
+            }
+            asks
+        }
+        "people-rename" => {
+            let open = app.people_page().and_then(|page| page.open);
+            let Some(id) = open else {
+                return vec![Op::Fail("open someone to rename first".into())];
+            };
+            let named = Naming::Person(id);
+            vec![Ask::Draft(named, arg.into()), Ask::Submit(named)]
+        }
+        _ => {
+            let Some(id) = called(arg) else {
+                return vec![Op::Fail(format!("nobody named {arg}"))];
+            };
+            match command {
+                "people-open" => vec![Ask::OpenPerson(id)],
+                "people-show" => vec![Ask::Show(Some(Who::Person(id)))],
+                _ => {
+                    let alike = recognition.known(id).map(|known| known.alike.clone());
+                    vec![Ask::Confirm(id, alike.unwrap_or_default())]
+                }
+            }
+        }
+    };
+    asks.into_iter()
+        .map(|ask| Op::Dispatch(Message::Recognize(ask)))
+        .collect()
+}
+
+fn people_dump(app: &App) -> String {
+    let recognition = &app.recognition;
+    let mut out = String::new();
+    for person in recognition.people.all() {
+        let (confirmed, alike) = recognition
+            .known(person.id)
+            .map_or((0, 0), |known| (known.confirmed.len(), known.alike.len()));
+        let photos = recognition.photo_count(Who::Person(person.id));
+        let _ = writeln!(
+            out,
+            "{:?} {} confirmed={confirmed} alike={alike} photos={photos}",
+            person.being, person.name
+        );
+    }
+    for stranger in &recognition.cast.strangers {
+        let _ = writeln!(
+            out,
+            "stranger {:?} {}",
+            stranger.being,
+            stranger.spots.len()
+        );
+    }
+    for species in recognition.species() {
+        let photos = recognition.photo_count(Who::Species(species));
+        let _ = writeln!(out, "{species:?} photos={photos}");
+    }
+    let _ = writeln!(out, "progress {:?}", recognition.progress);
+    out
+}
+
 fn organization_dump(app: &App) -> String {
     let mut out = format!("source {:?}\n", app.source);
     for root in &app.config.roots {
@@ -1349,6 +1465,29 @@ mod tests {
             parse("auto wait-auto").unwrap(),
             [Step::Auto, Step::WaitAuto]
         );
+    }
+
+    #[test]
+    fn parses_people_steps() {
+        let people = |command: &str, arg: &str| Step::People(command.into(), arg.into());
+        assert_eq!(
+            parse(
+                "settings recognize:people=small wait-recognize people wait-faces \
+                 people-name:0=Ana_Li people-show:Ana_Li people-dump:/tmp/my_people.txt",
+            )
+            .unwrap(),
+            [
+                people("settings", ""),
+                people("recognize", "people=small"),
+                Step::WaitRecognize,
+                people("people", ""),
+                Step::WaitFaces,
+                people("people-name", "0=Ana Li"),
+                people("people-show", "Ana Li"),
+                Step::PeopleDump("/tmp/my_people.txt".into()),
+            ]
+        );
+        assert!(parse("people-dump").is_err());
     }
 
     #[test]

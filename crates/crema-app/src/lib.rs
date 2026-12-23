@@ -4,15 +4,16 @@
 mod app;
 mod canvas;
 mod compare;
-mod config_writer;
 mod crop;
 mod disk;
 mod export;
 mod grid;
 mod keymap;
+mod latest_writer;
 mod library;
 mod mailbox;
 mod panel;
+mod recognizer;
 mod script;
 mod selection;
 mod shell;

@@ -15,6 +15,7 @@ Use Crema on a library whose originals, sidecars, and settings are backed up. Cr
 - **Cull.** Rate 0 to 5 stars, flag, reject, and move to Trash. Every action applies to the whole selection. In compare, ratings, flags, keywords, copying edits, and Trash apply to the focused side.
 - **Edit.** One-click Auto adjusts tone, contrast, and vibrancy. Crop and rotate, white balance, tone, enhance, detail, levels, curves, HSL, black and white, split toning, and vignette remain available. Undo works per picture, and you can copy and paste edits across a selection. Undo in the grid takes back the last paste.
 - **Compare.** Shows two pictures side by side with synchronized zoom and pan.
+- **Find people and pets.** Optional, and off by default. Models you choose to download run on your computer and group photos by who is in them. Photos never leave it. See [Find people and pets](docs/recognition.md).
 - **Keyword.** Hierarchical keywords, written the way Lightroom reads them.
 - **Export.** JPEG, PNG, or 16-bit TIFF in sRGB, with resizing, a border, a copyright, a DPI tag, kept or stripped metadata, and file name patterns.
 
@@ -68,10 +69,11 @@ Crema keeps its files here, using your platform's standard directories:
 | --- | --- | --- |
 | Settings and albums | `~/Library/Application Support/crema/config.toml` | `$XDG_CONFIG_HOME/crema/config.toml`, usually `~/.config/crema/` |
 | Thumbnail cache | `~/Library/Caches/crema/thumbs/` | `$XDG_CACHE_HOME/crema/thumbs/`, usually `~/.cache/crema/` |
+| Names of people and pets, and recognition models | `~/Library/Application Support/crema/` | `$XDG_DATA_HOME/crema/`, usually `~/.local/share/crema/` |
 
 Crema trims the thumbnail cache to 4 GiB once a run, dropping the thumbnails used longest ago.
 
-Set `CREMA_CONFIG_DIR` or `CREMA_CACHE_DIR` to use other folders. Albums live only in the settings file, not in sidecars, so back it up with your photos. Only one Crema window can use a settings file at a time. A second one refuses to start and says so. Run `crema-app --help` for the full list of environment variables, including the ones the test scripts use.
+Set `CREMA_CONFIG_DIR`, `CREMA_CACHE_DIR`, or `CREMA_DATA_DIR` to use other folders. Albums live only in the settings file, not in sidecars, so back it up with your photos. Only one Crema window can use a settings file at a time. A second one refuses to start and says so. Run `crema-app --help` for the full list of environment variables, including the ones the test scripts use.
 
 ## Keys
 

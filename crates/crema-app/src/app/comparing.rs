@@ -215,7 +215,7 @@ impl App {
         match &self.route {
             Route::Compare(compare) => Some(compare.focused().asset),
             Route::Viewer(viewer) => Some(viewer.asset),
-            Route::Grid => self.selection.focus(),
+            Route::Grid | Route::People(_) => self.selection.focus(),
         }
     }
 

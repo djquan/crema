@@ -10,8 +10,8 @@ use iced::widget::{
 use iced::{Alignment, Color, ContentFit, Element, Fill, Point, Rectangle, Size, Theme};
 
 use crate::app::{
-    App, Dialog, EmptyGrid, FILTER_BAR_H, FilterItem, Message, PasteSheet, Quit, Route, SIDEBAR_W,
-    STATUS_H, SortChoice, TOOLBAR_H, Thumb,
+    App, Ask, Dialog, EmptyGrid, FILTER_BAR_H, FilterItem, Message, PasteSheet, Quit, Route,
+    SIDEBAR_W, STATUS_H, SortChoice, TOOLBAR_H, Thumb,
 };
 use crate::grid::{self, GAP, LABEL, Layout, PADDING};
 use crate::keymap::{self, Action};
@@ -24,6 +24,8 @@ mod compare;
 mod editor;
 mod keywords;
 mod organization;
+mod people;
+mod settings;
 mod sheet;
 
 /// The grid's scrollable, which `Effect::ScrollTo` moves.
@@ -42,6 +44,7 @@ impl App {
             Route::Grid => column![self.filter_bar(), self.grid()].into(),
             Route::Viewer(viewer) => self.viewer_page(viewer),
             Route::Compare(compare) => self.compare_page(compare),
+            Route::People(page) => self.people_view(page),
         };
         let main = column![self.toolbar(), content, self.status_bar()].width(Fill);
         let body: Element<'_, Message> = if self.sidebar {
@@ -126,7 +129,9 @@ impl App {
                     .width(Fill)
                     .height(28)
                     .padding([4, 7])
-                    .style(style::folder(self.folder_index() == Some(index))),
+                    .style(style::folder(
+                        self.folder_index() == Some(index) && self.people_page().is_none(),
+                    )),
                 tip(root.path.display().to_string()),
                 tooltip::Position::Right,
             );
@@ -150,7 +155,8 @@ impl App {
         });
         let albums = self.config.organization.albums.iter().map(|album| {
             let smart = matches!(album.kind, AlbumKind::Smart { .. });
-            let open = self.source == Some(ActiveSource::Album(album.id));
+            let open =
+                self.source == Some(ActiveSource::Album(album.id)) && self.people_page().is_none();
             let target = self.dragging_to_album() && self.album_drag_target() == Some(album.id);
             let mark = if open { style::TEXT } else { style::MUTED };
             let mut label = row![
@@ -209,8 +215,13 @@ impl App {
             button(text("All Photos").size(13))
                 .on_press(Message::SelectSource(ActiveSource::AllPhotos))
                 .width(Fill)
-                .style(style::folder(self.source == Some(ActiveSource::AllPhotos)))
+                .style(style::folder(
+                    self.source == Some(ActiveSource::AllPhotos)
+                        && self.recognition.who.is_none()
+                        && self.people_page().is_none(),
+                ))
                 .padding([5, 8]),
+            self.people_rows(),
             header,
             Column::with_children(folders).spacing(2),
             container(text("Albums").size(12).color(style::MUTED)).padding([4, 6]),
@@ -235,11 +246,15 @@ impl App {
         ]
         .spacing(6)
         .padding(iced::Padding::default().right(12));
-        let mut footer = column![
+        let mut footer = column![row![
             button(text("Refresh").size(12))
                 .on_press(Message::Refresh)
                 .style(style::flat),
-        ]
+            Space::new().width(Fill),
+            button(text("Settings").size(12))
+                .on_press(Message::Recognize(Ask::OpenSettings))
+                .style(style::flat),
+        ],]
         .spacing(8);
         if self.settings_error.is_some() {
             footer = footer.push(
@@ -298,7 +313,11 @@ impl App {
             ActiveSource::Album(id) => self.config.organization.album(*id).map(|a| a.name.clone()),
         });
         match &self.route {
-            Route::Grid => folder.unwrap_or_else(|| "Crema".into()),
+            Route::Grid => match self.recognition.who {
+                Some(who) => self.who_name(who),
+                None => folder.unwrap_or_else(|| "Crema".into()),
+            },
+            Route::People(_) => "People & Pets".into(),
             Route::Viewer(viewer) => match (self.library.asset(viewer.asset), viewer.side) {
                 (Some(Asset::Pair { jpeg, .. }), Side::Jpeg) => {
                     jpeg.name().to_string_lossy().into_owned()
@@ -334,6 +353,14 @@ impl App {
             Route::Viewer(_) | Route::Compare(_) => {
                 tool("‹ Grid", Action::Close, tooltip::Position::Bottom)
             }
+            Route::People(page) => {
+                let label = if page.open.is_some() {
+                    "‹ Everyone"
+                } else {
+                    "‹ Grid"
+                };
+                tool(label, Action::Close, tooltip::Position::Bottom)
+            }
         };
         let arrow = match query.dir {
             Direction::Ascending => "↑",
@@ -362,6 +389,9 @@ impl App {
         ]
         .spacing(8)
         .align_y(Alignment::Center);
+        if self.people_page().is_some() {
+            return toolbar_strip(bar.push(tool("?", Action::Help, below)));
+        }
         if room >= Room::Some && self.compare().is_none() {
             let two = self.selection.len() > 1 && !cropping;
             bar = bar.push(action_button("Compare", Action::ToggleCompare, two));
@@ -389,13 +419,7 @@ impl App {
             }
             bar = bar.push(tool("+", Action::Larger, below));
         }
-        container(bar.push(tool("?", Action::Help, below)))
-            .height(TOOLBAR_H)
-            .width(Fill)
-            .padding([0, 10])
-            .align_y(Alignment::Center)
-            .style(style::fill(style::CHROME))
-            .into()
+        toolbar_strip(bar.push(tool("?", Action::Help, below)))
     }
 
     fn filter_bar(&self) -> Element<'_, Message> {
@@ -403,7 +427,8 @@ impl App {
         let current = FilterItem::of(query);
         let shows_all = current == Some(FilterItem::UnratedOrBetter)
             && query.keywords.is_empty()
-            && query.name_contains.is_empty();
+            && query.name_contains.is_empty()
+            && self.recognition.who.is_none();
         let clear: Element<'_, Message> = if shows_all {
             Space::new().width(0).into()
         } else {
@@ -415,6 +440,10 @@ impl App {
         };
         container(
             row![
+                self.recognition.who.map(|who| {
+                    let words = format!("Photos of {}  ✕", self.who_name(who));
+                    small_button(&words, Some(Message::Recognize(Ask::Show(None))))
+                }),
                 Space::new().width(Fill),
                 clear,
                 self.keyword_filter(),
@@ -697,6 +726,8 @@ impl App {
             format!("Saving {}…", changes(self.writes_pending()))
         } else if self.scanning {
             format!("Scanning… {}", crate::app::thousands(self.library.total()))
+        } else if self.recognition.is_looking() || self.recognition.download.is_some() {
+            self.recognition_words().unwrap_or_default()
         } else {
             String::new()
         };
@@ -856,6 +887,7 @@ impl App {
             Dialog::Keywords(sheet) => self.keyword_card(sheet),
             Dialog::PasteSpecial(sheet) => self.paste_card(sheet),
             Dialog::Help => self.help_card(),
+            Dialog::Settings => self.settings_card(),
             Dialog::Unsaved => self.unsaved_card(),
             Dialog::SettingsUnsaved => self.settings_unsaved_card(),
             Dialog::ScanWarnings => self.scan_warnings_card(),
@@ -1178,6 +1210,16 @@ impl Room {
 type ButtonLook = fn(&Theme, button::Status) -> button::Style;
 
 /// A chromeless button for `action`, whose tooltip says what it does and its shortcut.
+fn toolbar_strip<'a>(bar: Row<'a, Message>) -> Element<'a, Message> {
+    container(bar)
+        .height(TOOLBAR_H)
+        .width(Fill)
+        .padding([0, 10])
+        .align_y(Alignment::Center)
+        .style(style::fill(style::CHROME))
+        .into()
+}
+
 fn tool<'a>(label: &str, action: Action, side: tooltip::Position) -> Element<'a, Message> {
     let button = button(text(label.to_owned()).size(13))
         .on_press(Message::Action(action))
@@ -1201,6 +1243,14 @@ fn small_button<'a>(label: &str, message: Option<Message>) -> Element<'a, Messag
         .padding([4, 8])
         .style(style::secondary)
         .into()
+}
+
+/// `1 photo`, or `2,000 photos`.
+fn photos(count: usize) -> String {
+    match count {
+        1 => "1 photo".into(),
+        n => format!("{} photos", crate::app::thousands(n)),
+    }
 }
 
 /// `content` with `words` beside it once the pointer has rested there.

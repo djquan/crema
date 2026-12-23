@@ -57,6 +57,8 @@ struct Harness {
     rechecks: Vec<usize>,
     /// When the notices on screen go away.
     notice_timers: Vec<(u64, Duration)>,
+    /// What the recognizer was asked for.
+    orders: Vec<Order>,
 }
 
 impl Harness {
@@ -105,6 +107,7 @@ impl Harness {
             root_timers: Vec::new(),
             rechecks: Vec::new(),
             notice_timers: Vec::new(),
+            orders: Vec::new(),
         };
         harness.perform(effects);
         harness
@@ -204,6 +207,7 @@ impl Harness {
                 } => self.exports.push((batch, items, settings)),
                 Effect::CancelExport(batch) => self.cancels.push(batch),
                 Effect::Reveal(paths) => self.reveals.push(paths),
+                Effect::Recognize(order) => self.orders.push(order),
                 Effect::Focus(id) => self.focuses.push(id),
                 Effect::Unfocus => self.unfocuses += 1,
                 Effect::RetryWrites { round, after } => self.retries.push((round, after)),
@@ -2667,6 +2671,7 @@ mod heic;
 mod keywording;
 mod notices;
 mod pasting;
+mod recognition;
 mod saving;
 mod screen;
 mod settings;

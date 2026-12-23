@@ -63,13 +63,13 @@ Run these from the repository root.
 | Screens | `crates/crema-app/src/view.rs`, `view/*.rs` |
 | Background work | `crates/crema-app/src/workers.rs`, `mailbox.rs`, `writer.rs` |
 | Folders, albums, and saved rules | `crates/crema-library/src/organization.rs`, `crates/crema-app/src/app/organization.rs`, `crates/crema-app/src/view/organization.rs` |
-| Settings and ordered saves | `crates/crema-library/src/config.rs`, `crates/crema-app/src/config_writer.rs` |
+| Settings and ordered saves | `crates/crema-library/src/config.rs`, `crates/crema-app/src/latest_writer.rs` |
 | Pointer dispatch and album drag hit-testing | `crates/crema-app/src/widget.rs`, root wrappers in `view.rs` |
 | Scripted app steps | `crates/crema-app/src/script.rs`, usage in `main.rs` |
 | Edit parameters | `crates/crema-core/src/edit.rs` |
 | File naming and pairing | `crates/crema-core/src/asset.rs` |
 | Image math | `crates/crema-pipeline/src/` |
-| Recognition | `crates/crema-vision/src/`, `crates/crema-library/src/models.rs`, `sightings.rs`, `people.rs`, `recognition.rs` |
+| Recognition | `crates/crema-vision/src/`, `crates/crema-library/src/models.rs`, `sightings.rs`, `people.rs`, `recognition.rs`, `crates/crema-app/src/recognizer.rs`, `app/recognition.rs`, `view/people.rs`, `view/settings.rs` |
 | Decoding | `crates/crema-io/src/decode.rs`, `heic.rs`, `sps.rs` |
 | Sidecars | `crates/crema-io/src/xmp/` |
 | Export encoding | `crates/crema-io/src/export.rs`, `crates/crema-library/src/export.rs` |

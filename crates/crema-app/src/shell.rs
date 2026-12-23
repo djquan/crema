@@ -14,19 +14,21 @@ use std::time::{Duration, Instant};
 
 use crema_core::{Asset, AssetId, EditParams};
 use crema_library::{
-    Config, ConfigLease, JobPanicked, PriorityPool, Root, ThumbCache, ThumbError, Thumbnail, Work,
-    export_batch, panic_message, thumb_workers,
+    Config, ConfigLease, Dirs, JobPanicked, ModelStore, People, PriorityPool, Root, ThumbCache,
+    ThumbError, Thumbnail, Work, export_batch, panic_message, thumb_workers,
 };
 use iced::futures::channel::{mpsc, oneshot};
 use iced::widget::operation::{AbsoluteOffset, focus, scroll_to};
 use iced::window::{self, Screenshot};
 use iced::{Element, Point, Size, Subscription, Task, Theme, event, keyboard};
 
-use crate::app::{App, Effect, Message, Quit, ScanNote, Severity, ThumbImage};
+use crate::app::{App, Effect, Message, Quit, Recognizing, ScanNote, Severity, ThumbImage};
 use crate::disk;
 use crate::export::failure_text;
 use crate::keymap::{self, KeySpec, Mods};
+use crate::latest_writer::LatestWriter;
 use crate::library::Arrival;
+use crate::recognizer::Recognizer;
 use crate::script::{Op, Script};
 use crate::style;
 use crate::view::GRID;
@@ -39,7 +41,7 @@ const WRITE_DEBOUNCE: Duration = Duration::from_millis(120);
 pub struct Options {
     pub open: Vec<PathBuf>,
     pub config_lease: Option<ConfigLease>,
-    pub thumbs: PathBuf,
+    pub dirs: Dirs,
     pub window: Size,
     pub script: Option<Script>,
     /// Shown in the status bar at launch: the config file could not be read whole.
@@ -113,7 +115,8 @@ pub struct Shell {
     decoder: Decoder,
     renderer: Renderer,
     writer: Option<SidecarWriter>,
-    config_writer: Option<crate::config_writer::ConfigWriter>,
+    config_writer: Option<LatestWriter<Config>>,
+    recognizer: Recognizer,
     window: Option<window::Id>,
     script: Option<Script>,
     view_time: Cell<Duration>,
@@ -140,8 +143,10 @@ pub enum Event {
 
 impl Shell {
     pub fn new(options: Options, config: Config) -> (Shell, Task<Event>) {
-        let (pool, results) =
-            PriorityPool::new(thumb_workers(), Thumbs(ThumbCache::new(options.thumbs)));
+        let (pool, results) = PriorityPool::new(
+            thumb_workers(),
+            Thumbs(ThumbCache::new(options.dirs.thumbs())),
+        );
         let (thumb_tx, thumb_rx) = mpsc::unbounded();
         thread::spawn(move || {
             for (id, outcome) in results {
@@ -165,15 +170,23 @@ impl Shell {
         let (write_tx, write_rx) = mpsc::unbounded();
         let config_tx = write_tx.clone();
         let config_writer = options.config_lease.map(|lease| {
-            crate::config_writer::ConfigWriter::new(lease, move |result| {
+            LatestWriter::settings(lease, move |result| {
                 let _ = config_tx.unbounded_send(Message::SettingsSaved(result));
             })
+        });
+        let (heard_tx, heard_rx) = mpsc::unbounded();
+        let recognizer = Recognizer::new(&options.dirs, move |heard| {
+            let _ = heard_tx.unbounded_send(Message::Heard(heard));
         });
         let writer = SidecarWriter::new(WRITE_DEBOUNCE, move |written| {
             let _ = write_tx.unbounded_send(Message::Written(written));
         });
 
         let (mut app, effects) = App::new(config, options.open, options.window);
+        app.recognition = Recognizing::new(
+            People::load(&options.dirs.people_file()).map_err(|e| e.to_string()),
+            ModelStore::new(options.dirs.models()).here(),
+        );
         if let Some(notice) = options.notice {
             app.tell(Severity::Error, notice);
         }
@@ -185,6 +198,7 @@ impl Shell {
             renderer,
             writer: Some(writer),
             config_writer,
+            recognizer,
             window: None,
             script: options.script,
             view_time: Cell::new(Duration::ZERO),
@@ -197,6 +211,7 @@ impl Shell {
             Task::run(thumb_rx, Event::App),
             Task::run(worker_rx, Event::App),
             Task::run(write_rx, Event::App),
+            Task::run(heard_rx, Event::App),
         ];
         tasks.extend(effects.into_iter().map(|e| shell.run(e)));
         (shell, Task::batch(tasks))
@@ -383,15 +398,16 @@ impl Shell {
             Effect::Exit => {
                 self.exits += 1;
                 let exit = self.exits;
-                let Some(writer) = &self.config_writer else {
-                    return Task::done(Event::ExitReady(exit, Ok(())));
-                };
-                let saved = writer.flush();
+                let waits = self.config_writer.iter().map(LatestWriter::flush);
+                let waits: Vec<_> = waits.chain([self.recognizer.flush_names()]).collect();
                 Task::perform(
                     async move {
-                        saved
-                            .await
-                            .unwrap_or_else(|_| Err("Settings writer stopped".into()))
+                        for saved in waits {
+                            saved
+                                .await
+                                .unwrap_or_else(|_| Err("Settings writer stopped".into()))?;
+                        }
+                        Ok(())
                     },
                     move |result| Event::ExitReady(exit, result),
                 )
@@ -523,6 +539,10 @@ impl Shell {
                     .err()
                     .map(|e| Event::App(Message::Failed(e)))
             }),
+            Effect::Recognize(order) => {
+                self.recognizer.run(order);
+                Task::none()
+            }
             Effect::Focus(id) => focus(id),
             Effect::Unfocus => iced::advanced::widget::operate(
                 iced::advanced::widget::operation::focusable::unfocus(),
@@ -798,6 +818,14 @@ mod tests {
     use super::*;
     use crate::testing::TempDir;
 
+    fn dirs(dir: &TempDir) -> Dirs {
+        Dirs {
+            config: dir.path().join("config"),
+            cache: dir.path().join("cache"),
+            data: dir.path().join("data"),
+        }
+    }
+
     #[test]
     fn a_thumbnail_the_cache_cannot_store_arrives_with_one_notice() {
         let dir = TempDir::new("shell-not-cached");
@@ -905,7 +933,7 @@ mod tests {
         let options = Options {
             open: Vec::new(),
             config_lease: None,
-            thumbs: dir.path().join("thumbs"),
+            dirs: dirs(&dir),
             window: Size::new(800.0, 600.0),
             script: None,
             notice: None,
@@ -943,7 +971,7 @@ mod tests {
         let options = Options {
             open: Vec::new(),
             config_lease: None,
-            thumbs: dir.path().join("thumbs"),
+            dirs: dirs(&dir),
             window: Size::new(800.0, 600.0),
             script: None,
             notice: None,
@@ -996,7 +1024,7 @@ mod tests {
         let options = Options {
             open: Vec::new(),
             config_lease: None,
-            thumbs: dir.path().join("thumbs"),
+            dirs: dirs(&dir),
             window: Size::new(800.0, 600.0),
             script: None,
             notice: None,

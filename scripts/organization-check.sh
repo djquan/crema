@@ -23,6 +23,7 @@ originals = {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in photos.
 env = os.environ.copy()
 env["CREMA_CONFIG_DIR"] = str(work / "config")
 env["CREMA_CACHE_DIR"] = str(work / "cache")
+env["CREMA_DATA_DIR"] = str(work / "data")
 
 def run(name, steps, folder=False):
     env["CREMA_SCREENSHOT"] = str(work / f"{name}.png")

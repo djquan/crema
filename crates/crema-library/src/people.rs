@@ -51,6 +51,17 @@ pub struct Spot {
 }
 
 impl Spot {
+    /// The same for the same spot only, to look one up by.
+    pub fn key(&self) -> (PhotoKey, [u32; 4]) {
+        let Rect {
+            x,
+            y,
+            width,
+            height,
+        } = self.rect;
+        (self.photo, [x, y, width, height].map(f32::to_bits))
+    }
+
     pub fn is(&self, other: &Spot) -> bool {
         self.photo == other.photo && self.rect.overlap(other.rect) >= SAME_FACE
     }

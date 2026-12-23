@@ -1,0 +1,515 @@
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+
+use crema_library::{
+    ActiveSource, Being, Dirs, People, PeopleModel, PhotoKeys, Sightings, Species, Subject,
+};
+use crema_vision::{Embedding, Kind, Rect, Sighting};
+
+use super::*;
+use crate::recognizer::{Heard, Recognizer};
+
+const ANA: [f32; 3] = [1.0, 0.1, 0.0];
+const BO: [f32; 3] = [0.0, 0.1, 1.0];
+const REX: [f32; 3] = [1.0, 0.0, 0.1];
+
+fn seen(kind: Kind, x: f32, vector: Option<&[f32]>) -> Sighting {
+    Sighting {
+        kind,
+        rect: Rect {
+            x,
+            y: 0.25,
+            width: 0.25,
+            height: 0.25,
+        },
+        score: 0.9,
+        embedding: vector.map(|vector| Embedding::new(vector).unwrap()),
+    }
+}
+
+fn person(x: f32, vector: &[f32]) -> Sighting {
+    seen(Kind::Person, x, Some(vector))
+}
+
+fn animal(species: Species, vector: Option<&[f32]>) -> Sighting {
+    seen(Kind::Animal(species), 0.5, vector)
+}
+
+/// The app with the recognizer it runs with, on a library whose every photo was looked at
+/// before, so that no model has to run.
+struct Recognized {
+    h: Harness,
+    recognizer: Recognizer,
+    heard: Receiver<Heard>,
+    dirs: Dirs,
+    _data: TempDir,
+}
+
+impl Recognized {
+    fn new(photos: &[(&str, Vec<Sighting>)]) -> Recognized {
+        let dir = TempDir::new("recognized");
+        let data = TempDir::new("recognized-data");
+        let dirs = Dirs {
+            config: data.path().join("config"),
+            cache: data.path().join("cache"),
+            data: data.path().join("data"),
+        };
+        let mut keys = PhotoKeys::open(&dirs.sightings()).unwrap();
+        let mut people =
+            Sightings::open(&dirs.sightings(), Subject::People(PeopleModel::Small)).unwrap();
+        let mut pets = Sightings::open(&dirs.sightings(), Subject::Pets).unwrap();
+        for (at, (name, sightings)) in photos.iter().enumerate() {
+            let path = dir.path().join(name);
+            image::RgbImage::from_pixel(64, 48, image::Rgb([80, at as u8, 100]))
+                .save(&path)
+                .unwrap();
+            let key = keys.key(&path).unwrap();
+            let (faces, animals) = sightings
+                .iter()
+                .cloned()
+                .partition(|sighting| sighting.kind == Kind::Person);
+            people.insert(key, faces).unwrap();
+            pets.insert(key, animals).unwrap();
+        }
+        let (tell, heard) = mpsc::channel();
+        let recognizer = Recognizer::new(&dirs, move |word| {
+            let _ = tell.send(word);
+        });
+        let mut recognized = Recognized {
+            h: Harness::open(dir),
+            recognizer,
+            heard,
+            dirs,
+            _data: data,
+        };
+        recognized.has_models();
+        recognized
+    }
+
+    /// The app takes the models for being here.
+    fn has_models(&mut self) {
+        let files = PeopleModel::ALL.into_iter().flat_map(PeopleModel::files);
+        let files = files.chain(crema_library::PET_FILES);
+        self.h.send(Message::Heard(Heard::Models(files.collect())));
+    }
+
+    fn ask(&mut self, ask: Ask) {
+        self.h.send(Message::Recognize(ask));
+        self.settle();
+    }
+
+    /// Carries out what the app ordered, and hands it the answers until it is quiet.
+    fn settle(&mut self) {
+        loop {
+            for order in std::mem::take(&mut self.h.orders) {
+                self.recognizer.run(order);
+            }
+            let wait = if self.h.app.recognition.is_looking() {
+                Duration::from_secs(30)
+            } else {
+                Duration::from_millis(150)
+            };
+            match self.heard.recv_timeout(wait) {
+                Ok(word) => self.h.send(Message::Heard(word)),
+                Err(RecvTimeoutError::Timeout) if !self.h.app.recognition.is_looking() => return,
+                Err(e) => panic!("the look never ended: {e}"),
+            }
+        }
+    }
+
+    fn turn_on(&mut self) {
+        self.ask(Ask::People(Some(PeopleModel::Small)));
+        self.ask(Ask::Pets(true));
+    }
+
+    fn recognition(&self) -> &Recognizing {
+        &self.h.app.recognition
+    }
+
+    fn name_stranger(&mut self, at: usize, name: &str) -> crema_library::PersonId {
+        self.ask(Ask::OpenPage);
+        let spot = self.recognition().cast.strangers[at].spots[0];
+        self.ask(Ask::Draft(Naming::Stranger(spot), name.into()));
+        self.ask(Ask::Submit(Naming::Stranger(spot)));
+        self.id(name)
+    }
+
+    fn id(&self, name: &str) -> crema_library::PersonId {
+        let people = self.recognition().people.all();
+        people.iter().find(|p| p.name == name).unwrap().id
+    }
+
+    fn saved_names(&mut self) -> Vec<String> {
+        iced::futures::executor::block_on(self.recognizer.flush_names())
+            .unwrap()
+            .unwrap();
+        let people = People::load(&self.dirs.people_file()).unwrap();
+        people.all().iter().map(|p| p.name.clone()).collect()
+    }
+}
+
+fn family() -> Recognized {
+    Recognized::new(&[
+        ("1.png", vec![person(0.0, &ANA), person(0.5, &BO)]),
+        ("2.png", vec![person(0.1, &ANA)]),
+        (
+            "3.png",
+            vec![person(0.1, &BO), animal(Species::Dog, Some(&REX))],
+        ),
+        ("4.png", vec![animal(Species::Dog, Some(&REX))]),
+        ("5.png", vec![animal(Species::Bird, None)]),
+    ])
+}
+
+#[test]
+fn nothing_looks_at_a_photo_until_recognition_is_turned_on() {
+    let mut r = family();
+    r.h.send(Message::Refresh);
+    assert!(r.h.orders.is_empty(), "{:?}", r.h.orders);
+    assert!(r.recognition().cast.strangers.is_empty());
+    assert_eq!(r.recognition().progress, None);
+    assert!(!r.h.app.config.recognition.any());
+}
+
+#[test]
+fn turning_it_on_finds_everyone_and_is_remembered() {
+    let mut r = family();
+    r.turn_on();
+    assert_eq!(r.recognition().cast.strangers.len(), 3);
+    assert_eq!(r.recognition().photo_count(Who::Species(Species::Dog)), 2);
+    assert_eq!(r.recognition().photo_count(Who::Species(Species::Bird)), 1);
+    let saved = &r.h.saved.last().unwrap().recognition;
+    assert_eq!((saved.people, saved.pets), (Some(PeopleModel::Small), true));
+}
+
+#[test]
+fn without_the_models_nothing_starts_and_the_download_covers_just_what_is_missing() {
+    let mut r = family();
+    r.h.send(Message::Heard(Heard::Models(vec![
+        PeopleModel::Small.files()[0],
+    ])));
+    r.h.send(Message::Recognize(Ask::People(Some(PeopleModel::Small))));
+    assert!(r.h.orders.is_empty(), "{:?}", r.h.orders);
+    r.h.send(Message::Recognize(Ask::Download));
+    r.h.send(Message::Recognize(Ask::Download));
+    let [Order::Download(files)] = r.h.orders.as_slice() else {
+        panic!("one download, not {:?}", r.h.orders);
+    };
+    let face_model = PeopleModel::Small.files()[1];
+    assert_eq!(files, &[face_model]);
+    assert_eq!(r.recognition().download, Some((0, face_model.bytes)));
+
+    r.h.orders.clear();
+    r.h.send(Message::Heard(Heard::Downloading(1_000)));
+    assert_eq!(r.recognition().download, Some((1_000, face_model.bytes)));
+    r.h.send(Message::Heard(Heard::Downloaded(Ok(()))));
+    r.has_models();
+    assert!(
+        matches!(r.h.orders.as_slice(), [Order::Look { .. }]),
+        "the look starts by itself: {:?}",
+        r.h.orders
+    );
+}
+
+#[test]
+fn a_failed_download_says_why_and_can_be_started_again() {
+    let mut r = family();
+    r.h.send(Message::Heard(Heard::Models(Vec::new())));
+    r.h.send(Message::Recognize(Ask::Pets(true)));
+    r.h.send(Message::Recognize(Ask::Download));
+    r.h.send(Message::Heard(Heard::Downloaded(Err(Some(
+        "no route to host".into(),
+    )))));
+    assert_eq!(r.recognition().download, None);
+    assert_eq!(r.recognition().failed.as_deref(), Some("no route to host"));
+    r.h.orders.clear();
+    r.h.send(Message::Recognize(Ask::Download));
+    assert!(matches!(r.h.orders.as_slice(), [Order::Download(_)]));
+    assert_eq!(r.recognition().failed, None);
+}
+
+#[test]
+fn a_cancelled_download_does_not_end_the_one_started_after_it() {
+    let mut r = family();
+    r.h.send(Message::Heard(Heard::Models(Vec::new())));
+    r.h.send(Message::Recognize(Ask::Pets(true)));
+    r.h.send(Message::Recognize(Ask::Download));
+    r.h.send(Message::Recognize(Ask::CancelDownload));
+    assert_eq!(r.recognition().download, None);
+    r.h.send(Message::Recognize(Ask::Download));
+    r.h.send(Message::Heard(Heard::Downloaded(Err(None))));
+    assert!(r.recognition().download.is_some());
+}
+
+#[test]
+fn a_name_is_on_disk_and_shows_their_photos() {
+    let mut r = family();
+    r.turn_on();
+    let at = r.recognition().cast.strangers.iter();
+    let ana = at
+        .clone()
+        .position(|s| s.being == Being::Person && s.spots.len() == 2)
+        .unwrap();
+    let id = r.name_stranger(ana, "Ana");
+    assert_eq!(r.saved_names(), ["Ana"]);
+    assert_eq!(r.recognition().photo_count(Who::Person(id)), 2);
+    assert_eq!(r.recognition().cast.strangers.len(), 2);
+    assert!(r.h.app.people_page().unwrap().draft.is_none());
+
+    r.ask(Ask::Show(Some(Who::Person(id))));
+    assert!(matches!(r.h.app.route, Route::Grid));
+    assert_eq!(r.h.app.source, Some(ActiveSource::AllPhotos));
+    assert_eq!(r.h.app.title(), "Ana");
+    assert_eq!(r.h.app.library.shown().len(), 2);
+
+    r.ask(Ask::Show(None));
+    assert_eq!(r.h.app.library.shown().len(), 5);
+    assert_eq!(r.h.app.title(), "All Photos");
+}
+
+#[test]
+fn an_animal_shows_its_photos_and_clearing_the_filter_shows_all() {
+    let mut r = family();
+    r.turn_on();
+    r.ask(Ask::Show(Some(Who::Species(Species::Bird))));
+    assert_eq!(r.h.app.library.shown().len(), 1);
+    r.h.send(Message::Refresh);
+    r.settle();
+    assert_eq!(r.h.app.library.shown().len(), 1, "a refresh keeps it");
+    r.h.send(Message::ClearFilter);
+    assert_eq!(r.h.app.library.shown().len(), 5);
+    r.ask(Ask::Show(Some(Who::Species(Species::Bird))));
+    r.h.send(Message::SelectFolder(0));
+    r.settle();
+    assert_eq!(r.h.app.library.shown().len(), 5, "another source, everyone");
+}
+
+/// A dog seen in three photos, of which only the first was confirmed.
+fn named_dog() -> (Recognized, crema_library::PersonId) {
+    let dog = || vec![animal(Species::Dog, Some(&REX))];
+    let mut r = Recognized::new(&[("1.png", dog()), ("2.png", dog()), ("3.png", dog())]);
+    r.turn_on();
+    let id = r.name_stranger(0, "Rex");
+    let spots = r.recognition().known(id).unwrap().confirmed.clone();
+    for spot in &spots[1..] {
+        r.ask(Ask::Refuse(id, *spot));
+    }
+    (r, id)
+}
+
+#[test]
+fn a_refused_match_is_not_offered_again() {
+    let (mut r, id) = named_dog();
+    let known = r.recognition().known(id).unwrap();
+    assert_eq!((known.confirmed.len(), known.alike.len()), (1, 0));
+    r.h.send(Message::Refresh);
+    r.settle();
+    let known = r.recognition().known(id).unwrap();
+    assert_eq!((known.confirmed.len(), known.alike.len()), (1, 0));
+}
+
+#[test]
+fn a_pet_that_looks_alike_counts_only_once_confirmed_and_a_person_at_once() {
+    let dog = || animal(Species::Dog, Some(&REX));
+    let mut r = Recognized::new(&[
+        ("1.png", vec![dog(), person(0.0, &ANA)]),
+        ("2.png", vec![dog(), person(0.0, &ANA)]),
+    ]);
+    r.turn_on();
+    for (being, name) in [(Being::Dog, "Rex"), (Being::Person, "Ana")] {
+        let strangers = &r.recognition().cast.strangers;
+        let at = strangers.iter().position(|s| s.being == being).unwrap();
+        r.name_stranger(at, name);
+    }
+    // Only one spot of each was ever confirmed.
+    let mut names = r.recognition().people.clone();
+    for name in ["Rex", "Ana"] {
+        let id = r.id(name);
+        let spots = names.get(id).unwrap().confirmed.clone();
+        let being = names.get(id).unwrap().being;
+        names.forget(id);
+        names.name(being, name, &spots[..1]).unwrap();
+    }
+    r.h.app.recognition.people = names;
+    r.h.send(Message::Refresh);
+    r.settle();
+
+    let (rex, ana) = (r.id("Rex"), r.id("Ana"));
+    assert_eq!(r.recognition().photo_count(Who::Person(rex)), 1);
+    assert_eq!(r.recognition().to_check(rex), 1);
+    assert_eq!(r.recognition().photo_count(Who::Person(ana)), 2);
+    assert_eq!(r.recognition().to_check(ana), 0);
+
+    let offered = r.recognition().known(rex).unwrap().alike.clone();
+    r.ask(Ask::Confirm(rex, offered));
+    assert_eq!(r.recognition().photo_count(Who::Person(rex)), 2);
+    assert_eq!(r.recognition().to_check(rex), 0);
+}
+
+#[test]
+fn faces_arrive_for_the_page() {
+    let mut r = family();
+    r.turn_on();
+    r.ask(Ask::OpenPage);
+    let recognition = r.recognition();
+    for stranger in recognition.strangers_shown() {
+        for spot in stranger_faces(stranger) {
+            assert!(recognition.face(spot).is_some(), "{spot:?}");
+        }
+    }
+}
+
+#[test]
+fn nothing_moves_while_a_name_is_typed() {
+    let mut r = family();
+    r.turn_on();
+    r.ask(Ask::OpenPage);
+    let spot = r.recognition().cast.strangers[0].spots[0];
+    r.ask(Ask::Draft(Naming::Stranger(spot), "A".into()));
+    let before = r.recognition().cast.clone();
+    fs::remove_file(r.h.dir.path().join("5.png")).unwrap();
+    r.h.send(Message::Recognize(Ask::TryAgain));
+    r.settle();
+    assert_eq!(r.recognition().cast, before);
+    r.ask(Ask::Draft(Naming::Stranger(spot), String::new()));
+    assert_ne!(r.recognition().cast, before, "the news waited");
+}
+
+#[test]
+fn renaming_to_a_taken_name_joins_them_and_stays_on_their_page() {
+    let mut r = family();
+    r.turn_on();
+    let people: Vec<usize> = (0..3)
+        .filter(|&at| r.recognition().cast.strangers[at].being == Being::Person)
+        .collect();
+    let first = r.name_stranger(people[0], "Ana");
+    let at = r.recognition().cast.strangers.iter();
+    let other = at.clone().position(|s| s.being == Being::Person).unwrap();
+    let second = r.name_stranger(other, "Bo");
+    r.ask(Ask::OpenPerson(second));
+    r.ask(Ask::Draft(Naming::Person(second), "ana".into()));
+    r.ask(Ask::Submit(Naming::Person(second)));
+    assert_eq!(r.h.app.people_page().unwrap().open, Some(first));
+    assert_eq!(r.recognition().known(first).unwrap().confirmed.len(), 4);
+    assert_eq!(r.saved_names(), ["Ana"]);
+}
+
+#[test]
+fn a_name_is_forgotten_only_on_the_second_press() {
+    let (mut r, id) = named_dog();
+    r.ask(Ask::OpenPerson(id));
+    r.ask(Ask::Forget(id));
+    assert_eq!(r.saved_names(), ["Rex"]);
+    r.ask(Ask::Forget(id));
+    assert!(r.saved_names().is_empty());
+    assert_eq!(r.h.app.people_page().unwrap().open, None);
+    assert!(r.recognition().known(id).is_none());
+}
+
+#[test]
+fn escape_goes_back_one_page_at_a_time() {
+    let (mut r, id) = named_dog();
+    r.ask(Ask::OpenPerson(id));
+    r.h.key("Escape");
+    assert_eq!(r.h.app.people_page().unwrap().open, None);
+    r.h.key("Escape");
+    assert!(matches!(r.h.app.route, Route::Grid));
+}
+
+#[test]
+fn names_that_could_not_be_read_are_shown_as_locked_and_never_written() {
+    let mut r = family();
+    r.h.app.recognition = Recognizing::new(Err("a newer Crema wrote it".into()), Vec::new());
+    r.has_models();
+    r.turn_on();
+    r.ask(Ask::OpenPage);
+    let spot = r.recognition().cast.strangers[0].spots[0];
+    r.ask(Ask::Draft(Naming::Stranger(spot), "Ana".into()));
+    r.ask(Ask::Submit(Naming::Stranger(spot)));
+    assert!(r.recognition().people.all().is_empty());
+    assert!(!r.dirs.people_file().exists());
+    let words = r.h.app.notice_words().unwrap();
+    assert!(words.contains("a newer Crema wrote it"), "{words}");
+}
+
+#[test]
+fn a_photo_the_models_must_see_reports_that_they_are_gone() {
+    let mut r = family();
+    image::RgbImage::from_pixel(9, 9, image::Rgb([1, 2, 3]))
+        .save(r.h.dir.path().join("new.png"))
+        .unwrap();
+    r.ask(Ask::Pets(true));
+    let reason = r
+        .recognition()
+        .failed
+        .clone()
+        .expect("no model to look with");
+    assert!(reason.contains("dfine"), "{reason}");
+    assert!(!r.recognition().is_looking());
+    assert!(
+        !r.recognition()
+            .missing(&r.h.app.config.recognition)
+            .is_empty(),
+        "the settings offer the download"
+    );
+}
+
+#[test]
+fn turning_it_off_leaves_the_page_and_the_filter() {
+    let mut r = family();
+    r.turn_on();
+    r.ask(Ask::Show(Some(Who::Species(Species::Bird))));
+    r.ask(Ask::People(None));
+    r.ask(Ask::OpenPage);
+    r.ask(Ask::Pets(false));
+    assert!(matches!(r.h.app.route, Route::Grid));
+    assert_eq!(r.h.app.library.shown().len(), 5);
+    assert!(r.recognition().cast.paths.is_empty());
+}
+
+#[test]
+fn deleting_the_data_turns_it_off_and_keeps_the_names() {
+    let mut r = family();
+    r.turn_on();
+    r.name_stranger(0, "Ana");
+    let model = PeopleModel::Small.files()[0];
+    fs::create_dir_all(r.dirs.models()).unwrap();
+    let file = r.dirs.models().join(model.name);
+    fs::write(&file, vec![0; model.bytes as usize]).unwrap();
+    let store = crema_library::ModelStore::new(r.dirs.models());
+    assert_eq!(store.here(), [model]);
+
+    r.ask(Ask::DeleteData);
+    assert!(!r.h.app.config.recognition.any());
+    assert!(!r.dirs.sightings().exists());
+    assert!(!file.exists());
+    assert_eq!(r.saved_names(), ["Ana"]);
+    assert!(!r.recognition().has_data());
+}
+
+#[test]
+fn removing_a_folder_takes_its_photos_out() {
+    let mut r = family();
+    r.turn_on();
+    assert_eq!(r.recognition().cast.paths.len(), 5);
+    r.h.send(Message::RemoveFolder(0));
+    r.settle();
+    assert!(r.recognition().cast.paths.is_empty());
+}
+
+#[test]
+fn every_page_and_state_draws() {
+    let (mut r, id) = named_dog();
+    let _ = r.h.app.view();
+    r.ask(Ask::OpenPage);
+    let _ = r.h.app.view();
+    r.ask(Ask::OpenPerson(id));
+    let _ = r.h.app.view();
+    r.ask(Ask::Forget(id));
+    let _ = r.h.app.view();
+    r.ask(Ask::OpenSettings);
+    let _ = r.h.app.view();
+    r.h.send(Message::Heard(Heard::Models(Vec::new())));
+    let _ = r.h.app.view();
+    r.h.send(Message::Recognize(Ask::Download));
+    let _ = r.h.app.view();
+}

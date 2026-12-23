@@ -15,7 +15,7 @@ use crema_pipeline::{
     neutral_white_balance, orient, render_linear,
 };
 use iced::widget::image::Handle;
-use image::DynamicImage;
+use image::{DynamicImage, RgbImage};
 
 use crate::app::{Recheck, Rechecked, Reread, ScanNote, ThumbImage};
 use crate::library::Arrival;
@@ -87,18 +87,21 @@ pub fn arrivals(batch: DirBatch) -> (Vec<Arrival>, Vec<ScanNote>) {
     (arrivals, warnings)
 }
 
+/// `picture` as the renderer takes it.
+pub fn rgba_handle(picture: &RgbImage) -> Handle {
+    let (width, height) = picture.dimensions();
+    let pixels = picture.pixels();
+    let rgba: Vec<u8> = pixels.flat_map(|p| [p.0[0], p.0[1], p.0[2], 255]).collect();
+    Handle::from_rgba(width, height, rgba)
+}
+
 /// RGBA for the GPU, or the reason there is none.
 pub fn thumb_image(result: Result<Thumbnail, ThumbError>) -> Result<ThumbImage, String> {
     match result {
         Ok(thumbnail) => {
             let (width, height) = thumbnail.image.dimensions();
-            let rgba: Vec<u8> = thumbnail
-                .image
-                .pixels()
-                .flat_map(|p| [p.0[0], p.0[1], p.0[2], 255])
-                .collect();
             Ok(ThumbImage {
-                handle: Handle::from_rgba(width, height, rgba),
+                handle: rgba_handle(&thumbnail.image),
                 width,
                 height,
             })

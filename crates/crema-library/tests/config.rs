@@ -12,14 +12,15 @@ use crema_core::{Direction, Flag, KeywordPath, Query, Rating, RatingFilter, Sort
 use crema_io::{Copyright, Dpi, ExportFormat, JpegQuality};
 use crema_library::{
     ActiveSource, AfterExport, AlbumKind, Border, BorderWidth, Config, ConfigLease, Dirs,
-    ExportDefaults, ExportKind, MetadataPolicy, NamePattern, Root, Srgb8, UnknownSettings,
-    WindowPlacement, default_export_folder,
+    ExportDefaults, ExportKind, MetadataPolicy, NamePattern, PeopleModel, Recognition, Root, Srgb8,
+    UnknownSettings, WindowPlacement, default_export_folder,
 };
 
 fn dirs(base: &TempDir) -> Dirs {
     Dirs {
         config: base.path().join("config/crema"),
         cache: base.path().join("cache/crema"),
+        data: base.path().join("data/crema"),
     }
 }
 
@@ -68,6 +69,11 @@ fn customized() -> Config {
             folder: Some(PathBuf::from("/exports/web")),
             name_pattern: NamePattern::parse("{date}-{name}").unwrap(),
             after: AfterExport::Reveal,
+            unknown: UnknownSettings::default(),
+        },
+        recognition: Recognition {
+            people: Some(PeopleModel::Large),
+            pets: true,
             unknown: UnknownSettings::default(),
         },
         unknown: UnknownSettings::default(),
@@ -127,6 +133,7 @@ fn defaults_are_what_the_app_starts_with() {
     assert_eq!(config.export.after, AfterExport::Nothing);
     assert_eq!(config.last_folder, None);
     assert_eq!(config.window, None);
+    assert!(!config.recognition.any(), "recognition is asked for first");
     let folder = default_export_folder().expect("a home directory");
     assert!(
         folder.ends_with("Pictures/Crema Exports"),
@@ -196,6 +203,9 @@ fn the_file_is_plain_toml_a_person_can_edit() {
         "[export.border]",
         "width = 35",
         "color = \"#336699\"",
+        "[recognition]",
+        "people = \"large\"",
+        "pets = true",
     ] {
         assert!(text.contains(expected), "{expected:?} missing from\n{text}");
     }
@@ -426,10 +436,16 @@ fn dirs_name_the_config_file_and_thumbnail_folder() {
         base.path().join("config/crema/config.toml")
     );
     assert_eq!(dirs.thumbs(), base.path().join("cache/crema/thumbs"));
+    let data = base.path().join("data/crema");
+    assert_eq!(dirs.models(), data.join("models"));
+    assert_eq!(dirs.sightings(), data.join("sightings"));
+    assert_eq!(dirs.people_file(), data.join("people.toml"));
 
     let system = Dirs::system().expect("a home directory");
     assert!(system.config.ends_with("crema"));
     assert!(system.cache.ends_with("crema"));
+    assert!(system.data.ends_with("crema"));
+    assert_ne!(system.data, system.cache, "a cleared cache keeps the names");
     assert_ne!(system.config, system.cache);
 }
 

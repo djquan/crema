@@ -5,37 +5,40 @@ use std::thread;
 use crema_library::{Config, ConfigLease};
 use iced::futures::channel::oneshot;
 
-enum Command {
-    Save(Box<Config>),
+enum Command<T> {
+    Save(Box<T>),
     Flush(oneshot::Sender<Result<(), String>>),
 }
 
-/// Saves the settings on its own thread. Snapshots that queue up during one save become a
-/// single save of the newest.
-pub struct ConfigWriter {
-    tx: Sender<Command>,
+/// Saves a file on its own thread, such as the settings. Versions that queue up during one
+/// save become a single save of the newest.
+pub struct LatestWriter<T> {
+    tx: Sender<Command<T>>,
 }
 
-impl ConfigWriter {
-    pub fn new(lease: ConfigLease, saved: impl Fn(Result<(), String>) + Send + 'static) -> Self {
+impl<T: Send + 'static> LatestWriter<T> {
+    pub fn new(
+        save: impl Fn(&T) -> Result<(), String> + Send + 'static,
+        saved: impl Fn(Result<(), String>) + Send + 'static,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
-            let mut latest: Option<Box<Config>> = None;
+            let mut latest: Option<Box<T>> = None;
             let mut result = Ok(());
             while let Ok(first) = rx.recv() {
                 let mut waiting = Vec::new();
                 let mut submitted = false;
                 for command in iter::once(first).chain(rx.try_iter()) {
                     match command {
-                        Command::Save(config) => {
-                            latest = Some(config);
+                        Command::Save(version) => {
+                            latest = Some(version);
                             submitted = true;
                         }
                         Command::Flush(reply) => waiting.push(reply),
                     }
                 }
-                if let Some(config) = &latest {
-                    result = config.save(lease.path()).map_err(|e| e.to_string());
+                if let Some(version) = &latest {
+                    result = save(version);
                 }
                 if submitted {
                     saved(result.clone());
@@ -48,14 +51,26 @@ impl ConfigWriter {
         Self { tx }
     }
 
-    pub fn submit(&self, config: Box<Config>) {
-        let _ = self.tx.send(Command::Save(config));
+    pub fn submit(&self, version: Box<T>) {
+        let _ = self.tx.send(Command::Save(version));
     }
 
     pub fn flush(&self) -> oneshot::Receiver<Result<(), String>> {
         let (tx, rx) = oneshot::channel();
         let _ = self.tx.send(Command::Flush(tx));
         rx
+    }
+}
+
+impl LatestWriter<Config> {
+    pub fn settings(
+        lease: ConfigLease,
+        saved: impl Fn(Result<(), String>) + Send + 'static,
+    ) -> Self {
+        LatestWriter::new(
+            move |config: &Config| config.save(lease.path()).map_err(|e| e.to_string()),
+            saved,
+        )
     }
 }
 
@@ -70,7 +85,7 @@ mod tests {
     fn the_latest_album_snapshot_is_durable_after_flush() {
         let dir = TempDir::new("ordered-settings");
         let path = dir.path().join("config.toml");
-        let writer = ConfigWriter::new(ConfigLease::acquire(&path).unwrap(), |_| {});
+        let writer = LatestWriter::settings(ConfigLease::acquire(&path).unwrap(), |_| {});
         let mut config = Config::default();
         for i in 0..40 {
             config
@@ -96,7 +111,7 @@ mod tests {
         let path = dir.path().join("config.toml");
         let (saved, observed) = mpsc::channel();
         let (release, released) = mpsc::channel();
-        let writer = ConfigWriter::new(ConfigLease::acquire(&path).unwrap(), move |result| {
+        let writer = LatestWriter::settings(ConfigLease::acquire(&path).unwrap(), move |result| {
             saved.send(result).unwrap();
             released.recv().unwrap();
         });
@@ -123,7 +138,7 @@ mod tests {
         let dir = TempDir::new("retry-settings");
         let parent = dir.path().join("settings");
         let path = parent.join("config.toml");
-        let writer = ConfigWriter::new(ConfigLease::acquire(&path).unwrap(), |_| {});
+        let writer = LatestWriter::settings(ConfigLease::acquire(&path).unwrap(), |_| {});
         std::fs::create_dir(&path).unwrap();
         let mut config = Config::default();
         config
@@ -154,7 +169,7 @@ mod tests {
         let path = dir.path().join("config.toml");
         let (saved, observed) = mpsc::channel();
         let (release, released) = mpsc::channel();
-        let writer = ConfigWriter::new(ConfigLease::acquire(&path).unwrap(), move |result| {
+        let writer = LatestWriter::settings(ConfigLease::acquire(&path).unwrap(), move |result| {
             saved.send(result).unwrap();
             released.recv().unwrap();
         });

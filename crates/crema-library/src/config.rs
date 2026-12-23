@@ -12,7 +12,7 @@ use crate::Organization;
 use crate::border::Border;
 use crate::export::NamePattern;
 use crate::scan::Root;
-use crate::{private_dir, stored_path};
+use crate::{Recognition, private_dir, stored_path};
 
 /// Where Crema keeps its own files: `<config>/config.toml` and `<cache>/thumbs/`. Production
 /// uses the platform directories; tests pass their own.
@@ -20,16 +20,19 @@ use crate::{private_dir, stored_path};
 pub struct Dirs {
     pub config: PathBuf,
     pub cache: PathBuf,
+    /// For what is neither a setting nor quickly made again: models, sightings, and names.
+    pub data: PathBuf,
 }
 
 impl Dirs {
-    /// `crema/` under the user's config and cache directories (`$XDG_CONFIG_HOME` and
-    /// `$XDG_CACHE_HOME` on Linux). `None` when the platform reports no home directory.
+    /// `crema/` under the user's config, cache, and data directories (`$XDG_CONFIG_HOME`,
+    /// `$XDG_CACHE_HOME`, and `$XDG_DATA_HOME` on Linux). `None` when the platform reports no home directory.
     pub fn system() -> Option<Dirs> {
         let base = directories::BaseDirs::new()?;
         Some(Dirs {
             config: base.config_dir().join("crema"),
             cache: base.cache_dir().join("crema"),
+            data: base.data_dir().join("crema"),
         })
     }
 
@@ -39,6 +42,18 @@ impl Dirs {
 
     pub fn thumbs(&self) -> PathBuf {
         self.cache.join("thumbs")
+    }
+
+    pub fn models(&self) -> PathBuf {
+        self.data.join("models")
+    }
+
+    pub fn sightings(&self) -> PathBuf {
+        self.data.join("sightings")
+    }
+
+    pub fn people_file(&self) -> PathBuf {
+        self.data.join("people.toml")
     }
 }
 
@@ -131,6 +146,7 @@ pub struct Config {
     /// Where the window was when the app last closed.
     pub window: Option<WindowPlacement>,
     pub export: ExportDefaults,
+    pub recognition: Recognition,
     #[serde(flatten)]
     pub unknown: UnknownSettings,
 }
@@ -151,6 +167,7 @@ impl Default for Config {
             thumbnail_size: 192,
             window: None,
             export: ExportDefaults::default(),
+            recognition: Recognition::default(),
             unknown: UnknownSettings::default(),
         }
     }

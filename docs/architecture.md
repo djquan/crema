@@ -59,7 +59,8 @@ Each kind of work has its own policy, because each has a different idea of what 
 | Viewer decode and render | Newest wins, older requests are dropped. The decoder also holds the picture last left and, read while nothing waits, the one likely to come next. It serves either only if the file's size and date still match | `mailbox.rs`, `workers.rs` |
 | Thumbnails | Priority pool, visible cells first, with light and heavy classes | `crema-library/src/pool.rs` |
 | Sidecar writes | Never dropped, batched by folder, retried on failure | `writer.rs` |
-| Settings writes | One writer that saves the newest queued snapshot, retains it for retry, and flushes it before normal exit | `config_writer.rs` |
+| Settings and names | One writer that saves the newest queued snapshot, retains it for retry, and flushes it before normal exit | `latest_writer.rs` |
+| Recognition | One thread owns what was seen. It looks at photos on a third of the cores, saves as it goes, and stops for a newer order | `recognizer.rs`, `crema-library/src/recognition.rs` |
 | Auto adjustment | Background analysis with bounded image statistics and trial renders; results apply only to the matching viewer session and request | `shell.rs`, `disk.rs`, `crema-pipeline/src/auto.rs` |
 | Export | A cancellable batch that publishes completed temps without replacing files, with exclusive streaming on filesystems without hard links | `crema-library/src/export.rs` |
 
@@ -77,11 +78,19 @@ Albums describe a collection across photos, so they live in `config.toml` rather
 
 `app/organization.rs` owns source changes, album dialogs, membership changes, and drag state. Removal recovery records the affected album and exact removed paths, then merges those paths into its current membership. That record is session-only and separate from photo edit history.
 
-`ConfigWriter` serializes snapshots through one channel so an older save cannot finish after a newer one. The writer retains the latest snapshot and retries it on flush. `Config::save` uses an atomic file write, and the shell waits for the flush before normal exit. Failures return to the reducer as messages for a visible retry.
+`LatestWriter` serializes snapshots through one channel so an older save cannot finish after a newer one. The writer retains the latest snapshot and retries it on flush. `Config::save` uses an atomic file write, and the shell waits for the flush before normal exit. Failures return to the reducer as messages for a visible retry.
 
 Unknown settings and album fields survive a save. An unsupported or invalid organization section is retained as raw TOML and protected from album changes. This protection is separate from the XMP edit-version lock. The last active source also lives in the organization section, and an explicit launch folder overrides it.
 
 The native folder picker runs as a shell effect through `rfd` 0.15.4. Its Linux XDG portal backend keeps the dependency tree free of C libraries.
+
+## Why recognition keeps names apart from what it saw
+
+What a model saw in a photo can be computed again. A name cannot. So `sightings.rs` keeps the first in append-only logs that may be deleted at any time, and `people.rs` keeps the second in a small TOML file that is written atomically and refused, not overwritten, when a newer Crema wrote it.
+
+A name points at places in photos, not at a model's numbers. Switching models, or deleting the sightings, therefore loses no names: `Cast::of` matches the confirmed places with whatever the current model finds there. Photos are known by their content, so a rename or a move keeps their names too.
+
+`Cast` is worked out from scratch each time, on the recognizer's thread. The reducer holds the latest one and never compares faces itself. While a name is being typed it holds back a new one, so that no card moves under the cursor.
 
 ## Why album dragging tracks event positions
 

@@ -26,6 +26,7 @@ use crate::grid::{self, Layout};
 use crate::keymap::{self, Action, KeySpec, Mods, Scope, Step};
 use crate::library::{Arrival, Library};
 use crate::panel::{Knob, Section};
+use crate::recognizer::{Heard, Order};
 use crate::selection::Selection;
 use crate::viewer::{
     Channel, Frame, Info, Panel, PanelLayout, Picker, Pointer, RenderJob, Viewer, ZoomTo,
@@ -41,6 +42,10 @@ mod keywording;
 mod organization;
 pub use organization::{AlbumEdit, AlbumSheet, RuleFlag, RuleRating};
 mod pasting;
+mod recognition;
+pub use recognition::{
+    Ask, Naming, PeoplePage, Recognizing, Who, cover, faces_shown, species_name, stranger_faces,
+};
 mod saving;
 mod trashing;
 use trashing::Trashing;
@@ -95,6 +100,7 @@ pub enum Route {
     Grid,
     Viewer(Box<Viewer>),
     Compare(Box<Compare>),
+    People(PeoplePage),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -107,6 +113,7 @@ pub enum Dialog {
     PasteSpecial(Box<PasteSheet>),
     /// The keyboard help overlay.
     Help,
+    Settings,
     /// The changes that could not be saved, with Retry; when quitting, also Quit Anyway.
     Unsaved,
     /// Quitting, albums and settings could not be written: Retry, or Quit Anyway.
@@ -426,6 +433,9 @@ pub enum Message {
     /// The notice with this serial has been up for its lifetime.
     NoticeExpired(u64),
     ShowScanWarnings,
+    Recognize(Ask),
+    /// Word from the recognizer.
+    Heard(Heard),
     ScrollHelp(f32),
     ScaleFactor(f32),
     /// A held key, one `keymap::held` names, came up.
@@ -649,6 +659,7 @@ pub enum Effect {
     CancelExport(u64),
     /// Show these files in the file manager.
     Reveal(Vec<PathBuf>),
+    Recognize(Order),
     /// Put the keyboard focus in the text field with this id.
     Focus(&'static str),
     Unfocus,
@@ -720,6 +731,7 @@ pub struct App {
     next_batch: u64,
     /// Batches started and not yet done, whose encoders hold temp files until they stop.
     exporting: BTreeSet<u64>,
+    pub(crate) recognition: Recognizing,
 }
 
 impl App {
@@ -802,6 +814,7 @@ impl App {
             keyword_entry: String::new(),
             next_batch: 0,
             exporting: BTreeSet::new(),
+            recognition: Recognizing::default(),
         };
         app.grid_size = app.expected_grid_size();
         let source = first
@@ -941,10 +954,18 @@ impl App {
                 effects.push(self.save());
                 effects
             }
-            Message::Refresh => self
-                .source
-                .clone()
-                .map_or_else(Vec::new, |source| self.open_source(source)),
+            Message::Refresh => {
+                self.look_is_due();
+                let who = self.recognition.who;
+                let effects = match self.source.clone() {
+                    Some(source) => self.open_source(source),
+                    None => Vec::new(),
+                };
+                self.recognition.who = who;
+                effects
+            }
+            Message::Recognize(ask) => self.ask(ask),
+            Message::Heard(heard) => self.heard(heard),
             Message::NewAlbum {
                 smart,
                 from_selection,
@@ -1076,6 +1097,7 @@ impl App {
                 if generation == self.scan_generation {
                     self.scanning = false;
                     self.note_missing_members();
+                    return self.look_for_new();
                 }
                 Vec::new()
             }
@@ -1330,8 +1352,10 @@ impl App {
             }
             Message::ThumbSize(size) => self.set_thumb_size(size),
             Message::SelectFolder(index) => {
-                if self.folder_index() == Some(index) || index >= self.config.roots.len() {
+                if index >= self.config.roots.len() {
                     Vec::new()
+                } else if self.folder_index() == Some(index) {
+                    self.leave_people()
                 } else {
                     let mut effects = self.open_folder(index);
                     effects.push(self.save());
@@ -1495,6 +1519,7 @@ impl App {
             (None, Route::Viewer(viewer)) if viewer.crop.is_some() => Scope::Crop,
             (None, Route::Viewer(_)) => Scope::Viewer,
             (None, Route::Compare(_)) => Scope::Compare,
+            (None, Route::People(_)) => Scope::People,
         }
     }
 
@@ -1510,21 +1535,21 @@ impl App {
     pub fn viewer(&self) -> Option<&Viewer> {
         match &self.route {
             Route::Viewer(viewer) => Some(viewer),
-            Route::Grid | Route::Compare(_) => None,
+            Route::Grid | Route::Compare(_) | Route::People(_) => None,
         }
     }
 
     pub(crate) fn viewer_mut(&mut self) -> Option<&mut Viewer> {
         match &mut self.route {
             Route::Viewer(viewer) => Some(viewer),
-            Route::Grid | Route::Compare(_) => None,
+            Route::Grid | Route::Compare(_) | Route::People(_) => None,
         }
     }
 
     /// The viewer sessions on screen, whose decodes and renders are still wanted.
     pub fn live_sessions(&self) -> Vec<u64> {
         match &self.route {
-            Route::Grid => Vec::new(),
+            Route::Grid | Route::People(_) => Vec::new(),
             Route::Viewer(viewer) => vec![viewer.session],
             Route::Compare(compare) => vec![compare.left.session, compare.right.session],
         }
@@ -1533,7 +1558,7 @@ impl App {
     /// Whatever the viewer or compare shows is decoded and on screen at full quality.
     pub fn settled(&self) -> bool {
         match &self.route {
-            Route::Grid => false,
+            Route::Grid | Route::People(_) => false,
             Route::Viewer(viewer) => viewer.settled(),
             Route::Compare(compare) => compare.settled(),
         }
@@ -1652,6 +1677,7 @@ impl App {
             effects.extend(self.open_source(source));
         }
         effects.push(self.save());
+        effects.extend(self.look());
         effects
     }
 
@@ -1671,6 +1697,7 @@ impl App {
                 let rows = layout.visible_rows(self.scroll_y, self.grid_size.height, count);
                 layout.indices(rows, count)
             }
+            Route::People(_) => 0..0,
             Route::Viewer(viewer) => match self.library.position(viewer.asset) {
                 Some(focus) => crate::viewer::film_range(focus, count, self.main_width()),
                 None => 0..0,
@@ -1712,6 +1739,7 @@ impl App {
             return Vec::new();
         }
         let mut effects = self.close_folder();
+        self.recognition.who = None;
         if let ActiveSource::Folder(path) = &source {
             self.config.last_folder = Some(path.clone());
         }
@@ -1869,6 +1897,7 @@ impl App {
         self.library
             .requery(&self.config.last_query, rules.as_ref(), |asset| {
                 source.is_none_or(|s| self.config.organization.contains(s, asset))
+                    && self.recognition.shows(asset.primary().path())
                     && !(reads_metadata && self.unknown_metadata.contains(&asset.id()))
             });
         let shown = self.library.shown();
@@ -2140,6 +2169,9 @@ impl App {
                 None => Vec::new(),
             },
             Action::Close => {
+                if let Some(effects) = self.back_to_everyone() {
+                    return effects;
+                }
                 let mut effects = self.close_viewer();
                 effects.extend(self.reveal_focus());
                 effects.extend(self.refresh_thumbs());
@@ -2174,7 +2206,7 @@ impl App {
                     self.dialog = Some(Dialog::AddToAlbum { query });
                     id.map_or_else(Vec::new, |id| self.add_to_album(id))
                 }
-                Some(Dialog::Help | Dialog::ScanWarnings) | None => Vec::new(),
+                Some(Dialog::Help | Dialog::Settings | Dialog::ScanWarnings) | None => Vec::new(),
             },
             Action::Cancel => match self.dialog.take() {
                 Some(Dialog::Export(sheet)) => self.cancel_export(sheet),
@@ -2184,6 +2216,7 @@ impl App {
                     Dialog::Trash(_)
                     | Dialog::PasteSpecial(_)
                     | Dialog::Help
+                    | Dialog::Settings
                     | Dialog::ScanWarnings
                     | Dialog::Album(_)
                     | Dialog::FolderSettings { .. }

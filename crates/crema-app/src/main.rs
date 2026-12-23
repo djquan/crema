@@ -16,6 +16,8 @@ const USAGE: &str = "usage: crema-app [folder...]
 environment:
   CREMA_CONFIG_DIR   use this config directory instead of the platform one
   CREMA_CACHE_DIR    use this cache directory instead of the platform one
+  CREMA_DATA_DIR     use this directory for names and recognition models instead of the
+                     platform one
   CREMA_WINDOW       initial window size, WIDTHxHEIGHT
   CREMA_SCREENSHOT   play CREMA_SCRIPT, save a PNG of the window here, and exit
   CREMA_SCRIPT       steps: wait-scan wait-thumbs wait-writes wait:MS key:[shift+|cmd+]KEY
@@ -34,7 +36,11 @@ environment:
                      quit unsaved scan-warnings curve-channel:rgb|red|green|blue
                      curve:X:Y=X:Y curve-remove:X:Y wb-auto pick:wb|hsl click-image:X:Y
                      type-search:TEXT type-folder:PATH add-folder
-                     export:keep|stop-and-quit";
+                     export:keep|stop-and-quit
+                     settings recognize:people=small|large|off recognize:pets=on|off
+                     recognize:download|delete wait-recognize people wait-faces
+                     people-name:N=NAME people-type:N=NAME people-open:NAME people-show:NAME
+                     people-confirm:NAME people-rename:NAME people-dump:PATH";
 
 fn main() -> ExitCode {
     crema_io::silence_contained_panics();
@@ -67,13 +73,15 @@ fn run() -> Result<(), String> {
     let config_dir = dir("CREMA_CONFIG_DIR", |d| d.config.clone());
     let cache_dir = dir("CREMA_CACHE_DIR", |d| d.cache.clone())
         .ok_or("no home directory for the thumbnail cache; set CREMA_CACHE_DIR")?;
-    let config_file = config_dir.map(|d| {
-        Dirs {
-            config: d,
-            cache: cache_dir.clone(),
-        }
-        .config_file()
-    });
+    let data_dir = dir("CREMA_DATA_DIR", |d| d.data.clone())
+        .ok_or("no home directory for names and models; set CREMA_DATA_DIR")?;
+    let has_config = config_dir.is_some();
+    let dirs = Dirs {
+        config: config_dir.unwrap_or_default(),
+        cache: cache_dir,
+        data: data_dir,
+    };
+    let config_file = has_config.then(|| dirs.config_file());
     let config_lease = config_file
         .as_deref()
         .map(ConfigLease::acquire)
@@ -116,11 +124,7 @@ fn run() -> Result<(), String> {
     let options = Options {
         open,
         config_lease,
-        thumbs: Dirs {
-            config: PathBuf::new(),
-            cache: cache_dir,
-        }
-        .thumbs(),
+        dirs,
         window: size,
         script,
         notice,

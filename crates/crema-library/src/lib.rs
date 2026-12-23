@@ -21,6 +21,7 @@ pub use config::{
     AfterExport, Config, ConfigError, ConfigLease, Dirs, ExportDefaults, ExportKind, Loaded,
     MetadataPolicy, UnknownSettings, WindowPlacement, default_export_folder,
 };
+pub use crema_vision::Species;
 pub use export::{
     ExportItem, ExportSettings, NameFields, NamePattern, PatternError, contained, develop,
     export_batch, extension, write_new,
@@ -28,7 +29,10 @@ pub use export::{
 pub use models::{ModelError, ModelFile, ModelStore, PET_FILES, PeopleModel, Recognition};
 pub use people::{Being, People, PeopleError, Person, PersonId, Spot};
 pub use pool::{JobPanicked, PoolResults, PriorityPool, Work, panic_message, thumb_workers};
-pub use recognition::{Cast, Index, Known, Progress, Stranger, look_through};
+pub use recognition::{
+    Cast, EyesError, Index, Known, Progress, Stranger, cut_out, look_through, open_eyes, photos,
+    unseen,
+};
 pub use scan::{
     BATCH_ASSETS, DirBatch, Listing, Problem, Root, ScanWarning, Scanned, Walk, asset_of, scan,
     walk,

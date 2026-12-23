@@ -81,7 +81,7 @@ The Auto tests assert rendered pixels, bounds, crop and white balance context, r
 
 Build `crema-app` before running `scripts/organization-check.sh`. The script defaults to `target/debug/crema-app`, needs Python 3.11 or newer for `tomllib`, and copies `fixtures/raw/IMG_4002.JPG` into a temporary library. It prints the directory containing its logs, screenshots, and config. Its scripted album operations exercise the reducer and persistence, not native pointer dragging or the folder picker.
 
-The organization tests are in `crates/crema-library/tests/organization.rs`, `crates/crema-library/tests/config.rs`, `crates/crema-app/src/app/tests/organization.rs`, and `crates/crema-app/src/config_writer.rs`. They cover saved definitions, protected unknown formats, missing members, source changes, picker behavior, and write failures. `crates/crema-app/src/widget.rs` also tests real Iced widget dispatch, including batched pointer events, scroll clipping, cursor masks, and touch after mouse motion.
+The organization tests are in `crates/crema-library/tests/organization.rs`, `crates/crema-library/tests/config.rs`, `crates/crema-app/src/app/tests/organization.rs`, and `crates/crema-app/src/latest_writer.rs`. They cover saved definitions, protected unknown formats, missing members, source changes, picker behavior, and write failures. `crates/crema-app/src/widget.rs` also tests real Iced widget dispatch, including batched pointer events, scroll clipping, cursor masks, and touch after mouse motion.
 
 When changing drag handling or upgrading Iced, also check the native app on disposable photo copies with isolated config and cache directories:
 
@@ -110,10 +110,10 @@ For an icon change, unpack `assets/crema.icns` with `iconutil -c iconset -o <new
 
 ## Drive the app from a script
 
-`CREMA_SCRIPT` plays a list of steps in the real window, and `CREMA_SCREENSHOT` saves a PNG and exits. Point the config and cache elsewhere so a run leaves your settings alone:
+`CREMA_SCRIPT` plays a list of steps in the real window, and `CREMA_SCREENSHOT` saves a PNG and exits. Point the config, cache, and data elsewhere so a run leaves your settings alone:
 
 ```bash
-CREMA_CONFIG_DIR=/tmp/c CREMA_CACHE_DIR=/tmp/k CREMA_WINDOW=1280x860 \
+CREMA_CONFIG_DIR=/tmp/c CREMA_CACHE_DIR=/tmp/k CREMA_DATA_DIR=/tmp/d CREMA_WINDOW=1280x860 \
     CREMA_SCREENSHOT=/tmp/grid.png CREMA_SCRIPT="wait-scan wait-thumbs" \
     ./target/release/crema-app <folder>
 ```
@@ -132,7 +132,18 @@ Run `crema-app --help` for the general steps. Organization steps are listed belo
 | `smart-prefix:TEXT`, `smart-keyword:PATH` | Set the filename prefix or add a keyword rule |
 | `organization-dump:PATH` | Write the active source, roots, album definitions, and scan warnings |
 
-Follow source changes with `wait-scan`, metadata writes with `wait-writes`, and screenshot preparation with `wait-thumbs`.
+| `settings`, `recognize:people=small\|large\|off`, `recognize:pets=on\|off` | Open Settings, or turn recognition on or off |
+| `recognize:download`, `recognize:delete` | Download the models from the network, or delete them and what was seen |
+| `people`, `people-open:NAME`, `people-show:NAME` | Open the page, open someone, or show their photos |
+| `people-name:N=NAME`, `people-type:N=NAME` | Name the Nth stranger from zero, or only type the name |
+| `people-confirm:NAME`, `people-rename:NAME` | Confirm every match, or rename whoever is open |
+| `people-dump:PATH` | Write everyone named, the strangers, and the animals, with counts |
+
+Follow recognition with `wait-recognize`, and use `wait-faces` before a screenshot of the page. Follow source changes with `wait-scan`, metadata writes with `wait-writes`, and screenshot preparation with `wait-thumbs`.
+
+## Check a change to recognition
+
+The tests run without the models, on made-up networks and recorded sightings, so they do not show whether a face is recognized. After changing `crema-vision`, a model, or a threshold in `crema-library/src/recognition.rs`, also run the app on a folder with several photos each of a few people, using the steps above, and look at the groups. The figures in [Find people and pets](recognition.md) must be measured again when a model or a threshold changes.
 
 ## Check a change to HEIC decoding
 

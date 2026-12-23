@@ -119,6 +119,7 @@ pub(super) fn background(message: &Message) -> bool {
             | Message::Exported { .. }
             | Message::ExportDone { .. }
             | Message::NoticeExpired(_)
+            | Message::Heard(_)
             | Message::Closing
     )
 }

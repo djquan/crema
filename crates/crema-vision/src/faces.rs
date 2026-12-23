@@ -20,10 +20,10 @@ const STEP: u32 = 32;
 const STRIDES: [usize; 3] = [8, 16, 32];
 const LEAST_SCORE: f32 = 0.7;
 const MOST_OVERLAP: f32 = 0.3;
-/// Narrower faces, in picture pixels, hold too little to recognise.
+/// Narrower faces, in picture pixels, hold too little to recognize.
 const LEAST_WIDTH: f32 = 32.0;
 
-/// The side of the picture a recogniser takes, and where it expects the eyes, the nose, and
+/// The side of the picture a recognizer takes, and where it expects the eyes, the nose, and
 /// the corners of the mouth in it.
 const SIDE: u32 = 112;
 const LANDMARKS: [[f32; 2]; 5] = [
@@ -34,7 +34,7 @@ const LANDMARKS: [[f32; 2]; 5] = [
     [70.7299, 92.2041],
 ];
 
-/// Which recogniser a file holds. They differ in how they take their pixels.
+/// Which recognizer a file holds. They differ in how they take their pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FaceModel {
     /// Small and fast, 128 values a face.

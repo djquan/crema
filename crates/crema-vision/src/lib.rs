@@ -82,21 +82,21 @@ pub struct Sighting {
     /// How sure the detector is, 0 to 1.
     pub score: f32,
     /// What tells this individual from others. `None` for an animal known only by species,
-    /// and for a face too small to recognise.
+    /// and for a face too small to recognize.
     pub embedding: Option<Embedding>,
 }
 
-/// The bytes of the models for people: the detector and the recogniser.
+/// The bytes of the models for people: the detector and the recognizer.
 pub struct PeopleModels {
     pub detector: Vec<u8>,
-    pub recogniser: Vec<u8>,
-    pub recogniser_kind: FaceModel,
+    pub recognizer: Vec<u8>,
+    pub recognizer_kind: FaceModel,
 }
 
-/// The bytes of the models for animals: the detector and the recogniser of cats and dogs.
+/// The bytes of the models for animals: the detector and the recognizer of cats and dogs.
 pub struct PetModels {
     pub detector: Vec<u8>,
-    pub recogniser: Vec<u8>,
+    pub recognizer: Vec<u8>,
 }
 
 /// The loaded models. Holds up to half a gigabyte, so load it for a batch and drop it after.
@@ -117,7 +117,7 @@ impl Eyes {
             .map(|m| {
                 Ok::<_, VisionError>((
                     faces::Finder::load(&m.detector)?,
-                    faces::Reader::load(m.recogniser_kind, m.recogniser)?,
+                    faces::Reader::load(m.recognizer_kind, m.recognizer)?,
                 ))
             })
             .transpose()?;
@@ -125,7 +125,7 @@ impl Eyes {
             .map(|m| {
                 Ok::<_, VisionError>((
                     animals::Finder::load(m.detector)?,
-                    pets::Reader::load(m.recogniser)?,
+                    pets::Reader::load(m.recognizer)?,
                 ))
             })
             .transpose()?;

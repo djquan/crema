@@ -878,6 +878,7 @@ dependencies = [
  "crema-io",
  "crema-library",
  "crema-pipeline",
+ "crema-vision",
  "iced",
  "image",
  "rfd",
