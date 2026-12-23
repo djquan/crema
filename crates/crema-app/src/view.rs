@@ -739,7 +739,12 @@ impl App {
         } else if let Some(Quit::Saving) = self.quit() {
             format!("Saving {}…", changes(self.writes_pending()))
         } else if self.scanning {
-            format!("Scanning… {}", crate::app::thousands(self.library.total()))
+            let scanning = format!("Scanning… {}", crate::app::thousands(self.library.total()));
+            let words: Vec<String> = [scanning]
+                .into_iter()
+                .chain(self.measuring_words())
+                .collect();
+            words.join("; ")
         } else if let Some(words) = self.measuring_words() {
             words
         } else if self.recognition.is_looking() || self.recognition.download.is_some() {

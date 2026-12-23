@@ -800,7 +800,7 @@ fn a_folder_of_more_photos_than_a_pass_takes_is_looked_at_in_part_and_says_so() 
     };
     assert_eq!(photos.len(), super::super::culling::MOST_PHOTOS);
     let words = app.notice_words().unwrap();
-    assert!(words.contains("first 10,000 of 10,050"), "{words}");
+    assert!(words.contains("Looking at 10,000 of 10,050"), "{words}");
 }
 
 #[test]
@@ -881,7 +881,87 @@ fn the_pass_tells_how_far_it_is_and_how_it_ended() {
         turn,
         result: Err("no room".into()),
     }));
-    assert_eq!(h.app.culling.pass, Pass::Failed("no room".into()));
+    assert_eq!(h.app.culling.pass, Pass::Failed(end, "no room".into()));
+}
+
+#[test]
+fn a_page_with_bursts_says_how_many_photos_could_not_be_measured() {
+    let mut h = bursting(two_bursts());
+    let turn = turn(&h);
+    let mut at = Progress {
+        done: 3,
+        total: 6,
+        failed: 1,
+    };
+    h.send(Message::Culled(culler::Heard::Measuring {
+        turn,
+        progress: at,
+    }));
+    assert_eq!(
+        h.app.measuring_words().as_deref(),
+        Some("Measuring… 3 of 6; 1 photo could not be measured")
+    );
+    (at.done, at.failed) = (6, 2);
+    h.send(Message::Culled(culler::Heard::Measured {
+        turn,
+        result: Ok(at),
+    }));
+    assert_eq!(
+        h.app.measuring_words().as_deref(),
+        Some("2 photos could not be measured")
+    );
+    h.key("Escape");
+    assert_eq!(h.app.measuring_words(), None, "the grid is not about them");
+}
+
+#[test]
+fn a_pass_that_fails_partway_keeps_the_bursts_found_and_says_that_it_stopped() {
+    let mut h = bursting(two_bursts());
+    let turn = turn(&h);
+    let progress = Progress {
+        done: 3,
+        total: 6,
+        failed: 0,
+    };
+    h.send(Message::Culled(culler::Heard::Measuring { turn, progress }));
+    h.send(Message::Culled(culler::Heard::Measured {
+        turn,
+        result: Err("no space left".into()),
+    }));
+    assert_eq!(h.app.culling.groups.len(), 2);
+    assert_eq!(
+        h.app.measuring_words().as_deref(),
+        Some("Measuring stopped at 3 of 6")
+    );
+    let words = h.app.notice_words().unwrap();
+    assert!(
+        words.contains("some may be missing: no space left"),
+        "{words}"
+    );
+}
+
+#[test]
+fn a_burst_found_above_leaves_the_one_being_read_where_it_was() {
+    let mut h = Harness::generated(&NAMES);
+    h.send(Message::Scrolled {
+        offset_y: 0.0,
+        viewport: Size::new(1000.0, 200.0),
+    });
+    h.key("g");
+    tell(&mut h, vec![burst(&[3, 4, 5], Verdict::Suggest(1))]);
+    let on_screen = |h: &Harness| {
+        let (group, _) = h.app.culling.place(h.id("d.jpg")).unwrap();
+        h.app.shelf().top(group) - h.app.scroll_y
+    };
+    h.send(Message::ScrollTo(60.0));
+    let was = on_screen(&h);
+    assert!(was < 0.0, "scrolled into it: {was}");
+    let mut found = vec![burst(&[0, 1, 2], Verdict::Suggest(1))];
+    found.push(burst(&[3, 4, 5], Verdict::Suggest(1)));
+    tell(&mut h, found);
+    assert_eq!(h.app.culling.groups.len(), 2);
+    assert_eq!(on_screen(&h), was);
+    assert_eq!(focused(&h), "d.jpg");
 }
 
 #[test]
@@ -1152,6 +1232,66 @@ fn a_folder_without_bursts_says_so_once_it_has_looked() {
     s.measure();
     assert!(s.h.app.culling.groups.is_empty());
     assert!(matches!(s.h.app.culling.pass, Pass::Done(at) if at.done == 2));
+}
+
+#[test]
+fn photos_that_arrive_while_the_page_is_open_join_the_pass() {
+    let sharp = shoot::scene(1);
+    let photo = |s: &Shoot, name: &str, picture: &RgbImage, subsec: &str| {
+        let bytes = shoot::jpeg(picture, "2026:10:04 08:04:58", subsec);
+        fs::write(s.h.path(name), bytes).unwrap();
+    };
+    let mut s = Shoot::new(&[
+        ("1.jpg", sharp.clone(), "2026:10:04 08:04:58.1"),
+        (
+            "2.jpg",
+            imageops::blur(&sharp, 2.0),
+            "2026:10:04 08:04:58.2",
+        ),
+    ]);
+    s.h.key("g");
+    photo(&s, "0.jpg", &imageops::blur(&sharp, 3.0), "0");
+    s.h.rescan();
+    assert_eq!(s.h.culls.len(), 1, "a running pass is not started over");
+    s.measure();
+    assert_eq!(s.suggested(), [Some("1.jpg")]);
+    assert_eq!(s.h.culls.len(), 1, "it ended, so the next one starts");
+    assert!(!s.h.app.bursts_settled());
+    s.measure();
+    let frames = |s: &Shoot| page(&s.h);
+    assert_eq!(frames(&s), [["0.jpg", "1.jpg", "2.jpg"]]);
+    assert_eq!(s.suggested(), [Some("1.jpg")]);
+    assert!(s.h.culls.is_empty(), "nothing else arrived");
+    assert!(s.h.app.bursts_settled());
+
+    photo(&s, "3.jpg", &sharp, "3");
+    s.h.rescan();
+    assert_eq!(s.h.culls.len(), 1, "with no pass running it starts at once");
+    assert_eq!(frames(&s), [["0.jpg", "1.jpg", "2.jpg"]], "until told more");
+    s.measure();
+    assert_eq!(frames(&s), [["0.jpg", "1.jpg", "2.jpg", "3.jpg"]]);
+}
+
+#[test]
+fn a_page_over_selected_photos_does_not_take_in_those_that_arrive() {
+    let mut h = Harness::generated(&NAMES);
+    h.key("cmd+a");
+    h.key("g");
+    let total = 6;
+    let turn = turn(&h);
+    let end = Progress {
+        done: total,
+        total,
+        failed: 0,
+    };
+    h.send(Message::Culled(culler::Heard::Measured {
+        turn,
+        result: Ok(end),
+    }));
+    fs::copy(h.path("a.jpg"), h.path("g.jpg")).unwrap();
+    h.rescan();
+    assert_eq!(h.app.library.total(), 7);
+    assert_eq!(h.culls.len(), 1);
 }
 
 #[test]

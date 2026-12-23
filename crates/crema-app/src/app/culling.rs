@@ -27,7 +27,8 @@ pub enum Pass {
     Idle,
     Measuring(Progress),
     Done(Progress),
-    Failed(String),
+    /// It stopped this far for this reason.
+    Failed(Progress, String),
 }
 
 /// One burst: its frames in the order they were shot, and what was found of them.
@@ -43,6 +44,8 @@ pub struct Culling {
     pub(crate) turn: u64,
     /// The photos the pass was asked about, in grid order.
     scope: Vec<AssetId>,
+    /// The page is about all the grid shows, so photos that arrive join it.
+    whole: bool,
     pub(crate) pass: Pass,
     pub(crate) groups: Vec<Group>,
     /// The grid as it was when the page opened, put back when it closes.
@@ -78,21 +81,28 @@ impl App {
         matches!(self.route, Route::Cull)
     }
 
-    /// What the status bar says while the page measures photos.
+    /// What the status bar says of the photos the page is about: how far measuring is, or
+    /// where it stopped, and how many photos could not be measured.
     pub(crate) fn measuring_words(&self) -> Option<String> {
-        match (&self.culling.pass, self.bursts_page()) {
-            (Pass::Measuring(at), true) => Some(format!(
-                "Measuring… {} of {}",
-                thousands(at.done),
-                thousands(at.total)
-            )),
-            _ => None,
+        if !self.bursts_page() {
+            return None;
         }
+        let far = |at: &Progress| format!("{} of {}", thousands(at.done), thousands(at.total));
+        let (going, failed) = match &self.culling.pass {
+            Pass::Idle => return None,
+            Pass::Measuring(at) => (Some(format!("Measuring… {}", far(at))), at.failed),
+            Pass::Done(at) => (None, at.failed),
+            Pass::Failed(at, _) => (Some(format!("Measuring stopped at {}", far(at))), at.failed),
+        };
+        let failed = (failed > 0).then(|| not_measured(failed));
+        let words: Vec<String> = going.into_iter().chain(failed).collect();
+        (!words.is_empty()).then(|| words.join("; "))
     }
 
     /// Whether the page has nothing left to measure. Anywhere else there is nothing to wait for.
     pub(crate) fn bursts_settled(&self) -> bool {
-        !self.bursts_page() || matches!(self.culling.pass, Pass::Done(_) | Pass::Failed(_))
+        let over = matches!(self.culling.pass, Pass::Done(_) | Pass::Failed(..));
+        !self.bursts_page() || (over && !self.scanning)
     }
 
     /// The shelf the page lays its bursts out on.
@@ -111,46 +121,90 @@ impl App {
             return Vec::new();
         }
         let picked = self.selection.in_order(self.library.shown());
-        let mut wanted = if picked.len() > 1 {
-            picked
-        } else {
+        let whole = picked.len() < 2;
+        let mut wanted = if whole {
             self.library.shown().to_vec()
+        } else {
+            picked
         };
         let all = wanted.len();
         wanted.truncate(MOST_PHOTOS);
-        let (scope, photos): (Vec<AssetId>, Vec<Asset>) = wanted
-            .into_iter()
-            .filter_map(|id| Some((id, self.library.asset(id)?.clone())))
-            .unzip();
         self.culling = Culling {
-            turn: self.culling.turn + 1,
-            pass: Pass::Measuring(Progress {
-                total: scope.len(),
-                ..Progress::default()
-            }),
-            scope,
+            turn: self.culling.turn,
+            whole,
             grid: Some((self.scroll_y, std::mem::take(&mut self.selection))),
             ..Culling::default()
         };
         self.route = Route::Cull;
         self.scroll_y = 0.0;
         if all > MOST_PHOTOS {
-            self.tell(
-                Severity::Warning,
-                format!(
-                    "Looking at the first {} of {} photos. Select some to look at others.",
-                    thousands(MOST_PHOTOS),
-                    thousands(all)
-                ),
-            );
+            self.tell_of_most(all);
         }
-        let mut effects = vec![Effect::Cull(Order::Measure {
+        let mut effects = vec![self.measure(wanted)];
+        effects.extend(self.refresh_thumbs());
+        effects
+    }
+
+    fn tell_of_most(&mut self, all: usize) {
+        self.tell(
+            Severity::Warning,
+            format!(
+                "Looking at {} of {} photos. Select some to look at others.",
+                thousands(MOST_PHOTOS),
+                thousands(all)
+            ),
+        );
+    }
+
+    /// Orders a pass over `wanted`, in place of any that runs. What is on the page stays
+    /// until the pass tells more.
+    fn measure(&mut self, wanted: Vec<AssetId>) -> Effect {
+        let (scope, photos): (Vec<AssetId>, Vec<Asset>) = wanted
+            .into_iter()
+            .filter_map(|id| Some((id, self.library.asset(id)?.clone())))
+            .unzip();
+        self.culling.turn += 1;
+        self.culling.pass = Pass::Measuring(Progress {
+            total: scope.len(),
+            ..Progress::default()
+        });
+        self.culling.scope = scope;
+        Effect::Cull(Order::Measure {
             turn: self.culling.turn,
             photos,
             recognition: self.config.recognition.clone(),
-        })];
-        effects.extend(self.refresh_thumbs());
-        effects
+        })
+    }
+
+    /// Orders another pass when photos arrived since the last one was ordered, and none
+    /// runs. What was measured before is kept, so it costs little for those.
+    pub(super) fn measure_arrivals(&mut self) -> Vec<Effect> {
+        let culling = &self.culling;
+        if culling.grid.is_none() || !culling.whole || matches!(culling.pass, Pass::Measuring(_)) {
+            return Vec::new();
+        }
+        let known = self.held_for_bursts();
+        let room = MOST_PHOTOS.saturating_sub(known.len());
+        let shown = self.library.shown();
+        let new: HashSet<AssetId> = shown
+            .iter()
+            .copied()
+            .filter(|id| !known.contains(id))
+            .take(room)
+            .collect();
+        if new.is_empty() {
+            return Vec::new();
+        }
+        let all = shown.len();
+        let wanted: Vec<AssetId> = shown
+            .iter()
+            .copied()
+            .filter(|id| known.contains(id) || new.contains(id))
+            .collect();
+        if wanted.len() < all {
+            self.tell_of_most(all);
+        }
+        vec![self.measure(wanted)]
     }
 
     /// Leaves the page for the grid, as it was.
@@ -270,28 +324,66 @@ impl App {
                     })
                     .collect();
                 found.sort_by_key(|&(first, _)| first);
+                let reading = self.first_burst_seen();
                 self.culling.groups = found.into_iter().map(|(_, group)| group).collect();
                 self.drop_gone_frames();
                 if !self.bursts_page() {
                     return Vec::new();
                 }
-                let mut effects = match self.burst_focus() {
-                    Some(_) => Vec::new(),
-                    None => self.focus_first(),
-                };
+                let mut effects = self.keep_reading(reading);
+                if self.burst_focus().is_none() {
+                    effects.extend(self.focus_first());
+                }
                 effects.extend(self.keep_scroll_in_range());
                 effects.extend(self.refresh_thumbs());
                 effects
             }
-            Heard::Measured { turn, result } if self.current_pass(turn) => {
-                self.culling.pass = match result {
-                    Ok(progress) => Pass::Done(progress),
-                    Err(reason) => Pass::Failed(reason),
-                };
-                Vec::new()
-            }
+            Heard::Measured { turn, result } if self.current_pass(turn) => match result {
+                Ok(progress) => {
+                    self.culling.pass = Pass::Done(progress);
+                    self.measure_arrivals()
+                }
+                Err(reason) => {
+                    let at = match self.culling.pass {
+                        Pass::Measuring(at) | Pass::Done(at) => at,
+                        _ => Progress::default(),
+                    };
+                    self.tell(
+                        Severity::Error,
+                        format!("Measuring for bursts stopped, so some may be missing: {reason}"),
+                    );
+                    self.culling.pass = Pass::Failed(at, reason);
+                    Vec::new()
+                }
+            },
             _ => Vec::new(),
         }
+    }
+
+    /// The first frame of the burst at the top of the screen, and how far below the top of
+    /// the screen that burst starts.
+    fn first_burst_seen(&self) -> Option<(AssetId, f32)> {
+        let shelf = self.shelf();
+        let group = shelf.visible(self.scroll_y, self.grid_size.height).start;
+        let first = *self.culling.groups.get(group)?.frames.first()?;
+        Some((first, shelf.top(group) - self.scroll_y))
+    }
+
+    /// Scrolls so that the burst being read stays where it was when others came in above.
+    /// At the top of the page there is nothing above to keep out of the way.
+    fn keep_reading(&mut self, reading: Option<(AssetId, f32)>) -> Vec<Effect> {
+        let Some((id, below)) = reading.filter(|_| self.scroll_y > 0.0) else {
+            return Vec::new();
+        };
+        let Some((group, _)) = self.culling.place(id) else {
+            return Vec::new();
+        };
+        let y = (self.shelf().top(group) - below).clamp(0.0, self.scroll_end());
+        if y == self.scroll_y {
+            return Vec::new();
+        }
+        self.scroll_y = y;
+        vec![Effect::ScrollTo(y)]
     }
 
     fn current_pass(&self, turn: u64) -> bool {
@@ -527,6 +619,15 @@ impl App {
     pub(crate) fn burst_range(&self) -> Range<usize> {
         self.shelf().visible(self.scroll_y, self.grid_size.height)
     }
+}
+
+/// How many photos the page could not judge, in words.
+pub(crate) fn not_measured(count: usize) -> String {
+    let photos = match count {
+        1 => "1 photo".to_owned(),
+        _ => format!("{} photos", thousands(count)),
+    };
+    format!("{photos} could not be measured")
 }
 
 /// What the page says under a frame, and whether it is the suggested one. `None` for a frame

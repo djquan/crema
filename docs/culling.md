@@ -4,7 +4,7 @@ After a shoot, the Bursts page shows each run of shots as one group, suggests th
 
 ## Use it
 
-Press `G` in the grid, or click **Bursts**. The page covers the photos the grid shows, or only the selected photos when you have selected two or more. It measures them in the background and fills in as it goes. The status bar shows how far it is, and you can keep working. Measuring a photo happens once: the numbers are kept by the photo's content, so closing the page, quitting, or renaming a file costs nothing, and a photo you edit on disk is measured again.
+Press `G` in the grid, or click **Bursts**. The page covers the photos the grid shows, and those that arrive while it is open, or only the selected photos when you have selected two or more. It measures them in the background and fills in as it goes. The status bar shows how far it is, and you can keep working. Measuring a photo happens once: the numbers are kept by the photo's content, so closing the page, quitting, or renaming a file costs nothing, and a photo you edit on disk is measured again.
 
 The photos stay on the page until you leave it, whatever the grid's quick filter says: a frame you reject while the grid shows picks only keeps its tile and the keyboard. Every key, and Trash in the status bar, acts on the frame in focus, and does nothing while the page has no burst.
 
@@ -16,7 +16,7 @@ Each burst is a card of tiles larger than the grid's. Under a tile:
 - **Too close to call** marks frames that cannot be told apart. When the sharpest frames tie, the burst suggests nothing.
 - **Preview too small to judge**, **Nothing sharp enough to judge**, and **No face to judge here** say why a frame was left out.
 
-Photos shot alone do not show. A page with no bursts says whether it is still measuring, or how many photos could not be measured.
+Photos shot alone do not show. A page with no bursts says whether it is still measuring or photos are still coming in. The status bar says how many photos could not be measured, with bursts on the page or without, and a pass that fails partway keeps the bursts it found and says where it stopped and why. Bursts found above the one you are reading do not move it.
 
 | Key | Action |
 | --- | --- |
@@ -41,7 +41,7 @@ Scripts can drive it with `key:g`, `wait-bursts`, and `bursts-dump:PATH`.
 
 A photo joins a burst when it follows the previous frame of the same camera by 2 seconds or less, has the same size, and looks alike: a sketch of its brightness and color has to correlate at 0.85 or more with that of the previous frame. It also has to show the view of the first frame of the burst, moved by at most an eighth of the picture. That cuts a slow pan, where each view is like the one before it and the last shares nothing with the first, into several bursts, and keeps a burst held by hand whole. Views of plain sky or a plain wall look alike however far apart they are, so a pan across one can still be one burst. Time and likeness are both needed. Time alone would join two scenes shot a second apart, and likeness alone would join the same scene hours apart. The capture time includes the thousandths of a second the camera records, so frames of a fast burst keep their order. Frames with the same time keep the order of the grid. A photo with no capture time is never in a burst. A burst holds at most 48 frames, and a longer run is cut into several. A pass looks at no more than 10,000 photos, and says so when a folder has more.
 
-The camera is told by its make and model, so two bodies of one model look like one camera.
+The camera is told by its make and model, so two bodies of one model look like one camera: two people shooting one scene with the same model within 2 seconds share a burst.
 
 ## How frames are ranked
 
@@ -100,6 +100,7 @@ On a 24-core machine with three measuring threads, in a release build, 600 diffe
 - **Frames with no face.** When faces are used, a frame without one is not compared and says so.
 - **Previews under 900 pixels on the long side.** They are grouped but not ranked, since a focus miss there is a few pixels.
 - **Two bodies of one camera model**, as above.
+- **A sharpened copy beside its original.** An export that keeps the capture time, the camera, and the size of its photo joins the photo's burst, and sharpening makes it the frame Crema suggests. Keep exports in a folder of their own, or select the photos to look at.
 - **Raw files without a preview**, as above.
 
 When it cannot tell, Crema says so and leaves the choice to you.

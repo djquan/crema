@@ -643,6 +643,54 @@ fn the_page_of_bursts_is_drawn_with_every_kind_of_caption() {
 }
 
 #[test]
+fn the_page_never_says_there_are_no_bursts_while_photos_come_in() {
+    let mut screen = bursts_page(12, Vec::new());
+    let turn = screen.app.culling.turn;
+    screen.app.scanning = true;
+    let over = |failed| {
+        Message::Culled(culler::Heard::Measured {
+            turn,
+            result: Ok(crema_library::Progress {
+                done: 12,
+                total: 12,
+                failed,
+            }),
+        })
+    };
+    screen.send(over(2));
+    screen.draw();
+    let words = screen.texts().join("\n");
+    assert!(words.contains("Looking for bursts"), "{words}");
+    assert!(!words.contains("No bursts found"), "{words}");
+    assert!(!screen.app.bursts_settled());
+    let generation = screen.app.scan_generation;
+    screen.send(Message::ScanFinished { generation });
+    screen.draw();
+    let words = screen.texts().join("\n");
+    assert!(words.contains("No bursts found"), "{words}");
+    assert!(words.contains("2 photos could not be measured"), "{words}");
+    assert!(screen.app.bursts_settled());
+}
+
+#[test]
+fn the_status_bar_says_beside_the_bursts_that_a_photo_could_not_be_measured() {
+    let mut screen = bursts_page(12, many_bursts(2));
+    let turn = screen.app.culling.turn;
+    screen.send(Message::Culled(culler::Heard::Measured {
+        turn,
+        result: Ok(crema_library::Progress {
+            done: 12,
+            total: 12,
+            failed: 1,
+        }),
+    }));
+    screen.draw();
+    let words = screen.texts().join("\n");
+    assert!(words.contains("Burst 2 · 3 photos"), "{words}");
+    assert!(words.contains("1 photo could not be measured"), "{words}");
+}
+
+#[test]
 fn the_page_says_what_it_is_doing_while_nothing_is_found_yet() {
     let mut screen = bursts_page(12, Vec::new());
     assert!(screen.texts().iter().any(|t| t == "Looking for bursts"));

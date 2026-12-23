@@ -4,7 +4,7 @@ use crema_core::cull::Verdict;
 use iced::widget::{Column, Row, Space, button, center, column, container, row, scrollable, text};
 use iced::{Alignment, Element, Fill};
 
-use crate::app::{App, Message, Pass, Tone, caption, thousands, verdict_words};
+use crate::app::{App, Message, Pass, Tone, caption, not_measured, thousands, verdict_words};
 use crate::grid::{GAP, PADDING};
 use crate::shelf::{BLOCK_GAP, CAPTION_H, HEADER_H, Shelf};
 use crate::style;
@@ -98,29 +98,42 @@ impl App {
 
     /// What the page says when it has no burst to show.
     fn no_bursts(&self) -> Element<'_, Message> {
+        let failed = match &self.culling.pass {
+            Pass::Measuring(at) | Pass::Done(at) | Pass::Failed(at, _) if at.failed > 0 => {
+                format!(
+                    " {}: no preview to read, or damaged.",
+                    not_measured(at.failed)
+                )
+            }
+            _ => String::new(),
+        };
         let (title, hint) = match &self.culling.pass {
+            Pass::Failed(at, reason) => (
+                "Bursts could not be measured",
+                format!(
+                    "Measuring stopped at {} of {}: {reason}.",
+                    thousands(at.done),
+                    photos(at.total)
+                ),
+            ),
             Pass::Measuring(at) => (
-                "Looking for bursts".to_owned(),
+                "Looking for bursts",
                 format!(
                     "Measured {} of {} so far. Bursts show up here as they are found.",
                     thousands(at.done),
                     photos(at.total)
                 ),
             ),
-            Pass::Failed(reason) => ("Bursts could not be measured".to_owned(), reason.clone()),
-            Pass::Done(at) => (
-                "No bursts found".to_owned(),
-                if at.failed > 0 {
-                    format!(
-                        "Photos shot close together and alike make a burst. {} could not be measured: no preview to read, or damaged.",
-                        photos(at.failed)
-                    )
-                } else {
-                    "Photos shot close together and alike make a burst. None here were.".to_owned()
-                },
+            Pass::Done(_) | Pass::Idle if self.scanning => (
+                "Looking for bursts",
+                "Photos are still coming in. Bursts show up here as they are found.".to_owned(),
             ),
-            Pass::Idle => ("No bursts found".to_owned(), String::new()),
+            Pass::Done(_) | Pass::Idle => (
+                "No bursts found",
+                "Photos shot close together and alike make a burst. None here were.".to_owned(),
+            ),
         };
+        let hint = hint + &failed;
         center(
             column![
                 text(title).size(15),

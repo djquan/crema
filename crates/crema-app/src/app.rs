@@ -41,6 +41,7 @@ mod comparing;
 pub use comparing::{CAPTION_H, COMPARE_BAR_H, PANE_GAP};
 mod cropping;
 mod culling;
+pub(crate) use culling::not_measured;
 pub use culling::{Culling, Pass, Tone, caption, verdict_words};
 mod exporting;
 mod keywording;
@@ -1980,6 +1981,7 @@ impl App {
         let stale = self.take_pending();
         self.requested_visible = None;
         effects.extend(self.refresh_with(stale));
+        effects.extend(self.measure_arrivals());
         effects
     }
 

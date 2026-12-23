@@ -82,6 +82,21 @@ impl Harness {
         Harness::open(dir)
     }
 
+    /// Finds what the folder holds now, as a scan would that is still going.
+    fn rescan(&mut self) {
+        let roots = vec![self.app.config.roots[0].clone()];
+        let mut arrivals = Vec::new();
+        crema_library::scan(&roots, |batch| {
+            arrivals.extend(disk::arrivals(batch).0);
+            ControlFlow::Continue(())
+        });
+        self.send(Message::Scanned {
+            generation: self.app.scan_generation,
+            arrivals,
+            warnings: Vec::new(),
+        });
+    }
+
     fn open(dir: TempDir) -> Harness {
         let (app, effects) = App::new(Config::default(), vec![dir.path().to_path_buf()], WINDOW);
         let mut harness = Harness {
@@ -1333,28 +1348,14 @@ fn a_failed_thumbnail_is_asked_for_again_when_its_asset_changes() {
         result: Err("unreadable".into()),
     });
     assert!(matches!(h.app.thumbs.get(&id), Some(Thumb::Failed { .. })));
-
-    let rescan = |h: &mut Harness| {
-        let roots = vec![h.app.config.roots[0].clone()];
-        let mut arrivals = Vec::new();
-        crema_library::scan(&roots, |batch| {
-            arrivals.extend(disk::arrivals(batch).0);
-            ControlFlow::Continue(())
-        });
-        h.send(Message::Scanned {
-            generation: h.app.scan_generation,
-            arrivals,
-            warnings: Vec::new(),
-        });
-    };
-    rescan(&mut h);
+    h.rescan();
     assert!(
         matches!(h.app.thumbs.get(&id), Some(Thumb::Failed { .. })),
         "the same files fail the same way, so no second try"
     );
 
     fs::copy(crate::testing::fixture("IMG_4002.JPG"), h.path("IMG_1.JPG")).unwrap();
-    rescan(&mut h);
+    h.rescan();
     assert!(matches!(h.app.library.asset(id), Some(Asset::Pair { .. })));
     let ticket = h.ticket(id);
     assert!(
