@@ -754,7 +754,6 @@ pub struct App {
     pub(crate) clipboard: Option<Copied>,
     /// The asset whose edits changed last in the viewer, for Paste Most Recent Edit.
     last_edited: Option<AssetId>,
-    /// What the last paste changed, for Undo in the grid.
     /// What Undo in the grid and on the Bursts page takes back, newest last.
     changes: Vec<undoing::Change>,
     histories: viewing::Histories,
@@ -1646,9 +1645,9 @@ impl App {
         !self.scanning
     }
 
-    /// Writes on their way, not counting failed ones waiting for a retry.
+    /// Writes on their way or about to be, not counting failed ones waiting for a retry.
     pub fn writes_pending(&self) -> usize {
-        self.saves.len() - self.saves.failed().count()
+        self.saves.len() - self.saves.failed().count() + self.picks_asked()
     }
 
     pub fn config(&self) -> &Config {

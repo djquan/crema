@@ -9,6 +9,8 @@ use image::{Rgb, RgbImage, imageops};
 use super::*;
 use crate::culler::Cull;
 
+mod asking;
+
 const NAMES: [&str; 6] = ["a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg", "f.jpg"];
 
 pub(super) fn burst(frames: &[usize], verdict: Verdict) -> Burst {
@@ -1492,4 +1494,142 @@ fn leaving_the_page_stops_the_pass_and_what_it_says_afterwards_is_not_shown() {
     }
     assert!(s.h.app.culling.groups.is_empty());
     assert!(matches!(s.h.app.route, Route::Grid));
+}
+
+#[test]
+fn a_pass_that_ends_while_photos_go_to_the_trash_is_heard() {
+    let mut h = bursting(two_bursts());
+    let turn = turn(&h);
+    h.send(Message::Action(Action::Trash));
+    h.key("Enter");
+    assert!(h.app.trashing.is_some());
+    tell(&mut h, vec![burst(&[3, 4, 5], Verdict::Suggest(1))]);
+    let end = Progress {
+        done: 6,
+        total: 6,
+        failed: 0,
+    };
+    h.send(Message::Culled(culler::Heard::Measured {
+        turn,
+        result: Ok(end),
+    }));
+    assert_eq!(page(&h), [["d.jpg", "e.jpg", "f.jpg"]]);
+    assert!(h.app.bursts_settled());
+}
+
+#[test]
+fn a_frame_that_leaves_its_burst_takes_the_keyboard_with_it_until_an_arrow_key() {
+    let pairs = [[0, 1], [2, 3], [4, 5]].map(|pair| burst(&pair, Verdict::Suggest(1)));
+    let mut h = bursting(pairs.to_vec());
+    for _ in 0..3 {
+        h.key("Right");
+    }
+    assert_eq!(focused(&h), "d.jpg");
+    let [first, _, last] = pairs;
+    tell(&mut h, vec![first.clone(), last.clone()]);
+    for key in ["x", "p", "3", "a"] {
+        h.key(key);
+    }
+    assert_eq!(flags(&h), [Flag::None; 6], "no key marks another photo");
+    assert!(h.writes.is_empty(), "{:?}", h.writes);
+    tell(&mut h, vec![first, last]);
+    assert_eq!(h.app.selection.focus(), None, "nor after the next word");
+    h.key("Right");
+    assert_eq!(focused(&h), "e.jpg", "on from where it was");
+}
+
+/// The 48th frame of a run has the keyboard, and one that arrives earlier in the run cuts it
+/// off its burst.
+#[test]
+fn a_frame_cut_off_its_burst_by_a_photo_that_arrives_gives_no_other_the_next_key() {
+    let (one, two) = (shoot::scene(1), shoot::scene(2));
+    let names: Vec<String> = (1..49).map(|i| format!("b{i:02}.jpg")).collect();
+    let times: Vec<String> = (1..49)
+        .map(|i| format!("2026:10:04 09:00:{i:02}.5"))
+        .collect();
+    let mut photos = vec![
+        ("a1.jpg", one.clone(), "2026:10:04 08:00:00.1"),
+        ("a2.jpg", one, "2026:10:04 08:00:00.3"),
+    ];
+    photos.extend(
+        names
+            .iter()
+            .zip(&times)
+            .map(|(name, at)| (name.as_str(), two.clone(), at.as_str())),
+    );
+    let mut s = Shoot::new(&photos);
+    s.h.key("g");
+    s.measure();
+    s.h.key("End");
+    assert_eq!(focused(&s.h), "b48.jpg");
+    let early = shoot::jpeg(&two, "2026:10:04 09:00:00", "5");
+    fs::write(s.h.path("b00.jpg"), early).unwrap();
+    s.h.rescan();
+    s.measure();
+    s.h.key("x");
+    assert!(s.h.writes.is_empty(), "{:?}", s.h.writes);
+    s.h.key("Left");
+    assert_eq!(focused(&s.h), "b47.jpg");
+}
+
+#[test]
+fn photos_past_what_a_pass_takes_do_not_start_another() {
+    let mut app = big_library(10_050);
+    let mut effects = app.update(Message::Action(Action::ShowBursts));
+    effects.extend(app.update(Message::Culled(culler::Heard::Measured {
+        turn: app.culling.turn,
+        result: Ok(Progress::default()),
+    })));
+    let passes = effects
+        .iter()
+        .filter(|effect| matches!(effect, Effect::Cull(culler::Order::Measure { .. })));
+    assert_eq!(passes.count(), 1);
+}
+
+#[test]
+fn a_suggested_frame_that_is_gone_gets_nothing_rejected_though_its_sidecar_is_there() {
+    let mut h = Harness::generated(&NAMES);
+    h.click(1, Mods::NONE);
+    h.key("3");
+    h.flush_writes();
+    h.writes.clear();
+    h.key("g");
+    tell(&mut h, two_bursts());
+    fs::remove_file(h.path("b.jpg")).unwrap();
+    assert_refused(&mut h, "b.jpg");
+}
+
+#[test]
+fn a_frame_whose_sidecar_cannot_be_read_is_left_when_the_suggestion_is_picked() {
+    let mut h = Harness::generated(&NAMES);
+    let sidecar = h.app.library.asset(h.id("a.jpg")).unwrap().sidecar_path();
+    fs::write(&sidecar, "<x").unwrap();
+    h.send(Message::Refresh);
+    h.key("g");
+    tell(&mut h, two_bursts());
+    h.key("a");
+    assert_eq!(flags(&h)[..3], [Flag::None, Flag::Picked, Flag::Rejected]);
+    assert_eq!(fs::read_to_string(&sidecar).unwrap(), "<x");
+}
+
+#[test]
+fn a_step_waits_for_its_folder_to_be_undone() {
+    let mut h = bursting(two_bursts());
+    h.key("a");
+    h.flush_writes();
+    h.writes.clear();
+    let first = h.dir.path().to_path_buf();
+    let other = TempDir::new("elsewhere");
+    RgbImage::new(8, 8)
+        .save(other.path().join("z.jpg"))
+        .unwrap();
+    h.send(Message::FolderPicked(Ok(Some(other.path().to_path_buf()))));
+    h.key("cmd+z");
+    assert!(h.writes.is_empty(), "{:?}", h.writes);
+    let words = h.app.notice_words().unwrap();
+    assert!(words.contains("3 not in this folder"), "{words}");
+    h.send(Message::FolderPicked(Ok(Some(first))));
+    assert_eq!(flags(&h)[1], Flag::Picked);
+    h.key("cmd+z");
+    assert_eq!(flags(&h), [Flag::None; 6]);
 }

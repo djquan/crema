@@ -19,6 +19,7 @@ impl App {
     pub(super) fn begin_trash(&mut self, ids: Vec<AssetId>) -> Vec<Effect> {
         let mut effects = self.end_drag();
         effects.extend(self.finish_crop());
+        self.drop_asked();
         for viewer in self.sessions_mut() {
             viewer.auto_request = None;
         }
@@ -120,6 +121,7 @@ pub(super) fn background(message: &Message) -> bool {
             | Message::ExportDone { .. }
             | Message::NoticeExpired(_)
             | Message::Heard(_)
+            | Message::Culled(_)
             | Message::Closing
     )
 }

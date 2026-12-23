@@ -10,7 +10,8 @@ use crema_core::{Asset, AssetId, Flag, Rating};
 use crema_io::xmp::SidecarChange;
 use crema_library::Progress;
 
-use super::{App, Effect, Route, Severity, thousands};
+use super::undoing::Change;
+use super::{App, Effect, Quit, Route, Severity, thousands};
 use crate::culler::{Heard, Order};
 use crate::keymap::Step;
 use crate::selection::Selection;
@@ -38,6 +39,15 @@ pub struct Group {
     pub ranking: Ranking,
 }
 
+/// A suggestion taken: the frame to pick, and the others of its burst as they were on the
+/// page then, each with whether it could be judged. Frames that join the burst later are
+/// not in it, so none is rejected that the person had not seen there.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Asked {
+    pub(super) id: AssetId,
+    others: Vec<(AssetId, bool)>,
+}
+
 #[derive(Default)]
 pub struct Culling {
     /// Numbers the passes, so that word of an earlier one is told apart.
@@ -48,6 +58,9 @@ pub struct Culling {
     whole: bool,
     pub(crate) pass: Pass,
     pub(crate) groups: Vec<Group>,
+    /// Where the arrow keys go on from when the focused frame is in no burst any more. No
+    /// frame has the keyboard then, so a key pressed just as the bursts changed marks none.
+    resume: Option<AssetId>,
     /// The grid as it was when the page opened, put back when it closes.
     grid: Option<(f32, Selection)>,
     /// How far the page was scrolled when a picture was opened from it.
@@ -65,6 +78,20 @@ impl Culling {
                 .position(|&frame| frame == id)
                 .map(|at| (group, at))
         })
+    }
+
+    /// Every frame on the page, in order.
+    fn frames(&self) -> Vec<AssetId> {
+        let frames = self.groups.iter().flat_map(|group| &group.frames);
+        frames.copied().collect()
+    }
+
+    /// The frame on the page nearest to where `id` was among the frames `was`: the next one
+    /// still there, or else the one before.
+    fn nearest(&self, was: &[AssetId], id: AssetId) -> Option<AssetId> {
+        let at = was.iter().position(|&frame| frame == id)?;
+        let mut near = was[at..].iter().chain(was[..at].iter().rev());
+        near.find(|&&id| self.place(id).is_some()).copied()
     }
 
     fn suggested(&self, group: usize) -> Option<AssetId> {
@@ -183,7 +210,8 @@ impl App {
         if culling.grid.is_none() || !culling.whole || matches!(culling.pass, Pass::Measuring(_)) {
             return Vec::new();
         }
-        let known = self.held_for_bursts();
+        let mut known = self.held_for_bursts();
+        known.retain(|&id| self.library.asset(id).is_some());
         let room = MOST_PHOTOS.saturating_sub(known.len());
         let shown = self.library.shown();
         let new: HashSet<AssetId> = shown
@@ -244,11 +272,11 @@ impl App {
     pub(super) fn drop_gone_frames(&mut self) {
         let library = &self.library;
         let here = |id: &AssetId| library.asset(*id).is_some();
-        let groups = &mut self.culling.groups;
-        if groups.iter().all(|group| group.frames.iter().all(here)) {
+        let was = self.culling.frames();
+        if was.iter().all(here) {
             return;
         }
-        let was: Vec<AssetId> = groups.iter().flat_map(|g| g.frames.clone()).collect();
+        let groups = &mut self.culling.groups;
         for group in groups.iter_mut() {
             let kept: Vec<usize> = (0..group.frames.len())
                 .filter(|&at| here(&group.frames[at]))
@@ -262,18 +290,32 @@ impl App {
         if !self.bursts_page() || self.burst_focus().is_some() {
             return;
         }
-        let focus = self.selection.focus();
-        let at = was.iter().position(|&id| Some(id) == focus).unwrap_or(0);
-        let next = was[at..].iter().chain(was[..at].iter().rev());
-        match next.copied().find(|&id| self.culling.place(id).is_some()) {
+        let Some(focus) = self.selection.focus() else {
+            return;
+        };
+        match self.culling.nearest(&was, focus) {
             Some(id) => self.selection.select_only(id),
             None => self.selection.clear(),
+        }
+    }
+
+    /// Takes the keyboard off a frame that is in no burst any more now that the bursts, whose
+    /// frames were `was`, are cut anew, and notes where to go on from.
+    fn resume_near(&mut self, was: &[AssetId]) {
+        let lost = match self.selection.focus() {
+            Some(id) if self.culling.place(id).is_some() => return,
+            focus => focus.or(self.culling.resume),
+        };
+        self.culling.resume = lost.and_then(|id| self.culling.nearest(was, id));
+        if self.bursts_page() {
+            self.selection.clear();
         }
     }
 
     /// A press on a tile of the page.
     pub(super) fn press_frame(&mut self, id: AssetId) {
         if self.culling.place(id).is_some() {
+            self.culling.resume = None;
             self.selection.select_only(id);
         }
     }
@@ -325,13 +367,15 @@ impl App {
                     .collect();
                 found.sort_by_key(|&(first, _)| first);
                 let reading = self.first_burst_seen();
+                let was = self.culling.frames();
                 self.culling.groups = found.into_iter().map(|(_, group)| group).collect();
                 self.drop_gone_frames();
+                self.resume_near(&was);
                 if !self.bursts_page() {
                     return Vec::new();
                 }
                 let mut effects = self.keep_reading(reading);
-                if self.burst_focus().is_none() {
+                if was.is_empty() {
                     effects.extend(self.focus_first());
                 }
                 effects.extend(self.keep_scroll_in_range());
@@ -390,15 +434,11 @@ impl App {
         (self.bursts_page() || self.culling.from_bursts) && turn == self.culling.turn
     }
 
-    /// Focuses the first frame of the first burst. With none, nothing has the keyboard, so
-    /// no key reaches a photo that is not on the page.
+    /// Focuses the frame to go on from, or else the first one of the page. With none, nothing
+    /// has the keyboard, so no key reaches a photo that is not on the page.
     fn focus_first(&mut self) -> Vec<Effect> {
-        let first = self
-            .culling
-            .groups
-            .first()
-            .and_then(|group| group.frames.first().copied());
-        match first {
+        let first = self.culling.frames().first().copied();
+        match self.culling.resume.take().or(first) {
             Some(id) => {
                 self.selection.select_only(id);
                 self.reveal_burst_focus()
@@ -417,12 +457,10 @@ impl App {
 
     /// Moves between frames, through each burst in turn.
     pub(super) fn burst_step(&mut self, step: Step) -> Vec<Effect> {
-        let flat: Vec<AssetId> = self
-            .culling
-            .groups
-            .iter()
-            .flat_map(|group| group.frames.iter().copied())
-            .collect();
+        if self.burst_focus().is_none() && !matches!(step, Step::First | Step::Last) {
+            return self.focus_first();
+        }
+        let flat = self.culling.frames();
         let at = self
             .selection
             .focus()
@@ -458,6 +496,7 @@ impl App {
     }
 
     fn focus_frame(&mut self, id: AssetId) -> Vec<Effect> {
+        self.culling.resume = None;
         self.selection.select_only(id);
         let mut effects = self.reveal_burst_focus();
         effects.extend(self.refresh_thumbs());
@@ -509,7 +548,10 @@ impl App {
     /// its burst is rejected only once it can: rejecting them for a pick that then fails
     /// would leave the burst without its best frame.
     pub(super) fn accept_suggestion_of(&mut self, id: AssetId) -> Vec<Effect> {
-        if !self.is_suggested(id) {
+        let Some((group, _)) = self.culling.place(id) else {
+            return Vec::new();
+        };
+        if self.culling.suggested(group) != Some(id) || self.asked(id).is_some() {
             return Vec::new();
         }
         let Some((asset, meta)) = self.library.asset(id).zip(self.library.meta(id)) else {
@@ -524,10 +566,36 @@ impl App {
             let words = format!("Nothing was changed: the suggested frame is not saved. {reason}");
             return self.refuse_suggestion(words);
         }
-        vec![Effect::CheckPick {
+        let check = Effect::CheckPick {
             id,
             asset: asset.clone(),
-        }]
+        };
+        let group = &self.culling.groups[group];
+        let others = group.frames.iter().zip(&group.ranking.marks);
+        let others = others
+            .filter(|&(&frame, _)| frame != id)
+            .map(|(&frame, mark)| (frame, !matches!(mark, Mark::Left(_))))
+            .collect();
+        self.changes.push(Change::Asked(Asked { id, others }));
+        vec![check]
+    }
+
+    /// Where in the history the suggestion of `id` waits for the disk, if it does.
+    fn asked(&self, id: AssetId) -> Option<usize> {
+        let waits = |change: &Change| matches!(change, Change::Asked(asked) if asked.id == id);
+        self.changes.iter().position(waits)
+    }
+
+    /// How many suggestions taken still wait for the disk.
+    pub(crate) fn picks_asked(&self) -> usize {
+        let waits = |change: &&Change| matches!(change, Change::Asked(_));
+        self.changes.iter().filter(waits).count()
+    }
+
+    /// Lets go of the suggestions that wait for the disk.
+    pub(super) fn drop_asked(&mut self) {
+        self.changes
+            .retain(|change| !matches!(change, Change::Asked(_)));
     }
 
     fn refuse_suggestion(&mut self, words: impl Into<String>) -> Vec<Effect> {
@@ -535,35 +603,51 @@ impl App {
         Vec::new()
     }
 
-    fn is_suggested(&self, id: AssetId) -> bool {
-        let place = self.culling.place(id);
-        place.is_some_and(|(group, _)| self.culling.suggested(group) == Some(id))
-    }
-
-    /// Picks the suggested frame in `id` and rejects the frames of its burst that are free to
-    /// be, as one change that one undo takes back. Frames with a flag or a rating stay as the
-    /// person marked them, and frames that could not be judged are left to be looked at.
+    /// The disk's word on a suggestion taken, unless it was taken back meanwhile.
     pub(super) fn pick_checked(&mut self, id: AssetId, result: Result<(), String>) -> Vec<Effect> {
-        if let Err(reason) = result {
-            let words =
-                format!("Nothing was changed: the suggested frame cannot be picked. {reason}");
-            return self.refuse_suggestion(words);
-        }
-        let flag_of = |id| self.library.meta(id).map(|meta| meta.flag);
-        let Some((group, _)) = self.culling.place(id).filter(|_| {
-            self.is_suggested(id) && flag_of(id).is_some_and(|flag| flag != Flag::Rejected)
-        }) else {
+        let Some(at) = self.asked(id) else {
             return Vec::new();
         };
-        let group = &self.culling.groups[group];
+        let Change::Asked(asked) = self.changes.remove(at) else {
+            return Vec::new();
+        };
+        let mut effects = match result {
+            Ok(()) => self.pick_asked(at, asked),
+            Err(reason) => self.refuse_suggestion(format!(
+                "Nothing was changed: the suggested frame cannot be picked. {reason}"
+            )),
+        };
+        if self.quit == Some(Quit::Saving) && self.all_saved() {
+            effects.extend(self.exit());
+        }
+        effects
+    }
+
+    /// Picks the suggested frame and rejects the others that are free to be, as the one change
+    /// at `at` in the history. Frames with a flag or a rating stay as the person marked them,
+    /// and frames that could not be judged are left to be looked at.
+    fn pick_asked(&mut self, at: usize, Asked { id, others }: Asked) -> Vec<Effect> {
+        match self.library.meta(id).map(|meta| meta.flag) {
+            None => {
+                return self.refuse_suggestion(
+                    "Nothing was changed: the suggested frame is not in this folder.",
+                );
+            }
+            Some(Flag::Rejected) => {
+                return self.refuse_suggestion(
+                    "Nothing was changed: you rejected the suggested frame meanwhile.",
+                );
+            }
+            Some(_) => {}
+        }
         let (mut free, mut marked, mut unjudged) = (Vec::new(), 0, 0);
-        for (&frame, mark) in group.frames.iter().zip(&group.ranking.marks) {
-            let Some(meta) = self.library.meta(frame).filter(|_| frame != id) else {
+        for (frame, judged) in others {
+            let Some(meta) = self.library.meta(frame) else {
                 continue;
             };
             if meta.flag != Flag::None || meta.rating != Rating::UNRATED {
                 marked += 1;
-            } else if matches!(mark, Mark::Left(_)) || self.unknown_metadata.contains(&frame) {
+            } else if !judged || self.unknown_metadata.contains(&frame) {
                 unjudged += 1;
             } else {
                 free.push(frame);
@@ -593,7 +677,9 @@ impl App {
             words += &format!("; left alone {}", left.join(", "));
         }
         self.tell(Severity::Info, words);
-        self.keep_tags(before);
+        if !before.is_empty() {
+            self.changes.insert(at, Change::Tags(before));
+        }
         effects
     }
 

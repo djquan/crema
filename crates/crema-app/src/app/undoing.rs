@@ -4,6 +4,7 @@
 use crema_core::{AssetId, Flag, Rating};
 use crema_io::xmp::SidecarChange;
 
+use super::culling::Asked;
 use super::pasting::{Pasted, pictures};
 use super::{App, Effect, Severity, thousands};
 
@@ -12,6 +13,9 @@ use super::{App, Effect, Severity, thousands};
 pub(super) enum Change {
     Paste(Vec<Pasted>),
     Tags(Vec<Tagged>),
+    /// A suggestion taken, whose flags are given once the disk has said that they can be.
+    /// They then take this place, so Undo keeps the order things were asked for in.
+    Asked(Asked),
 }
 
 /// The rating or the flag of a photo.
@@ -50,13 +54,22 @@ impl Change {
         match self {
             Change::Paste(pasted) => pasted.iter().map(|paste| paste.id).collect(),
             Change::Tags(tagged) => tagged.iter().map(|tag| tag.id).collect(),
+            Change::Asked(asked) => vec![asked.id],
         }
     }
 
-    fn retain(&mut self, keep: impl Fn(AssetId) -> bool) {
+    /// What of it is about the photos `keep` picks, if anything.
+    fn only(self, keep: impl Fn(AssetId) -> bool) -> Option<Change> {
         match self {
-            Change::Paste(pasted) => pasted.retain(|paste| keep(paste.id)),
-            Change::Tags(tagged) => tagged.retain(|tag| keep(tag.id)),
+            Change::Paste(mut pasted) => {
+                pasted.retain(|paste| keep(paste.id));
+                (!pasted.is_empty()).then_some(Change::Paste(pasted))
+            }
+            Change::Tags(mut tagged) => {
+                tagged.retain(|tag| keep(tag.id));
+                (!tagged.is_empty()).then_some(Change::Tags(tagged))
+            }
+            Change::Asked(asked) => keep(asked.id).then_some(Change::Asked(asked)),
         }
     }
 }
@@ -65,7 +78,7 @@ impl App {
     /// Keeps a paste for Undo in the grid, in place of the paste before it.
     pub(super) fn keep_paste(&mut self, pasted: Vec<Pasted>) {
         self.changes
-            .retain(|change| matches!(change, Change::Tags(_)));
+            .retain(|change| !matches!(change, Change::Paste(_)));
         self.changes.push(Change::Paste(pasted));
     }
 
@@ -77,10 +90,10 @@ impl App {
 
     /// Forgets photos that went to the Trash, which nothing can be put back on.
     pub(super) fn forget_changes(&mut self, gone: &[AssetId]) {
-        for change in &mut self.changes {
-            change.retain(|id| !gone.contains(&id));
-        }
-        self.changes.retain(|change| !change.ids().is_empty());
+        self.changes = std::mem::take(&mut self.changes)
+            .into_iter()
+            .filter_map(|change| change.only(|id| !gone.contains(&id)))
+            .collect();
     }
 
     /// Whether Undo on the Bursts page would take something back: the last change set flags
@@ -88,11 +101,11 @@ impl App {
     /// it changes.
     pub(crate) fn can_undo_here(&self) -> bool {
         match self.changes.last() {
-            Some(change @ Change::Tags(_)) => {
+            Some(Change::Paste(_)) | None => false,
+            Some(change) => {
                 let ids = change.ids();
                 ids.iter().any(|&id| self.culling.place(id).is_some())
             }
-            _ => false,
         }
     }
 
@@ -115,15 +128,20 @@ impl App {
             self.tell(Severity::Info, "Nothing to undo");
             return Vec::new();
         };
-        let mut away = self.changes.remove(at);
-        let mut change = away.clone();
-        change.retain(|id| self.library.asset(id).is_some());
-        away.retain(|id| self.library.asset(id).is_none());
-        let waiting = away.ids().len();
-        if waiting > 0 {
+        let whole = self.changes.remove(at);
+        let away = whole
+            .clone()
+            .only(|id| self.library.asset(id).is_none())
+            .filter(|_| !matches!(whole, Change::Asked(_)));
+        let waiting = away.as_ref().map_or(0, |away| away.ids().len());
+        if let Some(away) = away {
             self.changes.insert(at, away);
         }
-        let (effects, what, undone, changed) = match change {
+        let (effects, what, undone, changed) = match whole {
+            Change::Asked(_) => {
+                self.tell(Severity::Info, "Pick taken back");
+                return Vec::new();
+            }
             Change::Paste(pasted) => {
                 let (effects, undone, changed) = self.undo_paste(pasted);
                 (effects, "Paste undone on", undone, changed)
@@ -180,14 +198,17 @@ impl App {
         let mut effects = Vec::new();
         let (mut undone, mut changed) = (0, 0);
         for tag in tagged {
-            let now = self.library.meta(tag.id).map(|meta| match tag.set {
+            let Some(meta) = self.library.meta(tag.id) else {
+                continue;
+            };
+            let now = match tag.set {
                 Tag::Rating(_) => Tag::Rating(meta.rating),
                 Tag::Flag(_) => Tag::Flag(meta.flag),
-            });
-            if now == Some(tag.was) {
+            };
+            if now == tag.was {
                 continue;
             }
-            if now != Some(tag.set) {
+            if now != tag.set {
                 changed += 1;
                 continue;
             }

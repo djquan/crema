@@ -16,7 +16,7 @@ Each burst is a card of tiles larger than the grid's. Under a tile:
 - **Too close to call** marks frames that cannot be told apart. When the sharpest frames tie, the burst suggests nothing.
 - **Preview too small to judge**, **Nothing sharp enough to judge**, and **No face to judge here** say why a frame was left out.
 
-Photos shot alone do not show. A page with no bursts says whether it is still measuring or photos are still coming in. The status bar says how many photos could not be measured, with bursts on the page or without, and a pass that fails partway keeps the bursts it found and says where it stopped and why. Bursts found above the one you are reading do not move it.
+Photos shot alone do not show. A page with no bursts says whether it is still measuring or photos are still coming in. The status bar says how many photos could not be measured, with bursts on the page or without, and a pass that fails partway keeps the bursts it found and says where it stopped and why. Bursts found above the one you are reading do not move it. When photos arrive and the bursts are cut anew so that the frame in focus is in none of them, no frame has the keyboard until you press an arrow key or click one, so a key pressed at that moment marks nothing.
 
 | Key | Action |
 | --- | --- |
@@ -29,11 +29,11 @@ Photos shot alone do not show. A page with no bursts says whether it is still me
 
 The **Pick Suggested, Reject Unmarked** button on a card does the same as `A` for that burst. Picks and rejects are ordinary flags, written to the sidecar like the grid's.
 
-`A` never overrides you. It leaves alone every frame that already has a flag or a rating, and every frame that could not be judged, and says how many it left. It changes nothing, and says why, when you rejected the suggested frame yourself, when that frame has left the library, when its photo is not on the disk, or when its sidecar cannot be written.
+`A` never overrides you. It leaves alone every frame that already has a flag or a rating, and every frame that could not be judged, and says how many it left. It changes nothing, and says why, when you rejected the suggested frame yourself, when that frame has left the library, when its photo is not on the disk, or when its sidecar cannot be written. It asks the disk first, which can take a moment on a slow card or a network share. `Cmd+Z` meanwhile takes the pick back, and a frame that joins the burst meanwhile is not rejected.
 
 Undo puts back only what the step changed, and only where it is still as the step left it: a rating you gave later in the viewer stays. After you leave the page, `Cmd+Z` in the grid takes the same steps back, in order with pastes of edits.
 
-A photo you move to the Trash leaves its burst, and a burst with one frame left leaves the page. When the frame that led is gone, the burst suggests nothing: Crema does not move the suggestion to the next best.
+A photo you move to the Trash leaves its burst, and a burst with one frame left leaves the page. When the frame that led is gone, the burst suggests nothing: Crema does not move the suggestion to the next best by itself. When photos arrive later, the burst is ranked again with the frames it has, and may then suggest another.
 
 Scripts can drive it with `key:g`, `wait-bursts`, and `bursts-dump:PATH`.
 

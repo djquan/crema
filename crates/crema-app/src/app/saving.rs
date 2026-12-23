@@ -351,8 +351,8 @@ impl App {
         effects.extend(self.check_roots(RootCheck::Timer));
         let settled = self.saves.unsaved.values().all(|u| u.failure.is_some());
         match self.quit {
-            Some(Quit::Saving) if self.saves.is_empty() => effects.extend(self.exit()),
-            Some(Quit::Saving) if settled => {
+            Some(Quit::Saving) if self.all_saved() => effects.extend(self.exit()),
+            Some(Quit::Saving) if settled && !self.saves.is_empty() => {
                 self.quit = Some(Quit::Asking);
                 self.dialog = Some(Dialog::Unsaved);
             }
@@ -385,6 +385,11 @@ impl App {
         effects
     }
 
+    /// Whether nothing the person asked for still has to reach a sidecar.
+    pub(super) fn all_saved(&self) -> bool {
+        self.saves.is_empty() && self.picks_asked() == 0
+    }
+
     /// The window was asked to close: saves what is left, then quits, or asks first if
     /// something cannot be saved.
     pub(super) fn request_quit(&mut self) -> Vec<Effect> {
@@ -403,7 +408,7 @@ impl App {
             });
             return Vec::new();
         }
-        if self.saves.is_empty() {
+        if self.all_saved() {
             return self.exit();
         }
         self.dialog = None;

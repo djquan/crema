@@ -100,7 +100,7 @@ Whether two frames belong to one burst, and which is sharpest, depends on the ot
 
 `crema_core::cull` turns those numbers into bursts and a ranking with no I/O, in time linear in the number of photos. The culler thread in `crema-app` measures in chunks, and after each chunk it groups what is known and tells the reducer, so bursts appear while a pass runs. A pass belongs to the page that asked for it: leaving the page stops it, and `turn` numbers hide what an older pass still says. Faces come from the People & Pets sightings, read without opening them for writing, so culling never starts a recognition run and works with the models off.
 
-The Bursts page is a route of its own over the same selection, flags, and Undo steps as the grid. Rating and flagging go through the same function the grid uses, which also says what each photo was before. The page adds those steps to the history that Undo in the grid takes pastes back from, so one Undo takes back the suggested pick and the rejects together, there or here.
+The Bursts page is a route of its own over the same selection, flags, and Undo steps as the grid. Rating and flagging go through the same function the grid uses, which also says what each photo was before. The page adds those steps to the history that Undo in the grid takes pastes back from, so one Undo takes back the suggested pick and the rejects together, there or here. Taking a suggestion asks the disk first, so the question has its place in that history from the key press on. Undo can take it back there, the answer fills the same place, and a quit waits for it.
 
 ## Why album dragging tracks event positions
 
