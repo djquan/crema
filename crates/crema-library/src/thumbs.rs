@@ -135,7 +135,12 @@ impl ThumbCache {
     /// The asset's thumbnail developed through the pipeline under `edits`, and stored.
     pub fn develop(&self, asset: &Asset, edits: &EditParams) -> Result<Thumbnail, ThumbError> {
         let path = self.path_for(asset, edits)?;
-        Ok(self.stored(&path, develop(asset.primary(), edits)?))
+        let thumbnail = Thumbnail {
+            image: developed(asset.primary(), edits, THUMB_EDGE)?,
+            source: ThumbSource::Develop,
+            not_cached: None,
+        };
+        Ok(self.stored(&path, thumbnail))
     }
 
     /// Stores `thumbnail` at `path`; a failure is noted on it, once until a store works.
@@ -222,7 +227,7 @@ fn make(asset: &Asset, edits: &EditParams) -> Result<Option<Thumbnail>, ThumbErr
     if primary.format().is_raw() {
         if let Some(preview) = embedded_preview(primary.path())? {
             let image = upright(
-                shrink(DynamicImage::ImageRgb8(preview.image)),
+                shrink(DynamicImage::ImageRgb8(preview.image), THUMB_EDGE),
                 preview.orientation,
             );
             return Ok(Some(Thumbnail {
@@ -233,7 +238,7 @@ fn make(asset: &Asset, edits: &EditParams) -> Result<Option<Thumbnail>, ThumbErr
         }
         return match asset {
             Asset::Pair { jpeg, .. } => Ok(Some(Thumbnail {
-                image: encoded(jpeg.path())?,
+                image: encoded(jpeg.path(), THUMB_EDGE)?,
                 source: ThumbSource::PairedJpeg,
                 not_cached: None,
             })),
@@ -241,38 +246,53 @@ fn make(asset: &Asset, edits: &EditParams) -> Result<Option<Thumbnail>, ThumbErr
         };
     }
     Ok(Some(Thumbnail {
-        image: encoded(primary.path())?,
+        image: encoded(primary.path(), THUMB_EDGE)?,
         source: ThumbSource::Encoded,
         not_cached: None,
     }))
 }
 
+/// The photo as the camera made it, upright and without its edits, with a long edge of at
+/// most `edge`. A RAW whose own preview is much smaller than that is developed.
+pub(crate) fn unedited(asset: &Asset, edge: u32) -> Result<RgbImage, ThumbError> {
+    let primary = asset.primary();
+    if primary.format().is_raw() {
+        if let Some(preview) = embedded_preview(primary.path())?
+            && preview.image.width().max(preview.image.height()) >= edge / 4 * 3
+        {
+            let image = shrink(DynamicImage::ImageRgb8(preview.image), edge);
+            return Ok(upright(image, preview.orientation));
+        }
+        if let Asset::Pair { jpeg, .. } = asset {
+            return encoded(jpeg.path(), edge);
+        }
+    } else if primary.format() != Format::Heic {
+        return encoded(primary.path(), edge);
+    }
+    developed(primary, &EditParams::default(), edge)
+}
+
 /// A JPEG, PNG, or TIFF decoded with its own EXIF orientation applied.
-fn encoded(path: &Path) -> Result<RgbImage, ThumbError> {
-    let preview = encoded_preview(path, THUMB_EDGE)?;
+fn encoded(path: &Path, edge: u32) -> Result<RgbImage, ThumbError> {
+    let preview = encoded_preview(path, edge)?;
     Ok(upright(
         DynamicImage::ImageRgb8(preview.image),
         preview.orientation,
     ))
 }
 
-fn develop(file: &File, edits: &EditParams) -> Result<Thumbnail, ThumbError> {
-    let decoded = decode_extent(file.path(), Extent::LongEdge(THUMB_EDGE * 2))?;
+fn developed(file: &File, edits: &EditParams, edge: u32) -> Result<RgbImage, ThumbError> {
+    let decoded = decode_extent(file.path(), Extent::LongEdge(edge * 2))?;
     let upright = orient(&decoded.image, decoded.exif.orientation);
-    let out = render(&upright, edits, OutputSpec::LongEdge(THUMB_EDGE));
+    let out = render(&upright, edits, OutputSpec::LongEdge(edge));
     let rgba = RgbaImage::from_raw(out.width, out.height, out.rgba8)
         .expect("render returns width * height RGBA pixels");
-    let image = DynamicImage::ImageRgba8(rgba).into_rgb8();
-    Ok(Thumbnail {
-        image,
-        source: ThumbSource::Develop,
-        not_cached: None,
-    })
+    Ok(DynamicImage::ImageRgba8(rgba).into_rgb8())
 }
 
-fn shrink(image: DynamicImage) -> DynamicImage {
-    if image.width().max(image.height()) > THUMB_EDGE {
-        image.thumbnail(THUMB_EDGE, THUMB_EDGE)
+fn shrink(image: DynamicImage, edge: u32) -> DynamicImage {
+    if image.width().max(image.height()) > edge {
+        image.thumbnail(edge, edge)
     } else {
         image
     }

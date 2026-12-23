@@ -9,6 +9,7 @@ mod organization;
 mod people;
 mod pool;
 mod private_dir;
+mod recognition;
 mod scan;
 mod sightings;
 mod stored_path;
@@ -27,6 +28,7 @@ pub use export::{
 pub use models::{ModelError, ModelFile, ModelStore, PET_FILES, PeopleModel, Recognition};
 pub use people::{Being, People, PeopleError, Person, PersonId, Spot};
 pub use pool::{JobPanicked, PoolResults, PriorityPool, Work, panic_message, thumb_workers};
+pub use recognition::{Cast, Index, Known, Progress, Stranger, look_through};
 pub use scan::{
     BATCH_ASSETS, DirBatch, Listing, Problem, Root, ScanWarning, Scanned, Walk, asset_of, scan,
     walk,
