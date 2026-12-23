@@ -16,6 +16,9 @@ pub const LOOK_LEN: usize = LOOK_SIDE * LOOK_SIDE + 2 * COLOR_SIDE * COLOR_SIDE;
 
 /// Frames from one camera that are further apart than this are not one burst.
 pub const MOST_GAP_MS: i64 = 2_000;
+/// The most frames one burst holds. A longer run, a time-lapse say, is cut into bursts of
+/// this many.
+pub const MOST_FRAMES: usize = 48;
 /// How alike two neighbouring frames must look to be one burst, by `Look::alike`.
 pub const LEAST_ALIKE: f32 = 0.85;
 
@@ -113,7 +116,8 @@ pub struct Measure {
 }
 
 /// Groups the photos into bursts, as lists of positions in `measures` in shooting order.
-/// A photo with no capture time is never in one, and neither is one alone.
+/// A photo with no capture time is never in one, and neither is one alone. A run longer than
+/// `MOST_FRAMES` is cut into bursts of that many, so that one page of frames stays small.
 pub fn bursts(measures: &[&Measure]) -> Vec<Vec<usize>> {
     let mut timed: Vec<(Shot, usize)> = measures
         .iter()
@@ -131,7 +135,8 @@ pub fn bursts(measures: &[&Measure]) -> Vec<Vec<usize>> {
                 return false;
             };
             then.camera == shot.camera
-                && shot.at_ms - then.at_ms <= MOST_GAP_MS
+                && current.len() < MOST_FRAMES
+                && shot.at_ms.saturating_sub(then.at_ms) <= MOST_GAP_MS
                 && before.size == measures[at].size
                 && before.look.alike(&measures[at].look) >= LEAST_ALIKE
         });

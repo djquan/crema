@@ -160,9 +160,39 @@ fn grouping_takes_time_in_proportion_to_the_number_of_photos() {
         .collect();
     let start = Instant::now();
     let found = groups(&frames);
-    assert_eq!(found.len(), 1);
-    assert_eq!(found[0].len(), 20_000);
+    assert_eq!(found.iter().map(Vec::len).sum::<usize>(), 20_000);
     assert!(start.elapsed().as_secs() < 20, "took {:?}", start.elapsed());
+}
+
+#[test]
+fn a_long_run_of_one_scene_is_cut_into_bursts_a_page_can_hold() {
+    let frames: Vec<Measure> = (0..130).map(|i| frame(1, CAMERA, Some(i * 100))).collect();
+    let found = groups(&frames);
+    let sizes: Vec<usize> = found.iter().map(Vec::len).collect();
+    assert_eq!(sizes, [MOST_FRAMES, MOST_FRAMES, 130 - 2 * MOST_FRAMES]);
+    assert_eq!(
+        found[1][0], MOST_FRAMES,
+        "each part goes on where the last stopped"
+    );
+}
+
+#[test]
+fn a_cut_that_leaves_one_frame_over_leaves_it_alone() {
+    let frames: Vec<Measure> = (0..=MOST_FRAMES as i64)
+        .map(|i| frame(1, CAMERA, Some(i * 100)))
+        .collect();
+    let found = groups(&frames);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].len(), MOST_FRAMES);
+}
+
+#[test]
+fn frames_with_clock_times_at_the_ends_of_time_do_not_overflow() {
+    let frames = [
+        frame(1, CAMERA, Some(i64::MIN)),
+        frame(1, CAMERA, Some(i64::MAX)),
+    ];
+    assert!(groups(&frames).is_empty());
 }
 
 #[test]
