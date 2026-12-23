@@ -159,11 +159,12 @@ fn two_bursts_of_different_scenes_a_moment_apart_are_two_groups_and_a_lone_shot_
     );
 }
 
-/// Frames of one scene seen through a window that moves by these pixels between shots.
-fn moving(roll: &Roll, across: &[u32]) {
+/// Frames of one scene seen through a window 600 pixels wide that is this far into it, in
+/// pixels across and down.
+fn moving(roll: &Roll, at: impl IntoIterator<Item = (u32, u32)>) {
     let scene = shoot::scene(11);
-    for (i, &x) in across.iter().enumerate() {
-        let view = image::imageops::crop_imm(&scene, x, x / 3, 760, 600).to_image();
+    for (i, (x, y)) in at.into_iter().enumerate() {
+        let view = image::imageops::crop_imm(&scene, x, y, 600, 400).to_image();
         roll.shoot(
             &format!("v{i:02}"),
             &view,
@@ -177,10 +178,10 @@ fn moving(roll: &Roll, across: &[u32]) {
 #[test]
 fn a_burst_held_by_hand_stays_whole() {
     let roll = Roll::new("cull-handheld");
-    moving(
-        &roll,
-        &[9, 6, 4, 7, 11, 14, 12, 9, 5, 2, 0, 3, 8, 12, 15, 13],
-    );
+    // It drifts off by a tenth of the view and comes back.
+    let across = [60, 54, 46, 40, 30, 22, 14, 6, 0, 4, 14, 24, 32, 40, 50, 58];
+    let down = [30, 26, 24, 18, 14, 10, 4, 0, 2, 6, 10, 16, 20, 22, 28, 34];
+    moving(&roll, across.into_iter().zip(down));
     roll.measured();
     let found = roll.bursts(&Faces::default());
     assert_eq!(found.len(), 1);
@@ -190,14 +191,13 @@ fn a_burst_held_by_hand_stays_whole() {
 #[test]
 fn a_slow_pan_is_cut_before_the_view_is_another_one() {
     let roll = Roll::new("cull-pan");
-    let across: Vec<u32> = (0..24).map(|i| i * 10).collect();
-    moving(&roll, &across);
+    moving(&roll, (0..40).map(|i| (i * 10, 30)));
     roll.measured();
     let found = roll.bursts(&Faces::default());
     assert!(found.len() > 1);
     for burst in &found {
-        let seen = across[*burst.frames.last().unwrap()] - across[burst.frames[0]];
-        assert!(seen <= 76, "a burst went {seen} of 760 pixels");
+        let covered = (burst.frames.len() - 1) * 10;
+        assert!(covered <= 200, "a burst went {covered} of 600 pixels");
     }
 }
 

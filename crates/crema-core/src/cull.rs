@@ -19,9 +19,15 @@ pub const MOST_GAP_MS: i64 = 2_000;
 /// The most frames one burst holds. A longer run, a time-lapse say, is cut into bursts of
 /// this many.
 pub const MOST_FRAMES: usize = 48;
-/// How alike a frame must look to the one before it and to the first of its burst, by
-/// `Look::alike`. Against the one before alone, a slow pan joins views that share nothing.
+/// How alike a frame must look to the one before it, by `Look::alike`.
 pub const LEAST_ALIKE: f32 = 0.85;
+/// How alike a frame must look to the first of its burst, by `Look::alike_moved`. Against
+/// the one before alone, a slow pan joins views that share nothing. A view that moved by part
+/// of a cell never matches in full, so this asks for a little less.
+const LEAST_ALIKE_MOVED: f32 = 0.8;
+/// How far a hand may move the view between the first frame of a burst and any other, in
+/// cells of the grid of brightness: an eighth of the picture.
+const MOST_DRIFT: usize = 2;
 
 /// Steps in an octave of the acuity a cell is stored as.
 pub const STEPS: f32 = 24.0;
@@ -72,6 +78,36 @@ impl Look {
         let (other_light, other_color) = other.0.split_at(LOOK_SIDE * LOOK_SIDE);
         0.75 * correlation(light, other_light) + 0.25 * correlation(color, other_color)
     }
+
+    /// Whether two looks are of one view, held by hand. The view may have moved a little.
+    fn shows_view_of(&self, other: &Look) -> bool {
+        self.alike(other) >= LEAST_ALIKE || self.alike_moved(other) >= LEAST_ALIKE_MOVED
+    }
+
+    /// How alike two looks are where the view may have moved by up to `MOST_DRIFT` cells
+    /// either way, judged by what both of them show.
+    fn alike_moved(&self, other: &Look) -> f32 {
+        let (light, color) = self.0.split_at(LOOK_SIDE * LOOK_SIDE);
+        let (other_light, other_color) = other.0.split_at(LOOK_SIDE * LOOK_SIDE);
+        let mut best = f32::MIN;
+        for down in 0..=2 * MOST_DRIFT {
+            for across in 0..=2 * MOST_DRIFT {
+                let here = shared(light, across, down);
+                let there = shared(other_light, 2 * MOST_DRIFT - across, 2 * MOST_DRIFT - down);
+                best = best.max(correlation(&here, &there));
+            }
+        }
+        0.75 * best + 0.25 * correlation(color, other_color)
+    }
+}
+
+/// The cells of a grid of brightness that are also in one moved against it by
+/// `across - MOST_DRIFT` columns and `down - MOST_DRIFT` rows.
+fn shared(light: &[u8], across: usize, down: usize) -> Vec<u8> {
+    let part = |by: usize| by.saturating_sub(MOST_DRIFT)..LOOK_SIDE - MOST_DRIFT.saturating_sub(by);
+    part(down)
+        .flat_map(|y| part(across).map(move |x| light[y * LOOK_SIDE + x]))
+        .collect()
 }
 
 /// The correlation of two lists of numbers. Two flat ones are alike when they have one level.
@@ -140,7 +176,7 @@ pub fn bursts(measures: &[&Measure]) -> Vec<Vec<usize>> {
     let mut found = Vec::new();
     let mut current: Vec<usize> = Vec::new();
     for (shot, at) in timed {
-        let alike = |other: &Measure| other.look.alike(&measures[at].look) >= LEAST_ALIKE;
+        let look = &measures[at].look;
         let follows = current.last().is_some_and(|&last| {
             let before = measures[last];
             let Some(then) = before.shot else {
@@ -150,8 +186,8 @@ pub fn bursts(measures: &[&Measure]) -> Vec<Vec<usize>> {
                 && current.len() < MOST_FRAMES
                 && shot.at_ms.saturating_sub(then.at_ms) <= MOST_GAP_MS
                 && before.size == measures[at].size
-                && alike(before)
-                && alike(measures[current[0]])
+                && before.look.alike(look) >= LEAST_ALIKE
+                && measures[current[0]].look.shows_view_of(look)
         });
         if !follows && current.len() > 1 {
             found.push(std::mem::take(&mut current));

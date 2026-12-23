@@ -76,6 +76,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         brackets(&scenes);
     }
     if wanted("pan") {
+        hand_held(&scenes);
         slow_pan(&pictures);
     }
     if wanted("looks") {
@@ -574,6 +575,34 @@ fn brackets(scenes: &[RgbImage]) {
         let [even, darker, brighter] = suggested;
         println!(
             "| {step} EV | {grouped} of {} | {even} | {darker} | {brighter} | {soft} |",
+            scenes.len()
+        );
+    }
+    println!();
+}
+
+/// Sixteen frames whose view drifts off and comes back, which are one burst.
+fn hand_held(scenes: &[RgbImage]) {
+    println!("## A burst held by hand\n");
+    println!("| the view drifts by up to | bursts of 16 that stay whole |");
+    println!("| --- | --- |");
+    let (w, h) = (SCENE_W * 7 / 8, SCENE_H * 7 / 8);
+    for percent in [2, 5, 10] {
+        let whole = scenes.iter().filter(|scene| {
+            let frames: Vec<Measure> = (0..16u32)
+                .map(|i| {
+                    let off = i.min(15 - i) * percent;
+                    let (x, y) = (w * off / 700, h * off / 700);
+                    let view = imageops::crop_imm(*scene, x, y, w, h).to_image();
+                    shot_at(&view, i64::from(i) * 150)
+                })
+                .collect();
+            let found = bursts(&frames.iter().collect::<Vec<_>>());
+            found.len() == 1 && found[0].len() == 16
+        });
+        println!(
+            "| {percent}% of its width and height | {} of {} |",
+            whole.count(),
             scenes.len()
         );
     }

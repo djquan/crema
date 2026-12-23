@@ -165,9 +165,32 @@ fn a_slow_pan_does_not_join_views_that_share_nothing() {
         assert!(
             burst
                 .iter()
-                .all(|&at| first.alike(&frames[at].look) >= LEAST_ALIKE),
+                .all(|&at| first.shows_view_of(&frames[at].look)),
             "{burst:?}"
         );
+    }
+}
+
+/// The look of a view of a larger scene, `x` and `y` cells into it.
+fn view(x: usize, y: usize) -> Look {
+    let mut cells = [128u8; LOOK_LEN];
+    for (at, cell) in cells[..LOOK_SIDE * LOOK_SIDE].iter_mut().enumerate() {
+        let (x, y) = (x + at % LOOK_SIDE, y + at / LOOK_SIDE);
+        *cell = look((y * 64 + x) as u64 + 1).0[0];
+    }
+    Look(cells)
+}
+
+#[test]
+fn a_view_moved_a_little_any_way_is_still_the_view_of_the_first_frame() {
+    for (x, y) in [(8, 10), (12, 10), (10, 8), (10, 12), (8, 12), (12, 8)] {
+        let alike = view(10, 10).alike_moved(&view(x, y));
+        assert!(alike > 0.99, "{x}, {y}: {alike}");
+        assert!(view(10, 10).alike(&view(x, y)) < LEAST_ALIKE);
+    }
+    for (x, y) in [(7, 10), (13, 10), (10, 7), (10, 13), (10, 26)] {
+        let alike = view(10, 10).alike_moved(&view(x, y));
+        assert!(alike < LEAST_ALIKE_MOVED, "{x}, {y}: {alike}");
     }
 }
 
