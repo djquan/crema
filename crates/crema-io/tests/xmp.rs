@@ -2725,7 +2725,7 @@ const OLD_TONE: &str = "[tone]\nenabled = true\n\n[tone.params]\nexposure_ev = 1
 fn edits_saved_before_the_lens_existed_read_with_it_off_and_newer_ones_with_it_on() {
     let dir = TempDir::new("lens-read");
     let asset = single(dir.copy_raw_fixture("IMG_4002.JPG"));
-    let cases: [(Option<&str>, Option<&str>, bool, &str); 9] = [
+    let cases: [(Option<&str>, Option<&str>, bool, &str); 10] = [
         (
             Some("2"),
             Some(OLD_TONE),
@@ -2751,6 +2751,12 @@ fn edits_saved_before_the_lens_existed_read_with_it_off_and_newer_ones_with_it_o
             Some("[lens]\nenabled = false\n"),
             false,
             "version 3 edits with it off",
+        ),
+        (
+            Some("2"),
+            Some("[tone]\nenabled = false\n\n[tone.params]\nexposure_ev = 1.0\n"),
+            true,
+            "old edits with every section off leave the picture unedited",
         ),
         (Some("2"), None, true, "no edits"),
         (Some("2"), Some(""), true, "empty edits are no edits"),

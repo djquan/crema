@@ -23,13 +23,13 @@ pub fn decode_edits(text: &str) -> Result<EditParams, EditsError> {
 
 /// `decode_edits` for an edit stored in a sidecar. An edit saved before Crema knew of the
 /// lens (`before_lens`) that says nothing of it was made without the correction, and keeps
-/// the picture as it looked: the lens reads as off. An empty edit is no edit, and has the
-/// lens on like any picture.
+/// the picture as it looked: the lens reads as off. One with every section off is an unedited
+/// picture, and has the lens on like any other.
 pub(crate) fn decode_stored_edits(text: &str, before_lens: bool) -> Result<EditParams, EditsError> {
     let mut edits = decode_edits(text)?;
     if before_lens {
         let table: toml::Table = toml::from_str(text)?;
-        if !table.is_empty() && !table.contains_key("lens") {
+        if edits.any_enabled() && !table.contains_key("lens") {
             edits.lens.enabled = false;
         }
     }
