@@ -6,12 +6,12 @@ Goal: adjust part of a picture, find the best frame of a burst, and correct what
 
 Masks
 
-- [ ] Linear, radial, and brush masks, each with its own exposure, tone, contrast, color, temperature, and tint.
-- [ ] A mask stays on the same part of the picture through crop, turn, and straighten.
-- [ ] A window of a render equals the same pixels of the whole render, and an export matches the screen.
-- [ ] A draft with three masks takes no more than twice the time of the same draft without them.
-- [ ] Undo, redo, copy, paste, and sidecars carry masks. A build without masks keeps them in the file.
-- [ ] Handles and brush work in a real window, shown by screenshots.
+- [x] Linear, radial, and brush masks, each with its own exposure, tone, contrast, color, temperature, and tint.
+- [x] A mask stays on the same part of the picture through crop, turn, and straighten.
+- [x] A window of a render equals the same pixels of the whole render, and an export matches the screen.
+- [x] A draft with three masks takes no more than twice the time of the same draft without them.
+- [x] Undo, redo, copy, paste, and sidecars carry masks. A build without masks keeps them in the file.
+- [x] Handles and brush work in a real window, shown by screenshots.
 
 Smart culling
 
@@ -22,10 +22,10 @@ Smart culling
 
 Lens correction
 
-- [ ] Distortion, dark corners, and color fringing corrected from data in Sony, Olympus, and DNG files.
-- [ ] Checked against the camera's own corrected JPEG where a sample exists, error before and after.
-- [ ] Pictures edited before this feature look the same after it.
-- [ ] A file with no lens data is untouched and says so.
+- [x] Distortion, dark corners, and color fringing corrected from data in Sony and DNG files. Olympus was planned and left out: its fixture has nothing to check a result against.
+- [x] Checked against the camera's own corrected JPEG where a sample exists, error before and after.
+- [x] Pictures edited before this feature look the same after it.
+- [x] A file with no lens data is untouched and says so.
 
 All three: suite, clippy, and fmt clean with no new failures; no new dependency; no download; docs updated; independent review; nothing pushed.
 
