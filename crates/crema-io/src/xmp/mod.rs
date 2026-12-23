@@ -16,6 +16,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crema_core::{Asset, EditParams, Flag, Keyword, KeywordPath, Rating, fold_name};
+use serde::{Deserialize, Serialize};
 
 pub use descriptive::{Descriptive, descriptive};
 pub use edits::{EditsError, decode_edits, encode_edits};
@@ -87,6 +88,17 @@ impl Sidecar {
             (None, Ok(_)) => None,
         }
     }
+
+    /// What a write of `change` would leave here.
+    pub fn with(mut self, change: &SidecarChange) -> Sidecar {
+        self.rating = change.rating.unwrap_or(self.rating);
+        self.flag = change.flag.unwrap_or(self.flag);
+        self.keywords = change.keywords.apply(self.keywords);
+        if let Some(edits) = &change.edits {
+            self.edits = Ok(edits.clone());
+        }
+        self
+    }
 }
 
 impl Default for Sidecar {
@@ -102,10 +114,12 @@ impl Default for Sidecar {
 }
 
 /// The properties to set. `None` leaves a property as it is.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct SidecarChange {
     pub rating: Option<Rating>,
     pub flag: Option<Flag>,
+    #[serde(skip_serializing_if = "KeywordChange::is_empty")]
     pub keywords: KeywordChange,
     pub edits: Option<EditParams>,
 }
@@ -126,7 +140,8 @@ impl SidecarChange {
 /// Keywords to add to and remove from the set stored, applied to what is on disk at write
 /// time, so keywords another app added meanwhile are kept. Removing a keyword that is not
 /// there and adding one that is are no-ops. Empty leaves the keywords as they are.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct KeywordChange {
     pub add: BTreeSet<KeywordPath>,
     pub remove: BTreeSet<KeywordPath>,

@@ -294,6 +294,22 @@ impl Log {
         self.write(&framed)
     }
 
+    pub(crate) fn len(&self) -> u64 {
+        self.end
+    }
+
+    /// Forgets every record.
+    pub(crate) fn empty(&mut self) -> io::Result<()> {
+        let magic = MAGIC.len() as u64;
+        self.file.set_len(magic)?;
+        self.end = magic;
+        Ok(())
+    }
+
+    pub(crate) fn sync(&self) -> io::Result<()> {
+        self.file.sync_data()
+    }
+
     /// Writes at the end of the whole records, over whatever a failed write left there.
     fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.file.seek(SeekFrom::Start(self.end))?;
@@ -309,7 +325,7 @@ fn checksum(record: &[u8]) -> [u8; 4] {
     [a, b, c, d]
 }
 
-fn next_record(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+pub(crate) fn next_record(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     let mut rest = Record(bytes);
     let len = u32::from_le_bytes(rest.take()?) as usize;
     let sum = rest.take()?;

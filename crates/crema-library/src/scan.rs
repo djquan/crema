@@ -198,6 +198,11 @@ pub fn asset_of(path: &Path) -> io::Result<Option<Asset>> {
         .cloned())
 }
 
+/// Every asset of the folder `dir` itself.
+pub(crate) fn assets_in(dir: &Path) -> io::Result<Vec<Asset>> {
+    Ok(group_into_assets(list(dir)?.0))
+}
+
 /// Walks `roots` and hands each directory's assets to `on_batch` as they are read, at most
 /// `BATCH_ASSETS` at a time, so a caller can show results before the whole library is read.
 /// Metadata within a batch is read in parallel. An empty directory produces no batch. The scan
