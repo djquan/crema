@@ -274,6 +274,14 @@ pub(crate) fn unedited(asset: &Asset, edge: u32) -> Result<RgbImage, ThumbError>
     developed(primary, &EditParams::default(), edge)
 }
 
+/// The file [`camera_picture`] reads: the JPEG of a pair, else the photo itself.
+pub(crate) fn camera_file(asset: &Asset) -> &File {
+    match asset {
+        Asset::Pair { jpeg, .. } => jpeg,
+        Asset::Single { file, .. } => file,
+    }
+}
+
 /// The picture the camera made, upright, with a long edge of at most `edge` and never
 /// developed from the RAW: the paired JPEG, else the RAW's own preview at whatever size it
 /// is, which is `None` when it has none.

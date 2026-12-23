@@ -281,6 +281,57 @@ fn changing_a_photos_content_measures_it_again() {
     assert_eq!(found[0].ranking.marks[2], Mark::Soft);
 }
 
+/// Puts a RAW beside the JPEG of `name`, which makes the two a pair. Nothing in it can be
+/// read, so what is found of the pair is found from its JPEG.
+fn pair_up(roll: &Roll, name: &str) {
+    roll.dir.write(
+        &format!("photos/{name}.ARW"),
+        format!("the RAW of {name}").as_bytes(),
+    );
+}
+
+#[test]
+fn replacing_the_jpeg_of_a_pair_measures_it_again() {
+    let roll = Roll::new("cull-pair");
+    let sharp = shoot::scene(1);
+    let soft = shoot::blurred(&sharp, 3.0);
+    let shoot = |name: &str, picture: &RgbImage, subsec: &str| {
+        roll.shoot(name, picture, CANON, "2026:10:04 08:04:58", subsec);
+    };
+    shoot("p0", &sharp, "0");
+    shoot("p1", &soft, "1");
+    pair_up(&roll, "p0");
+    pair_up(&roll, "p1");
+    assert!(
+        roll.photos()
+            .iter()
+            .all(|photo| matches!(photo, Asset::Pair { .. }))
+    );
+    assert_eq!(roll.measured().failed, 0);
+    let before = roll.bursts(&Faces::default());
+    assert_eq!(before[0].ranking.verdict, Verdict::Suggest(0));
+    shoot("p0", &soft, "0");
+    shoot("p1", &sharp, "1");
+    roll.measured();
+    let after = roll.bursts(&Faces::default());
+    assert_eq!(after[0].ranking.verdict, Verdict::Suggest(1));
+    assert_eq!(after[0].ranking.marks[0], Mark::Soft);
+}
+
+#[test]
+fn faces_found_in_a_pair_are_what_it_is_judged_by() {
+    let roll = Roll::new("cull-pair-faces");
+    burst_of_five(&roll, 1, "a", CANON, "2026:10:04 08:04:58");
+    for i in 0..5 {
+        pair_up(&roll, &format!("a{i}"));
+    }
+    roll.measured();
+    let sightings = roll.dir.path().join("sightings");
+    see_faces(&roll, &sightings, PeopleModel::Small);
+    let found = roll.bursts(&Faces::read(&sightings, &people_on()));
+    assert_eq!(found[0].ranking.basis, Basis::Faces);
+}
+
 #[test]
 fn a_damaged_file_is_skipped_and_the_pass_goes_on() {
     let roll = Roll::new("cull-damaged");
@@ -357,6 +408,13 @@ fn face_at(x: f32) -> Sighting {
         },
         score: 0.9,
         embedding: None,
+    }
+}
+
+fn people_on() -> Recognition {
+    Recognition {
+        people: Some(PeopleModel::Small),
+        ..Recognition::default()
     }
 }
 

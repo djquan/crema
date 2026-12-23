@@ -2,7 +2,7 @@
 //!
 //! Each photo is measured once, from the picture the camera made and not from a develop of
 //! the RAW, which would take a second a photo. What was measured is kept by what is in the
-//! photo, so moving or renaming one, or opening the folder again, costs nothing, and a
+//! file that was read, the JPEG of a RAW+JPEG pair, so moving or renaming one, or opening the folder again, costs nothing, and a
 //! pass that was stopped carries on where it was.
 
 use std::collections::{HashMap, HashSet};
@@ -24,11 +24,11 @@ use crema_vision::Rect;
 use crate::models::Recognition;
 use crate::recognition::Progress;
 use crate::sightings::{Log, PhotoKey, PhotoKeys, Record, Subject, places};
-use crate::thumbs::camera_picture;
+use crate::thumbs::{camera_file, camera_picture};
 
 /// Starts a new file whenever what is measured changes, so that old numbers are not mixed
 /// with new.
-const MAGIC: &[u8; 16] = b"crema measures01";
+const MAGIC: &[u8; 16] = b"crema measures02";
 
 /// Where faces and animals were seen, by photo.
 #[derive(Default)]
@@ -102,7 +102,12 @@ impl Culler {
             if cancel.load(Ordering::Relaxed) {
                 return Ok(at);
             }
-            match self.keys.key(photo.primary().path()) {
+            let read = camera_file(photo).path();
+            // Faces are kept by the photo itself, which is not the file read here for a pair.
+            if read != photo.primary().path() {
+                let _ = self.keys.key(photo.primary().path());
+            }
+            match self.keys.key(read) {
                 Err(_) => {
                     at.failed += 1;
                     at.done += 1;
@@ -151,24 +156,24 @@ impl Culler {
     /// The bursts among `photos`, from what is measured of them. A photo not measured, with
     /// no capture time, or without a look-alike shot close to it is in none.
     pub fn bursts(&self, photos: &[Asset], faces: &Faces) -> Vec<Burst> {
-        let known: Vec<(usize, PhotoKey, &Measure)> = photos
+        let known: Vec<(usize, &Measure)> = photos
             .iter()
             .enumerate()
             .filter_map(|(at, photo)| {
-                let key = self.keys.known(photo.primary().path())?;
-                Some((at, key, self.measures.get(&key)?))
+                let key = self.keys.known(camera_file(photo).path())?;
+                Some((at, self.measures.get(&key)?))
             })
             .collect();
-        let measures: Vec<&Measure> = known.iter().map(|&(_, _, measure)| measure).collect();
+        let measures: Vec<&Measure> = known.iter().map(|&(_, measure)| measure).collect();
         cull::bursts(&measures)
             .into_iter()
             .map(|group| {
                 let regions: Vec<Vec<Region>> = group
                     .iter()
                     .map(|&at| {
-                        faces
-                            .0
-                            .get(&known[at].1)
+                        self.keys
+                            .known(photos[known[at].0].primary().path())
+                            .and_then(|key| faces.0.get(&key))
                             .map(|rects| rects.iter().filter_map(region).collect())
                             .unwrap_or_default()
                     })
@@ -177,7 +182,7 @@ impl Culler {
                     .iter()
                     .zip(&regions)
                     .map(|(&at, faces)| Contender {
-                        measure: known[at].2,
+                        measure: known[at].1,
                         faces,
                     })
                     .collect();
@@ -207,7 +212,7 @@ fn region(rect: &Rect) -> Option<Region> {
 /// camera's to judge by.
 fn measure_photo(photo: &Asset) -> Option<Measure> {
     let picture = camera_picture(photo, focus::MOST_EDGE as u32).ok()??;
-    let shot = shot_of(photo.primary().path());
+    let shot = shot_of(camera_file(photo).path());
     focus::measure(
         picture.as_raw(),
         picture.width() as usize,
