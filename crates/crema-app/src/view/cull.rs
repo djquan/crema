@@ -77,7 +77,9 @@ impl App {
             .enumerate()
             .map(|(at, &id)| {
                 let words = caption(group.ranking.marks[at], group.ranking.basis);
-                column![self.cell(id, layout), caption_line(words)].into()
+                column![self.cell(id, layout), caption_line(words)]
+                    .width(layout.cell_w)
+                    .into()
             })
             .collect();
         while !cells.is_empty() {
