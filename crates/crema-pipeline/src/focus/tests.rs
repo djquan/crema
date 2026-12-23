@@ -242,6 +242,87 @@ fn the_look_of_a_scene_survives_blur_noise_and_exposure() {
     assert!(original.look.alike(&measured(&scene(9)).look) < 0.85);
 }
 
+/// Vertical stripes on gray, dark on the left and light on the right of each edge, `every`
+/// pixels apart.
+fn stripes(every: usize) -> Vec<f32> {
+    (0..H)
+        .flat_map(|_| {
+            (0..W).flat_map(|x| {
+                [if (x / every).is_multiple_of(2) {
+                    0.2
+                } else {
+                    0.8
+                }; 3]
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn edges_count_for_the_cells_they_are_in() {
+    let mut rgb = vec![0.5f32; W * H * 3];
+    let detail = stripes(12);
+    // Columns 18 to 21 and rows 2 to 4 of the 24.
+    for y in 80..160 {
+        for x in 900..1100 {
+            let at = (y * W + x) * 3;
+            rgb[at..at + 3].copy_from_slice(&detail[at..at + 3]);
+        }
+    }
+    let acuity = measured(&rgb).acuity.unwrap();
+    let with_edges: Vec<(usize, usize)> = (0..GRID * GRID)
+        .filter(|&at| acuity.0[at] > 0)
+        .map(|at| (at % GRID, at / GRID))
+        .collect();
+    assert!(with_edges.contains(&(20, 3)), "{with_edges:?}");
+    assert!(
+        with_edges
+            .iter()
+            .all(|(x, y)| (17..=22).contains(x) && (1..=5).contains(y)),
+        "{with_edges:?}"
+    );
+}
+
+#[test]
+fn a_cell_with_soft_edges_among_sharp_ones_is_as_sharp_as_the_sharp_ones() {
+    let sharp = stripes(12);
+    let soft = gaussian(&sharp, 3.0);
+    // The lower third of each cell is soft.
+    let mixed: Vec<f32> = sharp
+        .iter()
+        .zip(&soft)
+        .enumerate()
+        .map(
+            |(at, (&sharp, &soft))| match at / (W * 3) * GRID % H * 3 < H * 2 {
+                true => sharp,
+                false => soft,
+            },
+        )
+        .collect();
+    let middle = |rgb: &[f32]| i32::from(measured(rgb).acuity.unwrap().0[12 * GRID + 12]);
+    let (sharp, mixed, soft) = (middle(&sharp), middle(&mixed), middle(&soft));
+    assert!(sharp - soft > 12, "{sharp} {soft}");
+    assert!(sharp - mixed < 4, "{sharp} {mixed}");
+}
+
+#[test]
+fn the_same_scene_in_other_colors_is_another_look() {
+    let gray = vec![0.5f32; W * H * 3];
+    let tinted = |half: [f32; 3], other: [f32; 3]| -> Vec<f32> {
+        (0..W * H)
+            .flat_map(|at| if at % W < W / 2 { half } else { other })
+            .collect()
+    };
+    // Equally bright, so only the color tells the two apart.
+    let (warm, cold) = ([0.8, 0.451, 0.3], [0.3, 0.55, 0.88]);
+    let look = |rgb: &[f32]| measured(rgb).look;
+    let one = look(&tinted(warm, cold));
+    let other = look(&tinted(cold, warm));
+    assert!(one.alike(&one) > 0.99);
+    assert!(one.alike(&other) < 0.85, "{}", one.alike(&other));
+    assert!(look(&gray).alike(&look(&gray)) > 0.99);
+}
+
 #[test]
 fn the_shot_given_is_kept() {
     let shot = Shot {

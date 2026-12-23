@@ -333,6 +333,11 @@ fn run<J, W: Work<J>>(shared: &Shared<J>, work: &W, tx: &Sender<Delivery<J, W::O
     }
 }
 
+/// Runs `work`, with a panic in it as an error that says what the panic said.
+pub fn caught<T>(work: impl FnOnce() -> T) -> Result<T, String> {
+    panic::catch_unwind(AssertUnwindSafe(work)).map_err(|payload| panic_message(payload.as_ref()))
+}
+
 /// What a caught panic said: its `&str` or `String` payload.
 pub fn panic_message(payload: &(dyn Any + Send)) -> String {
     payload

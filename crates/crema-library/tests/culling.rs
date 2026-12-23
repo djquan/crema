@@ -535,6 +535,64 @@ fn faces_found_by_people_recognition_are_what_the_burst_is_judged_by() {
     );
 }
 
+/// `sharp` where a face is, soft all around it.
+fn sharp_only_at(sharp: &RgbImage, face: &Rect) -> RgbImage {
+    let mut picture = shoot::blurred(sharp, 3.0);
+    copy_part(sharp, &mut picture, face);
+    picture
+}
+
+fn copy_part(from: &RgbImage, to: &mut RgbImage, part: &Rect) {
+    let (w, h) = (from.width() as f32, from.height() as f32);
+    let (x, y) = ((part.x * w) as u32, (part.y * h) as u32);
+    let (w, h) = ((part.width * w) as u32, (part.height * h) as u32);
+    let part = image::imageops::crop_imm(from, x, y, w, h).to_image();
+    image::imageops::replace(to, &part, x.into(), y.into());
+}
+
+/// The first frame is sharp only at its own face, and the second everywhere but at its own.
+/// Read at the other's face, or with across and down swapped, the second would win.
+#[test]
+fn each_frame_is_judged_by_its_own_faces_where_they_are() {
+    let roll = Roll::new("cull-own-faces");
+    let high_right = Sighting {
+        rect: Rect {
+            x: 0.6,
+            y: 0.05,
+            width: 0.3,
+            height: 0.3,
+        },
+        ..face_at(0.0)
+    };
+    let low_left = Sighting {
+        rect: Rect {
+            x: 0.05,
+            y: 0.6,
+            width: 0.3,
+            height: 0.3,
+        },
+        ..face_at(0.0)
+    };
+    let sharp = shoot::scene(3);
+    let first = sharp_only_at(&sharp, &high_right.rect);
+    let mut second = sharp.clone();
+    copy_part(&shoot::blurred(&sharp, 3.0), &mut second, &low_left.rect);
+    let at = "2026:10:04 08:04:58";
+    let first = roll.shoot("f0", &first, CANON, at, "0");
+    let second = roll.shoot("f1", &second, CANON, at, "2");
+    roll.measured();
+    let sightings = roll.dir.path().join("sightings");
+    let mut keys = PhotoKeys::open(&sightings).unwrap();
+    let mut seen = Sightings::open(&sightings, Subject::People(PeopleModel::Small)).unwrap();
+    for (photo, face) in [(first, high_right), (second, low_left)] {
+        seen.insert(keys.key(&photo).unwrap(), vec![face]).unwrap();
+    }
+    let found = roll.bursts(&Faces::read(&sightings, &people_on()));
+    assert_eq!(found[0].ranking.basis, Basis::Faces);
+    assert_eq!(found[0].ranking.verdict, Verdict::Suggest(0));
+    assert_eq!(found[0].ranking.marks, [Mark::Sharpest, Mark::Soft]);
+}
+
 #[test]
 fn animals_found_by_pet_recognition_count_only_while_pets_are_on() {
     let roll = Roll::new("cull-pets");

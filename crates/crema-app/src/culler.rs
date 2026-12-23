@@ -1,6 +1,5 @@
 //! Measures photos for culling on a thread of its own and tells which are bursts.
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,7 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crema_core::Asset;
-use crema_library::{Burst, Culler, Dirs, Faces, Progress, Recognition, panic_message};
+use crema_library::{Burst, Culler, Dirs, Faces, Progress, Recognition, caught};
 
 /// What the app asks for. `turn` numbers the passes, so that word of an earlier one can be
 /// told apart.
@@ -110,13 +109,19 @@ fn run(cache: &Path, sightings: &Path, orders: &Receiver<Job>, tell: &Tell) {
         if job.cancel.load(Ordering::Relaxed) {
             continue;
         }
-        let turn = job.turn;
-        let cancel = job.cancel.clone();
-        let result = catch_unwind(AssertUnwindSafe(|| pass(cache, sightings, &job, tell)))
-            .unwrap_or_else(|panic| Err(panic_message(panic.as_ref())));
-        if !cancel.load(Ordering::Relaxed) {
-            tell(Heard::Measured { turn, result });
-        }
+        finish(&job, tell, || pass(cache, sightings, &job, tell));
+    }
+}
+
+/// Runs the pass of `job` and tells how it ended, unless it was stopped. A panic in it ends
+/// the pass and not the thread, which has more to do.
+fn finish(job: &Job, tell: &Tell, pass: impl FnOnce() -> Result<Progress, String>) {
+    let result = caught(pass).unwrap_or_else(Err);
+    if !job.cancel.load(Ordering::Relaxed) {
+        tell(Heard::Measured {
+            turn: job.turn,
+            result,
+        });
     }
 }
 
@@ -168,4 +173,32 @@ fn pass(cache: &Path, sightings: &Path, job: &Job, tell: &Tell) -> Result<Progre
     }
     tell_bursts(&culler, true);
     Ok(end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pass_that_panics_is_told_as_a_pass_that_failed() {
+        let job = Job {
+            turn: 7,
+            photos: Vec::new(),
+            recognition: Recognition::default(),
+            cancel: Arc::default(),
+        };
+        let (sender, heard) = mpsc::channel();
+        let tell: Tell = Arc::new(move |word| {
+            let _ = sender.send(word);
+        });
+        finish(&job, &tell, || panic!("a bug in the pass"));
+        let word = heard.try_recv().unwrap();
+        assert!(
+            matches!(&word, Heard::Measured { turn: 7, result: Err(reason) } if reason == "a bug in the pass"),
+            "{word:?}"
+        );
+        job.cancel.store(true, Ordering::Relaxed);
+        finish(&job, &tell, || Ok(Progress::default()));
+        assert!(heard.try_recv().is_err(), "a stopped pass says nothing");
+    }
 }

@@ -691,6 +691,37 @@ fn the_status_bar_says_beside_the_bursts_that_a_photo_could_not_be_measured() {
 }
 
 #[test]
+fn each_caption_is_under_the_frame_it_is_about() {
+    use crema_core::cull::{Mark, Skip, Verdict};
+    let mut found = culling::burst(&[0, 1, 2, 3], Verdict::Suggest(1));
+    found.ranking.marks = vec![
+        Mark::Soft,
+        Mark::Sharpest,
+        Mark::Left(Skip::TooSmall),
+        Mark::Left(Skip::NoEdges),
+    ];
+    let mut screen = bursts_page(12, vec![found]);
+    screen.draw();
+    let labels = screen.labels();
+    let at = |words: &str| {
+        let found = labels.iter().find(|(label, _)| label == words);
+        found.unwrap_or_else(|| panic!("no {words:?}")).1
+    };
+    for (name, caption) in [
+        ("IMG_00000.jpg", "Soft: less detail"),
+        ("IMG_00001.jpg", "Suggested: sharpest"),
+        ("IMG_00002.jpg", "Preview too small to judge"),
+        ("IMG_00003.jpg", "Nothing sharp enough to judge"),
+    ] {
+        let (name, caption) = (at(name), at(caption));
+        assert!(
+            (name.center_x() - caption.center_x()).abs() < 2.0 && caption.y > name.y,
+            "{name:?} {caption:?}"
+        );
+    }
+}
+
+#[test]
 fn the_page_says_what_it_is_doing_while_nothing_is_found_yet() {
     let mut screen = bursts_page(12, Vec::new());
     assert!(screen.texts().iter().any(|t| t == "Looking for bursts"));

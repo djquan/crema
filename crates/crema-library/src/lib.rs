@@ -30,7 +30,9 @@ pub use export::{
 };
 pub use models::{ModelError, ModelFile, ModelStore, PET_FILES, PeopleModel, Recognition};
 pub use people::{Being, People, PeopleError, Person, PersonId, Spot};
-pub use pool::{JobPanicked, PoolResults, PriorityPool, Work, panic_message, thumb_workers};
+pub use pool::{
+    JobPanicked, PoolResults, PriorityPool, Work, caught, panic_message, thumb_workers,
+};
 pub use recognition::{
     Cast, EyesError, Index, Known, Progress, Stranger, cut_out, look_through, open_eyes, photos,
     unseen,

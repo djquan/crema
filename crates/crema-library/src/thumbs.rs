@@ -354,6 +354,18 @@ mod tests {
     use crema_core::LinearImage;
 
     #[test]
+    fn the_preview_of_a_raw_held_upright_is_measured_upright() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/raw/IMG_4103.DNG");
+        let asset = crema_core::group_into_assets(vec![path]).remove(0);
+        let picture = camera_picture(&asset, 400).unwrap().unwrap();
+        assert!(
+            picture.width() < picture.height(),
+            "{:?}",
+            picture.dimensions()
+        );
+    }
+
+    #[test]
     fn image_crate_orientation_matches_pipeline_orient() {
         let (w, h) = (3u32, 2u32);
         let values: Vec<u8> = (0..(w * h) as u8).collect();

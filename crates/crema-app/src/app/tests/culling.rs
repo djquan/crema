@@ -2,7 +2,8 @@ use std::collections::BTreeSet;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 
 use crema_core::cull::{Basis, Mark, Ranking, Skip, Verdict};
-use crema_library::{Burst, Dirs, Progress};
+use crema_library::{Burst, Dirs, PeopleModel, PhotoKeys, Progress, Sightings, Subject};
+use crema_vision::{Kind, Rect, Sighting};
 use image::{Rgb, RgbImage, imageops};
 
 use super::*;
@@ -347,6 +348,18 @@ fn what_was_done_on_the_page_can_be_undone_from_the_grid_in_order_with_a_paste()
     assert_eq!(h.app.notice_words(), Some("Flag undone on 3 pictures"));
     h.key("cmd+z");
     assert_eq!(h.app.notice_words(), Some("Nothing to undo"));
+}
+
+#[test]
+fn undo_from_the_grid_reaches_a_photo_its_filter_hides() {
+    let mut h = bursting_among_picks(two_bursts());
+    h.key("x");
+    h.key("Escape");
+    let id = h.id("a.jpg");
+    assert_eq!(h.app.library.position(id), None, "the grid shows picks");
+    h.key("cmd+z");
+    assert_eq!(h.meta("a.jpg").flag, Flag::Picked);
+    assert!(h.app.library.position(id).is_some());
 }
 
 #[test]
@@ -1098,6 +1111,7 @@ struct Shoot {
     h: Harness,
     cull: Cull,
     heard: Receiver<culler::Heard>,
+    dirs: Dirs,
     _data: TempDir,
 }
 
@@ -1105,11 +1119,15 @@ impl Shoot {
     /// A folder with these `(name, picture, time)`, the time as `2026:10:04 08:04:58.3`.
     fn new(photos: &[(&str, RgbImage, &str)]) -> Shoot {
         let dir = TempDir::new("shoot");
-        let data = TempDir::new("shoot-data");
         for (name, picture, at) in photos {
             let (date, subsec) = at.split_once('.').unwrap();
             fs::write(dir.path().join(name), shoot::jpeg(picture, date, subsec)).unwrap();
         }
+        Shoot::over(Harness::open(dir))
+    }
+
+    fn over(h: Harness) -> Shoot {
+        let data = TempDir::new("shoot-data");
         let dirs = Dirs {
             config: data.path().join("config"),
             cache: data.path().join("cache"),
@@ -1120,9 +1138,10 @@ impl Shoot {
             let _ = tell.send(word);
         });
         Shoot {
-            h: Harness::open(dir),
+            h,
             cull,
             heard,
+            dirs,
             _data: data,
         }
     }
@@ -1270,6 +1289,120 @@ fn photos_that_arrive_while_the_page_is_open_join_the_pass() {
     assert_eq!(frames(&s), [["0.jpg", "1.jpg", "2.jpg"]], "until told more");
     s.measure();
     assert_eq!(frames(&s), [["0.jpg", "1.jpg", "2.jpg", "3.jpg"]]);
+}
+
+#[test]
+fn a_picture_opened_from_the_page_goes_back_to_where_the_page_was() {
+    let mut h = Harness::generated(&NAMES);
+    h.send(Message::Scrolled {
+        offset_y: 0.0,
+        viewport: Size::new(1000.0, 300.0),
+    });
+    h.key("g");
+    tell(&mut h, two_bursts());
+    h.key("End");
+    let was = h.app.scroll_y;
+    assert!(was > 0.0, "the last burst is below the first screen");
+    h.key("Enter");
+    h.key("Escape");
+    assert!(matches!(h.app.route, Route::Cull));
+    assert_eq!(h.app.scroll_y, was);
+}
+
+#[test]
+fn the_faces_people_recognition_found_decide_a_shoot() {
+    let sharp = shoot::scene(3);
+    let soft = imageops::blur(&sharp, 3.0);
+    let (x, y, w, h) = (600, 35, 300, 210);
+    let with_face = |face: &RgbImage, ground: &RgbImage| {
+        let mut picture = ground.clone();
+        let face = imageops::crop_imm(face, x, y, w, h).to_image();
+        imageops::replace(&mut picture, &face, x.into(), y.into());
+        picture
+    };
+    let mut s = Shoot::new(&[
+        ("1.jpg", with_face(&soft, &sharp), "2026:10:04 08:04:58.1"),
+        ("2.jpg", with_face(&sharp, &soft), "2026:10:04 08:04:58.3"),
+    ]);
+    let sightings = s.dirs.sightings();
+    let mut keys = PhotoKeys::open(&sightings).unwrap();
+    let mut seen = Sightings::open(&sightings, Subject::People(PeopleModel::Small)).unwrap();
+    for name in ["1.jpg", "2.jpg"] {
+        let face = Sighting {
+            kind: Kind::Person,
+            rect: Rect {
+                x: 0.6,
+                y: 0.05,
+                width: 0.3,
+                height: 0.3,
+            },
+            score: 0.9,
+            embedding: None,
+        };
+        let key = keys.key(&s.h.path(name)).unwrap();
+        seen.insert(key, vec![face]).unwrap();
+    }
+    s.h.key("g");
+    s.measure();
+    assert_eq!(s.h.app.culling.groups[0].ranking.basis, Basis::Regions);
+    s.h.key("Escape");
+    s.h.app.config.recognition.people = Some(PeopleModel::Small);
+    s.h.key("g");
+    s.measure();
+    assert_eq!(s.h.app.culling.groups[0].ranking.basis, Basis::Faces);
+    assert_eq!(s.suggested(), [Some("2.jpg")]);
+}
+
+#[test]
+fn photos_that_could_not_be_measured_are_counted_over_the_whole_pass() {
+    let names: Vec<String> = (0..140).map(|i| format!("{i:03}.jpg")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut s = Shoot::over(Harness::generated(&names));
+    for damaged in ["003.jpg", "070.jpg", "071.jpg"] {
+        fs::write(s.h.path(damaged), format!("not a picture: {damaged}")).unwrap();
+    }
+    s.h.key("g");
+    s.measure();
+    let end = Progress {
+        done: 140,
+        total: 140,
+        failed: 3,
+    };
+    assert_eq!(s.h.app.culling.pass, Pass::Done(end));
+}
+
+#[test]
+fn a_pass_told_to_stop_ends_without_another_word() {
+    let scene = shoot::scene(4);
+    let names: Vec<String> = (0..48).map(|i| format!("{i:02}.jpg")).collect();
+    let mut s = Shoot::over(Harness::generated(&[]));
+    for (i, name) in names.iter().enumerate() {
+        let bytes = shoot::jpeg(&scene, "2026:10:04 08:04:58", &i.to_string());
+        fs::write(s.h.path(name), bytes).unwrap();
+    }
+    let photos = group_into_assets(names.iter().map(|name| s.h.path(name)).collect::<Vec<_>>());
+    let order = |turn, photos| culler::Order::Measure {
+        turn,
+        photos,
+        recognition: Default::default(),
+    };
+    let lone = vec![photos[0].clone()];
+    s.cull.run(order(1, photos));
+    let first = s.heard.recv_timeout(Duration::from_secs(60)).unwrap();
+    assert!(matches!(first, culler::Heard::Measuring { turn: 1, .. }));
+    s.cull.run(culler::Order::Stop);
+    // The thread takes the next order once it has left this one.
+    s.cull.run(order(2, lone));
+    let mut most = 0;
+    loop {
+        match s.heard.recv_timeout(Duration::from_secs(60)).unwrap() {
+            culler::Heard::Measuring { turn: 1, progress } => most = progress.done,
+            culler::Heard::Measuring { .. } | culler::Heard::Bursts { turn: 2, .. } => {}
+            culler::Heard::Measured { turn: 2, .. } => break,
+            word => panic!("the stopped pass went on: {word:?}"),
+        }
+    }
+    assert!(most < 48, "it measured all {most}");
 }
 
 #[test]

@@ -2,12 +2,11 @@
 //!
 //! Each photo is measured once, from the picture the camera made and not from a develop of
 //! the RAW, which would take a second a photo. What was measured is kept by what is in the
-//! file that was read, the JPEG of a RAW+JPEG pair, so moving or renaming one, or opening the folder again, costs nothing, and a
-//! pass that was stopped carries on where it was.
+//! file that was read, the JPEG of a RAW+JPEG pair. So moving or renaming one, or opening the
+//! folder again, costs nothing, and a pass that was stopped carries on where it was.
 
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -22,6 +21,7 @@ use crema_pipeline::focus;
 use crema_vision::Rect;
 
 use crate::models::Recognition;
+use crate::pool::caught;
 use crate::recognition::Progress;
 use crate::sightings::{Log, PhotoKey, PhotoKeys, Record, Subject, places};
 use crate::thumbs::{camera_file, camera_picture};
@@ -89,6 +89,17 @@ impl Culler {
         photos: &[Asset],
         workers: usize,
         cancel: &AtomicBool,
+        progress: impl FnMut(Progress),
+    ) -> io::Result<Progress> {
+        self.measure_by(measure_photo, photos, workers, cancel, progress)
+    }
+
+    fn measure_by(
+        &mut self,
+        look: impl Fn(&Asset) -> Option<Measure> + Sync,
+        photos: &[Asset],
+        workers: usize,
+        cancel: &AtomicBool,
         mut progress: impl FnMut(Progress),
     ) -> io::Result<Progress> {
         let mut at = Progress {
@@ -121,13 +132,13 @@ impl Culler {
         let (sender, receiver) = mpsc::channel();
         thread::scope(|scope| {
             for _ in 0..workers.clamp(1, wanted.len().max(1)) {
-                let (sender, next, wanted) = (sender.clone(), &next, &wanted);
+                let (sender, next, wanted, look) = (sender.clone(), &next, &wanted, &look);
                 scope.spawn(move || {
                     while !cancel.load(Ordering::Relaxed)
                         && let Some(&(key, photo)) =
                             wanted.get(next.fetch_add(1, Ordering::Relaxed))
                     {
-                        let measured = catch_unwind(AssertUnwindSafe(|| measure_photo(photo)));
+                        let measured = caught(|| look(photo));
                         if sender.send((key, measured.ok().flatten())).is_err() {
                             break;
                         }
@@ -288,4 +299,32 @@ fn read_measure(record: &[u8]) -> Option<(PhotoKey, Measure)> {
             acuity,
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crema_core::group_into_assets;
+
+    #[test]
+    fn a_photo_that_panics_the_decoder_counts_as_not_measured_and_the_pass_goes_on() {
+        let dir = std::env::temp_dir().join(format!("crema-cull-panic-{}", std::process::id()));
+        let photos = dir.join("photos");
+        std::fs::create_dir_all(&photos).unwrap();
+        let paths: Vec<_> = (0..4).map(|i| photos.join(format!("{i}.jpg"))).collect();
+        for (i, path) in paths.iter().enumerate() {
+            std::fs::write(path, format!("photo {i}")).unwrap();
+        }
+        let assets = group_into_assets(paths);
+        let mut culler = Culler::open(&dir.join("cache")).unwrap();
+        let look = |photo: &Asset| {
+            assert!(photo.primary().name() != "1.jpg", "a decoder bug");
+            focus::measure(&[90; 40 * 30 * 3], 40, 30, None)
+        };
+        let end = culler
+            .measure_by(look, &assets, 1, &AtomicBool::new(false), |_| {})
+            .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((end.done, end.failed, end.total), (4, 1, 4));
+    }
 }
