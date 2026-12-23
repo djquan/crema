@@ -631,6 +631,16 @@ fn the_toolbar_opens_the_page_from_the_grid_and_goes_back_to_it() {
 }
 
 #[test]
+fn the_page_of_bursts_is_drawn_with_every_kind_of_caption() {
+    let mut screen = bursts_page(12, many_bursts(3));
+    screen.paint();
+    let words = screen.texts().join("\n");
+    assert!(words.contains("Suggested: sharpest"), "{words}");
+    assert!(words.contains("Burst 3 · 3 photos"), "{words}");
+    assert!(words.contains("Judged on the sharpest regions"), "{words}");
+}
+
+#[test]
 fn the_page_says_what_it_is_doing_while_nothing_is_found_yet() {
     let mut screen = bursts_page(12, Vec::new());
     assert!(screen.texts().iter().any(|t| t == "Looking for bursts"));
