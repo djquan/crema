@@ -163,6 +163,8 @@ pub enum Scope {
     Crop,
     Mask,
     People,
+    /// The Bursts page.
+    Cull,
     Dialog,
 }
 
@@ -279,6 +281,15 @@ pub enum Action {
     CopyKeywords,
     /// Adds the copied keywords to the selection.
     PasteKeywords,
+    /// Shows the bursts among the photos, with the sharpest frame of each suggested.
+    ShowBursts,
+    /// Moves to the same frame of the next burst.
+    NextBurst,
+    PreviousBurst,
+    /// Picks the suggested frame of a burst and rejects the rest of it.
+    AcceptSuggestion,
+    /// Takes back the last pick or reject made on the Bursts page.
+    UndoBursts,
     /// Shows or hides the keyboard help.
     Help,
     /// Closes the window, once what is unsaved is saved.
@@ -354,6 +365,11 @@ impl Action {
             Action::EditKeywords => "Add or remove keywords".into(),
             Action::CopyKeywords => "Copy keywords".into(),
             Action::PasteKeywords => "Paste keywords".into(),
+            Action::ShowBursts => "Bursts".into(),
+            Action::NextBurst => "Next burst".into(),
+            Action::PreviousBurst => "Previous burst".into(),
+            Action::AcceptSuggestion => "Pick the suggested frame, reject the rest".into(),
+            Action::UndoBursts => "Undo the last pick or reject here".into(),
             Action::Help => "Keyboard help".into(),
             Action::Quit => "Quit".into(),
             Action::QuitAnyway => "Quit without the unsaved changes".into(),
@@ -450,6 +466,26 @@ pub const KEYMAP: &[Binding] = {
         bind(named(Named::Enter), M::NONE, Dialog, Confirm),
         bind(named(Named::Escape), M::NONE, Dialog, Cancel),
         bind(named(Named::Escape), M::NONE, People, Close),
+        bind(ch('g'), M::NONE, Grid, ShowBursts),
+        bind(ch('0'), M::NONE, Cull, Rate(0)),
+        bind(ch('1'), M::NONE, Cull, Rate(1)),
+        bind(ch('2'), M::NONE, Cull, Rate(2)),
+        bind(ch('3'), M::NONE, Cull, Rate(3)),
+        bind(ch('4'), M::NONE, Cull, Rate(4)),
+        bind(ch('5'), M::NONE, Cull, Rate(5)),
+        bind(ch('p'), M::NONE, Cull, SetFlag(Flag::Picked)),
+        bind(ch('x'), M::NONE, Cull, SetFlag(Flag::Rejected)),
+        bind(ch('u'), M::NONE, Cull, SetFlag(Flag::None)),
+        bind(named(Named::ArrowLeft), M::NONE, Cull, Move(Step::Left)),
+        bind(named(Named::ArrowRight), M::NONE, Cull, Move(Step::Right)),
+        bind(named(Named::ArrowUp), M::NONE, Cull, PreviousBurst),
+        bind(named(Named::ArrowDown), M::NONE, Cull, NextBurst),
+        bind(named(Named::Home), M::NONE, Cull, Move(Step::First)),
+        bind(named(Named::End), M::NONE, Cull, Move(Step::Last)),
+        bind(ch('a'), M::NONE, Cull, AcceptSuggestion),
+        bind(named(Named::Enter), M::NONE, Cull, Open),
+        bind(named(Named::Escape), M::NONE, Cull, Close),
+        bind(ch('z'), M::COMMAND, Cull, UndoBursts),
         bind(ch('d'), M::COMMAND, Dialog, QuitAnyway),
         bind(ch('u'), M::COMMAND, Viewer, Auto),
         bind(ch('z'), M::COMMAND, Grid, UndoPaste),
@@ -500,6 +536,7 @@ pub const KEYMAP: &[Binding] = {
         bind(named(Named::Escape), M::NONE, Compare, LeaveCompare),
         bind(ch('s'), M::ALT_COMMAND, Browse, ToggleSidebar),
         bind(ch('s'), M::ALT_COMMAND, People, ToggleSidebar),
+        bind(ch('s'), M::ALT_COMMAND, Cull, ToggleSidebar),
         bind(ch('r'), M::NONE, Viewer, ToggleSide),
         bind(ch('l'), M::COMMAND, Grid, ClearFilter),
         bind(ch('o'), M::NONE, Grid, NextSort),
@@ -520,12 +557,15 @@ pub const KEYMAP: &[Binding] = {
         bind(ch('/'), M::COMMAND, Browse, Help),
         bind(ch('?'), M::SHIFT, People, Help),
         bind(ch('/'), M::COMMAND, People, Help),
+        bind(ch('?'), M::SHIFT, Cull, Help),
+        bind(ch('/'), M::COMMAND, Cull, Help),
         bind(ch('?'), M::SHIFT, Dialog, Help),
         bind(ch('/'), M::COMMAND, Dialog, Help),
         bind(ch('q'), M::COMMAND, Browse, Quit),
         bind(ch('q'), M::COMMAND, Crop, Quit),
         bind(ch('q'), M::COMMAND, Mask, Quit),
         bind(ch('q'), M::COMMAND, People, Quit),
+        bind(ch('q'), M::COMMAND, Cull, Quit),
         bind(ch('q'), M::COMMAND, Dialog, Quit),
     ]
 };
@@ -544,7 +584,7 @@ pub struct HelpSection {
 }
 
 impl Scope {
-    pub const ALL: [Scope; 8] = [
+    pub const ALL: [Scope; 9] = [
         Scope::Browse,
         Scope::Grid,
         Scope::Viewer,
@@ -552,6 +592,7 @@ impl Scope {
         Scope::Mask,
         Scope::Compare,
         Scope::People,
+        Scope::Cull,
         Scope::Dialog,
     ];
 
@@ -564,6 +605,7 @@ impl Scope {
             Scope::Mask => "Masks",
             Scope::Compare => "Compare",
             Scope::People => "People & Pets",
+            Scope::Cull => "Bursts",
             Scope::Dialog => "Sheets and Dialogs",
         }
     }
@@ -679,16 +721,19 @@ mod tests {
 
     #[test]
     fn every_rating_binding_is_a_valid_rating() {
-        let mut stars: Vec<u8> = KEYMAP
-            .iter()
-            .filter_map(|b| match b.action {
-                Rate(n) => Some(n),
-                _ => None,
-            })
-            .collect();
-        stars.sort_unstable();
-        assert_eq!(stars, [0, 1, 2, 3, 4, 5]);
-        assert!(stars.iter().all(|&n| crema_core::Rating::new(n).is_some()));
+        for scope in [Browse, Cull] {
+            let mut stars: Vec<u8> = KEYMAP
+                .iter()
+                .filter(|b| b.scope == scope)
+                .filter_map(|b| match b.action {
+                    Rate(n) => Some(n),
+                    _ => None,
+                })
+                .collect();
+            stars.sort_unstable();
+            assert_eq!(stars, [0, 1, 2, 3, 4, 5]);
+            assert!(stars.iter().all(|&n| crema_core::Rating::new(n).is_some()));
+        }
     }
 
     #[test]
@@ -712,6 +757,37 @@ mod tests {
             "a dialog swallows culling keys"
         );
         assert_eq!(lookup(ch('3'), M::COMMAND, Grid), None);
+    }
+
+    #[test]
+    fn the_bursts_page_has_its_own_keys_and_g_opens_it_from_the_grid() {
+        assert_eq!(lookup(ch('g'), M::NONE, Grid), Some(ShowBursts));
+        assert_eq!(lookup(ch('g'), M::NONE, Cull), None);
+        assert_eq!(lookup(ch('a'), M::NONE, Cull), Some(AcceptSuggestion));
+        assert_eq!(lookup(ch('a'), M::NONE, Grid), None);
+        assert_eq!(lookup(ch('z'), M::COMMAND, Cull), Some(UndoBursts));
+        assert_eq!(
+            lookup(named(Named::ArrowDown), M::NONE, Cull),
+            Some(NextBurst)
+        );
+        assert_eq!(
+            lookup(named(Named::ArrowUp), M::NONE, Cull),
+            Some(PreviousBurst)
+        );
+        assert_eq!(
+            lookup(named(Named::ArrowRight), M::NONE, Cull),
+            Some(Move(Step::Right))
+        );
+        assert_eq!(lookup(named(Named::Enter), M::NONE, Cull), Some(Open));
+        assert_eq!(lookup(named(Named::Escape), M::NONE, Cull), Some(Close));
+        for stars in 0..=5 {
+            let key = char::from_digit(stars, 10).unwrap();
+            assert_eq!(lookup(ch(key), M::NONE, Cull), Some(Rate(stars as u8)));
+        }
+        assert_eq!(
+            lookup(ch('x'), M::NONE, Cull),
+            Some(SetFlag(Flag::Rejected))
+        );
     }
 
     #[test]
@@ -815,6 +891,7 @@ mod tests {
                 "Masks",
                 "Compare",
                 "People & Pets",
+                "Bursts",
                 "Sheets and Dialogs"
             ]
         );

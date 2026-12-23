@@ -550,3 +550,130 @@ fn the_mask_panel_says_what_is_off_or_unused() {
     assert!(words.contains("284 more past the 16"), "{words}");
     assert!(words.contains("Masks are switched off here"), "{words}");
 }
+
+/// Twelve big-library photos with three bursts found among them, the page open.
+fn bursts_page(photos: usize, bursts: Vec<crema_library::Burst>) -> Screen {
+    let mut app = big_library(photos);
+    app.update(Message::Action(Action::ShowBursts));
+    let turn = app.culling.turn;
+    app.update(Message::Culled(culler::Heard::Bursts { turn, bursts }));
+    Screen::new(app)
+}
+
+fn many_bursts(count: usize) -> Vec<crema_library::Burst> {
+    use crema_core::cull::Verdict;
+    (0..count)
+        .map(|at| culling::burst(&[at * 3, at * 3 + 1, at * 3 + 2], Verdict::Suggest(1)))
+        .collect()
+}
+
+fn flag_of(screen: &Screen, name: &str) -> Flag {
+    let id = screen
+        .app
+        .library
+        .shown()
+        .iter()
+        .copied()
+        .find(|&id| screen.app.library.asset(id).unwrap().primary().name() == name)
+        .unwrap();
+    screen.app.library.meta(id).unwrap().flag
+}
+
+#[test]
+fn clicking_a_frame_of_a_burst_moves_the_keyboard_to_it_and_clicking_twice_opens_it() {
+    let mut screen = bursts_page(12, many_bursts(2));
+    let sent = screen.click("IMG_00004.jpg");
+    assert!(
+        sent.iter().any(|m| matches!(m, Message::CellPressed(_))),
+        "{sent:?}"
+    );
+    let focus = screen.app.selection.focus().unwrap();
+    assert_eq!(
+        screen.app.library.asset(focus).unwrap().primary().name(),
+        "IMG_00004.jpg"
+    );
+    screen.click("IMG_00004.jpg");
+    assert!(
+        screen.app.viewer().is_some(),
+        "a second click in a moment opens the picture"
+    );
+}
+
+#[test]
+fn the_button_of_a_burst_picks_its_suggested_frame_and_the_toolbar_takes_it_back() {
+    let mut screen = bursts_page(12, many_bursts(2));
+    let sent = screen.click("Pick Suggested, Reject the Rest");
+    assert!(
+        matches!(sent.as_slice(), [Message::PickSuggested(_)]),
+        "{sent:?}"
+    );
+    assert_eq!(flag_of(&screen, "IMG_00004.jpg"), Flag::Picked);
+    assert_eq!(flag_of(&screen, "IMG_00003.jpg"), Flag::Rejected);
+    assert_eq!(flag_of(&screen, "IMG_00005.jpg"), Flag::Rejected);
+    assert_eq!(
+        flag_of(&screen, "IMG_00001.jpg"),
+        Flag::None,
+        "the other burst"
+    );
+    screen.click("Undo");
+    assert_eq!(flag_of(&screen, "IMG_00004.jpg"), Flag::None);
+    assert_eq!(flag_of(&screen, "IMG_00003.jpg"), Flag::None);
+}
+
+#[test]
+fn the_toolbar_opens_the_page_from_the_grid_and_goes_back_to_it() {
+    let mut screen = Screen::new(big_library(12));
+    screen.click("Bursts");
+    assert!(matches!(screen.app.route, Route::Cull));
+    screen.draw();
+    screen.click("‹ Grid");
+    assert!(matches!(screen.app.route, Route::Grid));
+}
+
+#[test]
+fn the_page_says_what_it_is_doing_while_nothing_is_found_yet() {
+    let mut screen = bursts_page(12, Vec::new());
+    assert!(screen.texts().iter().any(|t| t == "Looking for bursts"));
+    let turn = screen.app.culling.turn;
+    screen.send(Message::Culled(culler::Heard::Measured {
+        turn,
+        result: Ok(crema_library::Progress {
+            done: 12,
+            total: 12,
+            failed: 0,
+        }),
+    }));
+    screen.draw();
+    assert!(screen.texts().iter().any(|t| t == "No bursts found"));
+}
+
+#[test]
+fn walking_down_the_bursts_keeps_the_frame_on_screen_and_the_page_in_step() {
+    let mut screen = bursts_page(300, many_bursts(100));
+    let height = screen.app.grid_size.height;
+    for _ in 0..40 {
+        screen.act(Action::NextBurst);
+        screen.assert_in_step();
+        let focus = screen.app.selection.focus().unwrap();
+        let name = screen
+            .app
+            .library
+            .asset(focus)
+            .unwrap()
+            .primary()
+            .name()
+            .to_string_lossy()
+            .into_owned();
+        let at = screen.find(&name).y - screen.app.scroll_y;
+        assert!(
+            at > 0.0 && at < height,
+            "{name} is {at} down a page {height} high"
+        );
+    }
+    assert!(screen.app.scroll_y > 1000.0);
+    for _ in 0..40 {
+        screen.act(Action::PreviousBurst);
+    }
+    screen.assert_in_step();
+    assert_eq!(screen.app.scroll_y, 0.0);
+}

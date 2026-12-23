@@ -21,6 +21,7 @@ use iced::{Point, Size};
 
 use crate::compare::{Compare, Pane};
 use crate::crop::{Guides, Preset};
+use crate::culler;
 use crate::disk::TrashFailure;
 use crate::export::{ExportSheet, FormEdit};
 use crate::grid::{self, Layout};
@@ -39,6 +40,8 @@ mod comparing;
 
 pub use comparing::{CAPTION_H, COMPARE_BAR_H, PANE_GAP};
 mod cropping;
+mod culling;
+pub use culling::{Before, Culling, Pass, Tone, caption, verdict_words};
 mod exporting;
 mod keywording;
 mod masking;
@@ -105,6 +108,8 @@ pub enum Route {
     Viewer(Box<Viewer>),
     Compare(Box<Compare>),
     People(PeoplePage),
+    /// The bursts of a folder; what it shows is in `App::culling`.
+    Cull,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -440,6 +445,10 @@ pub enum Message {
     Recognize(Ask),
     /// Word from the recognizer.
     Heard(Heard),
+    /// Word from the pass that measures photos for culling.
+    Culled(culler::Heard),
+    /// The button of a burst that picks its suggested frame and rejects the rest.
+    PickSuggested(usize),
     ScrollHelp(f32),
     ScaleFactor(f32),
     /// A held key, one `keymap::held` names, came up.
@@ -669,6 +678,7 @@ pub enum Effect {
     /// Show these files in the file manager.
     Reveal(Vec<PathBuf>),
     Recognize(Order),
+    Cull(culler::Order),
     /// Put the keyboard focus in the text field with this id.
     Focus(&'static str),
     Unfocus,
@@ -741,6 +751,7 @@ pub struct App {
     /// Batches started and not yet done, whose encoders hold temp files until they stop.
     exporting: BTreeSet<u64>,
     pub(crate) recognition: Recognizing,
+    pub(crate) culling: Culling,
 }
 
 impl App {
@@ -824,6 +835,7 @@ impl App {
             next_batch: 0,
             exporting: BTreeSet::new(),
             recognition: Recognizing::default(),
+            culling: Culling::default(),
         };
         app.grid_size = app.expected_grid_size();
         let source = first
@@ -976,6 +988,8 @@ impl App {
             }
             Message::Recognize(ask) => self.ask(ask),
             Message::Heard(heard) => self.heard(heard),
+            Message::Culled(heard) => self.heard_bursts(heard),
+            Message::PickSuggested(group) => self.accept_suggestion_of(group),
             Message::NewAlbum {
                 smart,
                 from_selection,
@@ -1276,7 +1290,11 @@ impl App {
             Message::AlbumTargetCandidate(_) | Message::CellContextCandidate(_) => Vec::new(),
             Message::PhotoContext { asset, at } => self.photo_context(asset, at),
             Message::CellPressed(id) => {
-                self.press_album_cell(id);
+                if self.bursts_page() {
+                    self.selection.select_only(id);
+                } else {
+                    self.press_album_cell(id);
+                }
                 Vec::new()
             }
             Message::FilmPressed(id) if self.compare().is_some() => {
@@ -1537,6 +1555,7 @@ impl App {
             (None, Route::Viewer(_)) => Scope::Viewer,
             (None, Route::Compare(_)) => Scope::Compare,
             (None, Route::People(_)) => Scope::People,
+            (None, Route::Cull) => Scope::Cull,
         }
     }
 
@@ -1552,21 +1571,21 @@ impl App {
     pub fn viewer(&self) -> Option<&Viewer> {
         match &self.route {
             Route::Viewer(viewer) => Some(viewer),
-            Route::Grid | Route::Compare(_) | Route::People(_) => None,
+            Route::Grid | Route::Compare(_) | Route::People(_) | Route::Cull => None,
         }
     }
 
     pub(crate) fn viewer_mut(&mut self) -> Option<&mut Viewer> {
         match &mut self.route {
             Route::Viewer(viewer) => Some(viewer),
-            Route::Grid | Route::Compare(_) | Route::People(_) => None,
+            Route::Grid | Route::Compare(_) | Route::People(_) | Route::Cull => None,
         }
     }
 
     /// The viewer sessions on screen, whose decodes and renders are still wanted.
     pub fn live_sessions(&self) -> Vec<u64> {
         match &self.route {
-            Route::Grid | Route::People(_) => Vec::new(),
+            Route::Grid | Route::People(_) | Route::Cull => Vec::new(),
             Route::Viewer(viewer) => vec![viewer.session],
             Route::Compare(compare) => vec![compare.left.session, compare.right.session],
         }
@@ -1575,7 +1594,7 @@ impl App {
     /// Whatever the viewer or compare shows is decoded and on screen at full quality.
     pub fn settled(&self) -> bool {
         match &self.route {
-            Route::Grid | Route::People(_) => false,
+            Route::Grid | Route::People(_) | Route::Cull => false,
             Route::Viewer(viewer) => viewer.settled(),
             Route::Compare(compare) => compare.settled(),
         }
@@ -1715,6 +1734,13 @@ impl App {
                 layout.indices(rows, count)
             }
             Route::People(_) => 0..0,
+            Route::Cull => {
+                let wanted = self.burst_thumbs();
+                match (wanted.first(), wanted.last()) {
+                    (Some(&first), Some(&last)) => first..last + 1,
+                    _ => 0..0,
+                }
+            }
             Route::Viewer(viewer) => match self.library.position(viewer.asset) {
                 Some(focus) => crate::viewer::film_range(focus, count, self.main_width()),
                 None => 0..0,
@@ -1940,6 +1966,12 @@ impl App {
     /// Makes a change that may lay the grid out anew, keeping the items at the top of the
     /// view there, and the focused one in view if it was.
     fn relayout(&mut self, change: impl FnOnce(&mut Self)) -> Vec<Effect> {
+        if self.bursts_page() {
+            change(self);
+            let mut effects = self.keep_scroll_in_range();
+            effects.extend(self.reveal_burst_focus());
+            return effects;
+        }
         let before = self.layout();
         let rows = before.visible_rows(
             self.scroll_y,
@@ -1972,6 +2004,9 @@ impl App {
     }
 
     fn scroll_end(&self) -> f32 {
+        if self.bursts_page() {
+            return (self.shelf().height() - self.grid_size.height).max(0.0);
+        }
         let count = self.library.shown().len();
         (self.layout().content_height(count) - self.grid_size.height).max(0.0)
     }
@@ -2024,12 +2059,19 @@ impl App {
     fn refresh_with(&mut self, mut stale: HashMap<AssetId, ThumbImage>) -> Vec<Effect> {
         let visible = self.visible_range();
         let count = self.library.shown().len();
-        let margin = visible.len();
-        let want = visible.start.saturating_sub(margin)..(visible.end + margin).min(count);
+        let (want, wanted): (Vec<usize>, usize) = if self.bursts_page() {
+            let want = self.burst_thumbs();
+            let held = want.len();
+            (want, held)
+        } else {
+            let margin = visible.len();
+            let want = visible.start.saturating_sub(margin)..(visible.end + margin).min(count);
+            (want.collect(), margin * 3)
+        };
         self.thumb_clock += 1;
         let clock = self.thumb_clock;
-        for &id in &self.library.shown()[want.clone()] {
-            self.thumb_seen.insert(id, clock);
+        for &index in &want {
+            self.thumb_seen.insert(self.library.shown()[index], clock);
         }
         let library = &self.library;
         let abandoned = &mut self.abandoned_thumbs;
@@ -2040,7 +2082,7 @@ impl App {
             match thumb {
                 Thumb::Ready(_) => true,
                 Thumb::Pending { ticket, .. } => {
-                    let kept = want.contains(&index);
+                    let kept = want.binary_search(&index).is_ok();
                     if !kept {
                         abandoned.insert(id, *ticket);
                     }
@@ -2052,7 +2094,7 @@ impl App {
                 }
             }
         });
-        self.evict_thumbs(margin * 3);
+        self.evict_thumbs(wanted);
         let library = &self.library;
         let mut requests = Vec::new();
         for index in want {
@@ -2189,11 +2231,24 @@ impl App {
                 if let Some(effects) = self.back_to_everyone() {
                     return effects;
                 }
+                if self.bursts_page() {
+                    return self.close_bursts();
+                }
+                let back = self.culling.from_bursts && self.viewer().is_some();
                 let mut effects = self.close_viewer();
+                if back {
+                    effects.extend(self.return_to_bursts());
+                    return effects;
+                }
                 effects.extend(self.reveal_focus());
                 effects.extend(self.refresh_thumbs());
                 effects
             }
+            Action::ShowBursts => self.show_bursts(),
+            Action::NextBurst => self.burst_jump(1),
+            Action::PreviousBurst => self.burst_jump(-1),
+            Action::AcceptSuggestion => self.accept_suggestion(),
+            Action::UndoBursts => self.undo_bursts(),
             Action::Trash => {
                 let ids = self.targets();
                 if !ids.is_empty() {
@@ -2342,8 +2397,23 @@ impl App {
     /// Applies a rating or flag to every selected asset, or in compare to the focused
     /// side, in memory at once and to its sidecar through the writer.
     fn tag(&mut self, change: SidecarChange) -> Vec<Effect> {
+        let ids = self.targets();
+        let (effects, before) = self.tag_ids(&ids, change);
+        if self.bursts_page() {
+            self.culling.keep(before);
+        }
+        effects
+    }
+
+    /// Applies a rating or flag to `ids`, and says what each was before, for those it changed.
+    pub(super) fn tag_ids(
+        &mut self,
+        ids: &[AssetId],
+        change: SidecarChange,
+    ) -> (Vec<Effect>, Vec<Before>) {
         let mut effects = Vec::new();
-        for id in self.targets() {
+        let mut was = Vec::new();
+        for &id in ids {
             let Some(asset) = self.library.asset(id).cloned() else {
                 continue;
             };
@@ -2356,15 +2426,23 @@ impl App {
             if (meta.rating, meta.flag) == before {
                 continue;
             }
+            was.push(Before {
+                id,
+                rating: before.0,
+                flag: before.1,
+            });
             effects.extend(self.write(id, asset, change.clone()));
         }
         if !effects.is_empty() {
             effects.extend(self.requery());
         }
-        effects
+        (effects, was)
     }
 
     fn step(&mut self, step: Step, extend: bool) -> Vec<Effect> {
+        if self.bursts_page() {
+            return self.burst_step(step);
+        }
         let count = self.library.shown().len();
         if count == 0 {
             return Vec::new();
@@ -2407,6 +2485,9 @@ impl App {
 
     /// Scrolls the grid so the focused cell is in view.
     fn reveal_focus(&mut self) -> Vec<Effect> {
+        if self.bursts_page() {
+            return self.reveal_burst_focus();
+        }
         let Some(index) = self
             .selection
             .focus()

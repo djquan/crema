@@ -60,6 +60,8 @@ struct Harness {
     notice_timers: Vec<(u64, Duration)>,
     /// What the recognizer was asked for.
     orders: Vec<Order>,
+    /// What the culling pass was asked for.
+    culls: Vec<culler::Order>,
 }
 
 impl Harness {
@@ -109,6 +111,7 @@ impl Harness {
             rechecks: Vec::new(),
             notice_timers: Vec::new(),
             orders: Vec::new(),
+            culls: Vec::new(),
         };
         harness.perform(effects);
         harness
@@ -212,6 +215,7 @@ impl Harness {
                 Effect::CancelExport(batch) => self.cancels.push(batch),
                 Effect::Reveal(paths) => self.reveals.push(paths),
                 Effect::Recognize(order) => self.orders.push(order),
+                Effect::Cull(order) => self.culls.push(order),
                 Effect::Focus(id) => self.focuses.push(id),
                 Effect::Unfocus => self.unfocuses += 1,
                 Effect::RetryWrites { round, after } => self.retries.push((round, after)),
@@ -2679,6 +2683,7 @@ mod viewing {
 
 mod comparing;
 mod cropping;
+mod culling;
 mod editing;
 mod exporting;
 mod heic;

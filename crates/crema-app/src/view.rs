@@ -21,6 +21,7 @@ use crate::viewer::Side;
 use crate::widget::{album_pointer, album_target, context_press, scrolled_to, watch_text_focus};
 
 mod compare;
+mod cull;
 mod editor;
 mod keywords;
 mod organization;
@@ -45,6 +46,7 @@ impl App {
             Route::Viewer(viewer) => self.viewer_page(viewer),
             Route::Compare(compare) => self.compare_page(compare),
             Route::People(page) => self.people_view(page),
+            Route::Cull => self.bursts_view(),
         };
         let main = column![self.toolbar(), content, self.status_bar()].width(Fill);
         let body: Element<'_, Message> = if self.sidebar {
@@ -318,6 +320,7 @@ impl App {
                 None => folder.unwrap_or_else(|| "Crema".into()),
             },
             Route::People(_) => "People & Pets".into(),
+            Route::Cull => "Bursts".into(),
             Route::Viewer(viewer) => match (self.library.asset(viewer.asset), viewer.side) {
                 (Some(Asset::Pair { jpeg, .. }), Side::Jpeg) => {
                     jpeg.name().to_string_lossy().into_owned()
@@ -350,7 +353,7 @@ impl App {
         let query = &self.config.last_query;
         let back: Element<'_, Message> = match &self.route {
             Route::Grid => Space::new().width(0).into(),
-            Route::Viewer(_) | Route::Compare(_) => {
+            Route::Viewer(_) | Route::Compare(_) | Route::Cull => {
                 tool("‹ Grid", Action::Close, tooltip::Position::Bottom)
             }
             Route::People(page) => {
@@ -392,12 +395,23 @@ impl App {
         if self.people_page().is_some() {
             return toolbar_strip(bar.push(tool("?", Action::Help, below)));
         }
+        if self.bursts_page() {
+            bar = bar.push(action_button(
+                "Undo",
+                Action::UndoBursts,
+                self.culling.can_undo(),
+            ));
+            return toolbar_strip(bar.push(tool("?", Action::Help, below)));
+        }
         if room >= Room::Some && self.compare().is_none() {
             let two = self.selection.len() > 1 && !cropping;
             bar = bar.push(action_button("Compare", Action::ToggleCompare, two));
         }
         let any = self.selection.len() > 0 && !cropping;
         bar = bar.push(action_button("Export…", Action::Export, any));
+        if room >= Room::Some && matches!(self.route, Route::Grid) {
+            bar = bar.push(action_button("Bursts", Action::ShowBursts, true));
+        }
         if room == Room::Plenty {
             bar = bar.push(text("Sort").size(12).color(style::MUTED));
         }
@@ -726,6 +740,8 @@ impl App {
             format!("Saving {}…", changes(self.writes_pending()))
         } else if self.scanning {
             format!("Scanning… {}", crate::app::thousands(self.library.total()))
+        } else if let Some(words) = self.measuring_words() {
+            words
         } else if self.recognition.is_looking() || self.recognition.download.is_some() {
             self.recognition_words().unwrap_or_default()
         } else {

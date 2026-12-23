@@ -216,7 +216,7 @@ impl App {
         match &self.route {
             Route::Compare(compare) => Some(compare.focused().asset),
             Route::Viewer(viewer) => Some(viewer.asset),
-            Route::Grid | Route::People(_) => self.selection.focus(),
+            Route::Grid | Route::People(_) | Route::Cull => self.selection.focus(),
         }
     }
 
@@ -225,6 +225,7 @@ impl App {
     pub(super) fn targets(&self) -> Vec<AssetId> {
         match self.compare() {
             Some(compare) => vec![compare.focused().asset],
+            None if self.bursts_page() => self.selection.focus().into_iter().collect(),
             None => self.selection.in_order(self.library.shown()),
         }
     }

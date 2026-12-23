@@ -13,7 +13,8 @@ use crema_library::{
 
 use crema_pipeline::crop::Handle;
 
-use crema_core::KeywordPath;
+use crema_core::cull::Verdict;
+use crema_core::{Flag, KeywordPath};
 
 use crate::app::{
     AlbumEdit, App, Ask, CropEdit, KeywordEdit, MaskEdit, Message, Naming, Route, RuleFlag,
@@ -41,6 +42,10 @@ pub enum Step {
     WaitRecognize,
     /// Waits until the faces on the People page have arrived.
     WaitFaces,
+    /// Waits until the Bursts page has measured every photo it was asked about.
+    WaitBursts,
+    /// Writes each burst on the page: its frames, the suggested one, and their flags.
+    BurstsDump(PathBuf),
     WaitScan,
     WaitThumbs,
     WaitWrites,
@@ -238,6 +243,8 @@ fn parse_step(word: &str) -> Result<Step, String> {
         }
         "wait-recognize" => Step::WaitRecognize,
         "wait-faces" => Step::WaitFaces,
+        "wait-bursts" => Step::WaitBursts,
+        "bursts-dump" if !arg.is_empty() => Step::BurstsDump(arg.into()),
         "wait-scan" => Step::WaitScan,
         "wait-thumbs" => Step::WaitThumbs,
         "wait-writes" => Step::WaitWrites,
@@ -583,6 +590,7 @@ fn wait_state(app: &App) -> String {
         ),
         Route::Viewer(v) => viewer(v),
         Route::People(_) => "people".into(),
+        Route::Cull => "bursts".into(),
         Route::Compare(compare) => format!(
             "left [{}] right [{}]",
             viewer(&compare.left),
@@ -678,6 +686,7 @@ impl Script {
                 .is_some_and(|s| matches!(s.phase, Phase::Finished { .. })),
             Step::WaitRecognize => app.recognition.settled(),
             Step::WaitFaces => app.recognition.faces_settled(),
+            Step::WaitBursts => app.bursts_settled(),
             Step::Wait(duration) => waited >= *duration,
             _ => true,
         };
@@ -696,6 +705,7 @@ impl Script {
             Step::OrganizationDump(path) => vec![Op::Dump(path, organization_dump(app))],
             Step::People(command, arg) => people_step(app, &command, &arg),
             Step::PeopleDump(path) => vec![Op::Dump(path, people_dump(app))],
+            Step::BurstsDump(path) => vec![Op::Dump(path, bursts_dump(app))],
             Step::Key(key, mods) => vec![Op::Dispatch(Message::Key(key, mods))],
             Step::Click(index) => match app.library.shown().get(index) {
                 Some(&id) => vec![Op::Dispatch(Message::CellPressed(id))],
@@ -802,6 +812,7 @@ impl Script {
             | Step::WaitAuto
             | Step::WaitRecognize
             | Step::WaitFaces
+            | Step::WaitBursts
             | Step::Wait(_) => Vec::new(),
         };
         self.advance();
@@ -1494,6 +1505,35 @@ fn people_dump(app: &App) -> String {
     out
 }
 
+fn bursts_dump(app: &App) -> String {
+    let name = |id| {
+        app.library
+            .asset(id)
+            .map(|asset| asset.primary().name().to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let flag = |id| app.library.meta(id).map_or(Flag::None, |meta| meta.flag);
+    let mut out = String::new();
+    for (at, group) in app.culling.groups.iter().enumerate() {
+        let verdict = match &group.ranking.verdict {
+            Verdict::Suggest(best) => format!("suggested={}", name(group.frames[*best])),
+            Verdict::Tie(_) => "tie".into(),
+            Verdict::Unjudged => "unjudged".into(),
+        };
+        let _ = writeln!(
+            out,
+            "burst {} {verdict} basis={:?}",
+            at + 1,
+            group.ranking.basis
+        );
+        for (frame, mark) in group.frames.iter().zip(&group.ranking.marks) {
+            let _ = writeln!(out, "  {} {mark:?} {:?}", name(*frame), flag(*frame));
+        }
+    }
+    let _ = writeln!(out, "pass {:?}", app.culling.pass);
+    out
+}
+
 fn organization_dump(app: &App) -> String {
     let mut out = format!("source {:?}\n", app.source);
     for root in &app.config.roots {
@@ -1594,6 +1634,27 @@ mod tests {
             ]
         );
         assert!(parse("people-dump").is_err());
+    }
+
+    #[test]
+    fn parses_bursts_steps() {
+        assert_eq!(
+            parse("key:g wait-bursts bursts-dump:/tmp/b.txt key:a key:cmd+z").unwrap(),
+            [
+                Step::Key(KeySpec::parse("g").unwrap(), Mods::NONE),
+                Step::WaitBursts,
+                Step::BurstsDump("/tmp/b.txt".into()),
+                Step::Key(KeySpec::parse("a").unwrap(), Mods::NONE),
+                Step::Key(
+                    KeySpec::parse("z").unwrap(),
+                    Mods {
+                        command: true,
+                        ..Mods::NONE
+                    }
+                ),
+            ]
+        );
+        assert!(parse("bursts-dump").is_err());
     }
 
     #[test]

@@ -372,7 +372,7 @@ impl App {
         match &mut self.route {
             Route::Viewer(viewer) => vec![viewer.as_mut()],
             Route::Compare(compare) => vec![&mut compare.left, &mut compare.right],
-            Route::Grid | Route::People(_) => Vec::new(),
+            Route::Grid | Route::People(_) | Route::Cull => Vec::new(),
         }
     }
 
@@ -409,7 +409,16 @@ impl App {
     /// Opens `id` in place of whatever the viewer shows, zoomed and marked as that was.
     fn open_side(&mut self, id: AssetId, side: Side) -> Vec<Effect> {
         let shown_as = self.viewer().map(|v| (v.zoom, v.clipping));
-        let mut effects = self.close_viewer();
+        let from_bursts = self.bursts_page() || self.culling.from_bursts && self.viewer().is_some();
+        if self.bursts_page() {
+            self.leave_page_for_picture();
+        }
+        let mut effects = if self.bursts_page() {
+            self.release_viewer()
+        } else {
+            self.close_viewer()
+        };
+        self.culling.from_bursts = from_bursts;
         let next = (side == Side::Raw).then(|| self.likely_next(id)).flatten();
         if let Some((mut viewer, open)) = self.new_viewer(id, side, next) {
             if let Some((zoom, clipping)) = shown_as {
@@ -508,6 +517,13 @@ impl App {
     /// Leaves the viewer, recording a drag still in progress and what the crop tool
     /// shows.
     pub(super) fn close_viewer(&mut self) -> Vec<Effect> {
+        let mut effects = self.leave_bursts();
+        effects.extend(self.release_viewer());
+        effects
+    }
+
+    /// Leaves the viewer without closing the bursts page it may have been opened from.
+    pub(super) fn release_viewer(&mut self) -> Vec<Effect> {
         let mut effects = self.leave_people();
         effects.extend(self.end_drag());
         effects.extend(self.finish_crop());

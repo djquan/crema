@@ -1,0 +1,714 @@
+use std::collections::BTreeSet;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+
+use crema_core::cull::{Basis, Mark, Ranking, Skip, Verdict};
+use crema_library::{Burst, Dirs, Progress};
+use image::{Rgb, RgbImage, imageops};
+
+use super::*;
+use crate::culler::Cull;
+
+const NAMES: [&str; 6] = ["a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg", "f.jpg"];
+
+pub(super) fn burst(frames: &[usize], verdict: Verdict) -> Burst {
+    let marks = (0..frames.len())
+        .map(|at| match verdict {
+            Verdict::Suggest(best) if best == at => Mark::Sharpest,
+            Verdict::Tie(_) => Mark::Tied,
+            _ => Mark::Fine,
+        })
+        .collect();
+    Burst {
+        frames: frames.to_vec(),
+        ranking: Ranking {
+            basis: Basis::Regions,
+            verdict,
+            marks,
+        },
+    }
+}
+
+/// The turn of the pass the app last asked for.
+fn turn(h: &Harness) -> u64 {
+    h.culls
+        .iter()
+        .rev()
+        .find_map(|order| match order {
+            culler::Order::Measure { turn, .. } => Some(*turn),
+            culler::Order::Stop => None,
+        })
+        .expect("a pass was asked for")
+}
+
+fn tell(h: &mut Harness, bursts: Vec<Burst>) {
+    let turn = turn(h);
+    h.send(Message::Culled(culler::Heard::Bursts { turn, bursts }));
+}
+
+/// Six generated photos with the page open, and the bursts a pass found told to the app.
+fn bursting(bursts: Vec<Burst>) -> Harness {
+    let mut h = Harness::generated(&NAMES);
+    h.key("g");
+    tell(&mut h, bursts);
+    h
+}
+
+fn two_bursts() -> Vec<Burst> {
+    vec![
+        burst(&[0, 1, 2], Verdict::Suggest(1)),
+        burst(&[3, 4], Verdict::Tie(vec![0, 1])),
+    ]
+}
+
+fn focused(h: &Harness) -> &str {
+    let id = h.app.selection.focus().expect("a frame is focused");
+    let asset = h.app.library.asset(id).unwrap();
+    asset.primary().name().to_str().unwrap()
+}
+
+fn flags(h: &Harness) -> Vec<Flag> {
+    NAMES.iter().map(|name| h.meta(name).flag).collect()
+}
+
+#[test]
+fn the_bursts_key_opens_the_page_and_asks_for_the_whole_folder_to_be_measured() {
+    let mut h = Harness::generated(&NAMES);
+    h.key("g");
+    assert!(matches!(h.app.route, Route::Cull));
+    let Some(culler::Order::Measure { photos, .. }) = h.culls.last() else {
+        panic!("no pass was asked for: {:?}", h.culls);
+    };
+    let asked: Vec<_> = photos
+        .iter()
+        .map(|asset| asset.primary().name().to_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(asked, NAMES);
+    assert_eq!(h.app.title(), "Bursts");
+}
+
+#[test]
+fn with_photos_selected_only_those_are_looked_at() {
+    let mut h = Harness::generated(&NAMES);
+    h.click(1, Mods::NONE);
+    h.click(3, Mods::COMMAND);
+    h.key("g");
+    let Some(culler::Order::Measure { photos, .. }) = h.culls.last() else {
+        panic!("no pass was asked for");
+    };
+    let asked: Vec<_> = photos
+        .iter()
+        .map(|asset| asset.primary().name().to_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(asked, ["b.jpg", "d.jpg"]);
+}
+
+#[test]
+fn opening_the_page_changes_nothing_on_the_photos() {
+    let h = bursting(two_bursts());
+    assert!(h.writes.is_empty(), "nothing was written");
+    assert_eq!(flags(&h), [Flag::None; 6]);
+    assert_eq!(h.app.culling.groups.len(), 2);
+}
+
+#[test]
+fn the_groups_come_in_the_order_the_photos_are_in_the_grid_and_hold_their_frames_by_id() {
+    let h = bursting(vec![
+        burst(&[4, 5], Verdict::Suggest(0)),
+        burst(&[0, 1], Verdict::Suggest(1)),
+    ]);
+    let names: Vec<Vec<&str>> = h
+        .app
+        .culling
+        .groups
+        .iter()
+        .map(|group| {
+            group
+                .frames
+                .iter()
+                .map(|&id| {
+                    h.app
+                        .library
+                        .asset(id)
+                        .unwrap()
+                        .primary()
+                        .name()
+                        .to_str()
+                        .unwrap()
+                })
+                .collect()
+        })
+        .collect();
+    assert_eq!(names, [vec!["a.jpg", "b.jpg"], vec!["e.jpg", "f.jpg"]]);
+}
+
+#[test]
+fn word_from_an_earlier_pass_is_ignored() {
+    let mut h = Harness::generated(&NAMES);
+    h.key("g");
+    let earlier = turn(&h);
+    h.key("Escape");
+    h.key("g");
+    assert_ne!(turn(&h), earlier);
+    h.send(Message::Culled(culler::Heard::Bursts {
+        turn: earlier,
+        bursts: two_bursts(),
+    }));
+    assert!(h.app.culling.groups.is_empty());
+}
+
+#[test]
+fn the_first_frame_of_the_first_burst_has_the_keyboard_and_arrows_walk_the_frames() {
+    let mut h = bursting(two_bursts());
+    assert_eq!(focused(&h), "a.jpg");
+    h.key("Right");
+    assert_eq!(focused(&h), "b.jpg");
+    h.key("Right");
+    h.key("Right");
+    assert_eq!(focused(&h), "d.jpg", "the walk goes on into the next burst");
+    h.key("Left");
+    assert_eq!(focused(&h), "c.jpg");
+    h.key("End");
+    assert_eq!(focused(&h), "e.jpg");
+    h.key("Right");
+    assert_eq!(focused(&h), "e.jpg", "the last frame is the end");
+    h.key("Home");
+    assert_eq!(focused(&h), "a.jpg");
+    h.key("Left");
+    assert_eq!(focused(&h), "a.jpg");
+}
+
+#[test]
+fn up_and_down_go_to_the_same_frame_of_the_burst_before_and_after() {
+    let mut h = bursting(two_bursts());
+    h.key("Right");
+    h.key("Down");
+    assert_eq!(focused(&h), "e.jpg");
+    h.key("Down");
+    assert_eq!(focused(&h), "e.jpg", "no burst after the last");
+    h.key("Up");
+    assert_eq!(focused(&h), "b.jpg");
+    h.key("Right");
+    h.key("Down");
+    assert_eq!(focused(&h), "e.jpg", "a shorter burst gives its last frame");
+}
+
+#[test]
+fn a_picks_and_rejects_and_ratings_cover_the_frame_with_the_keyboard_only() {
+    let mut h = bursting(two_bursts());
+    h.key("Right");
+    h.key("p");
+    h.key("Right");
+    h.key("x");
+    h.key("Down");
+    h.key("4");
+    assert_eq!(
+        flags(&h),
+        [
+            Flag::None,
+            Flag::Picked,
+            Flag::Rejected,
+            Flag::None,
+            Flag::None,
+            Flag::None
+        ]
+    );
+    assert_eq!(
+        h.meta("e.jpg").rating.stars(),
+        4,
+        "Down kept the place in the burst"
+    );
+}
+
+#[test]
+fn the_suggested_frame_is_picked_and_the_rest_rejected_with_one_key_and_one_undo() {
+    let mut h = bursting(two_bursts());
+    h.key("a");
+    assert_eq!(
+        flags(&h),
+        [
+            Flag::Rejected,
+            Flag::Picked,
+            Flag::Rejected,
+            Flag::None,
+            Flag::None,
+            Flag::None
+        ]
+    );
+    h.key("cmd+z");
+    assert_eq!(flags(&h), [Flag::None; 6], "one step takes all three back");
+    assert!(!h.app.culling.can_undo());
+}
+
+#[test]
+fn a_frame_already_picked_is_not_written_again_and_comes_back_as_it_was() {
+    let mut h = bursting(two_bursts());
+    h.key("Right");
+    h.key("p");
+    let written = h.writes.len();
+    h.key("a");
+    assert_eq!(h.writes.len(), written + 2, "only the two rejects are new");
+    h.key("cmd+z");
+    assert_eq!(
+        h.meta("b.jpg").flag,
+        Flag::Picked,
+        "the pick before it stays"
+    );
+    assert_eq!(flags(&h)[0], Flag::None);
+    h.key("cmd+z");
+    assert_eq!(h.meta("b.jpg").flag, Flag::None);
+}
+
+#[test]
+fn undo_goes_back_one_step_at_a_time_in_the_order_they_were_taken() {
+    let mut h = bursting(two_bursts());
+    h.key("p");
+    h.key("Right");
+    h.key("x");
+    h.key("cmd+z");
+    assert_eq!(h.meta("b.jpg").flag, Flag::None);
+    assert_eq!(h.meta("a.jpg").flag, Flag::Picked);
+    h.key("cmd+z");
+    assert_eq!(h.meta("a.jpg").flag, Flag::None);
+    let written = h.writes.len();
+    h.key("cmd+z");
+    assert_eq!(h.writes.len(), written, "nothing left to undo");
+}
+
+#[test]
+fn a_burst_too_close_to_call_suggests_nothing_and_says_so_when_asked_to_pick_it() {
+    let mut h = bursting(two_bursts());
+    h.key("Down");
+    assert_eq!(focused(&h), "d.jpg");
+    h.key("a");
+    assert_eq!(flags(&h), [Flag::None; 6]);
+    assert!(h.writes.is_empty());
+    assert!(
+        h.app
+            .notice_words()
+            .unwrap()
+            .contains("Nothing is suggested"),
+        "{:?}",
+        h.app.notice_words()
+    );
+}
+
+#[test]
+fn the_button_of_a_burst_picks_its_suggestion_wherever_the_keyboard_is() {
+    let mut h = bursting(vec![
+        burst(&[0, 1], Verdict::Suggest(0)),
+        burst(&[3, 4], Verdict::Suggest(1)),
+    ]);
+    assert_eq!(focused(&h), "a.jpg");
+    h.send(Message::PickSuggested(1));
+    assert_eq!(h.meta("d.jpg").flag, Flag::Rejected);
+    assert_eq!(h.meta("e.jpg").flag, Flag::Picked);
+    assert_eq!(h.meta("a.jpg").flag, Flag::None);
+    h.key("cmd+z");
+    assert_eq!(h.meta("e.jpg").flag, Flag::None);
+}
+
+#[test]
+fn escape_goes_back_to_the_grid_as_it_was_and_stops_measuring() {
+    let mut h = Harness::generated(&NAMES);
+    h.click(2, Mods::NONE);
+    h.key("g");
+    tell(&mut h, two_bursts());
+    h.key("Down");
+    h.key("Escape");
+    assert!(matches!(h.app.route, Route::Grid));
+    assert_eq!(focused(&h), "c.jpg", "the grid selection is the one it was");
+    assert!(matches!(h.culls.last(), Some(culler::Order::Stop)));
+    assert_eq!(h.app.culling.pass, Pass::Idle);
+}
+
+#[test]
+fn a_picture_opened_from_the_page_returns_to_the_page_on_the_same_frame() {
+    let mut h = bursting(two_bursts());
+    h.key("Right");
+    h.key("Enter");
+    assert!(h.app.viewer().is_some());
+    assert_eq!(focused(&h), "b.jpg");
+    assert!(
+        !matches!(h.culls.last(), Some(culler::Order::Stop)),
+        "the pass goes on behind the picture"
+    );
+    h.key("Escape");
+    assert!(matches!(h.app.route, Route::Cull));
+    assert_eq!(focused(&h), "b.jpg");
+    h.key("Escape");
+    assert!(matches!(h.app.route, Route::Grid));
+}
+
+#[test]
+fn the_pick_keys_work_in_the_picture_opened_from_the_page() {
+    let mut h = bursting(two_bursts());
+    h.key("Enter");
+    h.key("p");
+    h.key("Escape");
+    assert_eq!(h.meta("a.jpg").flag, Flag::Picked);
+}
+
+#[test]
+fn double_clicking_a_frame_opens_it_and_a_click_moves_the_keyboard_to_it() {
+    let mut h = bursting(two_bursts());
+    let id = h.id("e.jpg");
+    h.send(Message::CellPressed(id));
+    assert_eq!(focused(&h), "e.jpg");
+    h.send(Message::CellOpened(h.id("c.jpg")));
+    assert!(h.app.viewer().is_some());
+    h.key("Escape");
+    assert!(matches!(h.app.route, Route::Cull));
+    assert_eq!(focused(&h), "c.jpg");
+}
+
+#[test]
+fn leaving_for_another_folder_closes_the_page() {
+    let mut h = bursting(two_bursts());
+    h.send(Message::SelectSource(ActiveSource::AllPhotos));
+    assert!(matches!(h.app.route, Route::Grid));
+}
+
+#[test]
+fn the_page_asks_for_the_thumbnails_of_the_bursts_and_not_of_the_photos_that_are_alone() {
+    let mut h = Harness::generated(&NAMES);
+    h.key("g");
+    let before = h.thumbs.len();
+    tell(&mut h, vec![burst(&[1, 2], Verdict::Suggest(0))]);
+    let asked: BTreeSet<AssetId> = h.thumbs[before..]
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::Thumbs { requests, .. } => Some(requests.iter().map(|r| r.id)),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let burst: BTreeSet<AssetId> = [h.id("b.jpg"), h.id("c.jpg")].into();
+    assert!(burst.is_subset(&asked));
+    assert!(!asked.contains(&h.id("e.jpg")), "{asked:?}");
+}
+
+#[test]
+fn the_pass_tells_how_far_it_is_and_how_it_ended() {
+    let mut h = Harness::generated(&NAMES);
+    h.key("g");
+    let turn = turn(&h);
+    let at = Progress {
+        done: 2,
+        total: 6,
+        failed: 0,
+    };
+    h.send(Message::Culled(culler::Heard::Measuring {
+        turn,
+        progress: at,
+    }));
+    assert_eq!(h.app.culling.pass, Pass::Measuring(at));
+    assert_eq!(
+        h.app.measuring_words().as_deref(),
+        Some("Measuring… 2 of 6")
+    );
+    let end = Progress { done: 6, ..at };
+    h.send(Message::Culled(culler::Heard::Measured {
+        turn,
+        result: Ok(end),
+    }));
+    assert_eq!(h.app.culling.pass, Pass::Done(end));
+    assert_eq!(h.app.measuring_words(), None);
+    h.send(Message::Culled(culler::Heard::Measured {
+        turn,
+        result: Err("no room".into()),
+    }));
+    assert_eq!(h.app.culling.pass, Pass::Failed("no room".into()));
+}
+
+#[test]
+fn every_kind_of_mark_has_words_and_a_frame_that_is_fine_has_none() {
+    for basis in [Basis::Faces, Basis::Regions] {
+        assert_eq!(caption(Mark::Fine, basis), None);
+        for mark in [
+            Mark::Sharpest,
+            Mark::Tied,
+            Mark::Soft,
+            Mark::Left(Skip::TooSmall),
+            Mark::Left(Skip::NoEdges),
+            Mark::Left(Skip::NoFace),
+        ] {
+            assert!(caption(mark, basis).is_some(), "{mark:?}");
+        }
+    }
+    let words = |basis| caption(Mark::Sharpest, basis).unwrap().0;
+    assert_eq!(words(Basis::Faces), "Suggested: sharpest face");
+    assert_eq!(words(Basis::Regions), "Suggested: sharpest");
+}
+
+mod shoot {
+    use super::*;
+
+    /// A scene that is the same for the same `seed` and unlike any other.
+    pub fn scene(seed: u64) -> RgbImage {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 40) as u32
+        };
+        let (width, height) = (1000, 700);
+        let mut picture = RgbImage::from_pixel(width, height, Rgb([128; 3]));
+        for _ in 0..80 {
+            let (w, h) = (next() % 260 + 30, next() % 200 + 30);
+            let (x, y) = (next() % (width - w), next() % (height - h));
+            let color = Rgb([next() as u8, next() as u8, next() as u8]);
+            for row in y..y + h {
+                for column in x..x + w {
+                    picture.put_pixel(column, row, color);
+                }
+            }
+        }
+        picture
+    }
+
+    /// The JPEG of `picture` that a camera made at `date` and `subsec` thousandths.
+    pub fn jpeg(picture: &RgbImage, date: &str, subsec: &str) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 92)
+            .encode_image(picture)
+            .unwrap();
+        let tiff = tiff(date, subsec);
+        let mut app1 = b"Exif\0\0".to_vec();
+        app1.extend(tiff);
+        let mut out = bytes[..2].to_vec();
+        out.extend([0xff, 0xe1]);
+        out.extend((app1.len() as u16 + 2).to_be_bytes());
+        out.extend(app1);
+        out.extend(&bytes[2..]);
+        out
+    }
+
+    /// A little-endian TIFF with a pointer to an EXIF IFD that has the date and its fraction.
+    fn tiff(date: &str, subsec: &str) -> Vec<u8> {
+        const IFD0: u32 = 8;
+        const EXIF_IFD: u32 = IFD0 + 2 + 12 + 4;
+        const DATA: u32 = EXIF_IFD + 2 + 2 * 12 + 4;
+        let mut data = Vec::new();
+        let mut entry = |tag: u16, text: &str| {
+            let mut bytes = text.as_bytes().to_vec();
+            bytes.push(0);
+            let count = bytes.len() as u32;
+            let value = if count <= 4 {
+                bytes.resize(4, 0);
+                u32::from_le_bytes(bytes.try_into().unwrap())
+            } else {
+                let at = DATA + data.len() as u32;
+                data.extend(bytes);
+                at
+            };
+            let mut out = tag.to_le_bytes().to_vec();
+            out.extend(2u16.to_le_bytes());
+            out.extend(count.to_le_bytes());
+            out.extend(value.to_le_bytes());
+            out
+        };
+        let date = entry(0x9003, date);
+        let subsec = entry(0x9291, subsec);
+        let mut out = b"II*\0".to_vec();
+        out.extend(IFD0.to_le_bytes());
+        out.extend(1u16.to_le_bytes());
+        out.extend(0x8769u16.to_le_bytes());
+        out.extend(4u16.to_le_bytes());
+        out.extend(1u32.to_le_bytes());
+        out.extend(EXIF_IFD.to_le_bytes());
+        out.extend(0u32.to_le_bytes());
+        out.extend(2u16.to_le_bytes());
+        out.extend(date);
+        out.extend(subsec);
+        out.extend(0u32.to_le_bytes());
+        out.extend(data);
+        out
+    }
+}
+
+/// The app with the culling pass it runs with, over a folder of real generated JPEGs.
+struct Shoot {
+    h: Harness,
+    cull: Cull,
+    heard: Receiver<culler::Heard>,
+    _data: TempDir,
+}
+
+impl Shoot {
+    /// A folder with these `(name, picture, time)`, the time as `2026:10:04 08:04:58.3`.
+    fn new(photos: &[(&str, RgbImage, &str)]) -> Shoot {
+        let dir = TempDir::new("shoot");
+        let data = TempDir::new("shoot-data");
+        for (name, picture, at) in photos {
+            let (date, subsec) = at.split_once('.').unwrap();
+            fs::write(dir.path().join(name), shoot::jpeg(picture, date, subsec)).unwrap();
+        }
+        let dirs = Dirs {
+            config: data.path().join("config"),
+            cache: data.path().join("cache"),
+            data: data.path().join("data"),
+        };
+        let (tell, heard) = mpsc::channel();
+        let cull = Cull::new(&dirs, move |word| {
+            let _ = tell.send(word);
+        });
+        Shoot {
+            h: Harness::open(dir),
+            cull,
+            heard,
+            _data: data,
+        }
+    }
+
+    /// Carries out what the app ordered, and hands it the answers until the pass is over.
+    fn measure(&mut self) {
+        for order in std::mem::take(&mut self.h.culls) {
+            self.cull.run(order);
+        }
+        loop {
+            match self.heard.recv_timeout(Duration::from_secs(60)) {
+                Ok(word) => {
+                    let over = matches!(word, culler::Heard::Measured { .. });
+                    self.h.send(Message::Culled(word));
+                    if over {
+                        return;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => panic!("the pass never ended"),
+                Err(RecvTimeoutError::Disconnected) => panic!("the pass is gone"),
+            }
+        }
+    }
+
+    fn suggested(&self) -> Vec<Option<&str>> {
+        let app = &self.h.app;
+        app.culling
+            .groups
+            .iter()
+            .map(|group| match group.ranking.verdict {
+                Verdict::Suggest(at) => app
+                    .library
+                    .asset(group.frames[at])
+                    .unwrap()
+                    .primary()
+                    .name()
+                    .to_str(),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn a_shoot_shows_its_burst_with_the_sharpest_frame_suggested_and_the_lone_shot_left_out() {
+    let sharp = shoot::scene(1);
+    let mut s = Shoot::new(&[
+        (
+            "1-soft.jpg",
+            imageops::blur(&sharp, 3.0),
+            "2026:10:04 08:04:58.1",
+        ),
+        ("2-sharp.jpg", sharp.clone(), "2026:10:04 08:04:58.3"),
+        (
+            "3-soft.jpg",
+            imageops::blur(&sharp, 2.0),
+            "2026:10:04 08:04:58.5",
+        ),
+        ("4-lone.jpg", shoot::scene(2), "2026:10:04 09:30:00.0"),
+    ]);
+    s.h.key("g");
+    s.measure();
+    assert_eq!(s.suggested(), [Some("2-sharp.jpg")]);
+    assert_eq!(s.h.app.culling.groups[0].frames.len(), 3);
+    assert!(matches!(s.h.app.culling.pass, Pass::Done(at) if at.done == 4 && at.failed == 0));
+    assert_eq!(flags_in(&s.h), [Flag::None; 4], "Crema only suggested");
+    assert!(s.h.writes.is_empty());
+}
+
+fn flags_in(h: &Harness) -> Vec<Flag> {
+    h.app
+        .library
+        .shown()
+        .iter()
+        .map(|&id| h.app.library.meta(id).unwrap().flag)
+        .collect()
+}
+
+#[test]
+fn picking_the_suggestion_of_a_real_shoot_flags_the_files_and_one_undo_clears_them() {
+    let sharp = shoot::scene(3);
+    let mut s = Shoot::new(&[
+        (
+            "1.jpg",
+            imageops::blur(&sharp, 3.0),
+            "2026:10:04 08:04:58.1",
+        ),
+        ("2.jpg", sharp.clone(), "2026:10:04 08:04:58.3"),
+    ]);
+    s.h.key("g");
+    s.measure();
+    s.h.key("a");
+    assert_eq!(s.h.meta("1.jpg").flag, Flag::Rejected);
+    assert_eq!(s.h.meta("2.jpg").flag, Flag::Picked);
+    s.h.key("cmd+z");
+    assert_eq!(flags_in(&s.h), [Flag::None; 2]);
+}
+
+#[test]
+fn a_folder_without_bursts_says_so_once_it_has_looked() {
+    let mut s = Shoot::new(&[
+        ("1.jpg", shoot::scene(4), "2026:10:04 08:04:58.1"),
+        ("2.jpg", shoot::scene(5), "2026:10:04 12:00:00.0"),
+    ]);
+    s.h.key("g");
+    assert!(s.h.app.culling.groups.is_empty());
+    s.measure();
+    assert!(s.h.app.culling.groups.is_empty());
+    assert!(matches!(s.h.app.culling.pass, Pass::Done(at) if at.done == 2));
+}
+
+#[test]
+fn a_damaged_file_does_not_stop_the_burst_around_it_and_is_counted() {
+    let sharp = shoot::scene(6);
+    let mut s = Shoot::new(&[
+        (
+            "1.jpg",
+            imageops::blur(&sharp, 3.0),
+            "2026:10:04 08:04:58.1",
+        ),
+        ("2.jpg", sharp.clone(), "2026:10:04 08:04:58.3"),
+    ]);
+    fs::write(s.h.path("3.jpg"), b"not a picture at all").unwrap();
+    s.h.send(Message::Refresh);
+    s.h.key("g");
+    s.measure();
+    assert_eq!(s.suggested(), [Some("2.jpg")]);
+    assert!(matches!(s.h.app.culling.pass, Pass::Done(at) if at.failed == 1));
+}
+
+#[test]
+fn leaving_the_page_stops_the_pass_and_what_it_says_afterwards_is_not_shown() {
+    let sharp = shoot::scene(7);
+    let mut s = Shoot::new(&[
+        (
+            "1.jpg",
+            imageops::blur(&sharp, 3.0),
+            "2026:10:04 08:04:58.1",
+        ),
+        ("2.jpg", sharp.clone(), "2026:10:04 08:04:58.3"),
+    ]);
+    s.h.key("g");
+    for order in std::mem::take(&mut s.h.culls) {
+        s.cull.run(order);
+    }
+    s.h.key("Escape");
+    for order in std::mem::take(&mut s.h.culls) {
+        s.cull.run(order);
+    }
+    while let Ok(word) = s.heard.recv_timeout(Duration::from_millis(500)) {
+        s.h.send(Message::Culled(word));
+    }
+    assert!(s.h.app.culling.groups.is_empty());
+    assert!(matches!(s.h.app.route, Route::Grid));
+}

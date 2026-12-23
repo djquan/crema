@@ -23,6 +23,7 @@ use iced::window::{self, Screenshot};
 use iced::{Element, Point, Size, Subscription, Task, Theme, event, keyboard};
 
 use crate::app::{App, Effect, Message, Quit, Recognizing, ScanNote, Severity, ThumbImage};
+use crate::culler;
 use crate::disk;
 use crate::export::failure_text;
 use crate::keymap::{self, KeySpec, Mods};
@@ -117,6 +118,7 @@ pub struct Shell {
     writer: Option<SidecarWriter>,
     config_writer: Option<LatestWriter<Config>>,
     recognizer: Recognizer,
+    culler: culler::Cull,
     window: Option<window::Id>,
     script: Option<Script>,
     view_time: Cell<Duration>,
@@ -175,6 +177,12 @@ impl Shell {
             })
         });
         let (heard_tx, heard_rx) = mpsc::unbounded();
+        let culler = {
+            let tx = heard_tx.clone();
+            culler::Cull::new(&options.dirs, move |heard| {
+                let _ = tx.unbounded_send(Message::Culled(heard));
+            })
+        };
         let recognizer = Recognizer::new(&options.dirs, move |heard| {
             let _ = heard_tx.unbounded_send(Message::Heard(heard));
         });
@@ -199,6 +207,7 @@ impl Shell {
             writer: Some(writer),
             config_writer,
             recognizer,
+            culler,
             window: None,
             script: options.script,
             view_time: Cell::new(Duration::ZERO),
@@ -543,6 +552,10 @@ impl Shell {
             }),
             Effect::Recognize(order) => {
                 self.recognizer.run(order);
+                Task::none()
+            }
+            Effect::Cull(order) => {
+                self.culler.run(order);
                 Task::none()
             }
             Effect::Focus(id) => focus(id),

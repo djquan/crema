@@ -5,6 +5,7 @@ mod app;
 mod canvas;
 mod compare;
 mod crop;
+mod culler;
 mod disk;
 mod export;
 mod grid;
@@ -17,6 +18,7 @@ mod panel;
 mod recognizer;
 mod script;
 mod selection;
+mod shelf;
 mod shell;
 mod style;
 #[cfg(test)]
