@@ -30,6 +30,9 @@ pub struct ExifSummary {
     pub camera: Option<CameraInfo>,
     pub exposure: Option<ExposureInfo>,
     pub captured: Option<CaptureTime>,
+    /// The thousandths of a second the camera recorded after `captured`, which burst frames
+    /// share the whole second of.
+    pub millis: Option<u16>,
     /// Width and height of the image as decoded, before orientation is applied.
     pub dimensions: Option<(u32, u32)>,
     pub orientation: Orientation,
@@ -105,6 +108,7 @@ pub struct ShotInfo {
     pub camera: Option<CameraInfo>,
     pub exposure: Option<ExposureInfo>,
     pub captured: Option<CaptureTime>,
+    pub millis: Option<u16>,
     pub orientation: Orientation,
 }
 
@@ -114,6 +118,7 @@ impl From<ExifSummary> for ShotInfo {
             camera: summary.camera,
             exposure: summary.exposure,
             captured: summary.captured,
+            millis: summary.millis,
             orientation: summary.orientation,
         }
     }
@@ -472,6 +477,7 @@ pub(crate) fn from_raw(
         camera: shot.camera,
         exposure: shot.exposure,
         captured: shot.captured,
+        millis: shot.millis,
         dimensions: Some((
             u32::try_from(width).unwrap_or(u32::MAX),
             u32::try_from(height).unwrap_or(u32::MAX),
@@ -535,6 +541,11 @@ fn shot(metadata: &RawMetadata, orientation: Orientation) -> ShotInfo {
                 .as_deref()
                 .and_then(|date| captured(date, exif.offset_time_digitized.as_deref())),
         },
+        millis: match &exif.date_time_original {
+            Some(_) => exif.sub_sec_time_original.as_deref(),
+            None => exif.sub_sec_time_digitized.as_deref(),
+        }
+        .and_then(millis_of),
         orientation,
     }
 }
@@ -587,6 +598,12 @@ fn from_kamadak(exif: &exif::Exif) -> ExifSummary {
             None => text(Tag::DateTime)
                 .and_then(|date| captured(&date, text(Tag::OffsetTime).as_deref())),
         },
+        millis: match text(Tag::DateTimeOriginal) {
+            Some(_) => text(Tag::SubSecTimeOriginal),
+            None => text(Tag::SubSecTime),
+        }
+        .as_deref()
+        .and_then(millis_of),
         dimensions,
         orientation: uint(Tag::Orientation)
             .map_or_else(Orientation::default, Orientation::from_exif),
@@ -623,6 +640,22 @@ fn gps_of_kamadak(exif: &exif::Exif) -> Option<Gps> {
         ),
         time: gps_time(text(Tag::GPSDateStamp), angle(Tag::GPSTimeStamp)),
     })
+}
+
+/// The thousandths in a SubSecTime field, which holds the digits after the decimal point: "7"
+/// is 700 and "07" is 70. Digits past the third are finer than a frame can be told apart by.
+fn millis_of(digits: &str) -> Option<u16> {
+    let digits = digits.trim();
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut padded = digits.bytes().chain(std::iter::repeat(b'0'));
+    Some(
+        padded
+            .by_ref()
+            .take(3)
+            .fold(0, |n, b| n * 10 + u16::from(b - b'0')),
+    )
 }
 
 fn ascii(value: &Value) -> Option<String> {
@@ -900,6 +933,7 @@ mod tests {
             field(Tag::PhotographicSensitivity, Value::Short(vec![400])),
             field(Tag::DateTimeOriginal, ascii("2026:08:05 15:36:02")),
             field(Tag::OffsetTimeOriginal, ascii("+05:30")),
+            field(Tag::SubSecTimeOriginal, ascii("25")),
             field(Tag::GPSLatitudeRef, ascii("N")),
             field(Tag::GPSLatitude, fractions(&[(37, 1), (46, 1), (30, 1)])),
             field(Tag::GPSLongitudeRef, ascii("W")),
@@ -916,6 +950,7 @@ mod tests {
             assert_eq!(summary, whole, "little endian: {little}");
             assert_eq!(summary.dimensions, Some((6000, 4000)));
             assert_eq!(summary.orientation, Orientation::Rotate90);
+            assert_eq!(summary.millis, Some(250));
             assert!(summary.exposure.is_some() && summary.gps.is_some());
             assert!(file.read < 200_000, "read {} bytes", file.read);
         }
@@ -1090,6 +1125,31 @@ mod tests {
         assert_eq!(parse_exif_datetime("2026:08:05 15:36:02"), expected);
         assert_eq!(parse_exif_datetime("2026-08-05T15:36:02"), expected);
         assert_eq!(parse_exif_datetime("2026:08:05 15:36:02.123"), expected);
+    }
+
+    #[test]
+    fn subsecond_digits_are_read_as_a_fraction_of_a_second() {
+        for (digits, millis) in [
+            ("700", Some(700)),
+            ("7", Some(700)),
+            ("07", Some(70)),
+            ("007", Some(7)),
+            ("0", Some(0)),
+            ("12345", Some(123)),
+            (" 25 ", Some(250)),
+        ] {
+            assert_eq!(millis_of(digits), millis, "{digits:?}");
+        }
+        for digits in ["", "  ", "-1", "1.5", "abc", "7a"] {
+            assert_eq!(millis_of(digits), None, "{digits:?}");
+        }
+    }
+
+    #[test]
+    fn a_dng_reports_the_thousandths_its_camera_recorded() {
+        let path = fixture("IMG_4095.DNG");
+        assert_eq!(read_exif(&path).unwrap().millis, Some(700));
+        assert_eq!(read_shot_info(&path).unwrap().millis, Some(700));
     }
 
     #[test]

@@ -1488,6 +1488,7 @@ mod tests {
                     focal_length_mm: Some(35.0),
                 }),
                 captured: CaptureTime::from_civil(2025, 3, 30, 10, 34, 22),
+                millis: None,
                 dimensions: Some((9504, 6336)),
                 orientation: Orientation::Rotate90,
                 gps: None,
