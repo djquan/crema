@@ -104,13 +104,12 @@ impl App {
                 let Some(viewer) = self.session_mut(session) else {
                     return Vec::new();
                 };
-                viewer.lens.asked = None;
+                let asked = viewer.lens.asked.take();
                 let held = matches!(viewer.source, Source::Ready(_));
                 match result {
-                    Ok(opened) if held && opened.lens != viewer.wanted_lens() => {
-                        return Vec::new();
-                    }
+                    Ok(opened) if held && opened.lens != viewer.wanted_lens() => {}
                     Ok(opened) => {
+                        viewer.lens.failed = None;
                         viewer.lens.applied = Some(opened.lens);
                         viewer.lens.parts = Some(opened.parts);
                         viewer.detail = None;
@@ -118,9 +117,8 @@ impl App {
                         viewer.source = Source::Ready(opened.pyramid);
                     }
                     Err(reason) if held => {
-                        viewer.lens.applied = Some(viewer.wanted_lens());
+                        viewer.lens.failed = asked;
                         self.tell(Severity::Error, reason);
-                        return Vec::new();
                     }
                     Err(reason) => viewer.source = Source::Failed(reason),
                 }
@@ -466,28 +464,31 @@ impl App {
         Some((viewer, open))
     }
 
-    /// Decodes the picture again when the lens switch of the edits shown is not what the
-    /// source on screen was decoded with, unless its file has no lens data to change it. The
-    /// picture stays up until the new one is ready.
+    /// Decodes each picture on screen again when the lens switch of its edits is not what its
+    /// source was decoded with, unless its file has no lens data to change it. The picture
+    /// stays up until the new one is ready.
     pub(super) fn sync_lens(&mut self) -> Vec<Effect> {
-        let Some(viewer) = self.viewer_mut() else {
-            return Vec::new();
-        };
-        let wanted = viewer.wanted_lens();
-        let nothing_to_change = viewer.lens.parts.is_some_and(|parts| !parts.any());
-        if nothing_to_change
-            || viewer.lens.asked.is_some()
-            || viewer.lens.applied.is_none_or(|a| a == wanted)
-        {
-            return Vec::new();
+        let mut effects = Vec::new();
+        for viewer in self.sessions_mut() {
+            let wanted = viewer.wanted_lens();
+            if viewer.lens.failed != Some(wanted) {
+                viewer.lens.failed = None;
+            }
+            if !viewer.lens.is_due(wanted) {
+                continue;
+            }
+            viewer.lens.asked = Some(wanted);
+            // A session has one request waiting at a time, so this one takes the place of a
+            // detail nobody has started on.
+            viewer.asked = None;
+            effects.push(Effect::Open {
+                session: viewer.session,
+                path: viewer.path.clone(),
+                next: None,
+                lens: wanted,
+            });
         }
-        viewer.lens.asked = Some(wanted);
-        vec![Effect::Open {
-            session: viewer.session,
-            path: viewer.path.clone(),
-            next: None,
-            lens: wanted,
-        }]
+        effects
     }
 
     /// The file a step in the direction the viewer last moved would open.

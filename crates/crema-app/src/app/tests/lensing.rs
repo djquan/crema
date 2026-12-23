@@ -31,13 +31,8 @@ fn a_raw_opens_with_its_lens_correction_on_and_the_panel_says_what_that_fixes() 
     h.render_all();
     assert_eq!(shown_lens(&h), Some(LensCorrection::On));
     assert_eq!(
-        h.viewer().lens.line(true),
+        h.viewer().lens.line(),
         "Corrected: distortion, dark corners, and color fringing."
-    );
-    assert!(
-        h.viewer().lens.line(false).starts_with("Not applied."),
-        "{}",
-        h.viewer().lens.line(false)
     );
 }
 
@@ -46,12 +41,8 @@ fn a_file_without_lens_data_says_so_and_is_not_decoded_again_for_the_switch() {
     let mut h = Harness::fixtures();
     h.view(JPEG);
     assert_eq!(
-        h.viewer().lens.line(true),
-        "This file carries no lens data."
-    );
-    assert_eq!(
-        h.viewer().lens.line(false),
-        "This file carries no lens data."
+        h.viewer().lens.line(),
+        "This file carries no lens data Crema can use."
     );
     h.opens.clear();
     h.send(Message::ToggleSection(Section::Lens));
@@ -86,6 +77,7 @@ fn switching_the_lens_decodes_again_while_the_picture_on_screen_stays() {
         Some(LensCorrection::On),
         "until the new one lands"
     );
+    assert!(h.viewer().lens.line().starts_with("Corrected: "));
     assert!(!h.meta(RAW).edits.lens.enabled);
 
     h.load();
@@ -93,7 +85,7 @@ fn switching_the_lens_decodes_again_while_the_picture_on_screen_stays() {
     h.render_all();
     assert!(h.viewer().settled());
     assert!(h.opens.is_empty(), "nothing asks a third time");
-    assert!(h.viewer().lens.line(false).starts_with("Not applied."));
+    assert!(h.viewer().lens.line().starts_with("Not applied."));
 }
 
 #[test]
@@ -173,7 +165,11 @@ fn a_detail_decoded_before_the_switch_never_lands_on_the_picture_after_it() {
         .clone()
         .expect("the part is decoded again");
     let (rect, shown) = (detail.rect, detail.image.pixels[0]);
-    assert_ne!(shown, [7.0; 3]);
+    let plain = disk::decode_detail(&h.path(RAW), rect, LensCorrection::Off).unwrap();
+    assert!(
+        detail.image.pixels == plain.pixels,
+        "the part shown is the picture without the correction, like the rest"
+    );
 
     h.send(Message::Detailed {
         session,
@@ -229,39 +225,164 @@ fn what_the_panel_says_is_in_words_for_one_two_and_three_parts() {
                 dark_corners,
                 fringing,
             }),
-            asked: None,
+            ..LensState::default()
         }
-        .line(true)
+        .line()
     };
     assert_eq!(line(true, false, false), "Corrected: distortion.");
     assert_eq!(
         line(false, true, true),
         "Corrected: dark corners and color fringing."
     );
-    assert_eq!(line(false, false, false), "This file carries no lens data.");
-    assert_eq!(LensState::default().line(true), "");
+    assert_eq!(
+        line(false, false, false),
+        "This file carries no lens data Crema can use."
+    );
+    assert_eq!(LensState::default().line(), "");
+}
+
+/// A picture whose decode for the switch failed: its file is moved away meanwhile, and is
+/// back when this returns.
+fn failed_switch(h: &mut Harness) {
+    small(h);
+    h.view(RAW);
+    let (here, away) = (h.path(RAW), h.path("elsewhere"));
+    fs::rename(&here, &away).unwrap();
+    h.send(Message::ToggleSection(Section::Lens));
+    h.load();
+    h.render_all();
+    fs::rename(&away, &here).unwrap();
+    assert!(h.app.notice_words().is_some());
 }
 
 #[test]
-fn a_decode_that_fails_for_the_switch_keeps_the_picture_says_why_and_does_not_try_again() {
+fn a_switch_whose_decode_fails_keeps_the_picture_and_says_what_it_shows() {
+    let mut h = Harness::fixtures();
+    failed_switch(&mut h);
+    assert!(matches!(h.viewer().source, Source::Ready(_)));
+    assert_eq!(shown_lens(&h), Some(LensCorrection::On));
+    assert_eq!(
+        h.viewer().lens.line(),
+        "Corrected: distortion, dark corners, and color fringing. \
+         The file could not be read again to change this."
+    );
+    assert!(!h.meta(RAW).edits.lens.enabled, "the edit is kept");
+    assert!(h.viewer().settled());
+    h.send(Message::SetKnob(Knob::Exposure, 0.3));
+    assert!(h.opens.is_empty(), "no retry with every edit");
+
+    h.send(Message::Zoom(ZoomTo::Scale(1.0)));
+    h.render_all();
+    let detail = h.viewer().detail.clone().expect("a part at full size");
+    let like_the_rest = disk::decode_detail(&h.path(RAW), detail.rect, LensCorrection::On).unwrap();
+    assert!(detail.image.pixels == like_the_rest.pixels);
+}
+
+#[test]
+fn a_switch_whose_decode_failed_is_tried_again_when_the_window_is_focused() {
+    let mut h = Harness::fixtures();
+    failed_switch(&mut h);
+    h.send(Message::WindowFocused);
+    assert_eq!(lenses(&h), [LensCorrection::Off]);
+    h.load();
+    assert_eq!(shown_lens(&h), Some(LensCorrection::Off));
+    assert!(h.viewer().lens.line().starts_with("Not applied."));
+    assert!(!h.viewer().lens.line().contains("could not"));
+}
+
+#[test]
+fn a_switch_whose_decode_failed_is_tried_again_when_it_is_used_again() {
+    let mut h = Harness::fixtures();
+    failed_switch(&mut h);
+    h.send(Message::ToggleSection(Section::Lens));
+    assert!(h.opens.is_empty(), "the picture shown is the one wanted");
+    assert!(!h.viewer().lens.line().contains("could not"));
+    h.send(Message::ToggleSection(Section::Lens));
+    assert_eq!(lenses(&h), [LensCorrection::Off]);
+}
+
+/// What `update` asks the decoder for, held back as one waiting request is.
+fn held_back(h: &mut Harness, message: Message) -> Vec<Effect> {
+    let effects = h.app.update(message);
+    let (decodes, rest): (Vec<_>, Vec<_>) = effects
+        .into_iter()
+        .partition(|e| matches!(e, Effect::Open { .. } | Effect::Detail { .. }));
+    for effect in rest {
+        if let Effect::Render(job) = effect {
+            h.renders.push(*job);
+        }
+    }
+    decodes
+}
+
+#[test]
+fn a_part_whose_place_in_line_the_switch_took_is_asked_for_again() {
     let mut h = Harness::fixtures();
     small(&mut h);
     h.view(RAW);
-    h.opens.clear();
-    h.send(Message::ToggleSection(Section::Lens));
-    let session = h.viewer().session;
-    h.opens.clear();
+    let first = held_back(&mut h, Message::Zoom(ZoomTo::Scale(1.0)));
+    assert!(matches!(first[..], [Effect::Detail { .. }]), "{first:?}");
+    let switched = held_back(&mut h, Message::ToggleSection(Section::Lens));
+    let [
+        Effect::Open {
+            session,
+            path,
+            lens,
+            ..
+        },
+    ] = &switched[..]
+    else {
+        panic!("only the picture is asked for, not a part of the old one: {switched:?}");
+    };
+    let while_waiting = held_back(&mut h, Message::SetKnob(Knob::Exposure, 0.3));
+    assert!(while_waiting.is_empty(), "{while_waiting:?}");
+    let back = held_back(&mut h, Message::ToggleSection(Section::Lens));
+    assert!(back.is_empty(), "one decode is on its way: {back:?}");
+
+    let result = opened(path, h.hold, *lens);
     h.send(Message::Decoded {
-        session,
-        result: Err("the file went away".into()),
+        session: *session,
+        result,
     });
-    assert!(matches!(h.viewer().source, Source::Ready(_)));
-    assert!(h.opens.is_empty(), "no endless retry");
-    assert!(
-        h.app
-            .notice_words()
-            .is_some_and(|words| words.contains("the file went away"))
-    );
+    h.render_all();
+    assert!(h.viewer().detail.is_some(), "1:1 is sharp again");
+    assert!(h.viewer().settled());
+}
+
+#[test]
+fn a_switch_pasted_onto_pictures_in_compare_changes_both_sides() {
+    let mut h = Harness::fixtures();
+    small(&mut h);
+    let copy = h.path("other.ARW");
+    fs::copy(h.path(RAW), &copy).unwrap();
+    let dir = std::mem::replace(&mut h.dir, TempDir::new("spent"));
+    let mut h = Harness::open(dir);
+    small(&mut h);
+    h.view(RAW);
+    h.send(Message::ToggleSection(Section::Lens));
+    h.key("shift+cmd+c");
+    h.send(Message::ToggleSection(Section::Lens));
+    h.key("Escape");
+    h.opens.clear();
+    h.send(Message::CellPressed(h.id(RAW)));
+    h.send(Message::Modifiers(Mods::COMMAND));
+    h.send(Message::CellPressed(h.id("other.ARW")));
+    h.send(Message::Modifiers(Mods::NONE));
+    h.key("k");
+    h.load();
+    h.render_all();
+    let sides = |h: &Harness| {
+        let compare = h.app.compare().expect("two pictures side by side");
+        [&compare.left, &compare.right].map(|v| (v.lens.applied, v.settled()))
+    };
+    assert_eq!(sides(&h), [(Some(LensCorrection::On), true); 2]);
+    h.key("alt+shift+cmd+v");
+    h.send(Message::PasteSection(Section::Lens));
+    h.key("Enter");
+    assert_eq!(lenses(&h), [LensCorrection::Off; 2]);
+    h.load();
+    h.render_all();
+    assert_eq!(sides(&h), [(Some(LensCorrection::Off), true); 2]);
 }
 
 #[test]

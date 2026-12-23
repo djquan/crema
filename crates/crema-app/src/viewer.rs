@@ -99,16 +99,28 @@ pub struct LensState {
     pub parts: Option<Parts>,
     /// The decode asked for and not delivered yet.
     pub asked: Option<LensCorrection>,
+    /// The decode that failed, so the source shown stayed. It is not asked for again until
+    /// the window is focused or the switch is used.
+    pub failed: Option<LensCorrection>,
 }
 
 impl LensState {
-    /// The line the panel shows under the lens switch.
-    pub fn line(&self, on: bool) -> String {
+    /// Whether the source shown has to be decoded again to be the one the edits want.
+    pub fn is_due(&self, wanted: LensCorrection) -> bool {
+        self.asked.is_none()
+            && self.failed != Some(wanted)
+            && self.applied.is_some_and(|applied| applied != wanted)
+            && self.parts.is_some_and(Parts::any)
+    }
+
+    /// The line the panel shows under the lens switch: what the picture on screen is, which
+    /// is not what the switch says when the file could not be read again.
+    pub fn line(&self) -> String {
         let Some(parts) = self.parts else {
             return String::new();
         };
         if !parts.any() {
-            return "This file carries no lens data.".to_owned();
+            return "This file carries no lens data Crema can use.".to_owned();
         }
         let names: Vec<&str> = [
             (parts.distortion, "distortion"),
@@ -124,10 +136,13 @@ impl LensState {
             [first, second, third] => format!("{first}, {second}, and {third}"),
             _ => names.join(", "),
         };
-        if on {
-            format!("Corrected: {names}.")
-        } else {
-            format!("Not applied. The file carries data for {names}.")
+        let shown = match self.applied {
+            Some(LensCorrection::On) => format!("Corrected: {names}."),
+            _ => format!("Not applied. The file carries data for {names}."),
+        };
+        match self.failed {
+            Some(_) => format!("{shown} The file could not be read again to change this."),
+            None => shown,
         }
     }
 }

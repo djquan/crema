@@ -472,7 +472,7 @@ impl App {
                 );
             }
             Section::Lens => {
-                let line = viewer.lens.line(edits.lens.enabled);
+                let line = viewer.lens.line();
                 if !line.is_empty() {
                     parts.push(text(line).size(11).color(style::MUTED).into());
                 }

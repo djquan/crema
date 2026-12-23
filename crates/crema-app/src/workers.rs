@@ -465,6 +465,60 @@ mod tests {
     }
 
     #[test]
+    fn the_lens_switch_reaches_the_decode_of_a_picture_and_of_its_parts() {
+        let (decoder, mut held) = decoder();
+        held.release();
+        decoder.watch(&[1]);
+        let raw = fixture(ARW);
+        let corner = Window {
+            x: 0,
+            y: 0,
+            width: 64,
+            height: 64,
+        };
+        let mut pictures = Vec::new();
+        for lens in [LensCorrection::On, LensCorrection::Off, LensCorrection::On] {
+            decoder.open(1, raw.clone(), None, lens);
+            let Some(Message::Decoded {
+                result: Ok(opened), ..
+            }) = until_decoded(&held).pop()
+            else {
+                panic!("the RAW decodes");
+            };
+            assert_eq!(opened.lens, lens);
+            decoder.detail(1, raw.clone(), corner, lens);
+            let part = loop {
+                if let Message::Detailed { result, .. } = held.next() {
+                    break result.unwrap();
+                }
+            };
+            let whole = opened.pyramid.top();
+            let worst = (0..64 * 64)
+                .flat_map(|i| {
+                    let same = whole.pixels[i / 64 * whole.width as usize + i % 64];
+                    std::array::from_fn::<f32, 3, _>(|c| (part.pixels[i][c] - same[c]).abs())
+                })
+                .fold(0.0, f32::max);
+            assert!(worst < 1e-3, "{lens:?}: the part is off by {worst}");
+            pictures.push(opened.pyramid);
+        }
+        let shown = |i: usize| &pictures[i].top().pixels[..64];
+        assert_ne!(shown(0), shown(1));
+        assert_eq!(shown(0), shown(2));
+
+        decoder.watch(&[2]);
+        decoder.open(2, raw, None, LensCorrection::Off);
+        let Some(Message::Decoded {
+            result: Ok(opened), ..
+        }) = until_decoded(&held).pop()
+        else {
+            panic!("the RAW decodes");
+        };
+        assert_eq!(opened.lens, LensCorrection::Off, "not the one just left");
+        assert_eq!(&opened.pyramid.top().pixels[..64], shown(1));
+    }
+
+    #[test]
     fn a_session_closed_while_it_decodes_never_lands_and_the_next_open_does() {
         let (decoder, mut held) = decoder();
         open(&decoder, 1, ARW);

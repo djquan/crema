@@ -1321,7 +1321,12 @@ impl App {
                 effects.extend(self.refresh_thumbs());
                 effects
             }
-            Message::WindowFocused => self.check_roots(RootCheck::Focus),
+            Message::WindowFocused => {
+                for viewer in self.sessions_mut() {
+                    viewer.lens.failed = None;
+                }
+                self.check_roots(RootCheck::Focus)
+            }
             Message::RootsChecked {
                 generation,
                 folders,
