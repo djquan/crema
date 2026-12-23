@@ -240,6 +240,43 @@ fn a_part_of_a_corrected_picture_is_the_same_pixels_as_in_the_whole() {
 }
 
 #[test]
+fn a_part_asked_for_far_outside_the_picture_is_cut_to_it_and_costs_nothing_extra() {
+    let dir = TempDir::new("far");
+    let path = dng(
+        &dir,
+        "grid.dng",
+        &lens_grid(PINCUSHION),
+        vec![pincushion_warp()],
+    );
+    let whole = decode_lens(&path, Extent::Full, LensCorrection::On)
+        .unwrap()
+        .image;
+    let everything = Region {
+        x: 0,
+        y: 0,
+        width: u32::MAX,
+        height: u32::MAX,
+    };
+    let part = decode_lens(&path, Extent::Region(everything), LensCorrection::On)
+        .unwrap()
+        .image;
+    assert_eq!(part, whole);
+    let beyond = Region {
+        x: u32::MAX,
+        y: u32::MAX,
+        width: u32::MAX,
+        height: u32::MAX,
+    };
+    let size = |lens| {
+        let image = decode_lens(&path, Extent::Region(beyond), lens)
+            .unwrap()
+            .image;
+        (image.width, image.height)
+    };
+    assert_eq!(size(LensCorrection::On), size(LensCorrection::Off));
+}
+
+#[test]
 fn a_reduced_decode_of_a_corrected_picture_is_the_full_one_shrunk() {
     let dir = TempDir::new("reduced");
     let mut smooth = Vec::new();
@@ -280,12 +317,20 @@ fn a_warp_a_camera_could_not_have_written_leaves_the_picture_as_it_was() {
     let folding: [[f64; 6]; 1] = [[1.0, -1.6, 0.0, 0.0, 0.0, 0.0]];
     let nan: [[f64; 6]; 1] = [[f64::NAN, 0.0, 0.0, 0.0, 0.0, 0.0]];
     let huge_k: [[f64; 6]; 1] = [[1.0, 0.0, 0.0, 400.0, 0.0, 0.0]];
+    let infinite: [[f64; 6]; 1] = [[1.0, f64::INFINITY, 0.0, 0.0, 0.0, 0.0]];
+    let near_max: [[f64; 6]; 1] = [[1.0e38, 1.0e38, 1.0e38, 1.0e38, 0.0, 0.0]];
+    let nan_tail: [[f64; 6]; 1] = [[1.0, 0.04, 0.0, 0.0, f64::NAN, 0.0]];
     let cases = [
         (vec![tilted], (0.5, 0.5)),
         (wild.to_vec(), (0.5, 0.5)),
         (folding.to_vec(), (0.5, 0.5)),
         (nan.to_vec(), (0.5, 0.5)),
         (huge_k.to_vec(), (0.5, 0.5)),
+        (infinite.to_vec(), (0.5, 0.5)),
+        (near_max.to_vec(), (0.5, 0.5)),
+        (nan_tail.to_vec(), (0.5, 0.5)),
+        (vec![[1.0, 0.04, 0.0, 0.0, 0.0, 0.0]], (f64::NAN, 0.5)),
+        (vec![[1.0, 0.04, 0.0, 0.0, 0.0, 0.0]], (0.5, f64::INFINITY)),
         (vec![[1.0, 0.04, 0.0, 0.0, 0.0, 0.0]], (9.0, 0.5)),
         (vec![[1.0, 0.04, 0.0, 0.0, 0.0, 0.0]; 2], (0.5, 0.5)),
     ];

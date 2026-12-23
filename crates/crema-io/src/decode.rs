@@ -318,7 +318,9 @@ impl Sensor {
     fn correction_cost(&self, extent: Extent) -> u64 {
         let (width, height) = self.picture;
         let shown = match extent {
-            Extent::Region(r) => u64::from(r.width) * u64::from(r.height),
+            Extent::Region(r) => {
+                (u64::from(r.width) * u64::from(r.height)).min(u64::from(width) * u64::from(height))
+            }
             _ => {
                 let factor = u64::from(extent.factor(width, height));
                 u64::from(width) * u64::from(height) / (factor * factor)
