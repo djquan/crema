@@ -8,7 +8,7 @@ use std::sync::Arc;
 use crema_core::{BaseLook, Format, LinearImage, Orientation, Referred};
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbImage};
 use rawler::RawImage;
-use rawler::decoders::{Decoder, RawDecodeParams, WellKnownIFD};
+use rawler::decoders::{Decoder, FormatHint, RawDecodeParams, WellKnownIFD};
 use rawler::formats::tiff::{IFD, Rational, Value};
 use rawler::imgop::develop::{Intermediate, ProcessingStep, RawDevelop};
 use rawler::imgop::sensor::bayer::ppg::PPGDemosaic;
@@ -25,7 +25,9 @@ use crate::embedded;
 use crate::exif::{self, ExifSummary};
 use crate::heic;
 use crate::icc::{self, Conversion};
-use crate::opcode::{Shading, Target, shading};
+pub use crate::lens::Parts;
+use crate::lens::{Correction, Frame, Grid, Placement, Profile, sony_profile};
+use crate::opcode::{Shading, Target, shading, warp};
 use crate::tiff::{self, Tiff};
 use crate::untrusted::{open_regular, read_all, read_regular};
 
@@ -68,6 +70,27 @@ pub struct Decoded {
     pub exif: ExifSummary,
     /// Why part of the picture is missing, when the decoder filled the gap and carried on.
     pub damage: Option<&'static str>,
+    /// What the file's own lens data corrects, whether this decode applied it or not.
+    pub lens: Parts,
+}
+
+/// Whether a decode applies the lens correction a file's own data describes: distortion, dark
+/// corners, and color fringing of a RAW, undone in the developed picture. A file with no such
+/// data, and every file that is not a RAW, comes back the same either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LensCorrection {
+    On,
+    Off,
+}
+
+impl LensCorrection {
+    pub fn when(on: bool) -> LensCorrection {
+        if on {
+            LensCorrection::On
+        } else {
+            LensCorrection::Off
+        }
+    }
 }
 
 /// How much of a file's picture a decode develops, after its default crop.
@@ -139,14 +162,25 @@ pub fn decode(path: &Path) -> Result<Decoded, DecodeError> {
     decode_extent(path, Extent::Full)
 }
 
-/// `decode`, developing only `extent` of the picture. `exif.dimensions` stays the full
+/// `decode`, developing only `extent` of the picture, as the file's pixels make it with no
+/// lens correction.
+pub fn decode_extent(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
+    decode_lens(path, extent, LensCorrection::Off)
+}
+
+/// `decode_extent`, applying the lens correction when asked. `exif.dimensions` stays the full
 /// picture's size. A shrunk picture is box-downsampled; a Bayer RAW shrunk by 2 or more is
 /// demosaiced at half size, each 2×2 block of the sensor becoming one pixel, and a linear
 /// RAW is averaged down before it is developed, so neither is ever held at full size in
-/// floats. A region of a RAW is cut from the sensor data before it is developed.
-pub fn decode_extent(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
+/// floats. A region of a RAW is cut from the sensor data before it is developed, with the
+/// margin the lens correction reads past it, so it is the same part of the whole picture.
+pub fn decode_lens(
+    path: &Path,
+    extent: Extent,
+    lens: LensCorrection,
+) -> Result<Decoded, DecodeError> {
     let mut decoded = match classify(path)? {
-        Format::Raw(_) => contain(path, || decode_raw(path, extent)),
+        Format::Raw(_) => contain(path, || decode_raw(path, extent, lens)),
         Format::Jpeg | Format::Png | Format::Tiff => contain(path, || decode_encoded(path, extent)),
         Format::Heic => contain(path, || decode_heic(path, extent)),
     }?;
@@ -278,6 +312,19 @@ impl Sensor {
             },
             picture: (dim_u32(picture.0), dim_u32(picture.1)),
         }
+    }
+
+    /// The bytes the lens correction of `extent` adds at its peak: a second picture in floats.
+    fn correction_cost(&self, extent: Extent) -> u64 {
+        let (width, height) = self.picture;
+        let shown = match extent {
+            Extent::Region(r) => u64::from(r.width) * u64::from(r.height),
+            _ => {
+                let factor = u64::from(extent.factor(width, height));
+                u64::from(width) * u64::from(height) / (factor * factor)
+            }
+        };
+        shown * 12
     }
 
     /// The bytes a develop of `extent` holds at its peak besides the file: the samples in 16
@@ -834,7 +881,7 @@ const SENSOR_COLORS: &[ProcessingStep] = &[
 /// linear sRGB primaries.
 const TRUE_COLORS: &[ProcessingStep] = &[ProcessingStep::WhiteBalance, ProcessingStep::Calibrate];
 
-fn decode_raw(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
+fn decode_raw(path: &Path, extent: Extent, lens: LensCorrection) -> Result<Decoded, DecodeError> {
     let source = open_raw(path)?;
     if let Some(reason) = picture_cut_short(source.reader()) {
         return Err(DecodeError::Damaged {
@@ -850,7 +897,13 @@ fn decode_raw(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
             reason: TOO_LARGE,
         });
     }
-    let cost = sensor.develop_cost(extent) + source.buf().len() as u64;
+    let profile = lens_profile(decoder.as_ref(), &source);
+    let correction_cost = if lens == LensCorrection::On && profile.is_some() {
+        sensor.correction_cost(extent)
+    } else {
+        0
+    };
+    let cost = sensor.develop_cost(extent) + correction_cost + source.buf().len() as u64;
     let _permit = GATE.admit(cost, DECODE_BUDGET);
     let params = RawDecodeParams::default();
     let mut raw = decoder
@@ -883,7 +936,19 @@ fn decode_raw(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
         summary.orientation,
         (dim_u32(full.d.w), dim_u32(full.d.h)),
     );
-    let developed = develop(raw, full, extent).map_err(|e| raw_error(path, e))?;
+    let correction = profile.and_then(|profile| placed(profile, &raw, full));
+    let lens_parts = correction
+        .as_ref()
+        .map(Correction::parts)
+        .unwrap_or_default();
+    let correction = correction.filter(|_| lens == LensCorrection::On);
+    let (develops, corrected_region) = match (&correction, extent) {
+        (Some(correction), Extent::Region(region)) if region.width > 0 && region.height > 0 => {
+            (Extent::Region(correction.needs(region)), Some(region))
+        }
+        _ => (extent, None),
+    };
+    let developed = develop(raw, full, develops).map_err(|e| raw_error(path, e))?;
     let make = summary.camera.as_ref().map(|c| c.make.as_str());
     let look = BaseLook::default()
         .plus_exposure(baseline_exposure_ev(decoder.as_ref()) + maker_rendering_ev(make));
@@ -901,6 +966,10 @@ fn decode_raw(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
     .expect("rawler's develop holds width × height pixels")
     .with_referred(Referred::Scene(look));
     make_finite(image.pixels.as_flattened_mut());
+    if let Some(correction) = &correction {
+        let picture = (full.d.w as f64, full.d.h as f64);
+        image = corrected(correction, image, picture, develops, corrected_region);
+    }
     let dimensions = match extent {
         Extent::Full => Some((image.width, image.height)),
         _ => summary.dimensions,
@@ -912,7 +981,73 @@ fn decode_raw(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
         },
         image,
         damage: None,
+        lens: lens_parts,
     })
+}
+
+/// The profile in a RAW's own data, when its maker's format is one Crema reads.
+fn lens_profile(decoder: &dyn Decoder, source: &RawSource) -> Option<Profile> {
+    match decoder.format_hint() {
+        FormatHint::ARW => sony_profile(source),
+        FormatHint::DNG => {
+            let ifd = decoder.ifd(WellKnownIFD::Raw).ok().flatten()?;
+            let list = opcode_list(&ifd, DngTag::OpcodeList3)?;
+            warp(list).map(|warp| Profile::of_warp(&warp))
+        }
+        _ => None,
+    }
+}
+
+/// `profile` on the picture `full` that `raw` shows, or `None` when it cannot be placed.
+fn placed(profile: Profile, raw: &RawImage, full: Rect) -> Option<Correction> {
+    let monochrome =
+        raw.cpp == 1 && !matches!(raw.photometric, RawPhotometricInterpretation::Cfa(_));
+    let frame = match profile.frame {
+        Frame::Picture => full,
+        Frame::ActiveArea => raw
+            .active_area
+            .unwrap_or(Rect::new(Point::default(), raw.dim())),
+    };
+    let profile = if monochrome {
+        profile.monochrome()
+    } else {
+        profile
+    };
+    Correction::new(
+        profile,
+        Placement {
+            frame: (frame.d.w as f64, frame.d.h as f64),
+            left: full.p.x as f64 - frame.p.x as f64,
+            top: full.p.y as f64 - frame.p.y as f64,
+            width: full.d.w as f64,
+            height: full.d.h as f64,
+        },
+    )
+}
+
+/// `image`, a develop of `developed`, with `correction` applied: all of the picture, or
+/// `region` of it, which `developed` is the wider region the correction reads. The image as
+/// it came when it is not the size the develop was asked for.
+fn corrected(
+    correction: &Correction,
+    image: LinearImage,
+    picture: (f64, f64),
+    developed: Extent,
+    region: Option<Region>,
+) -> LinearImage {
+    let (from, to) = match (developed, region) {
+        (Extent::Region(wide), Some(region)) => (Grid::of_region(wide), Grid::of_region(region)),
+        _ => {
+            let whole = Grid::whole(picture, image.width as usize, image.height as usize);
+            (whole, whole)
+        }
+    };
+    let Some(pixels) = correction.apply(&image.pixels, from, to) else {
+        return image;
+    };
+    LinearImage::new(dim_u32(to.width), dim_u32(to.height), pixels)
+        .expect("the correction returns width * height pixels")
+        .with_referred(image.referred)
 }
 
 /// The sensor rectangle the developed picture shows: the default crop, else the active
@@ -1376,14 +1511,19 @@ fn shading_opcodes(decoder: &dyn Decoder) -> Vec<(Stage, Shading)> {
     ]
     .into_iter()
     .filter_map(|(tag, stage)| {
-        let bytes = match &ifd.get_entry(tag)?.value {
-            Value::Undefined(bytes) | Value::Byte(bytes) => bytes,
-            _ => return None,
-        };
+        let bytes = opcode_list(&ifd, tag)?;
         Some(shading(bytes).into_iter().map(move |s| (stage, s)))
     })
     .flatten()
     .collect()
+}
+
+/// The bytes of the opcode list at `tag`.
+fn opcode_list(ifd: &IFD, tag: DngTag) -> Option<&[u8]> {
+    match &ifd.get_entry(tag)?.value {
+        Value::Undefined(bytes) | Value::Byte(bytes) => Some(bytes),
+        _ => None,
+    }
 }
 
 /// How far a maker's own rendering sits from the base look once the file's BaselineExposure
@@ -1436,6 +1576,7 @@ fn decode_encoded(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
             },
             image,
             damage,
+            lens: Parts::default(),
         })
     })
 }
@@ -1760,6 +1901,7 @@ fn decode_heic(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
         },
         image,
         damage: None,
+        lens: Parts::default(),
     })
 }
 

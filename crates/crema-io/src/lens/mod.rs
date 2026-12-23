@@ -1,0 +1,860 @@
+//! Lens correction from the data a camera writes into its files: distortion, dark corners,
+//! and color fringing, undone in one warp of the developed picture.
+//!
+//! Every maker's data parses into a [`Profile`]: for each of red, green, and blue, how far
+//! from the optical center a pixel's light really landed compared with where it belongs, by
+//! radius, and the gain that restores light lost toward the corners. A [`Correction`] places
+//! a profile on a picture and does the work.
+//!
+//! ```text
+//!   output pixel q ──► zoom about the center ──► radius ρ over the farthest corner
+//!        │                                        │
+//!        │            source = center + (q - center) · scale_c(ρ)     one per channel
+//!        ▼                                        │
+//!   gain(green's source radius) × bicubic read of the developed picture at the source
+//! ```
+
+mod sony;
+
+use rayon::prelude::*;
+
+use crate::decode::Region;
+use crate::opcode::WarpRectilinear;
+
+pub(crate) use sony::sony_profile;
+
+/// A function of the radius `r`, 0 at the optical center and 1 at the corner of the frame
+/// farthest from it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Curve {
+    /// Values at evenly spaced radii from 0 to 1, joined by straight lines. At least two.
+    Knots(Vec<f64>),
+    /// `k0 + k1 r² + k2 r⁴ + k3 r⁶`, as DNG's WarpRectilinear writes it.
+    Even([f64; 4]),
+}
+
+impl Curve {
+    fn at(&self, r: f64) -> f64 {
+        match self {
+            Curve::Knots(knots) => {
+                let last = knots.len() - 1;
+                let x = r.clamp(0.0, 1.0) * last as f64;
+                let i = (x as usize).min(last - 1);
+                knots[i] + (knots[i + 1] - knots[i]) * (x - i as f64)
+            }
+            Curve::Even([k0, k1, k2, k3]) => {
+                let q = r * r;
+                k0 + q * (k1 + q * (k2 + q * k3))
+            }
+        }
+    }
+
+    /// 1 at every radius.
+    fn is_flat(&self) -> bool {
+        (0..=SAMPLES).all(|i| self.at(i as f64 / SAMPLES as f64) == 1.0)
+    }
+
+    fn is_sound(&self) -> bool {
+        match self {
+            Curve::Knots(knots) => knots.len() >= 2 && knots.iter().all(|k| k.is_finite()),
+            Curve::Even(k) => k.iter().all(|k| k.is_finite()),
+        }
+    }
+}
+
+/// What a camera's data says about its lens, before it is placed on a picture.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Profile {
+    /// For red, green, and blue, the distance from the center to where a pixel's light
+    /// landed on the sensor over the distance it belongs at, by radius.
+    pub scale: [Curve; 3],
+    /// The gain that restores the light the lens lost, by the radius it fell at.
+    pub gain: Option<Curve>,
+    /// The optical center, as fractions of the frame.
+    pub centre: (f64, f64),
+    pub frame: Frame,
+}
+
+/// The rectangle a profile's radius and center are measured in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Frame {
+    /// The picture shown, as a Sony camera describes it.
+    Picture,
+    /// The active area of the sensor, as a DNG's opcodes do. The default crop shown may lie
+    /// inside it.
+    ActiveArea,
+}
+
+/// What a lens correction changes in a picture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Parts {
+    pub distortion: bool,
+    pub dark_corners: bool,
+    pub fringing: bool,
+}
+
+impl Parts {
+    pub fn any(self) -> bool {
+        self.distortion || self.dark_corners || self.fringing
+    }
+}
+
+impl Profile {
+    /// A warp that treats every plane alike when the opcode gives one, and each its own
+    /// when it gives three.
+    pub(crate) fn of_warp(warp: &WarpRectilinear) -> Profile {
+        let plane = |i: usize| Curve::Even(warp.radial[i.min(warp.radial.len() - 1)]);
+        Profile {
+            scale: [plane(0), plane(1), plane(2)],
+            gain: None,
+            centre: warp.centre,
+            frame: Frame::ActiveArea,
+        }
+    }
+
+    fn parts(&self) -> Parts {
+        let [red, green, blue] = &self.scale;
+        Parts {
+            distortion: !green.is_flat(),
+            dark_corners: self.gain.as_ref().is_some_and(|gain| !gain.is_flat()),
+            fringing: red != green || blue != green,
+        }
+    }
+
+    /// The same profile for a picture with no color, which fringing cannot touch.
+    pub(crate) fn monochrome(mut self) -> Profile {
+        self.scale = [
+            self.scale[1].clone(),
+            self.scale[1].clone(),
+            self.scale[1].clone(),
+        ];
+        self
+    }
+}
+
+/// The picture a correction lands on, in pixels of the whole picture: its size, where it sits
+/// in the frame the profile's radius is measured in, and that frame's size. A Sony picture
+/// is its own frame; a DNG's frame is the active area its opcode describes, which can be
+/// larger than the default crop shown.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Placement {
+    pub frame: (f64, f64),
+    pub left: f64,
+    pub top: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// A lattice of pixels in the whole picture's pixel coordinates: pixel `(i, j)` is centered at
+/// `(x + (i + 0.5) step.0, y + (j + 0.5) step.1)`. A picture developed at half size has a step
+/// of 2.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Grid {
+    pub x: f64,
+    pub y: f64,
+    pub step: (f64, f64),
+    pub width: usize,
+    pub height: usize,
+}
+
+impl Grid {
+    /// A `width` by `height` image of the whole `picture`.
+    pub(crate) fn whole(picture: (f64, f64), width: usize, height: usize) -> Grid {
+        Grid {
+            x: 0.0,
+            y: 0.0,
+            step: (
+                picture.0 / width.max(1) as f64,
+                picture.1 / height.max(1) as f64,
+            ),
+            width,
+            height,
+        }
+    }
+
+    /// `region` of the picture at its own resolution.
+    pub(crate) fn of_region(region: Region) -> Grid {
+        Grid {
+            x: f64::from(region.x),
+            y: f64::from(region.y),
+            step: (1.0, 1.0),
+            width: region.width as usize,
+            height: region.height as usize,
+        }
+    }
+}
+
+/// Steps along a radius, or along each side of the picture, that checks sample.
+const SAMPLES: usize = 1024;
+/// The least and most a pixel's source may be from its own distance to the center.
+const SCALE_RANGE: (f64, f64) = (0.5, 2.0);
+/// The most light a correction may add or remove, as a multiple.
+const GAIN_RANGE: (f64, f64) = (0.25, 8.0);
+/// Pixels past a read position that a bicubic kernel reaches, with one to spare.
+const REACH: f64 = 3.0;
+
+/// A profile placed on a picture, with the zoom that keeps every pixel's source inside the
+/// picture.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Correction {
+    profile: Profile,
+    place: Placement,
+    /// The optical center, in frame pixels.
+    centre: (f64, f64),
+    /// The distance from the center to the farthest corner of the frame.
+    far: f64,
+    zoom: f64,
+}
+
+impl Correction {
+    /// `None` when `profile` or `place` is not finite or not sane, when a pixel's source
+    /// would fold back or lie past half or twice its distance, or when the profile changes
+    /// nothing.
+    pub(crate) fn new(profile: Profile, place: Placement) -> Option<Correction> {
+        let finite = [
+            place.frame.0,
+            place.frame.1,
+            place.left,
+            place.top,
+            place.width,
+            place.height,
+            profile.centre.0,
+            profile.centre.1,
+        ]
+        .iter()
+        .all(|v| v.is_finite());
+        let inside = place.left >= 0.0
+            && place.top >= 0.0
+            && place.width > 0.0
+            && place.height > 0.0
+            && place.left + place.width <= place.frame.0
+            && place.top + place.height <= place.frame.1
+            && (0.0..=1.0).contains(&profile.centre.0)
+            && (0.0..=1.0).contains(&profile.centre.1);
+        let curves = profile.scale.iter().chain(profile.gain.as_ref());
+        if !finite || !inside || !curves.into_iter().all(Curve::is_sound) {
+            return None;
+        }
+        let centre = (
+            profile.centre.0 * place.frame.0,
+            profile.centre.1 * place.frame.1,
+        );
+        let far = [0.0, place.frame.0]
+            .iter()
+            .flat_map(|x| [0.0, place.frame.1].map(|y| (x - centre.0).hypot(y - centre.1)))
+            .fold(0.0, f64::max);
+        let mut correction = Correction {
+            profile,
+            place,
+            centre,
+            far,
+            zoom: 1.0,
+        };
+        if !correction.is_sane() || correction.is_neutral() {
+            return None;
+        }
+        correction.zoom = correction.fill_zoom()?;
+        Some(correction)
+    }
+
+    /// Every scale in range, and each radius's source farther out than the one inside it.
+    fn is_sane(&self) -> bool {
+        let radii = || (0..=SAMPLES).map(|i| i as f64 / SAMPLES as f64);
+        let scales_hold =
+            self.profile.scale.iter().all(|curve| {
+                radii().all(|r| (SCALE_RANGE.0..=SCALE_RANGE.1).contains(&curve.at(r)))
+            });
+        let no_fold = self.profile.scale.iter().all(|curve| {
+            let mut last = -1.0;
+            radii().all(|r| {
+                let source = r * curve.at(r);
+                let grows = source > last;
+                last = source;
+                grows
+            })
+        });
+        let gain_holds = self.profile.gain.as_ref().is_none_or(|gain| {
+            radii().all(|r| (GAIN_RANGE.0..=GAIN_RANGE.1).contains(&gain.at(r)))
+        });
+        self.far > 0.0 && scales_hold && no_fold && gain_holds
+    }
+
+    fn is_neutral(&self) -> bool {
+        self.profile.scale.iter().all(Curve::is_flat)
+            && self.profile.gain.as_ref().is_none_or(Curve::is_flat)
+    }
+
+    /// What this correction changes.
+    pub(crate) fn parts(&self) -> Parts {
+        self.profile.parts()
+    }
+
+    /// Where the output pixel at `(x, y)` of the picture reads channel `c` when the picture
+    /// is zoomed by `zoom`, in picture pixels.
+    fn source(&self, zoom: f64, c: usize, x: f64, y: f64) -> (f64, f64) {
+        let (dx, dy) = self.offset(zoom, x, y);
+        let scale = self.profile.scale[c].at(dx.hypot(dy) / self.far);
+        self.at(dx * scale, dy * scale)
+    }
+
+    /// The offset from the optical center of the picture point `(x, y)`, zoomed.
+    fn offset(&self, zoom: f64, x: f64, y: f64) -> (f64, f64) {
+        (
+            (x + self.place.left - self.centre.0) * zoom,
+            (y + self.place.top - self.centre.1) * zoom,
+        )
+    }
+
+    /// The picture point at offset `(dx, dy)` from the optical center.
+    fn at(&self, dx: f64, dy: f64) -> (f64, f64) {
+        (
+            self.centre.0 + dx - self.place.left,
+            self.centre.1 + dy - self.place.top,
+        )
+    }
+
+    /// The largest zoom at most 1 with every pixel of the picture reading inside it, so no
+    /// corner is left without light. Barrel distortion reads inward and needs none; a
+    /// pincushion one reads outward at the corners and is zoomed in to the same extent, as
+    /// raw converters do. `None` when even half would not do.
+    fn fill_zoom(&self) -> Option<f64> {
+        let (width, height) = (self.place.width, self.place.height);
+        let reads_inside = |zoom: f64, x: f64, y: f64| {
+            (0..3).all(|c| {
+                let (sx, sy) = self.source(zoom, c, x, y);
+                (0.0..=width).contains(&sx) && (0.0..=height).contains(&sy)
+            })
+        };
+        let mut zoom = 1.0;
+        for i in 0..=SAMPLES {
+            let t = i as f64 / SAMPLES as f64;
+            let edges = [
+                (t * width, 0.0),
+                (t * width, height),
+                (0.0, t * height),
+                (width, t * height),
+            ];
+            for (x, y) in edges {
+                if reads_inside(zoom, x, y) {
+                    continue;
+                }
+                let (mut low, mut high) = (SCALE_RANGE.0, zoom);
+                if !reads_inside(low, x, y) {
+                    return None;
+                }
+                for _ in 0..40 {
+                    let mid = (low + high) / 2.0;
+                    if reads_inside(mid, x, y) {
+                        low = mid;
+                    } else {
+                        high = mid;
+                    }
+                }
+                zoom = low;
+            }
+        }
+        Some(zoom)
+    }
+
+    /// The part of the picture a decode must hold to correct `region`, bounded by where its
+    /// boundary reads from: the warp keeps the picture's shape, so what lies inside the
+    /// boundary reads from inside its image.
+    pub(crate) fn needs(&self, region: Region) -> Region {
+        let (w, h) = (self.place.width, self.place.height);
+        let (rx, ry) = (f64::from(region.x), f64::from(region.y));
+        let (rw, rh) = (f64::from(region.width), f64::from(region.height));
+        if region.width == 0 || region.height == 0 {
+            return region;
+        }
+        let mut low = (f64::MAX, f64::MAX);
+        let mut high = (f64::MIN, f64::MIN);
+        let mut read = |x: f64, y: f64| {
+            for c in 0..3 {
+                let (sx, sy) = self.source(self.zoom, c, x, y);
+                low = (low.0.min(sx), low.1.min(sy));
+                high = (high.0.max(sx), high.1.max(sy));
+            }
+        };
+        for i in 0..region.width {
+            let x = rx + f64::from(i) + 0.5;
+            read(x, ry + 0.5);
+            read(x, ry + rh - 0.5);
+        }
+        for j in 0..region.height {
+            let y = ry + f64::from(j) + 0.5;
+            read(rx + 0.5, y);
+            read(rx + rw - 0.5, y);
+        }
+        let first = |v: f64, limit: f64| (v - REACH).floor().clamp(0.0, limit) as u32;
+        let last = |v: f64, limit: f64| (v + REACH).ceil().clamp(0.0, limit) as u32;
+        let (x0, y0) = (first(low.0, w), first(low.1, h));
+        let (x1, y1) = (last(high.0, w), last(high.1, h));
+        Region {
+            x: x0,
+            y: y0,
+            width: x1 - x0,
+            height: y1 - y0,
+        }
+    }
+
+    /// `source`, a picture's pixels on the lattice `from`, read onto the lattice `to`, each
+    /// channel at its own place, with the dark corners lifted. Reads past the edge of
+    /// `source` take its edge. `None` when `source` is not the size `from` says.
+    pub(crate) fn apply(&self, source: &[[f32; 3]], from: Grid, to: Grid) -> Option<Vec<[f32; 3]>> {
+        if source.len() != from.width.checked_mul(from.height)?
+            || from.width == 0
+            || from.height == 0
+        {
+            return None;
+        }
+        let mut out = vec![[0.0f32; 3]; to.width.checked_mul(to.height)?];
+        out.par_chunks_mut(to.width.max(1))
+            .enumerate()
+            .for_each(|(j, row)| {
+                let y = to.y + (j as f64 + 0.5) * to.step.1;
+                for (i, pixel) in row.iter_mut().enumerate() {
+                    let x = to.x + (i as f64 + 0.5) * to.step.0;
+                    let (dx, dy) = self.offset(self.zoom, x, y);
+                    let radius = dx.hypot(dy) / self.far;
+                    let mut scales = [0.0; 3];
+                    for (c, scale) in scales.iter_mut().enumerate() {
+                        *scale = self.profile.scale[c].at(radius);
+                        let (sx, sy) = self.at(dx * *scale, dy * *scale);
+                        let u = (sx - from.x) / from.step.0 - 0.5;
+                        let v = (sy - from.y) / from.step.1 - 0.5;
+                        pixel[c] = bicubic(source, from, c, u, v);
+                    }
+                    if let Some(gain) = &self.profile.gain {
+                        let lifted = gain.at(radius * scales[1]) as f32;
+                        pixel.iter_mut().for_each(|v| *v *= lifted);
+                    }
+                }
+            });
+        Some(out)
+    }
+}
+
+/// Catmull-Rom weights for the four samples around a position `t` past the second.
+fn weights(t: f32) -> [f32; 4] {
+    let (t2, t3) = (t * t, t * t * t);
+    [
+        -0.5 * t3 + t2 - 0.5 * t,
+        1.5 * t3 - 2.5 * t2 + 1.0,
+        -1.5 * t3 + 2.0 * t2 + 0.5 * t,
+        0.5 * t3 - 0.5 * t2,
+    ]
+}
+
+/// Channel `c` of `source` at the continuous pixel index `(u, v)`, never below 0, taking the
+/// edge pixel for any beyond it.
+fn bicubic(source: &[[f32; 3]], grid: Grid, c: usize, u: f64, v: f64) -> f32 {
+    let (u0, v0) = (u.floor(), v.floor());
+    let (wx, wy) = (weights((u - u0) as f32), weights((v - v0) as f32));
+    let (last_x, last_y) = (grid.width as i64 - 1, grid.height as i64 - 1);
+    let (u0, v0) = (u0 as i64, v0 as i64);
+    let mut sum = 0.0;
+    for (dy, wy) in wy.iter().enumerate() {
+        let row = (v0 + dy as i64 - 1).clamp(0, last_y) as usize * grid.width;
+        let mut line = 0.0;
+        for (dx, wx) in wx.iter().enumerate() {
+            let col = (u0 + dx as i64 - 1).clamp(0, last_x) as usize;
+            line += wx * source[row + col][c];
+        }
+        sum += wy * line;
+    }
+    sum.max(0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const W: usize = 400;
+    const H: usize = 300;
+
+    fn picture() -> Placement {
+        Placement {
+            frame: (W as f64, H as f64),
+            left: 0.0,
+            top: 0.0,
+            width: W as f64,
+            height: H as f64,
+        }
+    }
+
+    fn profile(radial: [f64; 4]) -> Profile {
+        let curve = Curve::Even(radial);
+        Profile {
+            scale: [curve.clone(), curve.clone(), curve],
+            gain: None,
+            centre: (0.5, 0.5),
+            frame: Frame::Picture,
+        }
+    }
+
+    fn whole() -> Grid {
+        Grid::whole((W as f64, H as f64), W, H)
+    }
+
+    /// The farthest corner of the frame from its center, the unit of radius.
+    fn far() -> f64 {
+        (W as f64 / 2.0).hypot(H as f64 / 2.0)
+    }
+
+    /// A grid of Gaussian lines, `spacing` ideal pixels apart, as a lens with `radial` makes
+    /// of it: the picture holds the ideal grid at the place each of its pixels is the lens's
+    /// image of.
+    fn lens_picture(radial: [f64; 4], spacing: f64) -> Vec<[f32; 3]> {
+        let (cx, cy) = (W as f64 / 2.0, H as f64 / 2.0);
+        let curve = Curve::Even(radial);
+        let line = |v: f64, centre: f64| {
+            let d = (v - centre + spacing / 2.0).rem_euclid(spacing) - spacing / 2.0;
+            (-d * d / (2.0 * 1.2 * 1.2)).exp()
+        };
+        let mut pixels = Vec::with_capacity(W * H);
+        for j in 0..H {
+            for i in 0..W {
+                let (dx, dy) = (i as f64 + 0.5 - cx, j as f64 + 0.5 - cy);
+                let seen = dx.hypot(dy);
+                // The ideal radius whose lens image is `seen`.
+                let (mut low, mut high) = (0.0, seen * 2.0);
+                for _ in 0..60 {
+                    let mid = (low + high) / 2.0;
+                    if mid * curve.at(mid / far()) < seen {
+                        low = mid;
+                    } else {
+                        high = mid;
+                    }
+                }
+                let ideal = (low + high) / 2.0;
+                let k = if seen > 0.0 { ideal / seen } else { 1.0 };
+                let v = line((dx * k) + cx, cx).max(line((dy * k) + cy, cy)) as f32;
+                pixels.push([v, v, v]);
+            }
+        }
+        pixels
+    }
+
+    /// Where along `row` the intensity peak nearest `expected` lies, to a fraction of a pixel.
+    fn peak(values: impl Fn(usize) -> f32, len: usize, expected: f64) -> f64 {
+        let first = (expected - 7.0).max(0.0) as usize;
+        let last = ((expected + 7.0) as usize).min(len - 1);
+        let (mut sum, mut moment) = (0.0, 0.0);
+        for i in first..=last {
+            let v = f64::from(values(i));
+            sum += v;
+            moment += v * (i as f64 + 0.5);
+        }
+        moment / sum
+    }
+
+    #[test]
+    fn a_grid_warped_by_a_known_lens_comes_back_straight_within_half_a_pixel() {
+        for radial in [
+            [1.0, 0.04, 0.0, 0.0],
+            [1.0, -0.05, 0.01, 0.0],
+            [1.0, 0.02, 0.03, -0.02],
+        ] {
+            let spacing = 40.0;
+            let source = lens_picture(radial, spacing);
+            let correction = Correction::new(profile(radial), picture()).unwrap();
+            let out = correction.apply(&source, whole(), whole()).unwrap();
+            let zoom = correction.zoom;
+            let (cx, cy) = (W as f64 / 2.0, H as f64 / 2.0);
+            let mut worst = 0.0f64;
+            for k in -4..=4 {
+                let ideal_x = cx + f64::from(k) * spacing;
+                let ideal_y = cy + f64::from(k) * spacing;
+                let (x, y) = (cx + (ideal_x - cx) / zoom, cy + (ideal_y - cy) / zoom);
+                for row in [12, 77, 130, 223, 288] {
+                    if (4.0..W as f64 - 4.0).contains(&x) {
+                        let got = peak(|i| out[row * W + i][1], W, x);
+                        worst = worst.max((got - x).abs());
+                    }
+                }
+                for col in [12, 111, 180, 301, 388] {
+                    if (4.0..H as f64 - 4.0).contains(&y) {
+                        let got = peak(|j| out[j * W + col][1], H, y);
+                        worst = worst.max((got - y).abs());
+                    }
+                }
+            }
+            assert!(worst < 0.5, "{radial:?}: a line is {worst:.3} px off");
+        }
+    }
+
+    #[test]
+    fn the_zoom_keeps_every_edge_pixel_reading_inside_the_picture() {
+        for radial in [
+            [1.0, 0.04, 0.0, 0.0],
+            [1.0, -0.05, 0.0, 0.0],
+            [1.0, 0.1, -0.05, 0.0],
+        ] {
+            let correction = Correction::new(profile(radial), picture()).unwrap();
+            for i in 0..=100 {
+                let (t, u) = (f64::from(i) / 100.0, W as f64 * f64::from(i) / 100.0);
+                for (x, y) in [
+                    (u, 0.0),
+                    (u, H as f64),
+                    (0.0, t * H as f64),
+                    (W as f64, t * H as f64),
+                ] {
+                    for c in 0..3 {
+                        let (sx, sy) = correction.source(correction.zoom, c, x, y);
+                        assert!(
+                            (-1e-6..=W as f64 + 1e-6).contains(&sx)
+                                && (-1e-6..=H as f64 + 1e-6).contains(&sy),
+                            "{radial:?} reads ({sx}, {sy}) for ({x}, {y})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_pincushion_lens_is_zoomed_in_until_its_corners_read_inside_and_a_barrel_one_is_not() {
+        let pincushion = Correction::new(profile([1.0, 0.04, 0.0, 0.0]), picture()).unwrap();
+        let zoom = pincushion.zoom;
+        assert!(
+            zoom < 1.0 && (zoom * (1.0 + 0.04 * zoom * zoom) - 1.0).abs() < 1e-9,
+            "{zoom}"
+        );
+        let barrel = Correction::new(profile([1.0, -0.05, 0.0, 0.0]), picture()).unwrap();
+        assert_eq!(barrel.zoom, 1.0);
+    }
+
+    #[test]
+    fn data_that_folds_overshoots_or_is_not_a_number_leaves_the_picture_alone() {
+        let bad: [[f64; 4]; 6] = [
+            [f64::NAN, 0.0, 0.0, 0.0],
+            [1.0, f64::INFINITY, 0.0, 0.0],
+            [1.0, 1.0e300, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 9.0],
+            [1.0, -1.5, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+        ];
+        for radial in bad {
+            assert_eq!(
+                Correction::new(profile(radial), picture()),
+                None,
+                "{radial:?}"
+            );
+        }
+        let one_knot = Profile {
+            scale: [
+                Curve::Knots(vec![1.0]),
+                Curve::Knots(vec![1.0, 1.1]),
+                Curve::Knots(vec![1.0, 1.1]),
+            ],
+            ..profile([1.0, 0.0, 0.0, 0.0])
+        };
+        assert_eq!(Correction::new(one_knot, picture()), None);
+        let wild_gain = Profile {
+            gain: Some(Curve::Knots(vec![1.0, 1.0e12])),
+            ..profile([1.0, 0.01, 0.0, 0.0])
+        };
+        assert_eq!(Correction::new(wild_gain, picture()), None);
+        let off_frame = Placement {
+            left: -1.0,
+            ..picture()
+        };
+        assert_eq!(
+            Correction::new(profile([1.0, 0.01, 0.0, 0.0]), off_frame),
+            None
+        );
+        let off_centre = Profile {
+            centre: (f64::NAN, 0.5),
+            ..profile([1.0, 0.01, 0.0, 0.0])
+        };
+        assert_eq!(Correction::new(off_centre, picture()), None);
+    }
+
+    #[test]
+    fn data_that_changes_nothing_is_no_correction() {
+        assert_eq!(
+            Correction::new(profile([1.0, 0.0, 0.0, 0.0]), picture()),
+            None
+        );
+        let flat = Profile {
+            scale: [
+                Curve::Knots(vec![1.0; 16]),
+                Curve::Knots(vec![1.0; 16]),
+                Curve::Knots(vec![1.0; 16]),
+            ],
+            gain: Some(Curve::Knots(vec![1.0; 16])),
+            ..profile([1.0, 0.0, 0.0, 0.0])
+        };
+        assert_eq!(Correction::new(flat, picture()), None);
+    }
+
+    #[test]
+    fn dark_corners_are_lifted_by_the_gain_at_their_radius_and_the_center_is_not() {
+        let lifted = Profile {
+            scale: profile([1.0, 0.0, 0.0, 0.0]).scale,
+            gain: Some(Curve::Knots(vec![1.0, 1.0, 1.5])),
+            ..profile([1.0, 0.0, 0.0, 0.0])
+        };
+        let correction = Correction::new(lifted, picture()).unwrap();
+        let flat = vec![[0.2f32; 3]; W * H];
+        let out = correction.apply(&flat, whole(), whole()).unwrap();
+        assert!((out[(H / 2) * W + W / 2][0] - 0.2).abs() < 1e-6);
+        let corner = out[0][1];
+        assert!((corner - 0.2 * 1.5).abs() < 0.005, "{corner}");
+        assert!(out[0][0] == out[0][1] && out[0][1] == out[0][2]);
+    }
+
+    #[test]
+    fn red_and_blue_are_read_where_their_own_curves_say() {
+        let radial = |k1: f64| Curve::Even([1.0, k1, 0.0, 0.0]);
+        let fringed = Profile {
+            scale: [radial(0.02), radial(0.0), radial(-0.02)],
+            gain: None,
+            centre: (0.5, 0.5),
+            frame: Frame::Picture,
+        };
+        let correction = Correction::new(fringed, picture()).unwrap();
+        let (x, y) = (3.5, 3.5);
+        let green = correction.source(correction.zoom, 1, x, y);
+        let red = correction.source(correction.zoom, 0, x, y);
+        let blue = correction.source(correction.zoom, 2, x, y);
+        let (cx, cy) = (W as f64 / 2.0, H as f64 / 2.0);
+        let from_centre = |p: (f64, f64)| (p.0 - cx).hypot(p.1 - cy);
+        assert!(from_centre(red) > from_centre(green));
+        assert!(from_centre(blue) < from_centre(green));
+    }
+
+    #[test]
+    fn the_region_a_correction_needs_holds_everything_its_pixels_read() {
+        let radial = [1.0, 0.04, 0.02, 0.0];
+        let correction = Correction::new(profile(radial), picture()).unwrap();
+        for (x, y, width, height) in [
+            (0, 0, 50, 40),
+            (350, 260, 50, 40),
+            (190, 140, 30, 25),
+            (0, 0, 400, 300),
+            (10, 200, 1, 1),
+        ] {
+            let region = Region {
+                x,
+                y,
+                width,
+                height,
+            };
+            let need = correction.needs(region);
+            for j in 0..height {
+                for i in 0..width {
+                    for c in 0..3 {
+                        let (sx, sy) = correction.source(
+                            correction.zoom,
+                            c,
+                            f64::from(x + i) + 0.5,
+                            f64::from(y + j) + 0.5,
+                        );
+                        let (u, v) = ((sx - 0.5).floor() as i64, (sy - 0.5).floor() as i64);
+                        let held = |lo: i64, hi: i64, from: u32, len: u32, edge: i64| {
+                            let (lo, hi) = (lo.clamp(0, edge), hi.clamp(0, edge));
+                            lo >= i64::from(from) && hi < i64::from(from + len)
+                        };
+                        assert!(
+                            held(u - 1, u + 2, need.x, need.width, W as i64 - 1)
+                                && held(v - 1, v + 2, need.y, need.height, H as i64 - 1),
+                            "{region:?} reads ({sx}, {sy}) outside {need:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_part_of_the_picture_is_the_same_pixels_as_in_the_whole() {
+        let radial = [1.0, 0.04, 0.02, 0.0];
+        let source = lens_picture(radial, 30.0);
+        let correction = Correction::new(profile(radial), picture()).unwrap();
+        let all = correction.apply(&source, whole(), whole()).unwrap();
+        for (x, y, width, height) in [
+            (0u32, 0u32, 60u32, 50u32),
+            (340, 250, 60, 50),
+            (150, 120, 100, 60),
+        ] {
+            let region = Region {
+                x,
+                y,
+                width,
+                height,
+            };
+            let need = correction.needs(region);
+            let from_rows: Vec<[f32; 3]> = (need.y..need.y + need.height)
+                .flat_map(|j| {
+                    let row = j as usize * W;
+                    source[row + need.x as usize..row + (need.x + need.width) as usize].to_vec()
+                })
+                .collect();
+            let part = correction
+                .apply(&from_rows, Grid::of_region(need), Grid::of_region(region))
+                .unwrap();
+            for j in 0..height as usize {
+                for i in 0..width as usize {
+                    let want = all[(y as usize + j) * W + x as usize + i];
+                    let got = part[j * width as usize + i];
+                    assert!(
+                        got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-5),
+                        "{region:?} at ({i}, {j}): {got:?} against {want:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_picture_that_is_not_the_size_its_lattice_says_is_refused() {
+        let correction = Correction::new(profile([1.0, 0.04, 0.0, 0.0]), picture()).unwrap();
+        let short = vec![[0.0f32; 3]; W * H - 1];
+        assert_eq!(correction.apply(&short, whole(), whole()), None);
+        assert_eq!(
+            correction.apply(
+                &[],
+                Grid {
+                    width: 0,
+                    height: 0,
+                    ..whole()
+                },
+                whole()
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_smaller_development_of_the_picture_is_the_same_picture_shrunk() {
+        let radial = [1.0, 0.04, 0.0, 0.0];
+        let source = lens_picture(radial, 40.0);
+        let correction = Correction::new(profile(radial), picture()).unwrap();
+        let full = correction.apply(&source, whole(), whole()).unwrap();
+        let half: Vec<[f32; 3]> = (0..H / 2)
+            .flat_map(|j| (0..W / 2).map(move |i| (i, j)))
+            .map(|(i, j)| {
+                let mut sum = [0.0f32; 3];
+                for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                    let p = source[(2 * j + dy) * W + 2 * i + dx];
+                    (0..3).for_each(|c| sum[c] += p[c] / 4.0);
+                }
+                sum
+            })
+            .collect();
+        let small = Grid::whole((W as f64, H as f64), W / 2, H / 2);
+        let out = correction.apply(&half, small, small).unwrap();
+        let mut worst = 0.0f32;
+        for j in 0..H / 2 {
+            for i in 0..W / 2 {
+                let mut shrunk = 0.0;
+                for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                    shrunk += full[(2 * j + dy) * W + 2 * i + dx][1] / 4.0;
+                }
+                worst = worst.max((out[j * (W / 2) + i][1] - shrunk).abs());
+            }
+        }
+        assert!(worst < 0.2, "{worst}");
+    }
+}

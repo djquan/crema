@@ -7,6 +7,7 @@ mod exif;
 mod export;
 mod heic;
 mod icc;
+mod lens;
 mod opcode;
 mod png;
 mod sps;
@@ -15,8 +16,8 @@ mod untrusted;
 pub mod xmp;
 
 pub use decode::{
-    DecodeError, Decoded, Extent, Preview, Region, decode, decode_extent, embedded_preview,
-    encoded_preview, raw_cut_short, silence_contained_panics,
+    DecodeError, Decoded, Extent, LensCorrection, Parts, Preview, Region, decode, decode_extent,
+    decode_lens, embedded_preview, encoded_preview, raw_cut_short, silence_contained_panics,
 };
 pub use embedded::embedded_xmp;
 pub use exif::{

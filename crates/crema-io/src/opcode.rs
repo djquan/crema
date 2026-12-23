@@ -48,6 +48,43 @@ pub(crate) struct RadialVignette {
     center: (f64, f64),
 }
 
+/// The radial warp of a lens: for each plane, the distance a pixel reads from the optical
+/// center is `k0 + k1 r² + k2 r⁴ + k3 r⁶` times its own, `r` that distance over the distance
+/// to the farthest corner. DNG's tangential terms are not carried, and a warp that has any is
+/// not one.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct WarpRectilinear {
+    /// One set of coefficients for every plane, or one for each of three.
+    pub radial: Vec<[f64; 4]>,
+    /// The optical center, as fractions of the stage image.
+    pub centre: (f64, f64),
+}
+
+impl WarpRectilinear {
+    fn parse(params: &[u8]) -> Option<WarpRectilinear> {
+        let mut r = Reader(params);
+        let planes = r.u32()?;
+        if planes != 1 && planes != 3 {
+            return None;
+        }
+        let mut radial = Vec::new();
+        for _ in 0..planes {
+            let radial_k = [r.f64()?, r.f64()?, r.f64()?, r.f64()?];
+            let tangential = [r.f64()?, r.f64()?];
+            if tangential != [0.0, 0.0] {
+                return None;
+            }
+            radial.push(radial_k);
+        }
+        let centre = (r.f64()?, r.f64()?);
+        let sane = r.0.is_empty()
+            && radial.iter().flatten().all(|k| k.is_finite())
+            && (0.0..=1.0).contains(&centre.0)
+            && (0.0..=1.0).contains(&centre.1);
+        sane.then_some(WarpRectilinear { radial, centre })
+    }
+}
+
 /// A stage image, `size` (width, height), sitting at `origin` (column, row) in a buffer of
 /// `width` pixels per row and `cpp` samples per pixel.
 pub(crate) struct Target<'a> {
@@ -72,16 +109,13 @@ impl<'a> Target<'a> {
     }
 }
 
+const WARP_RECTILINEAR: u32 = 1;
 const FIX_VIGNETTE_RADIAL: u32 = 3;
 const GAIN_MAP: u32 = 9;
 
-/// The shading opcodes in a DNG opcode list, in order. Other opcodes are skipped. A list that
-/// does not parse yields nothing rather than part of itself.
-pub(crate) fn shading(list: &[u8]) -> Vec<Shading> {
-    parse_list(list).unwrap_or_default()
-}
-
-fn parse_list(list: &[u8]) -> Option<Vec<Shading>> {
+/// The opcodes of a DNG opcode list as their numbers and parameters, in order. `None` for a
+/// list that does not parse.
+fn opcodes(list: &[u8]) -> Option<Vec<(u32, &[u8])>> {
     let mut reader = Reader(list);
     let count = reader.u32()?;
     let mut found = Vec::new();
@@ -90,7 +124,20 @@ fn parse_list(list: &[u8]) -> Option<Vec<Shading>> {
         let _version = reader.u32()?;
         let _flags = reader.u32()?;
         let size = usize::try_from(reader.u32()?).ok()?;
-        let params = reader.take(size)?;
+        found.push((id, reader.take(size)?));
+    }
+    Some(found)
+}
+
+/// The shading opcodes in a DNG opcode list, in order. Other opcodes are skipped. A list that
+/// does not parse yields nothing rather than part of itself.
+pub(crate) fn shading(list: &[u8]) -> Vec<Shading> {
+    parse_list(list).unwrap_or_default()
+}
+
+fn parse_list(list: &[u8]) -> Option<Vec<Shading>> {
+    let mut found = Vec::new();
+    for (id, params) in opcodes(list)? {
         match id {
             GAIN_MAP => found.push(Shading::Gain(GainMap::parse(params)?)),
             FIX_VIGNETTE_RADIAL => found.push(Shading::Radial(RadialVignette::parse(params)?)),
@@ -98,6 +145,16 @@ fn parse_list(list: &[u8]) -> Option<Vec<Shading>> {
         }
     }
     Some(found)
+}
+
+/// The first WarpRectilinear in a DNG opcode list. A list that does not parse, and a warp
+/// that does not parse, are not a warp. Its flags are not read: an optional opcode is one a
+/// reader may skip, and this one is applied.
+pub(crate) fn warp(list: &[u8]) -> Option<WarpRectilinear> {
+    let (_, params) = opcodes(list)?
+        .into_iter()
+        .find(|(id, _)| *id == WARP_RECTILINEAR)?;
+    WarpRectilinear::parse(params)
 }
 
 impl Shading {
@@ -595,5 +652,58 @@ mod tests {
             )]))
             .is_empty()
         );
+    }
+
+    fn warp_params(planes: &[[f64; 6]], centre: (f64, f64)) -> Vec<u8> {
+        let mut out = (planes.len() as u32).to_be_bytes().to_vec();
+        out.extend(planes.iter().flatten().flat_map(|v| v.to_be_bytes()));
+        out.extend(centre.0.to_be_bytes());
+        out.extend(centre.1.to_be_bytes());
+        out
+    }
+
+    const PLANE: [f64; 6] = [1.0, 0.02, 0.0, 0.0, 0.0, 0.0];
+
+    #[test]
+    fn a_warp_among_other_opcodes_is_found_with_its_coefficients_and_center() {
+        let found = warp(&list(&[
+            (GAIN_MAP, gain_map(&corner_map())),
+            (WARP_RECTILINEAR, warp_params(&[PLANE; 3], (0.4, 0.6))),
+            (WARP_RECTILINEAR, warp_params(&[[2.0; 6]], (0.5, 0.5))),
+        ]))
+        .unwrap();
+        assert_eq!(found.radial, vec![[1.0, 0.02, 0.0, 0.0]; 3]);
+        assert_eq!(found.centre, (0.4, 0.6));
+        assert_eq!(warp(&list(&[(GAIN_MAP, gain_map(&corner_map()))])), None);
+    }
+
+    #[test]
+    fn a_warp_with_a_tangential_term_or_an_odd_plane_count_is_not_a_warp() {
+        let tilted = [1.0, 0.02, 0.0, 0.0, 0.001, 0.0];
+        for params in [
+            warp_params(&[tilted], (0.5, 0.5)),
+            warp_params(&[PLANE; 2], (0.5, 0.5)),
+            warp_params(&[], (0.5, 0.5)),
+            warp_params(&[PLANE], (1.5, 0.5)),
+            warp_params(&[PLANE], (f64::NAN, 0.5)),
+            warp_params(&[[1.0, f64::INFINITY, 0.0, 0.0, 0.0, 0.0]], (0.5, 0.5)),
+        ] {
+            assert_eq!(warp(&list(&[(WARP_RECTILINEAR, params)])), None);
+        }
+    }
+
+    #[test]
+    fn a_damaged_warp_yields_nothing_and_never_panics() {
+        let good = list(&[(WARP_RECTILINEAR, warp_params(&[PLANE], (0.5, 0.5)))]);
+        for len in 0..good.len() {
+            assert_eq!(warp(&good[..len]), None, "truncated to {len}");
+        }
+        let mut trailing = good.clone();
+        trailing[19] += 1;
+        trailing.push(0);
+        assert_eq!(warp(&trailing), None);
+        let mut huge_planes = good;
+        huge_planes[20..24].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert_eq!(warp(&huge_planes), None);
     }
 }
