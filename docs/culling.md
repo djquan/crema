@@ -119,7 +119,7 @@ On a 24-core machine with three measuring threads, in a release build, 600 diffe
 - **Frames with no face.** When faces are used, a frame without one is not compared and says so.
 - **Previews under 900 pixels on the long side.** They are grouped but not ranked, since a focus miss there is a few pixels.
 - **Two bodies of one camera model**, as above.
-- **A sharpened copy beside its original.** An export that keeps the capture time, the camera, and the size of its photo joins the photo's burst, and sharpening makes it the frame Crema suggests. Keep exports in a folder of their own, or select the photos to look at.
+- **A sharpened copy beside its original.** An export that keeps the capture time, the camera, and the size of its photo joins the photo's burst, and sharpening can make it the frame Crema suggests, or look like focus that moved. Keep exports in a folder of their own, or select the photos to look at.
 - **Raw files without a preview**, as above.
 
 When it cannot tell, Crema says so and leaves the choice to you.
