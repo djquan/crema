@@ -461,7 +461,9 @@ pub fn caption(mark: Mark, basis: Basis) -> Option<(&'static str, Tone)> {
         (Mark::Sharpest, Basis::Regions) => ("Suggested: sharpest", Tone::Good),
         (Mark::Tied, _) => ("Too close to call", Tone::Plain),
         (Mark::Fine, _) => return None,
-        (Mark::Soft, _) => ("Soft: missed focus", Tone::Bad),
+        (Mark::Soft, Basis::Faces) => ("Soft: missed focus", Tone::Bad),
+        (Mark::Soft, Basis::Regions) => ("Soft: less detail", Tone::Bad),
+        (Mark::Differs, _) => ("Focus differs", Tone::Plain),
         (Mark::Left(Skip::TooSmall), _) => ("Preview too small to judge", Tone::Plain),
         (Mark::Left(Skip::NoEdges), _) => ("Nothing sharp enough to judge", Tone::Plain),
         (Mark::Left(Skip::NoFace), _) => ("No face to judge here", Tone::Plain),
@@ -482,6 +484,7 @@ pub fn verdict_words(ranking: &Ranking) -> &'static str {
         (Verdict::Suggest(_), Basis::Faces) => "Judged on faces",
         (Verdict::Suggest(_), Basis::Regions) => "Judged on the sharpest regions",
         (Verdict::Tie(_), _) => "Too close to call, nothing suggested",
+        (Verdict::Differs(_), _) => "Focus differs between frames, nothing suggested",
         (Verdict::Unjudged, _) => "Could not be judged, nothing suggested",
     }
 }

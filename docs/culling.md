@@ -1,6 +1,6 @@
 # Pick the best of a burst
 
-After a shoot, the Bursts page shows each run of shots as one group, suggests the sharpest frame, and marks the frames that missed focus. Crema only suggests. It flags, rates, moves, and hides nothing until you ask, and it says "too close to call" instead of guessing.
+After a shoot, the Bursts page shows each run of shots as one group, suggests the sharpest frame, and marks the frames that are soft beside it. Crema only suggests. It flags, rates, moves, and hides nothing until you ask, and where it cannot tell it says so instead of guessing.
 
 ## Use it
 
@@ -11,7 +11,8 @@ The photos stay on the page until you leave it, whatever the grid's quick filter
 Each burst is a card of tiles larger than the grid's. Under a tile:
 
 - **Suggested: sharpest face** or **Suggested: sharpest** names the frame Crema would pick, and what it judged by.
-- **Soft: missed focus** marks a frame that is clearly less sharp than the best frame of its own burst.
+- **Soft: missed focus** marks a frame whose faces are clearly less sharp than those of the best frame of its own burst. Without faces it reads **Soft: less detail**, for a frame with clearly less detail than the best one and more of it nowhere.
+- **Focus differs** marks frames where one is clearly sharper in one part of the picture and the other in another part. Focus moved between them, and sharpness cannot say which of them got your subject, so the burst suggests nothing and calls neither soft.
 - **Too close to call** marks frames that cannot be told apart. When the sharpest frames tie, the burst suggests nothing.
 - **Preview too small to judge**, **Nothing sharp enough to judge**, and **No face to judge here** say why a frame was left out.
 
@@ -45,7 +46,11 @@ Sharpness is read from edges. For each edge, Crema takes the steepest change acr
 
 Crema takes the frame the camera saved as its preview, not the developed RAW, so a pass is fast. A RAW with no embedded preview is not measured, and counts among the photos that could not be.
 
-Two frames within 0.15 octaves of sharpness of each other tie. A frame more than 0.4 octaves below the best is marked soft. There is no absolute "blurry" mark, because what is sharp enough depends on the picture. A frame is soft only against its own burst.
+Two frames within 0.15 octaves of sharpness of each other tie. A frame more than 0.4 octaves below the best is marked soft.
+
+Without faces, the best frame is also compared with every other cell by cell. Focus has moved when each of the two frames is sharper than the other by 0.3 octaves or more over a patch of at least three touching cells. A cell where the other frame has no edges left counts toward a patch, but not alone. Blur and shake soften a frame everywhere, and noise and small movements of the camera change cells here and there, so they rarely make such a patch in both frames. When focus moved, the frames involved get no suggestion and are not called soft.
+
+There is no absolute "blurry" mark, because what is sharp enough depends on the picture. A frame is soft only against its own burst.
 
 ## What was measured
 
@@ -82,10 +87,10 @@ On a 24-core machine with three measuring threads, in a release build, 600 diffe
 
 - **Eyes.** Closed eyes are not judged. The face model finds five points on a face, too few to tell an open eye from a closed one, and Crema keeps no model for it.
 - **Softness that shows only at 100%.** The preview is a few thousand pixels at most, and a frame a little soft at full size can look as sharp as its neighbours here. The shake and blur rows above show where the ranking starts to see a difference.
-- **Which part you cared about.** Without faces, the sharpest region of the picture counts, which can be a branch in front of a soft subject, or a busy background.
+- **Which part you cared about.** Without faces, Crema cannot know the subject. It holds back when focus moved, but a subject with no detail of its own, such as a plain wall, or one smaller than three cells (an eighth of the picture's width by a twenty-fourth of its height), can be soft without a sign, and then the frame with the sharper background is suggested.
 - **Shake in some directions.** Shake along an edge's own direction blurs nothing across it. Three pixels of shake is told from sharp in two cases of five.
 - **Exposure.** A much brighter frame, with highlights clipped, can have steeper edges and win or tie wrongly.
-- **Subjects that moved.** A frame sharp for its own subject but different from the others is judged with them.
+- **Subjects that moved.** Without faces, a subject that moved across a soft background can read as focus that moved, and then nothing is suggested.
 - **Frames with no face.** When faces are used, a frame without one is not compared and says so.
 - **Previews under 900 pixels on the long side.** They are grouped but not ranked, since a focus miss there is a few pixels.
 - **Two bodies of one camera model**, as above.

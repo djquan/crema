@@ -1,10 +1,12 @@
 //! Measures how well culling ranks frames, on real pictures made worse by known amounts.
 //!
-//! `cull_review [--only ranking|near|face|looks|speed] <photo>...` takes the camera's preview of each photo, cuts scenes out of it,
+//! `cull_review [--only ranking|near|face|focus|brackets|pan|looks|speed] <photo>...` takes the camera's preview of each photo, cuts scenes out of it,
 //! and for each scene ranks the sharp original against copies that are blurred, shaken, noisy,
 //! or lit differently, then against near-identical frames, and prints how often the original
 //! came first. It then does the same for a soft face on a sharp background, and prints how
-//! alike the looks of the same scene and of different scenes are.
+//! alike the looks of the same scene and of different scenes are. `focus` ranks a frame
+//! focused on its subject against one focused behind it with no face known, `brackets`
+//! ranks exposure brackets, and `pan` cuts a slow pan into bursts.
 //!
 //! The photos are only read.
 
@@ -13,7 +15,9 @@ use std::path::Path;
 use std::time::Instant;
 
 use crema_core::EditParams;
-use crema_core::cull::{Contender, Mark, Measure, Region, Verdict, rank};
+use crema_core::cull::{
+    Acuity, Contender, GRID, Mark, Measure, Ranking, Region, Shot, Verdict, bursts, rank,
+};
 use crema_io::{Extent, decode_extent, embedded_preview, encoded_preview};
 use crema_library::image_orientation;
 use crema_pipeline::focus::measure;
@@ -39,6 +43,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let mut scenes = Vec::new();
     let mut sources = Vec::new();
+    let mut pictures = Vec::new();
     for (source, file) in args.iter().enumerate() {
         let picture = load(Path::new(file))?;
         let mine = cut_scenes(&picture);
@@ -50,6 +55,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         );
         sources.extend(mine.iter().map(|_| source));
         scenes.extend(mine);
+        pictures.push((file, picture));
     }
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let wanted = |name: &str| only.as_deref().is_none_or(|only| only == name);
@@ -62,6 +68,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     if wanted("face") {
         soft_face(&scenes);
+    }
+    if wanted("focus") {
+        focus_moved(&scenes);
+    }
+    if wanted("brackets") {
+        brackets(&scenes);
+    }
+    if wanted("pan") {
+        slow_pan(&pictures);
     }
     if wanted("looks") {
         looks(&scenes, &sources);
@@ -230,48 +245,53 @@ fn recompressed(picture: &RgbImage, quality: u8) -> RgbImage {
 struct Tally {
     original: u32,
     tie: u32,
+    differs: u32,
     wrong: u32,
 }
 
 impl Tally {
-    fn add(&mut self, rank: &crema_core::cull::Ranking, original: usize) {
+    fn add(&mut self, rank: &Ranking, original: usize) {
         match &rank.verdict {
             Verdict::Suggest(at) if *at == original => self.original += 1,
             Verdict::Suggest(_) => self.wrong += 1,
             Verdict::Tie(tied) if tied.contains(&original) => self.tie += 1,
             Verdict::Tie(_) => self.wrong += 1,
+            Verdict::Differs(_) => self.differs += 1,
             Verdict::Unjudged => self.tie += 1,
         }
     }
 
     fn row(&self, label: &str) {
-        let n = self.original + self.tie + self.wrong;
+        let n = self.original + self.tie + self.differs + self.wrong;
         println!(
-            "| {label} | {n} | {:.0}% | {:.0}% | {:.0}% |",
+            "| {label} | {n} | {:.0}% | {:.0}% | {:.0}% | {:.0}% |",
             100.0 * f64::from(self.original) / f64::from(n),
             100.0 * f64::from(self.tie) / f64::from(n),
+            100.0 * f64::from(self.differs) / f64::from(n),
             100.0 * f64::from(self.wrong) / f64::from(n),
         );
     }
 }
 
-fn pair(original: &Measure, other: &Measure) -> crema_core::cull::Ranking {
-    rank(&[
-        Contender {
-            measure: original,
+fn pair(original: &Measure, other: &Measure) -> Ranking {
+    without_faces(&[original, other])
+}
+
+fn without_faces(measures: &[&Measure]) -> Ranking {
+    let contenders: Vec<Contender> = measures
+        .iter()
+        .map(|&measure| Contender {
+            measure,
             faces: &[],
-        },
-        Contender {
-            measure: other,
-            faces: &[],
-        },
-    ])
+        })
+        .collect();
+    rank(&contenders)
 }
 
 fn ranking_by_kind(scenes: &[RgbImage], rng: &mut Rng) {
     println!("## The sharp original against one worse copy (judged by the sharpest regions)\n");
-    println!("| copy | scenes | original first | too close to call | copy first |");
-    println!("| --- | --- | --- | --- | --- |");
+    println!("| copy | scenes | original first | too close to call | focus differs | copy first |");
+    println!("| --- | --- | --- | --- | --- | --- |");
     let originals: Vec<Measure> = scenes.iter().map(measured).collect();
     let run = |label: String, make: &mut dyn FnMut(&RgbImage, usize) -> RgbImage| {
         let mut tally = Tally::default();
@@ -291,7 +311,18 @@ fn ranking_by_kind(scenes: &[RgbImage], rng: &mut Rng) {
             shaken(s, length, i as f32 * 0.9)
         });
     }
-    println!("| | | | | |");
+    println!("| | | | | | |");
+    for (label, sigma) in [("no blur", 0.0), ("blur 2 px", 2.0)] {
+        run(format!("camera moved 20 px, {label}"), &mut |s, _| {
+            let moved = shifted(s, 20.0, 10.0);
+            if sigma > 0.0 {
+                blurred(&moved, sigma)
+            } else {
+                moved
+            }
+        });
+    }
+    println!("| | | | | | |");
     for sigma in [2.0, 4.0, 8.0, 16.0, 32.0] {
         let mut tally = Tally::default();
         for (i, scene) in scenes.iter().enumerate() {
@@ -301,16 +332,16 @@ fn ranking_by_kind(scenes: &[RgbImage], rng: &mut Rng) {
         }
         tally.row(&format!("noise {sigma} levels"));
     }
-    println!("| | | | | |");
+    println!("| | | | | | |");
     for ev in [-2.0, -1.0, -0.5, 0.5, 1.0, 2.0] {
         run(format!("exposure {ev:+} EV"), &mut |s, _| exposed(s, ev));
     }
     println!();
     println!("## A noisy sharp frame against a clean soft one\n");
     println!(
-        "| noise on the sharp frame | blur on the clean one | scenes | noisy sharp first | too close | clean soft first |"
+        "| noise on the sharp frame | blur on the clean one | scenes | noisy sharp first | too close | focus differs | clean soft first |"
     );
-    println!("| --- | --- | --- | --- | --- | --- |");
+    println!("| --- | --- | --- | --- | --- | --- | --- |");
     for (noise, blur) in [(8.0, 1.5), (16.0, 1.5), (16.0, 3.0), (32.0, 3.0)] {
         let mut tally = Tally::default();
         for scene in scenes {
@@ -318,10 +349,13 @@ fn ranking_by_kind(scenes: &[RgbImage], rng: &mut Rng) {
             let soft = measured(&blurred(scene, blur));
             tally.add(&pair(&sharp_noisy, &soft), 0);
         }
-        let n = tally.original + tally.tie + tally.wrong;
         println!(
-            "| {noise} | {blur} | {n} | {} | {} | {} |",
-            tally.original, tally.tie, tally.wrong
+            "| {noise} | {blur} | {} | {} | {} | {} | {} |",
+            scenes.len(),
+            tally.original,
+            tally.tie,
+            tally.differs,
+            tally.wrong
         );
     }
     println!();
@@ -344,16 +378,9 @@ fn near_identical(scenes: &[RgbImage], rng: &mut Rng) {
             frame = recompressed(&frame, 88 + (k % 3) as u8 * 3);
             set.push(measured(&frame));
         }
-        let contenders: Vec<Contender> = set
-            .iter()
-            .map(|m| Contender {
-                measure: m,
-                faces: &[],
-            })
-            .collect();
-        let ranking = rank(&contenders);
+        let ranking = without_faces(&set.iter().collect::<Vec<_>>());
         groups += 1;
-        frames += contenders.len();
+        frames += set.len();
         if matches!(ranking.verdict, Verdict::Suggest(_)) {
             suggested += 1;
         }
@@ -427,6 +454,167 @@ fn composite(inside: &RgbImage, outside: &RgbImage, face: &Region) -> RgbImage {
             }),
         )
     })
+}
+
+/// An ellipse, in fractions of the picture.
+#[derive(Clone, Copy)]
+struct Spot {
+    x: f32,
+    y: f32,
+    across: f32,
+    down: f32,
+}
+
+impl Spot {
+    /// How far a point is from the middle, where 1 is the edge.
+    fn distance(&self, x: f32, y: f32) -> f32 {
+        (((x - self.x) / self.across).powi(2) + ((y - self.y) / self.down).powi(2)).sqrt()
+    }
+
+    /// How many cells of the spot have an edge in them.
+    fn edges(&self, acuity: &Acuity) -> usize {
+        let middle = |at: usize| (at as f32 + 0.5) / GRID as f32;
+        (0..GRID * GRID)
+            .filter(|&at| self.distance(middle(at % GRID), middle(at / GRID)) <= 1.0)
+            .filter(|&at| acuity.0[at] > 0)
+            .count()
+    }
+}
+
+/// `inside` within `spot`, `outside` elsewhere, joined over a tenth of the spot.
+fn spotted(inside: &RgbImage, outside: &RgbImage, spot: &Spot) -> RgbImage {
+    let (w, h) = inside.dimensions();
+    RgbImage::from_fn(w, h, |x, y| {
+        let from = spot.distance(x as f32 / w as f32, y as f32 / h as f32);
+        let weight = ((1.05 - from) / 0.1).clamp(0.0, 1.0);
+        let (a, b) = (inside.get_pixel(x, y).0, outside.get_pixel(x, y).0);
+        image::Rgb(
+            [0, 1, 2].map(|i| {
+                (f32::from(a[i]) * weight + f32::from(b[i]) * (1.0 - weight)).round() as u8
+            }),
+        )
+    })
+}
+
+/// A sharp subject on a soft ground against a soft subject on a sharp one, with no face
+/// known. The right answers are the first and none at all.
+fn focus_moved(scenes: &[RgbImage]) {
+    println!("## Focus on the subject against focus behind it, no faces known\n");
+    println!(
+        "In a plain scene the subject's place holds under three cells with an edge, sky say, so there is no subject to lose.\n"
+    );
+    println!(
+        "| subject | blur | on the subject first | too close to call | focus differs | behind it first | of those plain | on the subject marked soft |"
+    );
+    println!("| --- | --- | --- | --- | --- | --- | --- | --- |");
+    let spot = |x, y, across, down| Spot { x, y, across, down };
+    for (what, spot) in [
+        ("large", spot(0.5, 0.5, 0.25, 0.4)),
+        ("medium", spot(0.3, 0.55, 0.15, 0.25)),
+        ("small", spot(0.65, 0.4, 0.08, 0.12)),
+        ("tiny", spot(0.45, 0.6, 0.05, 0.08)),
+    ] {
+        for sigma in [1.0, 1.5, 2.0, 3.0] {
+            let mut tally = Tally::default();
+            let (mut plain, mut marked_soft) = (0, 0);
+            for scene in scenes {
+                let soft = blurred(scene, sigma);
+                let on = measured(&spotted(scene, &soft, &spot));
+                let behind = measured(&spotted(&soft, scene, &spot));
+                let ranking = pair(&on, &behind);
+                tally.add(&ranking, 0);
+                let bare = on.acuity.is_none_or(|acuity| spot.edges(&acuity) < 3);
+                plain += u32::from(bare && ranking.verdict == Verdict::Suggest(1));
+                marked_soft += u32::from(ranking.marks[0] == Mark::Soft);
+            }
+            println!(
+                "| {what} | {sigma} px | {} | {} | {} | {} | {plain} | {marked_soft} |",
+                tally.original, tally.tie, tally.differs, tally.wrong
+            );
+        }
+    }
+    println!();
+}
+
+/// The numbers of `picture`, as if shot `at_ms`.
+fn shot_at(picture: &RgbImage, at_ms: i64) -> Measure {
+    Measure {
+        shot: Some(Shot { at_ms, camera: 1 }),
+        ..measured(picture)
+    }
+}
+
+/// Three frames a stop or two apart, which are one burst and equally sharp.
+fn brackets(scenes: &[RgbImage]) {
+    println!("## Brackets of three\n");
+    println!(
+        "| step | brackets with a burst | even frame suggested | darker suggested | brighter suggested | frames marked soft |"
+    );
+    println!("| --- | --- | --- | --- | --- | --- |");
+    for step in [1.0f32, 2.0] {
+        let (mut grouped, mut suggested, mut soft) = (0, [0; 3], 0);
+        for scene in scenes {
+            let frames: Vec<Measure> = [0.0, -step, step]
+                .iter()
+                .zip(0..)
+                .map(|(&ev, at)| shot_at(&exposed(scene, ev), at * 200))
+                .collect();
+            let frames: Vec<&Measure> = frames.iter().collect();
+            let found = bursts(&frames);
+            grouped += u32::from(!found.is_empty());
+            for burst in found {
+                let of: Vec<&Measure> = burst.iter().map(|&at| frames[at]).collect();
+                let ranking = without_faces(&of);
+                if let Verdict::Suggest(at) = ranking.verdict {
+                    suggested[burst[at]] += 1;
+                }
+                soft += ranking.marks.iter().filter(|m| **m == Mark::Soft).count();
+            }
+        }
+        let [even, darker, brighter] = suggested;
+        println!(
+            "| {step} EV | {grouped} of {} | {even} | {darker} | {brighter} | {soft} |",
+            scenes.len()
+        );
+    }
+    println!();
+}
+
+/// A window moved across each picture by a few pixels a frame, two frames a second.
+fn slow_pan(pictures: &[(&String, RgbImage)]) {
+    println!("## A slow pan\n");
+    println!(
+        "| photo | step | frames | bursts | the longest covers | its first and last frame are alike |"
+    );
+    println!("| --- | --- | --- | --- | --- | --- |");
+    for (file, picture) in pictures {
+        let (w, h) = (SCENE_W.min(picture.width() / 2), SCENE_H);
+        for step in [10, 20, 40] {
+            let frames: Vec<Measure> = (0..48)
+                .take_while(|i| i * step + w <= picture.width())
+                .map(|i| {
+                    let top = (picture.height() - h) / 2;
+                    let view = imageops::crop_imm(picture, i * step, top, w, h).to_image();
+                    shot_at(&view, i64::from(i) * 500)
+                })
+                .collect();
+            let frames: Vec<&Measure> = frames.iter().collect();
+            let found = bursts(&frames);
+            let Some(longest) = found.iter().max_by_key(|burst| burst.len()) else {
+                continue;
+            };
+            let ends = [longest[0], longest[longest.len() - 1]].map(|at| frames[at].look);
+            println!(
+                "| {} | {step} px | {} | {} | {} of {w} px | {:.2} |",
+                Path::new(file).file_name().unwrap_or_default().display(),
+                frames.len(),
+                found.len(),
+                (longest.len() - 1) * step as usize,
+                ends[0].alike(&ends[1])
+            );
+        }
+    }
+    println!();
 }
 
 /// How alike the looks of a scene and its variants are, and of different scenes.

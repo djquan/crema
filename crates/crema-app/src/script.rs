@@ -1518,6 +1518,7 @@ fn bursts_dump(app: &App) -> String {
         let verdict = match &group.ranking.verdict {
             Verdict::Suggest(best) => format!("suggested={}", name(group.frames[*best])),
             Verdict::Tie(_) => "tie".into(),
+            Verdict::Differs(_) => "focus-differs".into(),
             Verdict::Unjudged => "unjudged".into(),
         };
         let _ = writeln!(

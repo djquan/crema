@@ -30,8 +30,18 @@ const LEAST_ACUITY: f32 = 0.02;
 
 /// Frames this close in sharpness cannot be told apart, in octaves of acuity.
 pub const TIE_OCTAVES: f32 = 0.15;
-/// A frame this far below the sharpest missed focus, in octaves of acuity.
+/// A frame this far below the sharpest is soft, in octaves of acuity.
 pub const SOFT_OCTAVES: f32 = 0.4;
+/// A cell this much sharper in one frame than in another is clearly sharper there, in
+/// octaves of acuity.
+pub const CLEAR_OCTAVES: f32 = 0.3;
+/// Touching cells that must all be clearly sharper before a frame is sharper in that part of
+/// the picture. Noise and small movements of the camera change cells here and there; focus
+/// changes a patch of them.
+pub const LEAST_PATCH: usize = 3;
+/// How far below the score of its frame a cell may be and still say something where the
+/// other frame has no edge at all, in octaves of acuity.
+const EDGE_OCTAVES: f32 = 0.5;
 /// A face narrower than this, in pixels of the measured picture, is too small to judge.
 pub const LEAST_FACE_PX: f32 = 48.0;
 /// Cells that must have an edge in them for a frame to be judged by its sharpest regions.
@@ -189,6 +199,10 @@ pub enum Verdict {
     Suggest(usize),
     /// These frames lead and cannot be told apart.
     Tie(Vec<usize>),
+    /// Each of these frames is clearly sharper than another in some part of the picture and
+    /// clearly less sharp in another part, so focus moved between them and sharpness cannot
+    /// say which of them got the subject.
+    Differs(Vec<usize>),
     /// Fewer than two frames could be compared.
     Unjudged,
 }
@@ -211,8 +225,10 @@ pub enum Mark {
     /// Among the sharpest, and not apart from them.
     Tied,
     Fine,
-    /// Well below the sharpest of its burst: probably missed focus.
+    /// Well below the sharpest of its burst, and nowhere sharper than it.
     Soft,
+    /// Focused elsewhere than another frame that may be as good.
+    Differs,
     Left(Skip),
 }
 
@@ -225,7 +241,7 @@ pub struct Ranking {
 }
 
 /// Ranks the frames of one burst by sharpness. It gives no answer where the frames cannot be
-/// told apart: a tie is a result, and so is no result.
+/// told apart, or where focus moved between them: a tie is a result, and so is no result.
 pub fn rank(frames: &[Contender]) -> Ranking {
     let (basis, scores) = scores(frames);
     let judged: Vec<(usize, f32)> = scores
@@ -247,18 +263,40 @@ pub fn rank(frames: &[Contender]) -> Ranking {
             marks,
         };
     }
-    let best = judged.iter().map(|&(_, s)| s).fold(f32::MIN, f32::max);
+    let &(leader, best) = judged
+        .iter()
+        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+        .expect("two frames were judged");
+    let elsewhere: Vec<usize> = match basis {
+        // Faces are the subject, so what the rest of the picture does changes nothing.
+        Basis::Faces => Vec::new(),
+        Basis::Regions => judged
+            .iter()
+            .filter(|&&(at, score)| {
+                focus_moved((frames[leader].measure, best), (frames[at].measure, score))
+            })
+            .map(|&(at, _)| at)
+            .collect(),
+    };
     let tied: Vec<usize> = judged
         .iter()
         .filter(|&&(_, s)| s >= best - TIE_OCTAVES)
         .map(|&(at, _)| at)
         .collect();
     for &(at, score) in &judged {
-        if score < best - SOFT_OCTAVES {
+        if score < best - SOFT_OCTAVES && !elsewhere.contains(&at) {
             marks[at] = Mark::Soft;
         }
     }
-    let verdict = if let [only] = tied[..] {
+    let verdict = if !elsewhere.is_empty() {
+        let mut apart = elsewhere;
+        apart.push(leader);
+        apart.sort_unstable();
+        for &at in &apart {
+            marks[at] = Mark::Differs;
+        }
+        Verdict::Differs(apart)
+    } else if let [only] = tied[..] {
         marks[only] = Mark::Sharpest;
         Verdict::Suggest(only)
     } else {
@@ -335,6 +373,49 @@ fn within(acuity: &Acuity, face: &Region) -> Option<f32> {
     cells.sort_unstable_by(|a, b| b.cmp(a));
     let sharper = &cells[..cells.len().div_ceil(2)];
     Some(sharper.iter().map(|&c| octaves(c)).sum::<f32>() / sharper.len() as f32)
+}
+
+/// Whether each of two frames is clearly sharper than the other somewhere, given each with
+/// its region score.
+fn focus_moved(a: (&Measure, f32), b: (&Measure, f32)) -> bool {
+    sharper_patch(a, b) && sharper_patch(b, a)
+}
+
+/// Whether `a` is clearly sharper than `b` all over some patch of touching cells. Blur takes
+/// edges away altogether, so a cell counts too when `b` has none there and `a` is about as
+/// sharp there as it is anywhere. Such cells alone are no patch, since an edge that moved out
+/// of a row of cells leaves the same trace.
+fn sharper_patch((a, score): (&Measure, f32), (b, _): (&Measure, f32)) -> bool {
+    let (Some(a), Some(b)) = (&a.acuity, &b.acuity) else {
+        return false;
+    };
+    let mut sharper: Vec<bool> =
+        a.0.iter()
+            .zip(&b.0)
+            .map(|(&here, &there)| match (here, there) {
+                (0, _) => false,
+                (here, 0) => octaves(here) >= score - EDGE_OCTAVES,
+                (here, there) => octaves(here) - octaves(there) >= CLEAR_OCTAVES,
+            })
+            .collect();
+    (0..sharper.len()).any(|start| {
+        let (mut size, mut compared) = (0, false);
+        let mut next = vec![start];
+        while let Some(at) = next.pop() {
+            if !std::mem::take(&mut sharper[at]) {
+                continue;
+            }
+            size += 1;
+            compared |= b.0[at] > 0;
+            let (x, y) = (at % GRID, at / GRID);
+            for y in y.saturating_sub(1)..=(y + 1).min(GRID - 1) {
+                for x in x.saturating_sub(1)..=(x + 1).min(GRID - 1) {
+                    next.push(y * GRID + x);
+                }
+            }
+        }
+        size >= LEAST_PATCH && compared
+    })
 }
 
 /// How sharp the sharpest parts of a frame are, in octaves.

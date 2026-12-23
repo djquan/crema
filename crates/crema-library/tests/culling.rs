@@ -323,6 +323,39 @@ fn changing_a_photos_content_measures_it_again() {
     assert_eq!(found[0].ranking.marks[2], Mark::Soft);
 }
 
+/// `subject` where the subject is, a small part of the picture, and `ground` around it.
+fn around(subject: &RgbImage, ground: &RgbImage) -> RgbImage {
+    let (w, h) = ground.dimensions();
+    let (x, y) = (w * 5 / 8, h * 3 / 8);
+    let part = image::imageops::crop_imm(subject, x, y, w / 6, h / 5).to_image();
+    let mut picture = ground.clone();
+    image::imageops::replace(&mut picture, &part, x.into(), y.into());
+    picture
+}
+
+#[test]
+fn focus_behind_a_small_subject_is_not_suggested_over_focus_on_it() {
+    let roll = Roll::new("cull-focus-moved");
+    for seed in 0..4 {
+        let sharp = shoot::scene(seed + 20);
+        let soft = shoot::blurred(&sharp, 2.0);
+        let at = format!("2026:10:04 08:0{seed}:00");
+        for (i, frame) in [around(&sharp, &soft), around(&soft, &sharp)]
+            .iter()
+            .enumerate()
+        {
+            roll.shoot(&format!("s{seed}-{i}"), frame, CANON, &at, &i.to_string());
+        }
+    }
+    roll.measured();
+    let found = roll.bursts(&Faces::default());
+    assert_eq!(found.len(), 4);
+    for burst in found {
+        assert_eq!(burst.ranking.verdict, Verdict::Differs(vec![0, 1]));
+        assert_eq!(burst.ranking.marks, [Mark::Differs, Mark::Differs]);
+    }
+}
+
 /// Puts a RAW beside the JPEG of `name`, which makes the two a pair. Nothing in it can be
 /// read, so what is found of the pair is found from its JPEG.
 fn pair_up(roll: &Roll, name: &str) {

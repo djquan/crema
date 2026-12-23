@@ -591,6 +591,7 @@ fn every_kind_of_mark_has_words_and_a_frame_that_is_fine_has_none() {
             Mark::Sharpest,
             Mark::Tied,
             Mark::Soft,
+            Mark::Differs,
             Mark::Left(Skip::TooSmall),
             Mark::Left(Skip::NoEdges),
             Mark::Left(Skip::NoFace),
@@ -601,6 +602,27 @@ fn every_kind_of_mark_has_words_and_a_frame_that_is_fine_has_none() {
     let words = |basis| caption(Mark::Sharpest, basis).unwrap().0;
     assert_eq!(words(Basis::Faces), "Suggested: sharpest face");
     assert_eq!(words(Basis::Regions), "Suggested: sharpest");
+}
+
+#[test]
+fn only_a_burst_judged_by_its_faces_is_told_that_a_frame_missed_focus() {
+    let soft = |basis| caption(Mark::Soft, basis).unwrap().0;
+    assert_eq!(soft(Basis::Faces), "Soft: missed focus");
+    assert_eq!(soft(Basis::Regions), "Soft: less detail");
+}
+
+#[test]
+fn a_burst_whose_focus_moved_says_so_and_suggests_nothing() {
+    let mut moved = burst(&[0, 1, 2], Verdict::Differs(vec![0, 1]));
+    moved.ranking.marks = vec![Mark::Differs, Mark::Differs, Mark::Soft];
+    let words = verdict_words(&moved.ranking);
+    assert_eq!(words, "Focus differs between frames, nothing suggested");
+    let mut h = bursting(vec![moved]);
+    h.key("a");
+    assert_eq!(flags(&h), [Flag::None; 6]);
+    assert!(h.writes.is_empty());
+    let notice = h.app.notice_words().unwrap();
+    assert!(notice.contains("Nothing is suggested"), "{notice}");
 }
 
 mod shoot {

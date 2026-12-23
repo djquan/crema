@@ -382,8 +382,110 @@ fn a_soft_face_loses_to_a_sharp_one_even_when_its_background_is_sharper() {
     assert_eq!(ranking.basis, Basis::Faces);
     assert_eq!(ranking.verdict, Verdict::Suggest(1));
     assert_eq!(ranking.marks[0], Mark::Soft);
-    let by_regions = rank(&contend(&frames));
-    assert_eq!(by_regions.verdict, Verdict::Suggest(0));
+}
+
+/// Sharp by `inside` octaves in a patch of `cells` in a row and by `outside` everywhere else.
+fn with_patch(outside: f32, inside: f32, cells: usize) -> Measure {
+    let mut acuity = acuity_of(outside);
+    for x in 0..cells {
+        acuity.0[10 * GRID + 8 + x] = encode(LEAST_ACUITY * inside.exp2());
+    }
+    Measure {
+        acuity: Some(acuity),
+        ..frame(1, CAMERA, Some(0))
+    }
+}
+
+#[test]
+fn a_frame_focused_on_a_small_subject_and_one_focused_behind_it_get_no_suggestion() {
+    let frames = [with_patch(3.0, 5.0, 4), with_patch(5.0, 3.0, 4), sharp(2.0)];
+    let ranking = rank(&contend(&frames));
+    assert_eq!(ranking.basis, Basis::Regions);
+    assert_eq!(ranking.verdict, Verdict::Differs(vec![0, 1]));
+    assert_eq!(
+        ranking.marks,
+        [Mark::Differs, Mark::Differs, Mark::Soft],
+        "only the frame softer everywhere is soft"
+    );
+}
+
+#[test]
+fn a_subject_blurred_until_little_of_it_has_edges_still_shows_that_focus_moved() {
+    let blurred_to = |edges: &[usize]| {
+        let mut behind = with_patch(5.0, 1.5, 4);
+        for x in (0..4).filter(|x| !edges.contains(x)) {
+            behind.acuity.as_mut().unwrap().0[10 * GRID + 8 + x] = 0;
+        }
+        behind
+    };
+    let verdict =
+        |inside: f32, behind| rank(&contend(&[with_patch(3.0, inside, 4), behind])).verdict;
+    assert_eq!(verdict(5.0, blurred_to(&[2])), Verdict::Differs(vec![0, 1]));
+    assert_eq!(
+        verdict(5.0, blurred_to(&[])),
+        Verdict::Suggest(1),
+        "an edge that moved to other cells leaves such a gap too"
+    );
+    assert_eq!(
+        verdict(2.3, blurred_to(&[2])),
+        Verdict::Suggest(1),
+        "faint edges the other frame lacks do not say where focus was"
+    );
+}
+
+#[test]
+fn a_frame_softer_everywhere_is_soft_and_the_sharper_one_suggested() {
+    let frames = [with_patch(5.0, 5.4, 4), with_patch(4.0, 4.6, 4)];
+    let ranking = rank(&contend(&frames));
+    assert_eq!(ranking.verdict, Verdict::Suggest(0));
+    assert_eq!(ranking.marks[1], Mark::Soft);
+}
+
+#[test]
+fn cells_that_are_sharper_here_and_there_do_not_say_that_focus_moved() {
+    let mut scattered = sharp(4.0);
+    for at in 0..12 {
+        let cell = (at / 4 * 8) * GRID + at % 4 * 6;
+        scattered.acuity.as_mut().unwrap().0[cell] = encode(LEAST_ACUITY * 32.0);
+    }
+    let frames = [scattered, sharp(4.45)];
+    let ranking = rank(&contend(&frames));
+    assert!(
+        !matches!(ranking.verdict, Verdict::Differs(_)),
+        "{:?}",
+        ranking.verdict
+    );
+    let two = [with_patch(3.0, 5.0, LEAST_PATCH - 1), sharp(4.5)];
+    assert_eq!(rank(&contend(&two)).verdict, Verdict::Suggest(1));
+    let three = [with_patch(3.0, 5.0, LEAST_PATCH), sharp(4.5)];
+    assert_eq!(rank(&contend(&three)).verdict, Verdict::Differs(vec![0, 1]));
+}
+
+#[test]
+fn a_patch_at_one_edge_of_the_picture_does_not_go_on_at_the_other() {
+    let mut split = sharp(3.0);
+    let cells = &mut split.acuity.as_mut().unwrap().0;
+    cells[5 * GRID - 1] = encode(LEAST_ACUITY * 32.0);
+    cells[5 * GRID] = encode(LEAST_ACUITY * 32.0);
+    cells[6 * GRID] = encode(LEAST_ACUITY * 32.0);
+    let frames = [split, sharp(4.5)];
+    assert_eq!(rank(&contend(&frames)).verdict, Verdict::Suggest(1));
+}
+
+#[test]
+fn where_the_faces_are_known_focus_elsewhere_changes_nothing() {
+    let at = face(0.4);
+    let frames = [with_face(6.0, 3.0, &at), with_face(3.0, 5.0, &at)];
+    assert_eq!(
+        rank(&contend(&frames)).verdict,
+        Verdict::Differs(vec![0, 1])
+    );
+    let faces = [at];
+    let ranking = rank(&[
+        with_faces(&frames[0], &faces),
+        with_faces(&frames[1], &faces),
+    ]);
+    assert_eq!(ranking.verdict, Verdict::Suggest(1));
 }
 
 #[test]
