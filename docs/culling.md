@@ -58,8 +58,9 @@ The review harness (`cargo run --release -p crema-cli --example cull_review -- <
 | Camera shake of 3 px | 39% | 61% | 0% |
 | Camera shake of 9 px | 78% | 22% | 0% |
 | Camera shake of 15 px | 83% | 17% | 0% |
-| Noise of 2 to 16 levels | 0% | 100% | 0% |
-| Noise of 32 levels | 0% | 78% | 22% |
+| Noise of 2 to 8 levels | 0% | 100% | 0% |
+| Noise of 16 levels | 3% | 97% | 0% |
+| Noise of 32 levels | 0% | 83% | 17% |
 | 1 EV darker, or 0.5 EV either way | 0% | 100% | 0% |
 | 1 EV brighter | 0% | 94% | 6% |
 | 2 EV brighter | 0% | 75% | 25% |
