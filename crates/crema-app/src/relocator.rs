@@ -457,6 +457,19 @@ mod tests {
     }
 
     #[test]
+    fn an_exit_does_not_wait_for_a_look_to_end() {
+        let mut w = World::new();
+        let big: Vec<PathBuf> = (0..12_u8)
+            .map(|n| w.photo(&format!("{n}.jpg"), &vec![n; 16 << 20]))
+            .collect();
+        w.ask(1, &big.iter().collect::<Vec<_>>());
+        flushed(&w.relocator);
+        drop(w.relocator);
+        let told = w.heard.iter().count();
+        assert_eq!(told, 0, "a look that was stopped has nothing to say");
+    }
+
+    #[test]
     fn a_key_file_that_cannot_be_opened_is_told_and_tried_again_by_the_next_look() {
         let mut w = World::new();
         let one = w.photo("one.jpg", &[1; 5000]);

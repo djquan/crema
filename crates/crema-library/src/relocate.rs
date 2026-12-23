@@ -2002,9 +2002,11 @@ mod tests {
         let one = w.photo("a/one.arw", 1);
         let file = File::options().write(true).open(&one).unwrap();
         file.set_len(LARGEST_HASHED + 1).unwrap();
-        let report = w.look(&w.request(&[&one]));
-        assert_eq!((report.recorded, report.skipped.len()), (0, 1));
+        let two = w.photo("a/two.arw", 2);
+        let report = w.look(&w.request(&[&one, &two]));
+        assert_eq!((report.recorded, report.skipped.len()), (1, 1));
         assert!(report.skipped[0].1.contains("too large"));
+        assert!(w.book.get(&of(&two)).is_some(), "the next one is");
     }
 
     #[test]
@@ -2266,8 +2268,18 @@ mod tests {
         fs::rename(&two, w.at("a/3.arw")).unwrap();
         fs::rename(&one, &two).unwrap();
         fs::rename(w.at("a/3.arw"), &one).unwrap();
-        let report = w.look(&w.request(&[&one]));
-        assert_eq!(report.replaced, [(of(&one), two)].into());
+        let request = w.request(&[&one]);
+        for _ in 0..2 {
+            let report = w.look(&request);
+            assert_eq!(report.replaced, [(of(&one), two.clone())].into());
+            w.reopen();
+        }
+        w.book.told(&[of(&one)]).unwrap();
+        for _ in 0..2 {
+            let report = w.look(&request);
+            assert_eq!((report.replaced.len(), report.recorded), (0, 0));
+            w.reopen();
+        }
     }
 
     #[test]
