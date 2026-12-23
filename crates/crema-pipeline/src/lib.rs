@@ -27,7 +27,7 @@ pub use geometry::orient;
 pub use kernel::Kernel;
 pub use look::apply as base_look;
 pub use lut::{BAND_CENTERS, hue_saturation};
-pub use mask::{MOST_POINTS, Place, show_mask};
+pub use mask::{MOST_POINTS, Place, show_mask, takes_paint};
 pub use output::{ClipMask, Histogram};
 pub use pyramid::Pyramid;
 

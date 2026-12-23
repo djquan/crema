@@ -21,8 +21,12 @@ use crate::geometry::Shape;
 use crate::kernel::Kernel;
 use crate::{RenderOutput, Window, param};
 
-/// The most points a render reads from one brush mask, so that no sidecar can stall it.
+/// The most points a render reads from one brush mask.
 pub const MOST_POINTS: usize = 20_000;
+/// How many times over the brush masks of one picture may cover it. Laying a stroke takes
+/// time in proportion, so with `MOST_POINTS` this keeps any sidecar from stalling a render.
+/// At the widest brush it is some 75 trips along the picture.
+const MOST_COVER: f64 = 1000.0;
 /// The narrowest fade, as a share of what it fades over. Zero would divide by it.
 const LEAST_FADE: f64 = 1e-3;
 /// Radii a stroke or an ellipse may have, in source units.
@@ -130,6 +134,51 @@ fn units(point: [f32; 2], place: &Place) -> Option<[f64; 2]> {
         .then(|| place.units(point.map(f64::from)))
 }
 
+/// The points a render reads from each mask of `list`, in order, and the cover left over.
+/// Measured on the source, so that no crop or output size changes what a mask covers.
+fn allotted(list: &[Mask], source: (u32, u32)) -> (Vec<usize>, f64) {
+    let long = f64::from(source.0.max(source.1)).max(1.0);
+    let size = [f64::from(source.0) / long, f64::from(source.1) / long];
+    let mut cover = MOST_COVER;
+    let points = list
+        .iter()
+        .map(|mask| {
+            let MaskShape::Brush(brush) = &mask.shape else {
+                return 0;
+            };
+            let mut read = 0;
+            for stroke in &brush.strokes {
+                let radius = f64::from(stroke.radius).clamp(RADII.0, RADII.1);
+                let mut last = None;
+                for point in &stroke.points {
+                    if read == MOST_POINTS || cover <= 0.0 {
+                        return read;
+                    }
+                    let to = [0, 1].map(|i| f64::from(point[i]) * size[i]);
+                    let from = last.replace(to).unwrap_or(to);
+                    cover -= [0, 1]
+                        .map(|i| {
+                            let low = (from[i].min(to[i]) - radius).max(0.0);
+                            let high = (from[i].max(to[i]) + radius).min(size[i]);
+                            (high - low).max(0.0) / size[i]
+                        })
+                        .iter()
+                        .product::<f64>();
+                    read += 1;
+                }
+            }
+            read
+        })
+        .collect();
+    (points, cover)
+}
+
+/// Whether a render of a `source`-sized picture would show more paint on mask `index`.
+pub fn takes_paint(masks: &Masks, index: usize, source: (u32, u32)) -> bool {
+    let (read, cover) = allotted(used(masks), source);
+    cover > 0.0 && read.get(index).is_some_and(|read| *read < MOST_POINTS)
+}
+
 /// How much of a mask each pixel of a row gets.
 struct Weight {
     place: Place,
@@ -161,6 +210,8 @@ struct Painted {
     hard: f32,
     per_fade: f32,
     segments: Vec<Segment>,
+    /// The frame pixels the stroke can reach, `[low, high]` on each axis.
+    columns: (f64, f64),
     rows: (f64, f64),
 }
 
@@ -175,13 +226,14 @@ struct Segment {
 }
 
 impl Weight {
-    /// `None` when the shape covers nothing, or cannot be placed.
-    fn new(mask: &Mask, place: Place) -> Option<Weight> {
+    /// Reads at most `points` of a brush. `None` when the shape covers nothing, or cannot be
+    /// placed.
+    fn new(mask: &Mask, points: usize, place: Place) -> Option<Weight> {
         let field = match &mask.shape {
             MaskShape::Linear(g) => linear(g, &place)?,
             MaskShape::Radial(g) => radial(g, &place)?,
             MaskShape::Brush(brush) => {
-                let mut left = MOST_POINTS;
+                let mut left = points;
                 let strokes: Vec<Painted> = brush
                     .strokes
                     .iter()
@@ -314,11 +366,15 @@ fn painted(stroke: &Stroke, points: &[[f32; 2]], place: &Place) -> Option<Painte
         [only] => vec![segment(only, only)],
         _ => points.windows(2).map(|p| segment(p[0], p[1])).collect(),
     };
-    let rows = segments
-        .iter()
-        .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), s| {
-            (low.min(s.y.0), high.max(s.y.1))
-        });
+    let reached = |axis: fn(&Segment) -> (f64, f64)| {
+        segments
+            .iter()
+            .map(axis)
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), s| {
+                (low.min(s.0), high.max(s.1))
+            })
+    };
+    let (columns, rows) = (reached(|s| s.x), reached(|s| s.y));
     let fade = radius * param::fraction(stroke.feather).max(LEAST_FADE);
     Some(Painted {
         erase: stroke.erase,
@@ -327,6 +383,7 @@ fn painted(stroke: &Stroke, points: &[[f32; 2]], place: &Place) -> Option<Painte
         hard: (radius - fade) as f32,
         per_fade: (1.0 / fade) as f32,
         segments,
+        columns,
         rows,
     })
 }
@@ -346,17 +403,20 @@ impl Painted {
             return;
         }
         let clip = |x: f64| (x - f64::from(left)).clamp(0.0, out.len() as f64) as usize;
-        let mut touched = (out.len(), 0);
-        near.fill(f32::INFINITY);
+        let reach = |x: (f64, f64)| (clip(x.0.floor()), clip(x.1.ceil()));
+        let (a, b) = reach(self.columns);
+        if a >= b {
+            return;
+        }
+        near[a..b].fill(f32::INFINITY);
         for s in &self.segments {
             if y < s.y.0 || y > s.y.1 {
                 continue;
             }
-            let (a, b) = (clip(s.x.0.floor()), clip(s.x.1.ceil()));
+            let (a, b) = reach(s.x);
             if a >= b {
                 continue;
             }
-            touched = (touched.0.min(a), touched.1.max(b));
             for (i, d) in (a..).zip(&mut near[a..b]) {
                 let p = at(i);
                 let v = [p[0] as f32 - s.from[0], p[1] as f32 - s.from[1]];
@@ -364,10 +424,6 @@ impl Painted {
                 let (dx, dy) = (v[0] - s.along[0] * t, v[1] - s.along[1] * t);
                 *d = d.min(dx * dx + dy * dy);
             }
-        }
-        let (a, b) = touched;
-        if a >= b {
-            return;
         }
         for (w, &d) in out[a..b].iter_mut().zip(&near[a..b]) {
             if d >= self.radius_squared {
@@ -400,9 +456,8 @@ fn kernel(mask: &Mask) -> Kernel {
     })
 }
 
-fn listed(masks: &Module<Masks>) -> &[Mask] {
-    let list = &masks.params.list;
-    &list[..list.len().min(Masks::MOST)]
+fn used(masks: &Masks) -> &[Mask] {
+    &masks.list[..masks.list.len().min(Masks::MOST)]
 }
 
 /// Applies the masks of `edits` to `image`, which holds the pixels from `(left, top)` of a
@@ -420,12 +475,14 @@ pub fn apply(
     let Some(place) = Place::new(source, edits, frame) else {
         return;
     };
-    let masks: Vec<(Weight, Kernel)> = listed(&edits.masks)
+    let list = used(&edits.masks.params);
+    let masks: Vec<(Weight, Kernel)> = list
         .iter()
-        .filter(|mask| mask.enabled)
-        .map(|mask| (mask, kernel(mask)))
-        .filter(|(_, kernel)| !kernel.is_identity())
-        .filter_map(|(mask, kernel)| Some((Weight::new(mask, place)?, kernel)))
+        .zip(allotted(list, source).0)
+        .filter(|(mask, _)| mask.enabled)
+        .map(|(mask, points)| (mask, points, kernel(mask)))
+        .filter(|(_, _, kernel)| !kernel.is_identity())
+        .filter_map(|(mask, points, kernel)| Some((Weight::new(mask, points, place)?, kernel)))
         .collect();
     if masks.is_empty() {
         return;
@@ -474,9 +531,11 @@ pub fn show_mask(
     window: Window,
 ) {
     let window = window.clamp(frame.0, frame.1);
-    let weight = listed(&edits.masks)
+    let list = used(&edits.masks.params);
+    let weight = list
         .get(index)
-        .and_then(|mask| Weight::new(mask, Place::new(source, edits, frame)?));
+        .zip(allotted(list, source).0.get(index))
+        .and_then(|(mask, points)| Weight::new(mask, *points, Place::new(source, edits, frame)?));
     let Some(weight) = weight.filter(|_| output.width > 0 && output.width == window.width) else {
         return;
     };

@@ -9,6 +9,7 @@ use crema_core::{
 };
 use crema_pipeline::{
     MOST_POINTS, OutputSpec, Place, Window, auto_adjust, render, render_linear, show_mask,
+    takes_paint,
 };
 
 const GREY: f32 = 0.2;
@@ -363,6 +364,68 @@ fn masks_and_paint_past_the_limits_are_ignored_not_rendered() {
     long.points.push([0.9, 0.9]);
     let w = weights(50, 50, &with(vec![brighter(brush(vec![long]))]));
     assert!(near(w[5 * 50 + 5], 1.0) && near(w[45 * 50 + 45], 0.0));
+}
+
+/// A brush as wide as they come dragged from side to side `points` times.
+fn scribble(points: usize) -> MaskShape {
+    let ends = [[0.0, 0.1], [1.0, 0.1]];
+    let points: Vec<[f32; 2]> = ends.into_iter().cycle().take(points).collect();
+    brush(vec![stroke(&points, 4.0)])
+}
+
+#[test]
+fn paint_that_covers_the_picture_too_many_times_is_ignored_in_every_mask_after_it() {
+    let dab = || brush(vec![stroke(&[[0.5, 0.5]], 0.1)]);
+    let darker = |shape| {
+        let mut mask = brighter(shape);
+        mask.tone.exposure_ev = 0.0;
+        mask
+    };
+    let painted = |points: usize| {
+        let edits = with(vec![darker(scribble(points)), brighter(dab())]);
+        (weights(40, 40, &edits)[20 * 40 + 20], edits)
+    };
+    let (shown, edits) = painted(900);
+    assert!(near(shown, 1.0));
+    assert!(takes_paint(&edits.masks.params, 1, (40, 40)));
+    let (shown, edits) = painted(1100);
+    assert!(near(shown, 0.0));
+    assert!(!takes_paint(&edits.masks.params, 1, (40, 40)));
+    assert!(!takes_paint(&edits.masks.params, 0, (40, 40)));
+}
+
+#[test]
+fn a_crop_does_not_change_which_paint_is_shown() {
+    let mut edits = with(vec![
+        brighter(scribble(1100)),
+        brighter(brush(vec![stroke(&[[0.5, 0.5]], 0.05)])),
+    ]);
+    edits.masks.params.list[0].tone.exposure_ev = 0.0;
+    edits.geometry = on(Geometry {
+        crop: Some(CropRect {
+            x: 0.45,
+            y: 0.45,
+            width: 0.1,
+            height: 0.1,
+        }),
+        ..Geometry::default()
+    });
+    assert!(weights(200, 200, &edits).iter().all(|w| near(*w, 0.0)));
+    edits.masks.params.list.remove(0);
+    assert!(weights(200, 200, &edits).iter().any(|w| near(*w, 1.0)));
+}
+
+#[test]
+fn a_brush_mask_takes_paint_until_it_holds_the_most_points() {
+    let held = |points: usize| Masks {
+        list: vec![brighter(brush(vec![stroke(
+            &vec![[0.1, 0.1]; points],
+            0.01,
+        )]))],
+    };
+    assert!(takes_paint(&held(MOST_POINTS - 1), 0, (300, 200)));
+    assert!(!takes_paint(&held(MOST_POINTS), 0, (300, 200)));
+    assert!(!takes_paint(&held(1), 1, (300, 200)));
 }
 
 #[test]
