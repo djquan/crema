@@ -115,16 +115,10 @@ fn frames_listed_out_of_order_are_grouped_in_shooting_order() {
 }
 
 #[test]
-fn a_gap_of_exactly_the_limit_joins_and_a_millisecond_more_does_not() {
-    let joined = [
-        frame(1, CAMERA, Some(0)),
-        frame(1, CAMERA, Some(MOST_GAP_MS)),
-    ];
+fn a_gap_of_two_seconds_joins_and_a_millisecond_more_does_not() {
+    let joined = [frame(1, CAMERA, Some(0)), frame(1, CAMERA, Some(2_000))];
     assert_eq!(groups(&joined), vec![vec![0, 1]]);
-    let apart = [
-        frame(1, CAMERA, Some(0)),
-        frame(1, CAMERA, Some(MOST_GAP_MS + 1)),
-    ];
+    let apart = [frame(1, CAMERA, Some(0)), frame(1, CAMERA, Some(2_001))];
     assert!(groups(&apart).is_empty());
 }
 
