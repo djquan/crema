@@ -623,6 +623,24 @@ fn a_suggested_frame_whose_sidecar_cannot_be_written_gets_nothing_rejected_for_i
     assert_refused(&mut h, "b.jpg.xmp");
 }
 
+#[cfg(unix)]
+#[test]
+fn a_suggested_frame_whose_last_change_was_not_saved_gets_nothing_rejected_for_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut h = Harness::generated(&NAMES);
+    h.click(1, Mods::NONE);
+    h.key("3");
+    h.flush_writes();
+    let sidecar = h.app.library.asset(h.id("b.jpg")).unwrap().sidecar_path();
+    fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o444)).unwrap();
+    h.key("4");
+    h.flush_writes();
+    fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o644)).unwrap();
+    h.key("g");
+    tell(&mut h, two_bursts());
+    assert_refused(&mut h, "is not saved");
+}
+
 #[test]
 fn a_suggested_frame_rejected_by_hand_is_not_picked_and_nothing_is_rejected_for_it() {
     let mut h = bursting(two_bursts());
