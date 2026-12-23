@@ -37,14 +37,6 @@ pub struct Group {
     pub ranking: Ranking,
 }
 
-/// What a photo was before a change, for taking it back.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Before {
-    pub id: AssetId,
-    pub rating: Rating,
-    pub flag: Flag,
-}
-
 #[derive(Default)]
 pub struct Culling {
     /// Numbers the passes, so that word of an earlier one is told apart.
@@ -53,9 +45,6 @@ pub struct Culling {
     scope: Vec<AssetId>,
     pub(crate) pass: Pass,
     pub(crate) groups: Vec<Group>,
-    /// Each change the person made on the page, newest last. A pick of the suggested frame
-    /// and the rejects that go with it are one.
-    undo: Vec<Vec<Before>>,
     /// The grid as it was when the page opened, put back when it closes.
     grid: Option<(f32, Selection)>,
     /// How far the page was scrolled when a picture was opened from it.
@@ -65,10 +54,6 @@ pub struct Culling {
 }
 
 impl Culling {
-    pub(crate) fn can_undo(&self) -> bool {
-        !self.undo.is_empty()
-    }
-
     /// Where `id` is on the page: its group and its place in it.
     pub(crate) fn place(&self, id: AssetId) -> Option<(usize, usize)> {
         self.groups.iter().enumerate().find_map(|(group, g)| {
@@ -519,24 +504,7 @@ impl App {
             words += &format!("; left alone {}", left.join(" and "));
         }
         self.tell(Severity::Info, words);
-        self.culling.keep(before);
-        effects
-    }
-
-    /// Takes back the last change made on the page.
-    pub(super) fn undo_bursts(&mut self) -> Vec<Effect> {
-        let Some(before) = self.culling.undo.pop() else {
-            return Vec::new();
-        };
-        let mut effects = Vec::new();
-        for was in before {
-            let change = SidecarChange {
-                rating: Some(was.rating),
-                flag: Some(was.flag),
-                ..SidecarChange::default()
-            };
-            effects.extend(self.tag_ids(&[was.id], change).0);
-        }
+        self.keep_tags(before);
         effects
     }
 
@@ -558,15 +526,6 @@ impl App {
     /// The bursts a screen shows.
     pub(crate) fn burst_range(&self) -> Range<usize> {
         self.shelf().visible(self.scroll_y, self.grid_size.height)
-    }
-}
-
-impl Culling {
-    /// Remembers what photos were before a change made on the page, if it changed any.
-    pub(super) fn keep(&mut self, before: Vec<Before>) {
-        if !before.is_empty() {
-            self.undo.push(before);
-        }
     }
 }
 

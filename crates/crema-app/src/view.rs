@@ -398,8 +398,8 @@ impl App {
         if self.bursts_page() {
             bar = bar.push(action_button(
                 "Undo",
-                Action::UndoBursts,
-                self.culling.can_undo(),
+                Action::UndoChange,
+                self.can_undo_here(),
             ));
             return toolbar_strip(bar.push(tool("?", Action::Help, below)));
         }

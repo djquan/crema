@@ -111,7 +111,7 @@ Press `?` in the app for the full list. `Cmd` means Ctrl outside macOS.
 | Bursts | `A` | Pick the suggested frame and reject the unmarked frames of its burst |
 | Bursts | `0` to `5`, `P`, `X`, `U` | Rate, pick, reject, unflag the frame in focus |
 | Bursts | `Enter`, `Esc` | Open the frame, back to the grid |
-| Bursts | `Cmd+Z` | Undo the last pick or reject made here |
+| Bursts | `Cmd+Z` | Undo the last flag or rating given here. In the grid, `Cmd+Z` goes on with these |
 | Viewer | `Enter`, `Esc` | Back to the grid |
 | Viewer | `C` | Crop tool. `Enter` or `C` finishes, `Esc` cancels, `X` swaps orientation |
 | Viewer | `[`, `]` | Rotate a quarter turn |

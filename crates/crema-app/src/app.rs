@@ -41,7 +41,7 @@ mod comparing;
 pub use comparing::{CAPTION_H, COMPARE_BAR_H, PANE_GAP};
 mod cropping;
 mod culling;
-pub use culling::{Before, Culling, Pass, Tone, caption, verdict_words};
+pub use culling::{Culling, Pass, Tone, caption, verdict_words};
 mod exporting;
 mod keywording;
 mod masking;
@@ -56,6 +56,8 @@ pub use recognition::{
 mod saving;
 mod trashing;
 use trashing::Trashing;
+mod undoing;
+use undoing::{Tag, Tagged};
 mod viewing;
 
 pub use keywording::{KEYWORD_FIELD, KeywordEdit, KeywordSheet};
@@ -752,7 +754,8 @@ pub struct App {
     /// The asset whose edits changed last in the viewer, for Paste Most Recent Edit.
     last_edited: Option<AssetId>,
     /// What the last paste changed, for Undo in the grid.
-    last_paste: Vec<pasting::Pasted>,
+    /// What Undo in the grid and on the Bursts page takes back, newest last.
+    changes: Vec<undoing::Change>,
     histories: viewing::Histories,
     pub(crate) keyword_clipboard: Option<BTreeSet<KeywordPath>>,
     /// What the keyword Add field holds.
@@ -838,7 +841,7 @@ impl App {
             scale_factor: 1.0,
             clipboard: None,
             last_edited: None,
-            last_paste: Vec::new(),
+            changes: Vec::new(),
             histories: viewing::Histories::default(),
             keyword_clipboard: None,
             keyword_entry: String::new(),
@@ -1238,6 +1241,7 @@ impl App {
                     self.abandoned_thumbs.remove(id);
                 }
                 self.saves.forget(&gone);
+                self.forget_changes(&gone);
                 self.library.remove(&gone);
                 if let Some(first) = failures.first() {
                     let words = match failures.len() {
@@ -2264,7 +2268,6 @@ impl App {
             Action::NextBurst => self.burst_jump(1),
             Action::PreviousBurst => self.burst_jump(-1),
             Action::AcceptSuggestion => self.accept_suggestion(),
-            Action::UndoBursts => self.undo_bursts(),
             Action::Trash => {
                 let ids = self.targets();
                 if !ids.is_empty() {
@@ -2341,7 +2344,7 @@ impl App {
             }
             Action::Auto => self.update_viewer(Message::Auto),
             Action::Undo => self.undo(),
-            Action::UndoPaste => self.undo_paste(),
+            Action::UndoChange => self.undo_change(),
             Action::Redo => self.redo(),
             Action::CopyEdits => {
                 self.copy_edits();
@@ -2416,7 +2419,7 @@ impl App {
         let ids = self.targets();
         let (effects, before) = self.tag_ids(&ids, change);
         if self.bursts_page() {
-            self.culling.keep(before);
+            self.keep_tags(before);
         }
         effects
     }
@@ -2426,7 +2429,7 @@ impl App {
         &mut self,
         ids: &[AssetId],
         change: SidecarChange,
-    ) -> (Vec<Effect>, Vec<Before>) {
+    ) -> (Vec<Effect>, Vec<Tagged>) {
         let mut effects = Vec::new();
         let mut was = Vec::new();
         for &id in ids {
@@ -2442,11 +2445,10 @@ impl App {
             if (meta.rating, meta.flag) == before {
                 continue;
             }
-            was.push(Before {
-                id,
-                rating: before.0,
-                flag: before.1,
-            });
+            let ratings = (Tag::Rating(before.0), Tag::Rating(meta.rating));
+            let flags = (Tag::Flag(before.1), Tag::Flag(meta.flag));
+            let changed = [ratings, flags].into_iter().filter(|(was, set)| was != set);
+            was.extend(changed.map(|(was, set)| Tagged { id, was, set }));
             effects.extend(self.write(id, asset, change.clone()));
         }
         if !effects.is_empty() {

@@ -215,8 +215,9 @@ pub enum Action {
     Smaller,
     Auto,
     Undo,
-    /// Puts back the edits the last paste replaced, on every picture it changed.
-    UndoPaste,
+    /// Puts back what the last paste of edits, or the last flag or rating given on the Bursts
+    /// page, replaced on every picture it changed.
+    UndoChange,
     Redo,
     CopyEdits,
     PasteEdits,
@@ -288,8 +289,6 @@ pub enum Action {
     PreviousBurst,
     /// Picks the suggested frame of a burst and rejects the rest of it.
     AcceptSuggestion,
-    /// Takes back the last pick or reject made on the Bursts page.
-    UndoBursts,
     /// Shows or hides the keyboard help.
     Help,
     /// Closes the window, once what is unsaved is saved.
@@ -323,7 +322,7 @@ impl Action {
             Action::Smaller => "Smaller thumbnails".into(),
             Action::Auto => "Auto adjust tone and color".into(),
             Action::Undo => "Undo".into(),
-            Action::UndoPaste => "Undo the last paste of edits".into(),
+            Action::UndoChange => "Undo the last paste, or flag or rating on Bursts".into(),
             Action::Redo => "Redo".into(),
             Action::CopyEdits => "Copy edits".into(),
             Action::PasteEdits => "Paste edits".into(),
@@ -369,7 +368,6 @@ impl Action {
             Action::NextBurst => "Next burst".into(),
             Action::PreviousBurst => "Previous burst".into(),
             Action::AcceptSuggestion => "Pick the suggested frame, reject the unmarked".into(),
-            Action::UndoBursts => "Undo the last pick or reject here".into(),
             Action::Help => "Keyboard help".into(),
             Action::Quit => "Quit".into(),
             Action::QuitAnyway => "Quit without the unsaved changes".into(),
@@ -485,10 +483,10 @@ pub const KEYMAP: &[Binding] = {
         bind(ch('a'), M::NONE, Cull, AcceptSuggestion),
         bind(named(Named::Enter), M::NONE, Cull, Open),
         bind(named(Named::Escape), M::NONE, Cull, Close),
-        bind(ch('z'), M::COMMAND, Cull, UndoBursts),
+        bind(ch('z'), M::COMMAND, Cull, UndoChange),
         bind(ch('d'), M::COMMAND, Dialog, QuitAnyway),
         bind(ch('u'), M::COMMAND, Viewer, Auto),
-        bind(ch('z'), M::COMMAND, Grid, UndoPaste),
+        bind(ch('z'), M::COMMAND, Grid, UndoChange),
         bind(ch('z'), M::COMMAND, Viewer, Undo),
         bind(ch('z'), M::SHIFT_COMMAND, Viewer, Redo),
         bind(ch('y'), M::COMMAND, Viewer, Redo),
@@ -765,7 +763,7 @@ mod tests {
         assert_eq!(lookup(ch('g'), M::NONE, Cull), None);
         assert_eq!(lookup(ch('a'), M::NONE, Cull), Some(AcceptSuggestion));
         assert_eq!(lookup(ch('a'), M::NONE, Grid), None);
-        assert_eq!(lookup(ch('z'), M::COMMAND, Cull), Some(UndoBursts));
+        assert_eq!(lookup(ch('z'), M::COMMAND, Cull), Some(UndoChange));
         assert_eq!(
             lookup(named(Named::ArrowDown), M::NONE, Cull),
             Some(NextBurst)

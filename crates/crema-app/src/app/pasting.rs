@@ -1,5 +1,4 @@
-//! Copy Edits, Paste Edits, Paste Special (pick the sections), and Paste Most Recent Edit,
-//! and undoing the last paste as a whole.
+//! Copy Edits, Paste Edits, Paste Special (pick the sections), and Paste Most Recent Edit.
 
 use crema_core::{AssetId, EditParams};
 
@@ -26,9 +25,9 @@ pub struct PasteSheet {
 /// One picture a paste changed, and its edits on both sides of it.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Pasted {
-    id: AssetId,
-    before: EditParams,
-    after: EditParams,
+    pub(super) id: AssetId,
+    pub(super) before: EditParams,
+    pub(super) after: EditParams,
 }
 
 /// What plain Paste carries: everything but crop, rotation, and masks, which belong to what
@@ -213,52 +212,12 @@ impl App {
             pictures(pasted.len()),
             keymap::chord(KeySpec::Char('z'), Mods::COMMAND),
         );
-        self.last_paste = pasted;
+        self.keep_paste(pasted);
         Some(words)
-    }
-
-    /// Puts back what the last paste replaced, except where the edits changed again since.
-    /// Pictures outside the open folder wait for an undo there.
-    pub(super) fn undo_paste(&mut self) -> Vec<Effect> {
-        let pasted = std::mem::take(&mut self.last_paste);
-        if pasted.is_empty() {
-            self.tell(Severity::Info, "Nothing to undo");
-            return Vec::new();
-        }
-        let mut effects = Vec::new();
-        let (mut undone, mut changed) = (0, 0);
-        for paste in pasted {
-            match self.library.meta(paste.id).map(|m| &m.edits) {
-                None => self.last_paste.push(paste),
-                Some(edits) if *edits == paste.before => {}
-                Some(edits)
-                    if *edits != paste.after || self.saves.edits_locked(paste.id).is_some() =>
-                {
-                    changed += 1;
-                }
-                Some(_) => {
-                    undone += 1;
-                    effects.extend(self.save_edits(paste.id, paste.before));
-                }
-            }
-        }
-        let mut words = match undone {
-            0 => "Nothing to undo".to_owned(),
-            _ => format!("Paste undone on {}", pictures(undone)),
-        };
-        if changed > 0 {
-            words += &format!("; {} edited since left alone", thousands(changed));
-        }
-        if !self.last_paste.is_empty() {
-            let away = thousands(self.last_paste.len());
-            words += &format!("; {away} not in this folder");
-        }
-        self.tell(Severity::Info, words);
-        effects
     }
 }
 
-fn pictures(count: usize) -> String {
+pub(super) fn pictures(count: usize) -> String {
     match count {
         1 => "1 picture".into(),
         _ => format!("{} pictures", thousands(count)),

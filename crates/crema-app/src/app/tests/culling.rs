@@ -236,7 +236,7 @@ fn the_suggested_frame_is_picked_and_the_rest_rejected_with_one_key_and_one_undo
     );
     h.key("cmd+z");
     assert_eq!(flags(&h), [Flag::None; 6], "one step takes all three back");
-    assert!(!h.app.culling.can_undo());
+    assert!(!h.app.can_undo_here());
 }
 
 #[test]
@@ -272,6 +272,117 @@ fn undo_goes_back_one_step_at_a_time_in_the_order_they_were_taken() {
     let written = h.writes.len();
     h.key("cmd+z");
     assert_eq!(h.writes.len(), written, "nothing left to undo");
+}
+
+#[test]
+fn undo_leaves_a_rating_given_later_and_a_flag_changed_since() {
+    let mut h = bursting(two_bursts());
+    h.key("Right");
+    h.key("a");
+    h.key("Enter");
+    h.key("5");
+    h.key("Escape");
+    h.key("Left");
+    h.key("Enter");
+    h.key("p");
+    h.key("Escape");
+    h.key("cmd+z");
+    assert_eq!(h.meta("b.jpg").flag, Flag::None);
+    assert_eq!(h.meta("b.jpg").rating.stars(), 5, "given in the viewer");
+    assert_eq!(h.meta("a.jpg").flag, Flag::Picked, "picked in the viewer");
+    assert_eq!(h.meta("c.jpg").flag, Flag::None);
+    assert_eq!(
+        h.app.notice_words(),
+        Some("Flag undone on 2 pictures; 1 edited since left alone")
+    );
+    h.flush_writes();
+    let id = h.id("b.jpg");
+    let saved = xmp::read(h.app.library.asset(id).unwrap()).unwrap();
+    assert_eq!(saved.rating.stars(), 5);
+    assert_eq!(saved.flag, Flag::None);
+}
+
+#[test]
+fn undoing_a_rating_does_not_touch_the_flag_given_after_it() {
+    let mut h = bursting(two_bursts());
+    h.key("3");
+    h.key("Enter");
+    h.key("p");
+    h.key("Escape");
+    h.key("cmd+z");
+    assert_eq!(h.meta("a.jpg").rating.stars(), 0);
+    assert_eq!(h.meta("a.jpg").flag, Flag::Picked);
+    assert_eq!(h.app.notice_words(), Some("Rating undone on 1 picture"));
+}
+
+#[test]
+fn what_was_done_on_the_page_can_be_undone_from_the_grid_in_order_with_a_paste() {
+    let mut h = Harness::generated(&NAMES);
+    h.view("f.jpg");
+    h.send(Message::SetKnob(Knob::Exposure, 1.0));
+    h.key("shift+cmd+c");
+    h.key("Escape");
+    h.key("cmd+d");
+    h.key("g");
+    tell(&mut h, two_bursts());
+    h.key("a");
+    h.key("Down");
+    h.key("p");
+    h.key("Escape");
+    assert!(matches!(h.app.route, Route::Grid));
+    h.click(0, Mods::NONE);
+    h.key("shift+cmd+v");
+    let exposure = |h: &Harness| h.meta("a.jpg").edits.tone.params.exposure_ev;
+    assert_eq!(exposure(&h), 1.0);
+
+    h.key("cmd+z");
+    assert_eq!(exposure(&h), 0.0, "the paste came last");
+    assert_eq!(h.app.notice_words(), Some("Paste undone on 1 picture"));
+    assert_eq!(h.meta("d.jpg").flag, Flag::Picked);
+    h.key("cmd+z");
+    assert_eq!(h.meta("d.jpg").flag, Flag::None);
+    assert_eq!(h.meta("b.jpg").flag, Flag::Picked);
+    h.key("cmd+z");
+    assert_eq!(flags(&h), [Flag::None; 6]);
+    assert_eq!(h.app.notice_words(), Some("Flag undone on 3 pictures"));
+    h.key("cmd+z");
+    assert_eq!(h.app.notice_words(), Some("Nothing to undo"));
+}
+
+#[test]
+fn undo_on_the_page_does_not_reach_a_paste_made_in_the_grid() {
+    let mut h = Harness::generated(&NAMES);
+    h.view("f.jpg");
+    h.send(Message::SetKnob(Knob::Exposure, 1.0));
+    h.key("shift+cmd+c");
+    h.key("Escape");
+    h.click(0, Mods::NONE);
+    h.key("shift+cmd+v");
+    h.key("cmd+d");
+    h.key("g");
+    tell(&mut h, two_bursts());
+    h.key("cmd+z");
+    assert_eq!(h.meta("a.jpg").edits.tone.params.exposure_ev, 1.0);
+    let words = h.app.notice_words().unwrap();
+    assert!(words.contains("Undo it in the grid"), "{words}");
+    h.key("Escape");
+    h.key("cmd+z");
+    assert_eq!(h.meta("a.jpg").edits.tone.params.exposure_ev, 0.0);
+}
+
+#[test]
+fn undo_after_a_frame_of_the_step_went_to_the_trash_puts_the_others_back() {
+    let mut h = bursting(two_bursts());
+    h.key("a");
+    trash(&mut h);
+    h.key("cmd+z");
+    assert_eq!(
+        h.app.notice_words(),
+        Some("Flag undone on 2 pictures"),
+        "a trashed photo does not wait for its folder"
+    );
+    assert_eq!(h.meta("b.jpg").flag, Flag::None);
+    assert_eq!(h.meta("c.jpg").flag, Flag::None);
 }
 
 /// Nothing on the page has the keyboard, and no key changes, opens, or trashes a photo.
@@ -471,7 +582,7 @@ fn assert_refused(h: &mut Harness, why: &str) {
     let words = h.app.notice_words().unwrap();
     assert!(words.starts_with("Nothing was changed"), "{words}");
     assert!(words.contains(why), "{words}");
-    assert!(!h.app.culling.can_undo());
+    assert!(!h.app.can_undo_here());
 }
 
 #[test]
