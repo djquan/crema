@@ -6,9 +6,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use crema_core::{Asset, EditParams, Flag, KeywordPath, Rating};
+use crema_core::{Asset, EditParams, Flag, Rating};
+use crema_io::FileStamp;
 use crema_io::xmp::{self, Sidecar, SidecarChange};
 use serde::{Deserialize, Serialize};
 
@@ -26,29 +27,14 @@ const MOST_PASSED: usize = 32;
 /// How long after a change was noted a write of it may still land, in microseconds.
 const LANDING: u64 = 10_000_000;
 
+/// Set in the ids of the changes made in this session, which the app numbers from one before
+/// it knows what the journal holds.
+const FRESH: u64 = 1 << 63;
+
 const KEEP: u8 = b'K';
 const DONE: u8 = b'D';
 /// A record that was struck out where it stood.
 const VOID: u8 = b'V';
-
-/// By what a photo's file is known again after a restart. Another photo may take its name, as
-/// on a memory card used again.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FileStamp {
-    /// When it was last written.
-    pub modified: SystemTime,
-    pub size: u64,
-}
-
-impl FileStamp {
-    pub fn read(photo: &Path) -> io::Result<FileStamp> {
-        let file = fs::metadata(photo)?;
-        Ok(FileStamp {
-            modified: file.modified()?,
-            size: file.len(),
-        })
-    }
-}
 
 /// A change to one photo that its sidecar is not known to hold.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -65,14 +51,14 @@ pub struct Kept {
     /// The photo's edits were changed again after the session that made this one, so these
     /// are only offered.
     pub overtaken: bool,
-    pub past: Past,
+    past: Past,
     pub change: SidecarChange,
 }
 
 /// What the properties of a change held before it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct Past {
+struct Past {
     /// Each property as it was before Crema changed it.
     first: Values,
     /// What Crema gave them on the way, the newest last. A write of one of these may have been
@@ -90,12 +76,12 @@ struct Values {
 }
 
 impl Values {
-    fn of(change: &SidecarChange) -> io::Result<Values> {
-        Ok(Values {
+    fn of(change: &SidecarChange) -> Values {
+        Values {
             rating: change.rating,
             flag: change.flag,
-            edits: change.edits.as_ref().map(hash).transpose()?,
-        })
+            edits: change.edits.as_ref().and_then(|edits| hash(edits).ok()),
+        }
     }
 }
 
@@ -146,10 +132,64 @@ impl Past {
 }
 
 impl Kept {
-    pub fn file(&self) -> FileStamp {
-        FileStamp {
-            modified: UNIX_EPOCH + Duration::from_micros(self.modified),
-            size: self.size,
+    /// Nothing yet about `photo`, as the `n`th change of this session.
+    pub fn new(n: u64, photo: PathBuf) -> Kept {
+        Kept {
+            id: FRESH | n,
+            photo,
+            modified: 0,
+            size: 0,
+            noted: 0,
+            overtaken: false,
+            past: Past::default(),
+            change: SidecarChange::default(),
+        }
+    }
+
+    /// Says which file the photo is.
+    pub fn set_file(&mut self, file: FileStamp) {
+        (self.modified, self.size) = (micros(file.modified), file.size);
+    }
+
+    /// Whether `file` is the photo this is for, as it was then.
+    pub fn is_of(&self, file: FileStamp) -> bool {
+        (self.modified, self.size) == (micros(file.modified), file.size)
+    }
+
+    /// Takes in that `change` was made now to properties that held `was`.
+    pub fn add(&mut self, was: &SidecarChange, change: SidecarChange) {
+        self.past.take(Values::of(was));
+        self.change = std::mem::take(&mut self.change).then(change);
+        self.noted = micros(SystemTime::now());
+        self.overtaken = false;
+    }
+
+    /// Takes in another change to the same photo, which wins where both set something.
+    pub fn absorb(&mut self, other: Kept) {
+        self.past.join(other.past);
+        self.change = std::mem::take(&mut self.change).then(other.change);
+    }
+
+    /// Takes out `part`, which is in this change, as the `n`th change of this session.
+    pub fn split(&mut self, n: u64, part: SidecarChange) -> Kept {
+        self.change.drop_what(&part);
+        Kept {
+            id: FRESH | n,
+            change: part,
+            ..self.clone()
+        }
+    }
+
+    /// Takes in that Crema saved the photo's sidecar, which holds this now, and that all of the
+    /// change is newer or the same. Another value there from now on is somebody else's.
+    pub fn saw(&mut self, rating: Rating, flag: Flag, edits: Option<&EditParams>) {
+        let first = &mut self.past.first;
+        first.rating = first.rating.and(Some(rating));
+        first.flag = first.flag.and(Some(flag));
+        if first.edits.is_some()
+            && let Some(edits) = edits.and_then(|edits| hash(edits).ok())
+        {
+            first.edits = Some(edits);
         }
     }
 
@@ -157,30 +197,28 @@ impl Kept {
     /// that changed anything. Edits stay, as nobody has seen these, but are marked.
     pub fn overtake(&mut self, newer: &SidecarChange) -> bool {
         let before = (self.change.clone(), self.overtaken);
-        if newer.rating.is_some() {
-            self.change.rating = None;
-        }
-        if newer.flag.is_some() {
-            self.change.flag = None;
-        }
-        let decided =
-            |k: &KeywordPath| newer.keywords.add.contains(k) || newer.keywords.remove.contains(k);
-        self.change.keywords.add.retain(|k| !decided(k));
-        self.change.keywords.remove.retain(|k| !decided(k));
+        let edits = self.change.edits.take();
+        self.change.drop_what(newer);
+        self.change.edits = edits;
         self.overtaken |= newer.edits.is_some() && self.change.edits.is_some();
         before != (self.change.clone(), self.overtaken)
     }
 
-    /// Whether every property `change` sets still holds a value from before it, in a sidecar
-    /// written at `written`.
-    fn untouched(&self, now: &Sidecar, written: Option<SystemTime>) -> io::Result<bool> {
+    /// Whether every property `change` sets still holds a value from before it, or the same, in
+    /// a sidecar written at `written`, whose edits are `None` if they cannot be read.
+    pub fn untouched(
+        &self,
+        rating: Rating,
+        flag: Flag,
+        edits: Option<&EditParams>,
+        written: Option<SystemTime>,
+    ) -> io::Result<bool> {
         let passing = written.is_none_or(|at| micros(at) <= self.noted.saturating_add(LANDING));
-        let edits = match &now.edits {
-            Ok(edits) if self.change.edits.is_some() => Some(hash(edits)?),
+        let hashed = match edits {
+            Some(edits) if self.change.edits.is_some() => Some(hash(edits)?),
             _ => None,
         };
-        let rating = Some(now.rating);
-        let flag = Some(now.flag);
+        let (rating, flag) = (Some(rating), Some(flag));
         Ok((self.change.rating.is_none()
             || self.change.rating == rating
             || self.past.holds(&rating, passing, |v| &v.rating))
@@ -188,8 +226,8 @@ impl Kept {
                 || self.change.flag == flag
                 || self.past.holds(&flag, passing, |v| &v.flag))
             && (self.change.edits.is_none()
-                || self.change.edits.as_ref() == now.edits.as_ref().ok()
-                || self.past.holds(&edits, passing, |v| &v.edits)))
+                || self.change.edits.as_ref() == edits
+                || self.past.holds(&hashed, passing, |v| &v.edits)))
     }
 }
 
@@ -198,34 +236,12 @@ fn micros(time: SystemTime) -> u64 {
         .map_or(0, |since| since.as_micros() as u64)
 }
 
-/// Unsaved work, as the app knows it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Unsaved {
-    pub photo: PathBuf,
-    pub file: FileStamp,
-    /// What was known of its past already, for a change taken over from an earlier session.
-    pub past: Past,
-    /// What the properties just changed held before.
-    pub was: SidecarChange,
-    /// Everything about the photo that is not saved.
-    pub change: SidecarChange,
-}
-
 /// What the app tells the journal.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Note {
-    /// A photo has this unsaved. A later note about the photo takes its place.
-    Keep(Box<Unsaved>),
-    /// Nothing noted for this photo since the journal was opened is unsaved any more.
-    Saved(PathBuf),
-    /// What was noted for this photo cannot go to the file that has its name now. It is like
-    /// one found on opening from here on.
-    Stranded(PathBuf),
-    /// The same for its edits alone, which its sidecar must not be given.
-    StrandedEdits(PathBuf),
-    /// A change found on opening is now this.
-    Amend(Box<Kept>),
-    /// A change found on opening is settled.
+    /// This is not saved. It takes the place of what was noted with its id.
+    Keep(Box<Kept>),
+    /// The change with this id is saved, or not wanted any more.
     Settled(u64),
 }
 
@@ -241,13 +257,13 @@ pub struct Journal {
     behind: BTreeSet<u64>,
     /// The file may lack something else that was written.
     distrusted: bool,
-    /// The entry of each photo changed since the journal was opened.
-    ours: HashMap<PathBuf, u64>,
-    next_id: u64,
+    /// What the ids of this session are counted from, past all that the file has a record of,
+    /// also of what was settled since: a record written over an old one stands before those that
+    /// settle that.
+    base: u64,
     aside: Option<PathBuf>,
-    stranded: Vec<Kept>,
-    /// Photos whose newest change is larger than a record can be.
-    refused: BTreeSet<PathBuf>,
+    /// The changes that are larger than a record can be, with their photos.
+    refused: BTreeMap<u64, PathBuf>,
     /// Something was added since the file was last synced.
     unsynced: bool,
     /// The size at which the file is next looked at for waste.
@@ -289,15 +305,13 @@ impl Journal {
         let mut journal = Journal {
             path,
             log,
-            next_id: live.last_key_value().map_or(1, |(id, _)| id + 1),
+            base: places.keys().max().copied().unwrap_or(0),
             live,
             places,
             behind: BTreeSet::new(),
             distrusted: false,
-            ours: HashMap::new(),
             aside: None,
-            stranded: Vec::new(),
-            refused: BTreeSet::new(),
+            refused: BTreeMap::new(),
             unsynced: false,
             roomy: ROOMY,
             _lock: lock,
@@ -314,11 +328,6 @@ impl Journal {
         self.aside.take()
     }
 
-    /// What was [`Note::Stranded`] or [`Note::StrandedEdits`], once.
-    pub fn take_stranded(&mut self) -> Vec<Kept> {
-        std::mem::take(&mut self.stranded)
-    }
-
     /// Takes `notes` down. They outlive Crema from here on, and the computer once
     /// [`Journal::unsynced`] is synced. On an error nothing is forgotten, and the next call
     /// that works writes what this one could not, also one without notes.
@@ -332,7 +341,7 @@ impl Journal {
             }
         }
         self.write(records)?;
-        if let Some(photo) = self.refused.first() {
+        if let Some(photo) = self.refused.values().next() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("{} has more edits than fit", photo.display()),
@@ -344,83 +353,33 @@ impl Journal {
     /// Changes what is live by `note`, and returns the record that says so.
     fn take(&mut self, note: Note) -> io::Result<Option<(u64, Vec<u8>)>> {
         Ok(match note {
-            Note::Keep(unsaved) => {
-                let photo = unsaved.photo.clone();
-                let kept = self.keep(*unsaved)?;
+            Note::Keep(mut kept) => {
+                kept.id = self.stored(kept.id);
                 let record = keep_record(&kept)?;
                 if record.len() > MOST_RECORD {
-                    self.refused.insert(photo);
+                    self.refused.insert(kept.id, kept.photo);
                     return Ok(None);
                 }
-                self.refused.remove(&photo);
+                self.refused.remove(&kept.id);
                 let id = kept.id;
-                self.live.insert(id, kept);
+                self.live.insert(id, *kept);
                 Some((id, record))
             }
-            Note::Saved(photo) => {
-                self.refused.remove(&photo);
-                self.ours.remove(&photo).map(|id| {
-                    self.live.remove(&id);
-                    (id, done_record(id))
-                })
+            Note::Settled(id) => {
+                let id = self.stored(id);
+                self.refused.remove(&id);
+                self.live.remove(&id).map(|_| (id, done_record(id)))
             }
-            Note::Stranded(photo) => {
-                let id = self.ours.remove(&photo);
-                let kept = id.and_then(|id| self.live.get(&id));
-                self.stranded.extend(kept.cloned());
-                None
-            }
-            Note::StrandedEdits(photo) => {
-                let noted = self.ours.get(&photo).and_then(|id| self.live.get(id));
-                let Some(mut kept) = noted.cloned() else {
-                    return Ok(None);
-                };
-                kept.change = SidecarChange {
-                    edits: kept.change.edits,
-                    ..SidecarChange::default()
-                };
-                kept.id = self.next_id;
-                self.next_id += 1;
-                let record = keep_record(&kept)?;
-                self.stranded.push(kept.clone());
-                self.live.insert(kept.id, kept.clone());
-                Some((kept.id, record))
-            }
-            Note::Amend(kept) => match self.live.get_mut(&kept.id) {
-                Some(live) => {
-                    let record = keep_record(&kept)?;
-                    *live = *kept;
-                    Some((live.id, record))
-                }
-                None => None,
-            },
-            Note::Settled(id) => self.live.remove(&id).map(|_| (id, done_record(id))),
         })
     }
 
-    fn keep(&mut self, unsaved: Unsaved) -> io::Result<Kept> {
-        let was = Values::of(&unsaved.was)?;
-        let id = *self.ours.entry(unsaved.photo.clone()).or_insert_with(|| {
-            self.next_id += 1;
-            self.next_id - 1
-        });
-        let mut past = self
-            .live
-            .get(&id)
-            .map(|kept| kept.past.clone())
-            .unwrap_or_default();
-        past.join(unsaved.past);
-        past.take(was);
-        Ok(Kept {
-            id,
-            photo: unsaved.photo,
-            modified: micros(unsaved.file.modified),
-            size: unsaved.file.size,
-            noted: micros(SystemTime::now()),
-            overtaken: false,
-            past,
-            change: unsaved.change,
-        })
+    /// The id in the file for one the app uses.
+    fn stored(&self, id: u64) -> u64 {
+        if id & FRESH == 0 {
+            id
+        } else {
+            self.base + (id & !FRESH)
+        }
     }
 
     fn write(&mut self, records: Vec<(u64, Vec<u8>)>) -> io::Result<()> {
@@ -698,7 +657,7 @@ pub struct Current {
 /// What can be done with a kept change now.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Verdict {
-    /// The sidecar has it.
+    /// The photo is the same file, and its sidecar has it.
     Saved,
     /// Nothing else changed these properties since, so it can be saved.
     Ready(Box<Current>),
@@ -741,8 +700,7 @@ fn look(kept: &Kept, assets: &[Asset]) -> Result<Verdict, String> {
             "a RAW with its name joined it, and edits of the one do not fit the other".into(),
         );
     }
-    let one_file = FileStamp::read(&kept.photo)
-        .is_ok_and(|now| micros(now.modified) == kept.modified && now.size == kept.size);
+    let one_file = FileStamp::read(&kept.photo).is_ok_and(|now| kept.is_of(now));
     let file = FileStamp::read(asset.primary().path()).map_err(|e| e.to_string())?;
     // Taken before the sidecar is read, so a write in between makes the next reread see it.
     let sidecar_mtime = fs::metadata(asset.sidecar_path())
@@ -754,11 +712,17 @@ fn look(kept: &Kept, assets: &[Asset]) -> Result<Verdict, String> {
     {
         return Err(lock.to_string());
     }
-    if sidecar.clone().with(&kept.change) == sidecar {
+    // Another photo of its name may be rated the same.
+    if one_file && sidecar.clone().with(&kept.change) == sidecar {
         return Ok(Verdict::Saved);
     }
     let untouched = kept
-        .untouched(&sidecar, sidecar_mtime)
+        .untouched(
+            sidecar.rating,
+            sidecar.flag,
+            sidecar.edits.as_ref().ok(),
+            sidecar_mtime,
+        )
         .map_err(|e| e.to_string())?;
     let ready = !joined && !kept.overtaken && untouched && one_file;
     let current = Box::new(Current {
@@ -782,17 +746,13 @@ mod tests {
     fn tagged(n: usize) -> Note {
         let mut change = SidecarChange::default();
         let long = format!("{n}{}", "a".repeat(5000));
-        change.keywords.add.extend(KeywordPath::parse(&long));
-        Note::Keep(Box::new(Unsaved {
-            photo: format!("/p/{n}.jpg").into(),
-            file: FileStamp {
-                modified: UNIX_EPOCH,
-                size: 0,
-            },
-            past: Past::default(),
-            was: SidecarChange::default(),
-            change,
-        }))
+        change
+            .keywords
+            .add
+            .extend(crema_core::KeywordPath::parse(&long));
+        let mut kept = Kept::new(n as u64, format!("/p/{n}.jpg").into());
+        kept.add(&SidecarChange::default(), change);
+        Note::Keep(Box::new(kept))
     }
 
     #[test]
@@ -811,12 +771,26 @@ mod tests {
         assert!(size() > MOST_BYTES / 2 && size() <= MOST_BYTES);
 
         // Once others are saved there is room for it.
-        let saved = |n: usize| Note::Saved(format!("/p/{n}.jpg").into());
+        let saved = |n: u64| Note::Settled(FRESH | n);
         journal.note(vec![saved(1), saved(2)]).unwrap();
         drop(journal);
         let opened = Journal::open(&folder.0).unwrap();
         let ids: Vec<&Path> = opened.found.iter().map(|k| k.photo.as_path()).collect();
         assert_eq!(ids.len(), refused - 1);
         assert!(ids.contains(&Path::new(&format!("/p/{refused}.jpg"))));
+    }
+
+    #[test]
+    fn a_number_that_no_journal_gives_out_is_not_taken_from_a_file() {
+        let folder = Folder::new("journal-number");
+        let kept = Kept::new(1, "/p/a.jpg".into());
+        let records = [keep_record(&kept)];
+        Log::replace(&folder.0.join("recovery.log"), MAGIC, records).unwrap();
+        let mut opened = Journal::open(&folder.0).unwrap();
+        assert_eq!(opened.found, []);
+        assert!(opened.journal.take_aside().is_some());
+        opened.journal.note(vec![tagged(1), tagged(2)]).unwrap();
+        drop(opened);
+        assert_eq!(Journal::open(&folder.0).unwrap().found.len(), 2);
     }
 }

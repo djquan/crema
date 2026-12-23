@@ -690,7 +690,7 @@ fn exposure_on_disk(h: &Harness) -> f32 {
 }
 
 #[test]
-fn a_pair_rated_now_is_not_overruled_by_the_old_rating_of_its_jpeg() {
+fn a_pair_rated_now_is_not_overruled_by_a_rating_that_waits_for_a_jpeg_of_its_name() {
     let h = rated(&["a.jpg"], "4");
     fs::write(h.path("a.arw"), b"not a real raw").unwrap();
     let mut h = h.crash_and_hold();
@@ -699,7 +699,9 @@ fn a_pair_rated_now_is_not_overruled_by_the_old_rating_of_its_jpeg() {
     h.look();
     h.flush_writes();
     assert_eq!(h.meta("a.arw").rating.stars(), 1);
-    assert!(h.app.recovering().is_empty());
+    // Nothing says whether the JPEG of the pair is the one that was rated.
+    let rows = h.app.recovering().rows();
+    assert!(rows.len() == 1 && rows[0].usable, "{rows:?}");
 }
 
 /// `n` folders with a photo each, all rated.
@@ -941,17 +943,10 @@ fn many_changes_of_one_folder_come_back_in_one_go() {
     let photo = |n: usize| PathBuf::from(format!("/big/IMG_{n:05}.jpg"));
     let data = TempDir::new("many-kept");
     let mut journal = Journal::open(data.path()).unwrap().journal;
-    let notes = (0..MANY).map(|n| {
-        Note::Keep(Box::new(crema_library::Unsaved {
-            photo: photo(n),
-            file: FileStamp {
-                modified: SystemTime::UNIX_EPOCH,
-                size: 0,
-            },
-            past: Default::default(),
-            was: stars(0),
-            change: stars(4),
-        }))
+    let notes = (1..).zip(0..MANY).map(|(id, n)| {
+        let mut kept = Kept::new(id, photo(n));
+        kept.add(&stars(0), stars(4));
+        Note::Keep(Box::new(kept))
     });
     journal.note(notes.collect()).unwrap();
     drop(journal);
@@ -1273,21 +1268,11 @@ fn a_rating_waits_for_its_own_photo_where_the_journal_cannot_take_it() {
     h.send(recording(Err("the disk is full")));
     retry(&mut h);
     assert_eq!(on_disk(&h, "a.jpg").rating.stars(), 0);
-    let failure = h.app.saves().failure(h.id("a.jpg"));
-    assert_eq!(failure, Some("another file has its name now"));
-}
-
-#[test]
-fn a_rating_given_to_a_photo_that_was_written_again_is_saved() {
-    let mut h = Harness::generated(&["a.jpg"]);
-    h.send(Message::CellPressed(h.id("a.jpg")));
-    let red = image::RgbImage::from_pixel(64, 64, image::Rgb([200, 0, 0]));
-    red.save(h.path("a.jpg")).unwrap();
-    h.key("5");
-    h.send(Message::Refresh);
-    h.flush_writes();
-    assert_eq!(on_disk(&h, "a.jpg").rating.stars(), 5, "the person sees it");
-    assert_eq!(what_waits(&h), [""; 0]);
+    assert_eq!(what_waits(&h), ["Rating"]);
+    h.send(Message::Closing);
+    h.send(recording(Err("the disk is full")));
+    assert_eq!(h.exits, 0, "it is nowhere but in memory");
+    assert_eq!(h.app.dialog, Some(Dialog::Unsaved));
 }
 
 #[test]
@@ -1302,6 +1287,536 @@ fn a_change_the_person_chose_to_use_is_not_asked_about_again() {
     assert_eq!(h.app.dialog, None);
     h.flush_writes();
     assert_eq!(on_disk(&h, "a.jpg").rating.stars(), 4);
+}
+
+#[test]
+fn older_edits_the_person_chose_over_newer_ones_are_not_asked_about_again() {
+    let mut h = Harness::generated(&["a.jpg"]);
+    edit(&mut h, "a.jpg", Knob::Exposure, 0.5);
+    let mut h = h.crash_and_hold();
+    edit(&mut h, "a.jpg", Knob::Exposure, 0.9);
+    h.flush_writes();
+    h.look();
+    assert_eq!(h.app.dialog, Some(Dialog::Recovered));
+    h.send(Message::Recovered(Choice::UseAll));
+    assert_eq!(exposure(&h, "a.jpg"), 0.5);
+    let mut h = h.crash();
+    assert_eq!(h.app.dialog, None);
+    h.flush_writes();
+    assert_eq!(on_disk(&h, "a.jpg").edits, Ok(exposed(0.5).edits.unwrap()));
+}
+
+#[test]
+fn edits_that_were_locked_out_are_saved_when_the_sidecar_is_as_it_was() {
+    let mut h = Harness::generated(&["a.jpg"]);
+    edit(&mut h, "a.jpg", Knob::Exposure, 0.5);
+    lock_edits(&h, "a.jpg");
+    h.flush_writes();
+    assert_eq!(what_waits(&h), ["Edits"]);
+    fs::remove_file(h.path("a.jpg.xmp")).unwrap();
+    h.send(Message::WindowFocused);
+    h.flush_writes();
+    assert_eq!(h.app.dialog, None);
+    assert_eq!(on_disk(&h, "a.jpg").edits, Ok(exposed(0.5).edits.unwrap()));
+    assert_eq!(what_waits(&h), [""; 0]);
+}
+
+#[test]
+fn a_change_whose_photo_is_back_is_saved_also_when_a_refresh_shows_that_photo_first() {
+    let h = rated(&["a.jpg"], "5");
+    let away = h.dir.path().with_extension("away");
+    fs::rename(h.path("a.jpg"), &away).unwrap();
+    picture(&h, 200);
+    let mut h = h.crash_and_hold();
+    fs::rename(&away, h.path("a.jpg")).unwrap();
+    h.rereads = Some(Vec::new());
+    h.look();
+    assert_eq!(h.rereads.take().unwrap().len(), 1, "the window is behind");
+    // The answer of that comes too late.
+    h.send(Message::Refresh);
+    h.flush_writes();
+    assert_eq!(on_disk(&h, "a.jpg").rating.stars(), 5);
+    assert_eq!(what_waits(&h), [""; 0]);
+}
+
+/// Rates a.jpg `key` while its sidecar cannot be written.
+fn rate_and_fail(h: &mut Harness, key: &str) {
+    h.send(Message::CellPressed(h.id("a.jpg")));
+    block_writes(h, true);
+    h.key(key);
+    h.flush_writes();
+    block_writes(h, false);
+    assert!(h.app.saves().failure(h.id("a.jpg")).is_some());
+}
+
+#[test]
+fn a_recovered_flag_used_on_a_new_photo_does_not_take_the_rating_of_the_old_one_along() {
+    let mut h = rated(&["a.jpg"], "p").crash_and_hold();
+    rate_and_fail(&mut h, "5");
+    picture(&h, 200);
+    h.look();
+    assert_eq!(what_waits(&h), ["Flag"]);
+    h.send(Message::Recovered(Choice::UseAll));
+    h.flush_writes();
+    let sidecar = on_disk(&h, "a.jpg");
+    assert_eq!(sidecar.flag, Flag::Picked, "it was asked for");
+    assert_eq!(sidecar.rating.stars(), 0);
+    assert_eq!(what_waits(&h), ["Rating"]);
+}
+
+#[test]
+fn a_rating_decided_before_the_journal_was_read_leaves_one_that_is_for_another_photo() {
+    let dir = TempDir::new("unread");
+    image::RgbImage::new(8, 8)
+        .save(dir.path().join("a.jpg"))
+        .unwrap();
+    let mut h = Harness::unread(dir);
+    rate_and_fail(&mut h, "5");
+    picture(&h, 200);
+    h.send(Message::Refresh);
+    while h.app.dialog.is_some() {
+        h.key("Escape");
+    }
+    h.send(Message::CellPressed(h.id("a.jpg")));
+    h.key("3");
+    h.flush_writes();
+    h.send(Message::Journal(journaler::Heard::Found(Vec::new())));
+    assert_eq!(what_waits(&h), ["Rating"]);
+    assert_eq!(on_disk(&h, "a.jpg").rating.stars(), 3);
+}
+
+/// What the last session left in the journal, which this one has not read yet.
+fn before_the_journal_is_read(h: Harness) -> (Harness, Vec<Kept>) {
+    let mut h = h.crash_and_hold();
+    let found = h.looks.take().unwrap().concat();
+    let dir = std::mem::replace(&mut h.dir, TempDir::new("unused"));
+    drop(h);
+    (Harness::unread(dir), found)
+}
+
+fn rate(h: &mut Harness, key: &str) {
+    h.send(Message::CellPressed(h.id("a.jpg")));
+    h.key(key);
+    h.flush_writes();
+}
+
+#[test]
+fn a_rating_given_before_the_journal_was_read_leaves_what_it_has_for_the_photo_before() {
+    let h = rated(&["a.jpg"], "4");
+    picture(&h, 200);
+    let (mut h, found) = before_the_journal_is_read(h);
+    rate(&mut h, "1");
+    h.send(Message::Journal(journaler::Heard::Found(found)));
+    assert_eq!(what_waits(&h), ["Rating"]);
+    assert_eq!(on_disk(&h, "a.jpg").rating.stars(), 1);
+}
+
+#[test]
+fn of_two_photos_of_one_name_rated_before_the_journal_was_read_each_has_its_last_word() {
+    let (mut h, found) = before_the_journal_is_read(rated(&["a.jpg"], "4"));
+    fs::rename(h.path("a.jpg"), h.path("first.txt")).unwrap();
+    picture(&h, 200);
+    h.send(Message::Refresh);
+    rate(&mut h, "2");
+    fs::rename(h.path("first.txt"), h.path("a.jpg")).unwrap();
+    fs::remove_file(h.path("a.jpg.xmp")).unwrap();
+    h.send(Message::Refresh);
+    rate(&mut h, "1");
+    h.send(Message::Journal(journaler::Heard::Found(found)));
+    assert_eq!(what_waits(&h), [""; 0]);
+    assert!(h.app.recovering().is_empty());
+    assert_eq!(on_disk(&h, "a.jpg").rating.stars(), 1);
+}
+
+#[test]
+fn a_recovered_rating_is_asked_about_when_another_app_rates_the_photo_right_after_the_look() {
+    let mut h = rated(&["a.jpg"], "4").crash();
+    assert_eq!(h.writes.len(), 1, "it is on its way");
+    elsewhere(&h, "a.jpg", stars(2));
+    h.flush_writes();
+    assert_eq!(on_disk(&h, "a.jpg").rating.stars(), 2);
+    assert_eq!(what_waits(&h), ["Rating"]);
+}
+
+#[test]
+fn a_photo_that_is_replaced_between_the_reread_and_the_write_does_not_get_the_rating() {
+    let mut h = Harness::generated(&["a.jpg"]);
+    h.send(Message::CellPressed(h.id("a.jpg")));
+    h.key("5");
+    h.send(Message::Refresh);
+    picture(&h, 200);
+    block_writes(&h, true);
+    h.flush_writes();
+    block_writes(&h, false);
+    h.send(Message::WindowFocused);
+    assert_eq!(what_waits(&h), ["Rating"]);
+    h.flush_writes();
+    assert_eq!(on_disk(&h, "a.jpg").rating.stars(), 0);
+}
+
+#[test]
+fn a_rating_given_before_the_window_knew_of_the_rewritten_photo_is_asked_about_after_a_crash() {
+    let mut h = Harness::generated(&["a.jpg"]);
+    picture(&h, 200);
+    h.send(Message::CellPressed(h.id("a.jpg")));
+    h.key("5");
+    let mut h = h.crash();
+    assert_eq!(h.app.dialog, Some(Dialog::Recovered));
+    assert_eq!(on_disk(&h, "a.jpg").rating.stars(), 0);
+    h.send(Message::Recovered(Choice::UseAll));
+    h.flush_writes();
+    assert_eq!(on_disk(&h, "a.jpg").rating.stars(), 5);
+}
+
+#[test]
+fn a_rating_given_while_the_folder_is_known_to_be_away_waits_for_its_own_photo() {
+    let mut h = Harness::generated(&NAMES);
+    let away = h.dir.path().with_extension("away");
+    fs::rename(h.dir.path(), &away).unwrap();
+    for (name, key) in [("b.jpg", "4"), ("a.jpg", "5")] {
+        h.send(Message::CellPressed(h.id(name)));
+        h.key(key);
+        h.flush_writes();
+    }
+    fs::rename(&away, h.dir.path()).unwrap();
+    picture(&h, 200);
+    retry(&mut h);
+    assert_eq!(on_disk(&h, "b.jpg").rating.stars(), 4);
+    assert_eq!(on_disk(&h, "a.jpg").rating.stars(), 0);
+    assert_eq!(what_waits(&h), ["Rating"]);
+}
+
+#[test]
+fn a_recovered_flag_shows_beside_the_rating_of_its_photo_not_of_the_one_before() {
+    let mut h = rated(&["a.jpg"], "p").crash_and_hold();
+    h.send(Message::CellPressed(h.id("a.jpg")));
+    h.key("4");
+    h.flush_writes();
+    fs::remove_file(h.path("a.jpg.xmp")).unwrap();
+    picture(&h, 200);
+    h.look();
+    h.send(Message::Recovered(Choice::UseAll));
+    assert_eq!(h.meta("a.jpg").flag, Flag::Picked);
+    assert_eq!(h.meta("a.jpg").rating.stars(), 0);
+}
+
+#[test]
+fn a_quit_does_not_ask_about_what_the_last_session_left_in_the_journal() {
+    let mut h = put_off();
+    assert_eq!(what_waits(&h), ["Rating"]);
+    h.answers = false;
+    h.send(recording(Err("the disk is full")));
+    h.send(Message::Closing);
+    assert_eq!(h.exits, 1, "it is still there");
+}
+
+#[test]
+fn a_quit_names_what_only_memory_has_and_goes_on_once_the_journal_has_it() {
+    let mut h = rated_before_another_came();
+    retry(&mut h);
+    h.key("Escape");
+    h.answers = false;
+    h.send(recording(Err("the disk is full")));
+    h.send(Message::Closing);
+    h.send(recording(Err("the disk is full")));
+    let said = words(&mut h);
+    assert!(said.contains("The photo was changed since"), "{said}");
+    h.answers = true;
+    h.send(Message::Retry);
+    assert_eq!(h.exits, 1, "there is room by now");
+}
+
+#[test]
+fn a_change_that_is_set_apart_does_not_keep_another_photo_out_of_the_trash() {
+    let mut h = Harness::generated(&NAMES);
+    rate_and_fail(&mut h, "5");
+    picture(&h, 200);
+    h.send(Message::CellPressed(h.id("b.jpg")));
+    h.key("3");
+    h.key("cmd+Backspace");
+    h.key("Enter");
+    assert!(h.trash.is_empty(), "it waits for the write");
+    let &(round, _) = h.retries.last().unwrap();
+    h.send(Message::RetryWrites(round));
+    let writes = std::mem::take(&mut h.writes);
+    let of_a = |effect: &Effect| matches!(effect, Effect::Write { id, .. } if *id == h.id("a.jpg"));
+    let (a, b): (Vec<Effect>, Vec<Effect>) = writes.into_iter().partition(of_a);
+    assert_eq!((a.len(), b.len()), (1, 1));
+    h.writes = a;
+    h.flush_writes();
+    h.writes = b;
+    h.flush_writes();
+    assert_eq!(h.trash.len(), 1);
+}
+
+#[test]
+fn a_recovered_rating_does_not_go_to_a_photo_that_took_the_name_after_the_look() {
+    let mut h = rated(&["a.jpg"], "5").crash();
+    assert_eq!(h.meta("a.jpg").rating.stars(), 5, "it is on its way");
+    picture(&h, 200);
+    h.flush_writes();
+    assert_eq!(on_disk(&h, "a.jpg").rating.stars(), 0);
+    assert_eq!(what_waits(&h), ["Rating"]);
+}
+
+#[test]
+fn the_trash_does_not_take_a_rating_that_was_set_apart_for_another_photo() {
+    let mut h = rated_before_another_came();
+    retry(&mut h);
+    assert_eq!(what_waits(&h), ["Rating"]);
+    h.key("Escape");
+    // The 5 is not for the file that is there. The person throws that one away.
+    trashing(&mut h, "a.jpg");
+    let gone = h.trash.remove(0);
+    let gone = gone.iter().map(|photo| (photo.id, Ok(()))).collect();
+    h.send(Message::Trashed(gone));
+    assert_eq!(what_waits(&h), ["Rating"]);
+}
+
+#[test]
+fn edits_made_after_use_take_the_choice_back_also_the_second_time() {
+    let mut h = Harness::generated(&NAMES);
+    edit(&mut h, "a.jpg", Knob::Exposure, 1.5);
+    elsewhere(&h, "a.jpg", exposed(0.3));
+    let mut h = h.crash();
+    h.key("Escape");
+    // The recovered edits are overtaken once.
+    edit(&mut h, "a.jpg", Knob::Exposure, 0.6);
+    h.flush_writes();
+    // The person asks for them. The folder is slow, and the photo is edited meanwhile.
+    h.looks = Some(Vec::new());
+    h.send(Message::Recovered(Choice::UseAll));
+    h.key("Escape");
+    edit(&mut h, "a.jpg", Knob::Exposure, 0.9);
+    h.look();
+    h.flush_writes();
+    assert_eq!(exposure_on_disk(&h), 0.9);
+}
+
+#[test]
+fn a_rating_goes_to_the_photo_the_window_shows() {
+    let mut h = Harness::generated(&["a.jpg"]);
+    picture(&h, 200);
+    h.send(Message::CellPressed(h.id("a.jpg")));
+    h.key("5");
+    h.flush_writes();
+    assert_eq!(on_disk(&h, "a.jpg").rating.stars(), 0);
+    assert_eq!(what_waits(&h), ["Rating"]);
+}
+
+#[test]
+fn a_photo_that_took_a_name_is_shown_when_the_window_comes_back_and_can_be_rated() {
+    let mut h = Harness::generated(&["a.jpg"]);
+    h.send(Message::CellPressed(h.id("a.jpg")));
+    h.key("4");
+    h.flush_writes();
+    fs::remove_file(h.path("a.jpg.xmp")).unwrap();
+    picture(&h, 200);
+    h.thumbs.clear();
+    h.send(Message::WindowFocused);
+    assert_eq!(h.meta("a.jpg").rating.stars(), 0);
+    let file = FileStamp::read(&h.path("a.jpg")).unwrap();
+    assert_eq!(h.app.library.file(h.id("a.jpg")), Some(file));
+    assert!(!h.thumbs.is_empty(), "its thumbnail is another");
+    h.key("5");
+    h.flush_writes();
+    assert_eq!(on_disk(&h, "a.jpg").rating.stars(), 5);
+    assert_eq!(what_waits(&h), [""; 0]);
+}
+
+#[test]
+fn a_pair_whose_raw_was_replaced_stays_a_pair() {
+    let dir = TempDir::new("replaced-raw");
+    let raw = dir.copy("P8020007.ORF");
+    let jpeg = raw.with_extension("JPG");
+    image::RgbImage::new(8, 8).save(&jpeg).unwrap();
+    let mut h = Harness::open(dir);
+    let files = |h: &Harness| {
+        let shown = h.app.library.asset(h.id("P8020007.ORF"));
+        shown.unwrap().files().count()
+    };
+    assert_eq!(files(&h), 2);
+    let bytes = fs::read(&raw).unwrap();
+    fs::write(&raw, [bytes, vec![0]].concat()).unwrap();
+    h.send(Message::WindowFocused);
+    let file = FileStamp::read(&raw).unwrap();
+    assert_eq!(h.app.library.file(h.id("P8020007.ORF")), Some(file));
+    assert_eq!(files(&h), 2);
+}
+
+#[test]
+fn a_photo_that_took_a_name_is_shown_with_what_is_wrong_with_it() {
+    let mut h = Harness::generated(&["a.jpg", "b.jpg"]);
+    fs::write(h.path("a.jpg.xmp"), "<broken").unwrap();
+    picture(&h, 200);
+    h.send(Message::WindowFocused);
+    let id = h.id("a.jpg");
+    assert!(h.app.warned.contains_key(&id), "{:?}", h.app.scan_warnings);
+    fs::remove_file(h.path("a.jpg.xmp")).unwrap();
+    picture(&h, 100);
+    h.send(Message::WindowFocused);
+    assert!(h.app.warned.is_empty() && h.app.scan_warnings.is_empty());
+}
+
+#[test]
+fn a_photo_that_took_the_name_of_the_open_one_opens_in_its_place_without_its_history() {
+    let mut h = Harness::generated(&["a.jpg"]);
+    h.send(Message::CellOpened(h.id("a.jpg")));
+    h.send(Message::SetKnob(Knob::Exposure, 1.5));
+    h.flush_writes();
+    fs::remove_file(h.path("a.jpg.xmp")).unwrap();
+    picture(&h, 200);
+    let session = h.app.viewer().unwrap().session;
+    h.send(Message::WindowFocused);
+    let viewer = h.app.viewer().unwrap();
+    assert_ne!(viewer.session, session, "it is decoded anew");
+    assert!(!viewer.history().can_undo());
+    h.send(Message::SetKnob(Knob::Contrast, 0.2));
+    h.flush_writes();
+    assert_eq!(exposure_on_disk(&h), 0.0);
+}
+
+#[test]
+fn a_change_sent_before_the_first_failure_is_for_that_file_too() {
+    let mut h = Harness::generated(&["a.jpg"]);
+    h.send(Message::CellPressed(h.id("a.jpg")));
+    block_writes(&h, true);
+    h.key("4");
+    let first = std::mem::take(&mut h.writes);
+    // A second change is with the writer when the first one fails.
+    h.key("5");
+    let second = std::mem::replace(&mut h.writes, first);
+    h.flush_writes();
+    block_writes(&h, false);
+    picture(&h, 200);
+    h.writes = second;
+    h.flush_writes();
+    assert_eq!(on_disk(&h, "a.jpg").rating.stars(), 0);
+}
+
+#[test]
+fn a_rating_that_waits_for_one_photo_survives_a_rating_of_another() {
+    let mut h = rated_before_another_came();
+    retry(&mut h);
+    assert_eq!(what_waits(&h), ["Rating"]);
+    h.key("Escape");
+    h.send(Message::CellPressed(h.id("a.jpg")));
+    h.key("2");
+    h.flush_writes();
+    assert_eq!(what_waits(&h), ["Rating"], "the 5 was for another photo");
+}
+
+#[test]
+fn the_same_rating_given_while_the_new_photo_is_read_is_not_lost() {
+    let mut h = rated_before_another_came();
+    // The answer that shows what the new photo holds is still on its way.
+    let effects = found_another(&mut h);
+    h.key("Escape");
+    h.send(Message::CellPressed(h.id("a.jpg")));
+    h.key("5");
+    h.perform(effects);
+    h.flush_writes();
+    let waits = what_waits(&h).len();
+    let saved = on_disk(&h, "a.jpg").rating.stars();
+    h.send(Message::WindowFocused);
+    let now = h.meta("a.jpg").rating.stars();
+    assert!(
+        waits > 0 || saved == 5,
+        "waits {waits}, saved {saved}, shown {now}"
+    );
+}
+
+/// The retry that finds another photo under the name, up to the answer of the read that shows
+/// what the new one holds, which is what `perform` does with the effects given back.
+fn found_another(h: &mut Harness) -> Vec<Effect> {
+    let &(round, _) = h.retries.last().unwrap();
+    h.send(Message::RetryWrites(round));
+    let writes = std::mem::take(&mut h.writes);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let writer = SidecarWriter::new(Duration::ZERO, move |w| tx.send(w).unwrap());
+    for effect in writes {
+        if let Effect::Write {
+            id,
+            asset,
+            change,
+            file,
+            seq,
+            waited,
+        } = effect
+        {
+            writer.submit_after(waited, id, asset, *change, file, seq);
+        }
+    }
+    drop(writer);
+    h.app.update(Message::Written(rx.recv().unwrap()))
+}
+
+fn edited_before_another_came() -> Harness {
+    let mut h = Harness::generated(&["a.jpg"]);
+    let mode = |mode| std::os::unix::fs::PermissionsExt::from_mode(mode);
+    fs::set_permissions(h.dir.path(), mode(0o500)).unwrap();
+    edit(&mut h, "a.jpg", Knob::Exposure, 1.5);
+    h.flush_writes();
+    fs::set_permissions(h.dir.path(), mode(0o700)).unwrap();
+    assert!(h.app.saves().failure(h.id("a.jpg")).is_some());
+    let red = image::RgbImage::from_pixel(64, 64, image::Rgb([200, 0, 0]));
+    red.save(h.path("new.jpg")).unwrap();
+    fs::rename(h.path("new.jpg"), h.path("a.jpg")).unwrap();
+    h
+}
+
+#[test]
+fn the_same_rating_is_not_lost_after_the_journal_answered_either() {
+    let mut h = rated_before_another_came();
+    let effects = found_another(&mut h);
+    let (journal, rest): (Vec<_>, Vec<_>) = effects
+        .into_iter()
+        .partition(|effect| matches!(effect, Effect::Journal(_)));
+    h.perform(journal);
+    h.key("Escape");
+    h.send(Message::CellPressed(h.id("a.jpg")));
+    h.key("5");
+    h.perform(rest);
+    h.flush_writes();
+    let waits = what_waits(&h).len();
+    let saved = on_disk(&h, "a.jpg").rating.stars();
+    assert!(waits > 0 || saved == 5, "waits {waits}, saved {saved}");
+}
+
+/// `u` on a photo without a flag changes nothing, but `meta_mut` raises the revision, so the
+/// answer that shows what the new photo holds is thrown away and nothing asks again. The old
+/// photo's edits stay on screen and go out with the next slider.
+#[test]
+fn the_edits_of_the_old_photo_do_not_reach_the_new_one_after_a_key_that_changes_nothing() {
+    let mut h = edited_before_another_came();
+    let effects = found_another(&mut h);
+    h.key("Escape");
+    h.send(Message::CellPressed(h.id("a.jpg")));
+    h.key("u");
+    h.perform(effects);
+    h.flush_writes();
+    h.send(Message::WindowFocused);
+    h.key("Escape");
+    let shown = exposure(&h, "a.jpg");
+    edit(&mut h, "a.jpg", Knob::Contrast, 0.2);
+    h.flush_writes();
+    let saved = exposure_on_disk(&h);
+    assert_eq!(
+        (shown, saved),
+        (0.0, 0.0),
+        "nobody set an exposure on the new photo"
+    );
+}
+
+#[test]
+fn a_slider_moved_while_the_new_photo_is_read_does_not_carry_the_old_edits() {
+    let mut h = edited_before_another_came();
+    let effects = found_another(&mut h);
+    h.key("Escape");
+    edit(&mut h, "a.jpg", Knob::Contrast, 0.2);
+    h.perform(effects);
+    h.flush_writes();
+    assert_eq!(exposure_on_disk(&h), 0.0);
 }
 
 fn dog() -> KeywordPath {
@@ -1344,4 +1859,728 @@ fn cancel_in_the_keyword_sheet_takes_back_only_what_was_done_in_it() {
     h.flush_writes();
     assert_eq!(h.meta("a.jpg").keywords, [dog()].into());
     assert_eq!(on_disk(&h, "a.jpg").keywords, [dog()].into());
+}
+
+fn picture(h: &Harness, shade: u8) {
+    let picture = image::RgbImage::from_pixel(64, 64, image::Rgb([shade, 0, 0]));
+    picture.save(h.path("a.jpg")).unwrap();
+}
+
+/// A folder in place of the sidecar makes every write fail.
+fn block_writes(h: &Harness, on: bool) {
+    let side = h.path("a.jpg.xmp");
+    if on {
+        fs::create_dir(side).unwrap();
+    } else {
+        fs::remove_dir(side).unwrap();
+    }
+}
+
+#[test]
+fn an_older_rating_does_not_replace_a_newer_one_unasked() {
+    let mut h = rated_before_another_came();
+    retry(&mut h);
+    assert_eq!(what_waits(&h), ["Rating"]);
+    h.send(Message::Recovered(Choice::UseAll));
+    // It is on its way, and that write fails.
+    block_writes(&h, true);
+    h.flush_writes();
+    block_writes(&h, false);
+    h.send(Message::CellPressed(h.id("a.jpg")));
+    // The journal answers and the photo is looked at while the write of 3 is still held back
+    // by the writer's debounce.
+    h.looks = Some(Vec::new());
+    h.key("3");
+    assert_eq!(h.meta("a.jpg").rating.stars(), 3);
+    h.look();
+    h.flush_writes();
+    assert_eq!(h.meta("a.jpg").rating.stars(), 3);
+    assert_eq!(on_disk(&h, "a.jpg").rating.stars(), 3);
+}
+
+#[test]
+fn a_rating_of_the_new_photo_does_not_bring_it_what_waited_for_the_old_one() {
+    let mut h = rated_before_another_came();
+    h.answers = false;
+    h.send(recording(Err("another Crema is open")));
+    h.send(Message::Refresh);
+    h.send(Message::CellPressed(h.id("a.jpg")));
+    h.key("p");
+    retry(&mut h);
+    assert_eq!(on_disk(&h, "a.jpg").rating.stars(), 0);
+}
+
+#[test]
+fn edits_locked_out_stay_unsaved_while_the_journal_cannot_be_written() {
+    let mut h = Harness::generated(&["a.jpg"]);
+    edit(&mut h, "a.jpg", Knob::Exposure, 0.5);
+    h.answers = false;
+    h.send(recording(Err("the disk is full")));
+    lock_edits(&h, "a.jpg");
+    h.flush_writes();
+    h.send(Message::Closing);
+    h.flush_writes();
+    assert_eq!(h.exits, 0, "it asks before the edits are lost");
+    h.send(recording(Err("the disk is full")));
+    assert_eq!((&h.app.dialog, h.exits), (&Some(Dialog::Unsaved), 0));
+    h.send(Message::Retry);
+    h.send(recording(Ok(u64::MAX)));
+    assert_eq!(h.exits, 1, "the journal has them now");
+}
+
+#[test]
+fn a_rating_given_after_the_file_was_rewritten_is_saved_by_the_retry_without_a_question() {
+    let mut h = Harness::generated(&["a.jpg"]);
+    // Another program writes into the JPEG. The person comes back and rates it.
+    picture(&h, 200);
+    h.send(Message::WindowFocused);
+    h.send(Message::CellPressed(h.id("a.jpg")));
+    block_writes(&h, true);
+    h.key("5");
+    h.flush_writes();
+    block_writes(&h, false);
+    retry(&mut h);
+    assert_eq!(on_disk(&h, "a.jpg").rating.stars(), 5);
+}
+
+#[test]
+fn a_photo_whose_waiting_change_was_refused_does_not_go_to_the_trash() {
+    let mut h = rated_before_another_came();
+    // The retry is on its way when the person asks for the Trash.
+    let &(round, _) = h.retries.last().unwrap();
+    h.send(Message::RetryWrites(round));
+    h.send(Message::CellPressed(h.id("a.jpg")));
+    h.key("cmd+Backspace");
+    h.key("Enter");
+    assert!(h.trash.is_empty(), "it waits for the write");
+    h.flush_writes();
+    assert!(
+        h.trash.is_empty(),
+        "the file is another photo: {:?}",
+        h.trash
+    );
+}
+
+/// What was decided about one property of a photo, in order.
+#[derive(Debug)]
+struct Story<T> {
+    decided: Vec<T>,
+    /// Which of those its sidecar holds.
+    saved: usize,
+    /// The last one may be lost, as a crash came while the journal could not be written.
+    excused: bool,
+}
+
+impl<T: PartialEq + fmt::Debug> Story<T> {
+    fn new(first: T) -> Story<T> {
+        Story {
+            decided: vec![first],
+            saved: 0,
+            excused: false,
+        }
+    }
+
+    fn decide(&mut self, value: T) {
+        self.decided.push(value);
+        self.excused = false;
+    }
+
+    fn is_saved(&self) -> bool {
+        self.decided[self.saved] == *self.decided.last().unwrap()
+    }
+
+    fn excuse(&mut self) {
+        self.excused |= !self.is_saved();
+    }
+
+    fn is_lost(&self) -> bool {
+        !self.is_saved() && !self.excused
+    }
+
+    /// The sidecar holds `now`, which must be one of these and none older than before.
+    fn check(&mut self, now: &T, at: &str) {
+        let later = self.decided[self.saved..].iter().position(|d| d == now);
+        let Some(later) = later else {
+            panic!("{at}: holds {now:?}, was {} of {self:?}", self.saved);
+        };
+        self.saved += later;
+    }
+}
+
+struct Told {
+    rating: Story<u8>,
+    flag: Story<Flag>,
+    exposure: Story<f32>,
+    keywords: [Story<bool>; 2],
+}
+
+/// The keywords each photo of [`Turns`] can have.
+const WORDS: [[&str; 2]; 3] = [["zero a", "zero b"], ["one a", "one b"], ["two a", "two b"]];
+
+/// Photos that take turns under one name, and what the person decided about each.
+struct Turns {
+    h: Harness,
+    away: TempDir,
+    /// Which of them has the name now.
+    here: usize,
+    /// Every file each photo has been.
+    files: Vec<(FileStamp, usize)>,
+    /// Answers of rereads arrive later, in any order.
+    late: bool,
+    touched: u64,
+    trashed: usize,
+    undone: usize,
+    told: [Told; 3],
+    /// Nothing can be written beside the photo.
+    blocked: bool,
+    /// The folder is away.
+    gone: bool,
+    next_exposure: u16,
+    /// How often something was decided while the window showed another photo than was there.
+    behind: usize,
+}
+
+/// Two writes within one tick of the file system's clock look like one to the app.
+fn next_tick() {
+    std::thread::sleep(Duration::from_millis(10));
+}
+
+impl Turns {
+    fn new(late: bool) -> Turns {
+        let dir = TempDir::new("turns");
+        let away = TempDir::new("turns-away");
+        let files = [0, 1, 2].map(|n| {
+            let path = away.path().join(format!("{n}.jpg"));
+            let picture = image::RgbImage::from_pixel(8 << n, 8, image::Rgb([90; 3]));
+            picture.save(&path).unwrap();
+            let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000 + n);
+            let file = fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(time).unwrap();
+            FileStamp::read(&path).unwrap()
+        });
+        fs::rename(away.path().join("0.jpg"), dir.path().join("a.jpg")).unwrap();
+        let mut h = Harness::open(dir);
+        h.looks = Some(Vec::new());
+        h.rereads = late.then(Vec::new);
+        Turns {
+            h,
+            away,
+            here: 0,
+            files: files.into_iter().enumerate().map(|(n, f)| (f, n)).collect(),
+            late,
+            touched: 0,
+            trashed: 0,
+            undone: 0,
+            told: std::array::from_fn(|_| Told {
+                rating: Story::new(0),
+                flag: Story::new(Flag::None),
+                exposure: Story::new(0.0),
+                keywords: [Story::new(false), Story::new(false)],
+            }),
+            blocked: false,
+            gone: false,
+            next_exposure: 0,
+            behind: 0,
+        }
+    }
+
+    fn block(&mut self, on: bool) {
+        if self.gone {
+            return;
+        }
+        self.blocked = on;
+        self.allow(!on);
+    }
+
+    fn allow(&self, writes: bool) {
+        let mode = if writes { 0o700 } else { 0o500 };
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+        fs::set_permissions(self.h.dir.path(), mode).unwrap();
+    }
+
+    /// Takes the folder away, or puts it back.
+    fn move_folder(&mut self, out: bool) {
+        if self.gone == out {
+            return;
+        }
+        let there = self.h.dir.path().with_extension("gone");
+        self.gone = out;
+        if out {
+            self.allow(true);
+            fs::rename(self.h.dir.path(), there).unwrap();
+        } else {
+            fs::rename(there, self.h.dir.path()).unwrap();
+            self.allow(!self.blocked);
+        }
+    }
+
+    fn swap(&mut self, next: usize) {
+        if self.gone || next == self.here {
+            return;
+        }
+        self.allow(true);
+        for (n, out) in [(self.here, true), (next, false)] {
+            for end in ["", ".xmp"] {
+                let there = self.away.path().join(format!("{n}.jpg{end}"));
+                let here = self.h.path(&format!("a.jpg{end}"));
+                let (from, to) = if out { (here, there) } else { (there, here) };
+                if from.exists() {
+                    fs::rename(from, to).unwrap();
+                }
+            }
+        }
+        self.allow(!self.blocked);
+        self.here = next;
+    }
+
+    fn close_dialogs(&mut self) {
+        while self.h.app.dialog.is_some() {
+            self.h.key("Escape");
+        }
+    }
+
+    /// Selects the photo and says which one the window shows, which is the one a person means.
+    fn shown(&mut self) -> Option<usize> {
+        self.close_dialogs();
+        let id = self.h.app.library.assets().first()?.id();
+        let file = self.h.app.library.file(id)?;
+        self.h.send(Message::CellPressed(id));
+        let n = self.files.iter().find(|(f, _)| *f == file).unwrap().1;
+        self.behind += usize::from(n != self.here);
+        Some(n)
+    }
+
+    fn rate(&mut self, stars: u8) {
+        if let Some(n) = self.shown() {
+            self.told[n].rating.decide(stars);
+            self.h.key(&stars.to_string());
+        }
+    }
+
+    fn flag(&mut self, (key, flag): (&str, Flag)) {
+        let Some(n) = self.shown() else { return };
+        self.h.key(key);
+        // Its key takes a flag away that is there.
+        let now = self.h.meta("a.jpg").flag;
+        assert!(now == flag || now == Flag::None);
+        self.told[n].flag.decide(now);
+    }
+
+    fn keyword(&mut self, which: usize) {
+        let Some(n) = self.shown() else { return };
+        let word = KeywordPath::parse(WORDS[n][which]).unwrap();
+        let has = self.h.meta("a.jpg").keywords.contains(&word);
+        self.told[n].keywords[which].decide(!has);
+        self.h.send(Message::Keyword(if has {
+            KeywordEdit::Remove(word)
+        } else {
+            KeywordEdit::Add(word)
+        }));
+    }
+
+    fn edit(&mut self) {
+        let Some(n) = self.shown() else { return };
+        self.next_exposure += 1;
+        let exposure = f32::from(self.next_exposure) / 64.0;
+        edit(&mut self.h, "a.jpg", Knob::Exposure, exposure);
+        // One that cannot be opened, or has edits of a newer Crema, cannot be edited.
+        if self.h.meta("a.jpg").edits.tone.params.exposure_ev == exposure {
+            self.told[n].exposure.decide(exposure);
+        }
+    }
+
+    /// Has the sidecar's edits be those of a newer Crema, or not any more.
+    fn lock(&mut self, on: bool) {
+        let side = self.h.path("a.jpg.xmp");
+        let Ok(text) = fs::read_to_string(&side) else {
+            return;
+        };
+        let (ours, newer) = ("crema:Version=\"3\"", "crema:Version=\"99\"");
+        let (from, to) = if on { (ours, newer) } else { (newer, ours) };
+        if text.contains("crema:Edits") && text.contains(from) {
+            fs::write(side, text.replace(from, to)).unwrap();
+            next_tick();
+        }
+    }
+
+    fn look(&mut self) {
+        self.h.look();
+        self.h.looks = Some(Vec::new());
+    }
+
+    fn retry(&mut self) {
+        if let Some(&(round, _)) = self.h.retries.last() {
+            self.h.send(Message::RetryWrites(round));
+        }
+    }
+
+    /// Has every note fail, or work again, which the journal finds out by itself.
+    fn journal_fails(&mut self, fails: bool) {
+        let blocker = self.h.data.path().join("recovery.new");
+        if fails == self.h.fails {
+            return;
+        }
+        self.h.fails = fails;
+        if fails {
+            fs::create_dir(blocker).unwrap();
+        } else {
+            fs::remove_dir(blocker).unwrap();
+            self.h.journal.note(Vec::new()).unwrap();
+            self.h.send(recording(Ok(self.h.noted)));
+        }
+    }
+
+    fn restart(mut self) -> Turns {
+        let fails = self.h.fails;
+        self.h = self.h.crash_and_hold();
+        self.h.fails = fails;
+        self.h.rereads = self.late.then(Vec::new);
+        self
+    }
+
+    fn crash(mut self) -> Turns {
+        if self.h.fails {
+            for told in &mut self.told {
+                told.rating.excuse();
+                told.flag.excuse();
+                told.exposure.excuse();
+                told.keywords.iter_mut().for_each(Story::excuse);
+            }
+        }
+        self.restart()
+    }
+
+    /// Quits, unless something would be lost by it, which the app has to say.
+    fn quit(mut self, at: &str) -> Turns {
+        self.h.send(Message::Closing);
+        self.h.flush_writes();
+        self.h.flush_writes();
+        self.check(at);
+        if self.h.exits > 0 {
+            return self.restart();
+        }
+        let asks = self.h.app.dialog == Some(Dialog::Unsaved);
+        assert!(asks, "{at}: neither ends nor asks: {:?}", self.h.app.quit());
+        while self.h.app.quit().is_some() {
+            self.h.key("Escape");
+        }
+        self
+    }
+
+    /// Answers of rereads arrive, in any order.
+    fn arrive(&mut self, mut roll: impl FnMut(u64) -> usize, all: bool) {
+        loop {
+            let Some(held) = &mut self.h.rereads else {
+                return;
+            };
+            if held.is_empty() {
+                return;
+            }
+            let answer = held.remove(roll(held.len() as u64));
+            self.h.send(answer);
+            if !all {
+                return;
+            }
+        }
+    }
+
+    /// Another program writes into the photo.
+    fn touch(&mut self) {
+        if self.gone {
+            return;
+        }
+        self.touched += 1;
+        let path = self.h.path("a.jpg");
+        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000 + self.touched);
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(time).unwrap();
+        self.files
+            .push((FileStamp::read(&path).unwrap(), self.here));
+    }
+
+    fn undo(&mut self) {
+        let Some(n) = self.shown() else { return };
+        let id = self.h.id("a.jpg");
+        self.h.send(Message::CellOpened(id));
+        let before = self.h.meta("a.jpg").edits.tone.params.exposure_ev;
+        self.h.key("cmd+z");
+        let now = self.h.meta("a.jpg").edits.tone.params.exposure_ev;
+        self.h.key("Escape");
+        if now != before {
+            self.undone += 1;
+            let its = self.told[n].exposure.decided.contains(&now);
+            assert!(
+                its,
+                "undo gave {n} the exposure {now}, {:?}",
+                self.told[n].exposure
+            );
+            self.told[n].exposure.decide(now);
+        }
+    }
+
+    /// Moves the photo to the Trash, and puts the file back from there.
+    fn trash(&mut self) {
+        let Some(n) = self.shown() else { return };
+        self.h.key("cmd+Backspace");
+        self.h.key("Enter");
+        self.h.flush_writes();
+        self.h.flush_writes();
+        let Some(gone) = self.h.trash.pop() else {
+            return;
+        };
+        if self.gone || n != self.here {
+            // The disk refuses, or it would take another photo.
+            let failure = TrashFailure {
+                reason: "no".into(),
+                partial: false,
+            };
+            let answers = gone
+                .iter()
+                .map(|photo| (photo.id, Err(failure.clone())))
+                .collect();
+            self.h.send(Message::Trashed(answers));
+            return;
+        }
+        self.trashed += 1;
+        let told = &mut self.told[n];
+        told.rating.excused = true;
+        told.flag.excused = true;
+        told.exposure.excused = true;
+        told.keywords.iter_mut().for_each(|k| k.excused = true);
+        self.allow(true);
+        let bin = TempDir::new("bin");
+        for end in ["", ".xmp"] {
+            let from = self.h.path(&format!("a.jpg{end}"));
+            if from.exists() {
+                fs::rename(from, bin.path().join(format!("a.jpg{end}"))).unwrap();
+            }
+        }
+        self.h.send(Message::Trashed(
+            gone.iter().map(|photo| (photo.id, Ok(()))).collect(),
+        ));
+        for end in ["", ".xmp"] {
+            let from = bin.path().join(format!("a.jpg{end}"));
+            if from.exists() {
+                fs::rename(from, self.h.path(&format!("a.jpg{end}"))).unwrap();
+            }
+        }
+        self.allow(!self.blocked);
+    }
+
+    /// Each sidecar holds what was decided about its own photo, and nothing older than before.
+    fn check(&mut self, at: &str) {
+        for (n, told) in self.told.iter_mut().enumerate() {
+            let photo = if n != self.here {
+                self.away.path().join(format!("{n}.jpg"))
+            } else if self.gone {
+                self.h.dir.path().with_extension("gone").join("a.jpg")
+            } else {
+                self.h.path("a.jpg")
+            };
+            let sidecar = xmp::read(&crema_library::asset_of(&photo).unwrap().unwrap()).unwrap();
+            let at = |what: &str| format!("{at}: {what} of {n}");
+            told.rating.check(&sidecar.rating.stars(), &at("rating"));
+            told.flag.check(&sidecar.flag, &at("flag"));
+            if let Ok(edits) = &sidecar.edits {
+                let exposure = edits.tone.params.exposure_ev;
+                told.exposure.check(&exposure, &at("exposure"));
+            }
+            let words = WORDS[n].map(|word| KeywordPath::parse(word).unwrap());
+            for (word, story) in words.iter().zip(&mut told.keywords) {
+                story.check(&sidecar.keywords.contains(word), &at("keyword"));
+            }
+            let own = sidecar.keywords.iter().all(|word| words.contains(word));
+            assert!(own, "{} are {:?}", at("keywords"), sidecar.keywords);
+        }
+    }
+
+    /// Everything works again and each photo is back for a while. Returns how much is saved
+    /// and how much the person is asked about, which has to be all of it.
+    fn settle(mut self, round: u64) -> (usize, usize) {
+        next_tick();
+        self.journal_fails(false);
+        self.move_folder(false);
+        self.block(false);
+        for n in [0, 1, 2, 0, 1, 2] {
+            self.swap(n);
+            self.lock(false);
+            self.close_dialogs();
+            self.h.send(Message::Refresh);
+            for _ in 0..3 {
+                self.h.send(Message::WindowFocused);
+                self.arrive(|_| 0, true);
+                self.h.tick_root();
+                self.arrive(|_| 0, true);
+                self.look();
+                self.arrive(|_| 0, true);
+                self.look();
+                self.retry();
+                self.h.flush_writes();
+                self.arrive(|_| 0, true);
+            }
+            self.check(&format!("round {round}, the end"));
+            let sidecar = xmp::read(
+                &crema_library::asset_of(&self.h.path("a.jpg"))
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+            let meta = self.h.meta("a.jpg");
+            assert_eq!(
+                meta.rating, sidecar.rating,
+                "round {round}: shown and saved"
+            );
+            assert_eq!(meta.flag, sidecar.flag, "round {round}: shown and saved");
+            assert_eq!(
+                meta.keywords, sidecar.keywords,
+                "round {round}: shown and saved"
+            );
+        }
+        let rows = self.h.app.recovering().rows();
+        let waits = |what: &str| {
+            let of = |row: &&crate::app::recovering::Row| row.what.to_lowercase().contains(what);
+            rows.iter().filter(of).count()
+        };
+        let lost = |is: fn(&Told) -> bool| self.told.iter().filter(|told| is(told)).count();
+        let asked = [
+            ("rating", lost(|told| told.rating.is_lost())),
+            ("flag", lost(|told| told.flag.is_lost())),
+            ("edits", lost(|told| told.exposure.is_lost())),
+            (
+                "keywords",
+                lost(|told| told.keywords.iter().any(Story::is_lost)),
+            ),
+        ];
+        for (what, lost) in asked {
+            assert!(
+                lost <= waits(what),
+                "round {round}: {lost} {what} lost, {rows:?}"
+            );
+        }
+        let saved = self
+            .told
+            .iter()
+            .filter(|told| told.rating.is_saved())
+            .count();
+        let asked = asked.iter().map(|(_, lost)| lost).sum();
+        // Each lost decision is kept for its own photo, with its value.
+        let files = self.files;
+        let Harness { data, journal, .. } = self.h;
+        drop(journal);
+        let found = open_journal(data.path()).found;
+        for (n, told) in self.told.iter().enumerate() {
+            let of = |kept: &&Kept| files.iter().any(|&(f, m)| m == n && kept.is_of(f));
+            let has = |is: &dyn Fn(&Kept) -> bool| found.iter().filter(of).any(is);
+            let last = |s: &Story<u8>| *s.decided.last().unwrap();
+            assert!(
+                !told.rating.is_lost()
+                    || has(&|k| k
+                        .change
+                        .rating
+                        .is_some_and(|r| r.stars() == last(&told.rating))),
+                "round {round}: rating of {n}: {:?} {found:?}",
+                told.rating
+            );
+            assert!(
+                !told.flag.is_lost()
+                    || has(&|k| k.change.flag == told.flag.decided.last().copied()),
+                "round {round}: flag of {n}: {:?} {found:?}",
+                told.flag
+            );
+            assert!(
+                !told.exposure.is_lost()
+                    || has(
+                        &|k| k.change.edits.as_ref().map(|e| e.tone.params.exposure_ev)
+                            == told.exposure.decided.last().copied()
+                    ),
+                "round {round}: exposure of {n}: {:?} {found:?}",
+                told.exposure
+            );
+            for (word, story) in WORDS[n].iter().zip(&told.keywords) {
+                let word = KeywordPath::parse(word).unwrap();
+                let on = *story.decided.last().unwrap();
+                assert!(
+                    !story.is_lost()
+                        || has(&|k| if on {
+                            k.change.keywords.add.contains(&word)
+                        } else {
+                            k.change.keywords.remove.contains(&word)
+                        }),
+                    "round {round}: {word} of {n}: {story:?} {found:?}"
+                );
+            }
+        }
+        (saved, asked)
+    }
+}
+
+/// Ratings, flags, keywords and edits, Undo and the Trash, refused writes, photos that take
+/// each other's names whether the window knows it or not or that another program writes into,
+/// late answers of rereads, a folder that goes away, a journal that cannot be written, crashes
+/// and quits, in any order. No photo ever gets what was decided about another or something
+/// older back, and what was decided last is saved or asked about.
+#[test]
+fn no_order_of_events_gives_a_photo_what_is_not_its_own_or_loses_what_was_decided() {
+    let (mut saved, mut asked, mut behind, mut trashed, mut undone) = (0, 0, 0, 0, 0);
+    for round in 0..600_u64 {
+        let mut state = 0x9e37_79b9_7f4a_7c15 ^ (round + 1).wrapping_mul(0xd134_2543_de82_ef95);
+        let mut roll = move |sides: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state >> 33) % sides) as usize
+        };
+        let mut turns = Turns::new(round % 2 == 0);
+        for step in 0..50 {
+            let event = roll(32);
+            let at = format!("round {round}, step {step}, event {event}");
+            match event {
+                0 | 1 => turns.rate(1 + roll(5) as u8),
+                2 => turns.flag(
+                    [
+                        ("p", Flag::Picked),
+                        ("x", Flag::Rejected),
+                        ("u", Flag::None),
+                    ][roll(3)],
+                ),
+                3 | 4 => turns.keyword(roll(2)),
+                5 | 6 => turns.edit(),
+                7 | 8 => turns.swap((turns.here + 1 + roll(2)) % 3),
+                9 => {
+                    turns.close_dialogs();
+                    turns.h.send(Message::Refresh);
+                }
+                10 => turns.h.send(Message::WindowFocused),
+                11 | 12 => turns.h.flush_writes(),
+                30 | 31 => turns.h.land_first(),
+                13 => turns.retry(),
+                14 => turns.block(!turns.blocked),
+                15 => turns.journal_fails(!turns.h.fails),
+                16 | 17 => turns.look(),
+                18 => turns = turns.crash(),
+                19 => turns = turns.quit(&at),
+                20 => turns.move_folder(!turns.gone),
+                21 | 22 => turns.h.tick_root(),
+                23 => {
+                    let on = roll(2) == 0;
+                    turns.lock(on);
+                }
+                24..=26 => turns.arrive(&mut roll, false),
+                27 => turns.touch(),
+                28 => turns.undo(),
+                _ => turns.trash(),
+            }
+            turns.check(&at);
+        }
+        behind += turns.behind;
+        trashed += turns.trashed;
+        undone += turns.undone;
+        let (now, open) = turns.settle(round);
+        saved += now;
+        asked += open;
+    }
+    assert!(
+        saved > 1000 && asked > 100 && behind > 500 && trashed > 50 && undone > 50,
+        "{saved} saved, {asked} asked, {behind} behind, {trashed} trashed, {undone} undone"
+    );
 }

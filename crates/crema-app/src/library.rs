@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::SystemTime;
 
 use crema_core::{Asset, AssetId, AssetMeta, KeywordPath, Metadata, Query, arrange};
+use crema_io::FileStamp;
 use crema_library::Scanned;
 
 /// One scanned asset and the sidecar mtime its metadata was read at (`None` when it had no
@@ -10,6 +11,20 @@ use crema_library::Scanned;
 pub struct Arrival {
     pub scanned: Scanned,
     pub sidecar_mtime: Option<SystemTime>,
+}
+
+impl Arrival {
+    /// The photo's file as it was read.
+    pub fn file(&self) -> FileStamp {
+        stamp_of(&self.scanned.meta)
+    }
+}
+
+fn stamp_of(meta: &AssetMeta) -> FileStamp {
+    FileStamp {
+        modified: meta.modified,
+        size: meta.size,
+    }
 }
 
 /// Every asset of the open folder with its metadata, the ids the current query shows, in
@@ -80,6 +95,7 @@ impl Library {
             self.revisions.remove(id);
             self.sidecar_mtimes.remove(id);
         }
+        let ids: HashSet<&AssetId> = ids.iter().collect();
         self.assets.retain(|a| !ids.contains(&a.id()));
         self.by_id = self
             .assets
@@ -87,6 +103,14 @@ impl Library {
             .enumerate()
             .map(|(i, a)| (a.id(), i))
             .collect();
+    }
+
+    /// Has `new` be where `old` was among the shown ones, until the next `requery`.
+    pub fn take_place(&mut self, old: AssetId, new: AssetId) {
+        if let Some(at) = self.position.remove(&old) {
+            self.shown[at] = new;
+            self.position.insert(new, at);
+        }
     }
 
     /// Shows the assets `query` finds among those of the open source, which are the ones
@@ -157,6 +181,11 @@ impl Library {
 
     pub fn meta(&self, id: AssetId) -> Option<&AssetMeta> {
         self.meta.get(&id)
+    }
+
+    /// The file of the photo that is shown as `id`. Another one may have its name by now.
+    pub fn file(&self, id: AssetId) -> Option<FileStamp> {
+        self.meta.get(&id).map(stamp_of)
     }
 
     pub fn meta_mut(&mut self, id: AssetId) -> Option<&mut AssetMeta> {

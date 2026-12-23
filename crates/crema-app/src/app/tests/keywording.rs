@@ -354,6 +354,7 @@ fn the_sheet_counts_keywords_across_the_selection_and_adds_or_removes_for_all() 
             Vec::new()
         )]
     );
+    h.flush_writes();
     h.send(Message::Keyword(KeywordEdit::Remove(path("Animals > Dog"))));
     assert_eq!(keywords_of(&h, "DSC00294.ARW"), ["Beach"]);
     assert_eq!(

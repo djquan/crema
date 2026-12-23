@@ -7,8 +7,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use crema_core::{Asset, AssetId};
+use crema_io::FileStamp;
 use crema_io::xmp::{self, Sidecar, SidecarChange, XmpError};
-use crema_library::{FileStamp, panic_message};
+use crema_library::{Kept, panic_message};
 
 /// Folders written at once. A folder whose lock another process holds, or whose disk
 /// stalls, holds up only its own writes while the others carry on.
@@ -19,6 +20,8 @@ const WORKERS: usize = 4;
 pub struct Written {
     pub id: AssetId,
     pub seq: u64,
+    /// The photo's file the write was for.
+    pub file: FileStamp,
     /// What the sidecar holds after the write, merged with what other apps wrote, and its
     /// mtime.
     pub result: Result<(Box<Sidecar>, Option<SystemTime>), WriteFailure>,
@@ -38,10 +41,15 @@ pub enum Cause {
     FolderMissing,
     /// Another file has the photo's name now, as on a memory card used again.
     Replaced,
+    /// The change waited, and the sidecar holds something newer that it never saw.
+    Outdated,
     /// The sidecar's edits were written by a newer Crema or cannot be read, so this
     /// version must not replace them. Its rating, flag, and keywords can still be written.
     EditsLocked,
 }
+
+/// Why a change does not go to the file that took the photo's name.
+pub const REPLACED: &str = "another file has its name now";
 
 /// Threads that write sidecars, keyed by asset. Requests for an asset that arrive within
 /// `debounce` of each other merge into one write, the newest value of each property winning.
@@ -60,7 +68,7 @@ struct Shared {
 }
 
 /// Writes one folder's jobs, a result for each: `xmp::write_batch`.
-type WriteBatch = fn(&[(&Asset, &SidecarChange)]) -> Vec<Result<Sidecar, XmpError>>;
+type WriteBatch = fn(&[xmp::Job]) -> Vec<Result<Sidecar, XmpError>>;
 
 #[derive(Default)]
 struct State {
@@ -76,18 +84,27 @@ struct Job {
     asset: Asset,
     folder: PathBuf,
     change: SidecarChange,
-    /// Write only while the photo is this file.
-    file: Option<FileStamp>,
+    file: FileStamp,
     seq: u64,
     due: Instant,
+    /// The change with what was there before it, if it is not written at once.
+    waited: Option<Box<Kept>>,
 }
 
 impl Job {
-    /// Whether another file took the photo's name. One that is away may come back.
-    fn replaced(&self) -> bool {
-        let now = FileStamp::read(self.asset.primary().path());
-        self.file
-            .is_some_and(|file| now.is_ok_and(|now| now != file))
+    /// Whether the change may go over `now`, which the sidecar holds since `written`. One that
+    /// waited may not if something else was saved there meanwhile. Edits this version must not
+    /// replace are refused by the write.
+    fn expects(&self, now: &Sidecar, written: Option<SystemTime>) -> bool {
+        let Some(mut kept) = self.waited.clone() else {
+            return true;
+        };
+        if now.edits_lock().is_some() {
+            kept.change.edits = None;
+        }
+        let edits = now.edits.as_ref().ok();
+        let untouched = kept.untouched(now.rating, now.flag, edits, written);
+        untouched.unwrap_or(true)
     }
 }
 
@@ -121,41 +138,29 @@ impl SidecarWriter {
         SidecarWriter { shared, threads }
     }
 
-    /// With `file` the change is refused if the photo is another file by then.
-    pub fn submit(
+    /// Writes `change`, which is all that is unsaved of the photo, so it takes the place of
+    /// one that is not written yet. It is refused if the photo is not `file` any more, and one
+    /// that `waited` also if the sidecar was changed in the meantime.
+    pub fn submit_after(
         &self,
+        waited: Option<Box<Kept>>,
         id: AssetId,
         asset: Asset,
         change: SidecarChange,
-        file: Option<FileStamp>,
+        file: FileStamp,
         seq: u64,
     ) {
         let due = Instant::now() + self.shared.debounce;
-        let mut state = lock(&self.shared);
-        match state.pending.get_mut(&id) {
-            Some(job) => {
-                job.change = std::mem::take(&mut job.change).then(change);
-                job.folder = folder_of(&asset);
-                job.asset = asset;
-                job.file = file.or(job.file);
-                job.seq = job.seq.max(seq);
-                job.due = due;
-            }
-            None => {
-                state.pending.insert(
-                    id,
-                    Job {
-                        folder: folder_of(&asset),
-                        asset,
-                        change,
-                        file,
-                        seq,
-                        due,
-                    },
-                );
-            }
-        }
-        drop(state);
+        let job = Job {
+            folder: folder_of(&asset),
+            asset,
+            change,
+            file,
+            seq,
+            due,
+            waited,
+        };
+        lock(&self.shared).pending.insert(id, job);
         self.shared.wake.notify_all();
     }
 
@@ -222,15 +227,17 @@ fn run(shared: &Shared, done: &(impl Fn(Written) + ?Sized)) {
                     .map(|job| (job.folder.clone(), job.due));
                 match next {
                     Some((folder, due)) if hurry || due <= now => {
-                        let ids: Vec<AssetId> = state
+                        let mut ids: Vec<(u64, AssetId)> = state
                             .pending
                             .iter()
                             .filter(|(_, job)| job.folder == folder && (hurry || job.due <= now))
-                            .map(|(&id, _)| id)
+                            .map(|(&id, job)| (job.seq, id))
                             .collect();
+                        // Two ids may stand for one photo, whose newest change goes last.
+                        ids.sort_unstable_by_key(|(seq, _)| *seq);
                         let jobs: Vec<(AssetId, Job)> = ids
                             .into_iter()
-                            .filter_map(|id| state.pending.remove(&id).map(|job| (id, job)))
+                            .filter_map(|(_, id)| state.pending.remove(&id).map(|job| (id, job)))
                             .collect();
                         state.busy.insert(folder.clone());
                         break (folder, jobs);
@@ -247,11 +254,19 @@ fn run(shared: &Shared, done: &(impl Fn(Written) + ?Sized)) {
                 }
             }
         };
-        let (replaced, jobs): (Vec<_>, Vec<_>) =
-            jobs.into_iter().partition(|(_, job)| job.replaced());
-        let batch: Vec<(&Asset, &SidecarChange)> = jobs
+        let expects: Vec<_> = jobs
             .iter()
-            .map(|(_, job)| (&job.asset, &job.change))
+            .map(|(_, job)| |now: &Sidecar, written| job.expects(now, written))
+            .collect();
+        let batch: Vec<xmp::Job> = jobs
+            .iter()
+            .zip(&expects)
+            .map(|((_, job), expects)| xmp::Job {
+                asset: &job.asset,
+                change: &job.change,
+                file: Some(job.file),
+                expects: Some(expects),
+            })
             .collect();
         // A panic must not leave the folder busy, which would hold its writes back for good
         // and hang quit waiting for them.
@@ -272,18 +287,12 @@ fn run(shared: &Shared, done: &(impl Fn(Written) + ?Sized)) {
                 vec![Err(failure); jobs.len()]
             }
         };
-        let refused = replaced.into_iter().map(|job| {
-            let failure = WriteFailure {
-                reason: "another file has its name now".into(),
-                cause: Cause::Replaced,
-            };
-            (job, Err(failure))
-        });
         let delivered = panic::catch_unwind(AssertUnwindSafe(|| {
-            for ((id, job), result) in jobs.into_iter().zip(results).chain(refused) {
+            for ((id, job), result) in jobs.into_iter().zip(results) {
                 done(Written {
                     id,
                     seq: job.seq,
+                    file: job.file,
                     result,
                 });
             }
@@ -311,6 +320,8 @@ fn outcome(
             reason: reason(&e),
             cause: match e {
                 XmpError::EditsLocked(_) => Cause::EditsLocked,
+                XmpError::Replaced(_) => Cause::Replaced,
+                XmpError::Outdated(_) => Cause::Outdated,
                 _ if !job.folder.is_dir() => Cause::FolderMissing,
                 _ => Cause::Failed,
             },
@@ -332,6 +343,8 @@ fn reason(error: &XmpError) -> String {
             ErrorKind::NotFound => "the photo is not there any more".into(),
             _ => source.to_string(),
         },
+        XmpError::Replaced(_) => REPLACED.into(),
+        XmpError::Outdated(_) => "it was changed elsewhere meanwhile".into(),
         XmpError::NotUtf8(_) => "the sidecar is not UTF-8 text".into(),
         XmpError::Empty(_) => {
             "the sidecar is empty; another program may be writing it, else delete it".into()
@@ -343,9 +356,22 @@ fn reason(error: &XmpError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{TempDir, asset_at};
+    use crate::testing::{TempDir, asset_at, file_of};
     use crema_core::{Flag, Rating};
     use std::sync::mpsc;
+
+    impl SidecarWriter {
+        pub(super) fn submit(
+            &self,
+            id: AssetId,
+            asset: Asset,
+            change: SidecarChange,
+            file: FileStamp,
+            seq: u64,
+        ) {
+            self.submit_after(None, id, asset, change, file, seq);
+        }
+    }
 
     fn rate(stars: u8) -> SidecarChange {
         SidecarChange {
@@ -362,89 +388,55 @@ mod tests {
     }
 
     #[test]
-    fn requests_within_the_debounce_merge_into_one_write() {
-        let dir = TempDir::new("writer-merge");
+    fn of_requests_within_the_debounce_the_newest_is_written() {
+        let dir = TempDir::new("writer-newest");
         let asset = asset_at(&dir.copy("IMG_4002.JPG"));
         let (tx, rx) = mpsc::channel();
         let writer = SidecarWriter::new(Duration::from_secs(60), move |w| tx.send(w).unwrap());
-        writer.submit(asset.id(), asset.clone(), rate(2), None, 1);
-        writer.submit(asset.id(), asset.clone(), flag(Flag::Picked), None, 2);
-        writer.submit(asset.id(), asset.clone(), rate(4), None, 3);
-        drop(writer);
-
-        let written: Vec<Written> = rx.into_iter().collect();
-        assert_eq!(written.len(), 1, "{written:?}");
-        assert_eq!(written[0].id, asset.id());
-        assert_eq!(written[0].seq, 3);
-        let (sidecar, mtime) = written[0].result.clone().unwrap();
-        assert_eq!(
-            sidecar.rating,
-            Rating::new(4).unwrap(),
-            "the result is what landed"
-        );
-        assert_eq!(
-            mtime,
-            Some(
-                fs::metadata(asset.sidecar_path())
-                    .unwrap()
-                    .modified()
-                    .unwrap()
-            )
-        );
-        let sidecar = xmp::read(&asset).unwrap();
-        assert_eq!(
-            sidecar.rating,
-            Rating::new(4).unwrap(),
-            "the newest rating wins"
-        );
-        assert_eq!(
-            sidecar.flag,
-            Flag::Picked,
-            "the flag from the middle request survives"
-        );
-    }
-
-    #[test]
-    fn keyword_changes_fold_together_and_other_properties_survive() {
-        let dir = TempDir::new("writer-keywords");
-        let asset = asset_at(&dir.copy("IMG_4002.JPG"));
-        let paths = |names: &[&str]| {
-            names
-                .iter()
-                .map(|n| crema_core::KeywordPath::parse(n).unwrap())
-                .collect()
-        };
-        let keywords = |add: &[&str], remove: &[&str]| SidecarChange {
-            keywords: xmp::KeywordChange {
-                add: paths(add),
-                remove: paths(remove),
-            },
-            ..SidecarChange::default()
-        };
-        let (tx, rx) = mpsc::channel();
-        let writer = SidecarWriter::new(Duration::from_secs(60), move |w| tx.send(w).unwrap());
+        writer.submit(asset.id(), asset.clone(), rate(2), file_of(&asset), 1);
+        let both = rate(2).then(flag(Flag::Picked));
+        writer.submit(asset.id(), asset.clone(), both.clone(), file_of(&asset), 2);
         writer.submit(
             asset.id(),
             asset.clone(),
-            keywords(&["Beach", "Dog"], &[]),
-            None,
-            1,
-        );
-        writer.submit(asset.id(), asset.clone(), rate(3), None, 2);
-        writer.submit(
-            asset.id(),
-            asset.clone(),
-            keywords(&["Animals > Dog"], &["Dog"]),
-            None,
+            both.then(rate(4)),
+            file_of(&asset),
             3,
         );
         drop(writer);
 
-        assert_eq!(rx.into_iter().count(), 1, "one write");
+        let written: Vec<Written> = rx.into_iter().collect();
+        assert_eq!(written.len(), 1, "{written:?}");
+        assert_eq!((written[0].id, written[0].seq), (asset.id(), 3));
+        assert_eq!(written[0].file, file_of(&asset));
+        let (landed, mtime) = written[0].result.clone().unwrap();
+        let side = fs::metadata(asset.sidecar_path()).unwrap();
+        assert_eq!(mtime, Some(side.modified().unwrap()));
         let sidecar = xmp::read(&asset).unwrap();
-        assert_eq!(sidecar.rating, Rating::new(3).unwrap());
-        let read: Vec<String> = sidecar.keywords.iter().map(ToString::to_string).collect();
-        assert_eq!(read, ["Animals > Dog", "Beach"]);
+        assert_eq!(*landed, sidecar, "the result is what landed");
+        assert_eq!(sidecar.rating, Rating::new(4).unwrap());
+        assert_eq!(sidecar.flag, Flag::Picked);
+    }
+
+    #[test]
+    fn what_was_meant_for_another_file_does_not_hold_up_the_request_that_replaced_it() {
+        let dir = TempDir::new("writer-replaced");
+        let asset = asset_at(&dir.copy("IMG_4002.JPG"));
+        let (tx, rx) = mpsc::channel();
+        let writer = SidecarWriter::new(Duration::from_secs(60), move |w| tx.send(w).unwrap());
+        let gone = FileStamp {
+            modified: SystemTime::UNIX_EPOCH,
+            size: 1,
+        };
+        let old = flag(Flag::Rejected);
+        writer.submit(asset.id(), asset.clone(), old, gone, 1);
+        writer.submit(asset.id(), asset.clone(), rate(4), file_of(&asset), 2);
+        drop(writer);
+        let written: Vec<Written> = rx.into_iter().collect();
+        assert!(written[0].result.is_ok(), "{written:?}");
+        let sidecar = xmp::read(&asset).unwrap();
+        assert_eq!(sidecar.rating, Rating::new(4).unwrap());
+        assert_ne!(sidecar.flag, Flag::Rejected);
     }
 
     #[test]
@@ -454,8 +446,8 @@ mod tests {
         let b = asset_at(&dir.copy("IMG_4095.DNG"));
         let (tx, rx) = mpsc::channel();
         let writer = SidecarWriter::new(Duration::ZERO, move |w| tx.send(w).unwrap());
-        writer.submit(a.id(), a.clone(), rate(1), None, 1);
-        writer.submit(b.id(), b.clone(), flag(Flag::Rejected), None, 2);
+        writer.submit(a.id(), a.clone(), rate(1), file_of(&a), 1);
+        writer.submit(b.id(), b.clone(), flag(Flag::Rejected), file_of(&b), 2);
         drop(writer);
 
         let mut ids: Vec<AssetId> = rx.into_iter().map(|w| w.id).collect();
@@ -468,12 +460,29 @@ mod tests {
     }
 
     #[test]
+    fn of_several_ids_for_one_photo_the_newest_request_is_written_last() {
+        let dir = TempDir::new("writer-ids");
+        let asset = asset_at(&dir.copy("IMG_4002.JPG"));
+        let (tx, rx) = mpsc::channel();
+        let writer = SidecarWriter::new(Duration::from_secs(60), move |w| tx.send(w).unwrap());
+        for seq in 0..40 {
+            let id = AssetId::of_path(&dir.path().join(seq.to_string()));
+            let stars = if seq == 39 { 5 } else { 1 };
+            writer.submit(id, asset.clone(), rate(stars), file_of(&asset), seq);
+        }
+        drop(writer);
+        let order: Vec<u64> = rx.into_iter().map(|w| w.seq).collect();
+        assert!(order.is_sorted(), "{order:?}");
+        assert_eq!(xmp::read(&asset).unwrap().rating.stars(), 5);
+    }
+
+    #[test]
     fn a_zero_debounce_writes_without_waiting_for_finish() {
         let dir = TempDir::new("writer-prompt");
         let asset = asset_at(&dir.copy("IMG_4002.JPG"));
         let (tx, rx) = mpsc::channel();
         let writer = SidecarWriter::new(Duration::ZERO, move |w| tx.send(w).unwrap());
-        writer.submit(asset.id(), asset.clone(), rate(5), None, 7);
+        writer.submit(asset.id(), asset.clone(), rate(5), file_of(&asset), 7);
         let written = rx.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!((written.id, written.seq), (asset.id(), 7));
         assert_eq!(xmp::read(&asset).unwrap().rating, Rating::MAX);
@@ -488,7 +497,7 @@ mod tests {
         fs::create_dir(asset.sidecar_path()).unwrap();
         let (tx, rx) = mpsc::channel();
         let writer = SidecarWriter::new(Duration::ZERO, move |w| tx.send(w).unwrap());
-        writer.submit(asset.id(), asset.clone(), rate(3), None, 1);
+        writer.submit(asset.id(), asset.clone(), rate(3), file_of(&asset), 1);
         drop(writer);
         let written = rx.recv().unwrap();
         assert!(written.result.is_err(), "{written:?}");
@@ -498,7 +507,7 @@ mod tests {
     fn a_write_that_panics_fails_its_jobs_and_frees_its_folder() {
         use std::sync::atomic::{AtomicBool, Ordering};
         static PANICKED: AtomicBool = AtomicBool::new(false);
-        fn panics_once(batch: &[(&Asset, &SidecarChange)]) -> Vec<Result<Sidecar, XmpError>> {
+        fn panics_once(batch: &[xmp::Job]) -> Vec<Result<Sidecar, XmpError>> {
             if !PANICKED.swap(true, Ordering::SeqCst) {
                 panic!("boom");
             }
@@ -509,7 +518,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let writer =
             SidecarWriter::writing_with(panics_once, Duration::ZERO, move |w| tx.send(w).unwrap());
-        writer.submit(a.id(), a.clone(), rate(1), None, 1);
+        writer.submit(a.id(), a.clone(), rate(1), file_of(&a), 1);
         let failed = rx.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!(
             failed.result,
@@ -518,7 +527,7 @@ mod tests {
                 cause: Cause::Failed,
             })
         );
-        writer.submit(a.id(), a.clone(), rate(2), None, 2);
+        writer.submit(a.id(), a.clone(), rate(2), file_of(&a), 2);
         let saved = rx.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(saved.result.is_ok(), "the folder is free again: {saved:?}");
         assert_eq!(xmp::read(&a).unwrap().rating, Rating::new(2).unwrap());
@@ -544,8 +553,8 @@ mod tests {
         // writer's flush on drop cannot wait on it forever.
         let holder = fs::File::open(&x).unwrap();
         holder.lock().unwrap();
-        writer.submit(a.id(), a.clone(), rate(1), None, 1);
-        writer.submit(b.id(), b.clone(), rate(2), None, 2);
+        writer.submit(a.id(), a.clone(), rate(1), file_of(&a), 1);
+        writer.submit(b.id(), b.clone(), rate(2), file_of(&b), 2);
         let first = rx.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!(first.id, b.id(), "the unlocked folder is written first");
         assert!(first.result.is_ok(), "{first:?}");
@@ -569,10 +578,11 @@ mod tests {
         let folder = dir.path().join("volume");
         fs::create_dir(&folder).unwrap();
         let asset = asset_at(&copy_into(&folder, "IMG_4002.JPG"));
+        let file = file_of(&asset);
         fs::remove_dir_all(&folder).unwrap();
         let (tx, rx) = mpsc::channel();
         let writer = SidecarWriter::new(Duration::ZERO, move |w| tx.send(w).unwrap());
-        writer.submit(asset.id(), asset.clone(), rate(3), None, 1);
+        writer.submit(asset.id(), asset.clone(), rate(3), file, 1);
         drop(writer);
         let failure = rx.recv().unwrap().result.unwrap_err();
         assert_eq!(failure.cause, Cause::FolderMissing, "{failure:?}");
@@ -582,7 +592,7 @@ mod tests {
         fs::create_dir(asset.sidecar_path()).unwrap();
         let (tx, rx) = mpsc::channel();
         let writer = SidecarWriter::new(Duration::ZERO, move |w| tx.send(w).unwrap());
-        writer.submit(asset.id(), asset.clone(), rate(3), None, 1);
+        writer.submit(asset.id(), asset.clone(), rate(3), file_of(&asset), 1);
         drop(writer);
         let failure = rx.recv().unwrap().result.unwrap_err();
         assert_eq!(
@@ -597,7 +607,7 @@ mod tests {
     fn failure_of(asset: &Asset, change: SidecarChange) -> WriteFailure {
         let (tx, rx) = mpsc::channel();
         let writer = SidecarWriter::new(Duration::ZERO, move |w| tx.send(w).unwrap());
-        writer.submit(asset.id(), asset.clone(), change, None, 1);
+        writer.submit(asset.id(), asset.clone(), change, file_of(asset), 1);
         drop(writer);
         rx.recv().unwrap().result.unwrap_err()
     }
@@ -645,11 +655,11 @@ mod tests {
         let asset = asset_at(&dir.copy("IMG_4002.JPG"));
         let (tx, rx) = mpsc::channel();
         let writer = SidecarWriter::new(Duration::from_secs(600), move |w| tx.send(w).unwrap());
-        writer.submit(asset.id(), asset.clone(), rate(4), None, 1);
+        writer.submit(asset.id(), asset.clone(), rate(4), file_of(&asset), 1);
         assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
         writer.flush();
         assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap().seq, 1);
-        writer.submit(asset.id(), asset.clone(), rate(5), None, 2);
+        writer.submit(asset.id(), asset.clone(), rate(5), file_of(&asset), 2);
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(10)).unwrap().seq,
             2,
@@ -665,7 +675,7 @@ mod tests {
         let asset = asset_at(&dir.copy("IMG_4002.JPG"));
         let (tx, rx) = mpsc::channel();
         let writer = SidecarWriter::new(Duration::from_secs(600), move |w| tx.send(w).unwrap());
-        writer.submit(asset.id(), asset.clone(), rate(2), None, 1);
+        writer.submit(asset.id(), asset.clone(), rate(2), file_of(&asset), 1);
         writer.abandon();
         assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
         assert!(!asset.sidecar_path().exists());
@@ -682,7 +692,7 @@ mod tests {
         let dir = TempDir::new("writer-drop");
         let asset = asset_at(&dir.copy("IMG_4002.JPG"));
         let writer = SidecarWriter::new(Duration::from_secs(60), |_| {});
-        writer.submit(asset.id(), asset.clone(), rate(2), None, 1);
+        writer.submit(asset.id(), asset.clone(), rate(2), file_of(&asset), 1);
         drop(writer);
         assert_eq!(xmp::read(&asset).unwrap().rating, Rating::new(2).unwrap());
     }
@@ -691,7 +701,7 @@ mod tests {
 #[cfg(test)]
 mod readiness_tests {
     use super::*;
-    use crate::testing::{TempDir, asset_at};
+    use crate::testing::{TempDir, asset_at, file_of};
     use crema_core::Rating;
     use std::sync::mpsc;
 
@@ -718,9 +728,9 @@ mod readiness_tests {
             rating: Rating::new(n),
             ..Default::default()
         };
-        writer.submit(asset.id(), asset.clone(), rate(1), None, 1);
+        writer.submit(asset.id(), asset.clone(), rate(1), file_of(&asset), 1);
         blocked.recv_timeout(Duration::from_secs(5)).unwrap();
-        writer.submit(asset.id(), asset.clone(), rate(2), None, 2);
+        writer.submit(asset.id(), asset.clone(), rate(2), file_of(&asset), 2);
         let early = rx.recv_timeout(Duration::from_millis(200)).ok();
         go.send(()).unwrap();
         drop(writer);
@@ -731,6 +741,87 @@ mod readiness_tests {
             "a newer save must not be acknowledged before an older one"
         );
         assert_eq!(xmp::read(&asset).unwrap().rating.stars(), 2);
+    }
+
+    #[test]
+    fn a_change_that_waited_is_not_written_over_a_newer_one() {
+        let dir = TempDir::new("writer-waited");
+        let path = dir.path().join("A.JPG");
+        image::RgbImage::new(8, 8).save(&path).unwrap();
+        let asset = asset_at(&path);
+        let rate = |n| SidecarChange {
+            rating: Rating::new(n),
+            ..Default::default()
+        };
+        let mut kept = Kept::new(1, path);
+        kept.set_file(file_of(&asset));
+        kept.add(&rate(1), rate(4));
+        let write = |waited: Option<&Kept>| {
+            let (tx, rx) = mpsc::channel();
+            let writer = SidecarWriter::new(Duration::ZERO, move |w| tx.send(w).unwrap());
+            let (id, file) = (asset.id(), file_of(&asset));
+            let waited = waited.cloned().map(Box::new);
+            writer.submit_after(waited, id, asset.clone(), rate(4), file, 1);
+            drop(writer);
+            let written: Written = rx.recv().unwrap();
+            let stars = xmp::read(&asset).unwrap().rating.stars();
+            (written.result.map(|_| ()).map_err(|e| e.cause), stars)
+        };
+        assert_eq!(write(Some(&kept)), (Ok(()), 4), "there was no sidecar");
+        xmp::write(&asset, &rate(1)).unwrap();
+        assert_eq!(write(Some(&kept)), (Ok(()), 4), "it is as it was");
+        assert_eq!(write(Some(&kept)), (Ok(()), 4), "it has the change");
+        xmp::write(&asset, &rate(2)).unwrap();
+        assert_eq!(write(Some(&kept)), (Err(Cause::Outdated), 2));
+        assert_eq!(write(None), (Ok(()), 4), "it did not wait");
+        fs::write(asset.sidecar_path(), "").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let writer = SidecarWriter::new(Duration::ZERO, move |w: Written| tx.send(w).unwrap());
+        let (id, file) = (asset.id(), file_of(&asset));
+        writer.submit_after(Some(Box::new(kept)), id, asset, rate(4), file, 1);
+        drop(writer);
+        let failure = rx.recv().unwrap().result.unwrap_err();
+        assert_eq!(failure.cause, Cause::Failed, "it cannot be read");
+    }
+
+    #[test]
+    fn a_change_that_waited_for_the_lock_is_not_written_over_what_its_holder_wrote() {
+        let rate = |stars| SidecarChange {
+            rating: Rating::new(stars),
+            ..Default::default()
+        };
+        let dir = TempDir::new("writer-lock");
+        let other = TempDir::new("writer-lock-other");
+        let path = dir.path().join("A.JPG");
+        image::RgbImage::new(8, 8).save(&path).unwrap();
+        fs::copy(&path, other.path().join("A.JPG")).unwrap();
+        let asset = asset_at(&path);
+        let twin = asset_at(&other.path().join("A.JPG"));
+        xmp::write(&twin, &rate(2)).unwrap();
+        let newer = fs::read(twin.sidecar_path()).unwrap();
+
+        let mut kept = Kept::new(1, path);
+        kept.set_file(file_of(&asset));
+        kept.add(&rate(0), rate(4));
+        let lock = fs::File::open(dir.path()).unwrap();
+        lock.lock().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let writer = SidecarWriter::new(Duration::ZERO, move |w| tx.send(w).unwrap());
+        let (id, file) = (asset.id(), file_of(&asset));
+        writer.submit_after(Some(Box::new(kept)), id, asset.clone(), rate(4), file, 1);
+        thread::sleep(Duration::from_millis(400));
+        // The other program, which has the lock, saves its rating and lets go.
+        fs::write(asset.sidecar_path(), newer).unwrap();
+        drop(lock);
+        let written: Written = rx.recv().unwrap();
+        drop(writer);
+        let stars = xmp::read(&asset).unwrap().rating.stars();
+        assert_eq!(
+            stars,
+            2,
+            "the older 4 replaced it: {:?}",
+            written.result.is_ok()
+        );
     }
 
     #[test]
@@ -754,9 +845,9 @@ mod readiness_tests {
             rating: Rating::new(n),
             ..Default::default()
         };
-        writer.submit(asset.id(), asset.clone(), rate(1), None, 1);
+        writer.submit(asset.id(), asset.clone(), rate(1), file_of(&asset), 1);
         failed.recv_timeout(Duration::from_secs(5)).unwrap();
-        writer.submit(asset.id(), asset.clone(), rate(2), None, 2);
+        writer.submit(asset.id(), asset.clone(), rate(2), file_of(&asset), 2);
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap().seq, 2);
         assert_eq!(xmp::read(&asset).unwrap().rating.stars(), 2);
         drop(writer);

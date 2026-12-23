@@ -66,6 +66,10 @@ pub fn fixture(name: &str) -> PathBuf {
     path
 }
 
+pub fn file_of(asset: &Asset) -> crema_io::FileStamp {
+    crema_io::FileStamp::read(asset.primary().path()).unwrap()
+}
+
 /// The asset `path` belongs to, as the scanner groups it.
 pub fn asset_at(path: &Path) -> Asset {
     crema_library::asset_of(path)

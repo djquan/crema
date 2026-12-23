@@ -1,7 +1,7 @@
 //! The disk work behind each `Effect`, as plain functions the shell runs off the UI thread
 //! and tests call directly.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
@@ -9,9 +9,9 @@ use std::{fs, iter, thread};
 
 use crema_core::{Asset, AssetId, EditParams, Flag, LinearImage, WhiteBalance};
 use crema_io::{
-    Extent, LensCorrection, Parts, Region, decode_lens, embedded_preview, read_exif, xmp,
+    Extent, FileStamp, LensCorrection, Parts, Region, decode_lens, embedded_preview, read_exif, xmp,
 };
-use crema_library::{DirBatch, ThumbError, Thumbnail, image_orientation};
+use crema_library::{DirBatch, ThumbError, Thumbnail, image_orientation, scan_photos};
 use crema_pipeline::{
     AutoAdjustments, OutputSpec, Pyramid, Window, auto_white_balance, frame_size,
     neutral_white_balance, orient, render_linear,
@@ -19,7 +19,7 @@ use crema_pipeline::{
 use iced::widget::image::Handle;
 use image::{DynamicImage, RgbImage};
 
-use crate::app::{Recheck, Rechecked, Reread, ScanNote, ThumbImage};
+use crate::app::{Doomed, Recheck, Rechecked, Reread, ScanNote, ThumbImage};
 use crate::library::Arrival;
 use crate::viewer::Info;
 
@@ -31,11 +31,14 @@ pub fn canonical_folder(path: &Path) -> Result<PathBuf, String> {
     Ok(canonical)
 }
 
-/// Why the photo cannot be flagged as picked now, if it cannot: it is gone, or its sidecar
-/// would refuse the flag. Nothing is changed.
-pub fn check_pick(asset: &Asset) -> Result<(), String> {
+/// Why the photo cannot be flagged as picked now, if it cannot: it is gone or not `file` any
+/// more, or its sidecar would refuse the flag. Nothing is changed.
+pub fn check_pick(asset: &Asset, file: FileStamp) -> Result<(), String> {
     let photo = asset.primary().path();
-    fs::metadata(photo).map_err(|e| format!("{}: {e}", photo.display()))?;
+    let now = FileStamp::read(photo).map_err(|e| format!("{}: {e}", photo.display()))?;
+    if now != file {
+        return Err(format!("{} changed on disk meanwhile", photo.display()));
+    }
     let pick = xmp::SidecarChange {
         flag: Some(Flag::Picked),
         ..xmp::SidecarChange::default()
@@ -261,10 +264,26 @@ fn average_around(image: &LinearImage, point: [f32; 2], radius: i64) -> [f32; 3]
     sum.map(|v| (v / n) as f32)
 }
 
-/// Reads again every sidecar whose mtime differs from the one last seen.
+/// Reads again every sidecar whose mtime differs from the one last seen, and as a whole every
+/// photo that is another file now.
 pub fn recheck(entries: Vec<Recheck>) -> Rechecked {
-    let mut read = Rechecked::default();
+    let mut read = Rechecked {
+        at: SystemTime::now(),
+        rereads: Vec::new(),
+        others: Vec::new(),
+        arrivals: Vec::new(),
+        notes: Vec::new(),
+        failures: Vec::new(),
+        revisions: HashMap::new(),
+    };
+    let mut replaced = BTreeSet::new();
     for entry in entries {
+        let photo = entry.asset.primary().path();
+        if FileStamp::read(photo).is_ok_and(|now| now != entry.file) {
+            read.others.push(entry.id);
+            replaced.insert(photo.to_path_buf());
+            continue;
+        }
         let mtime = sidecar_mtime(&entry.asset);
         if mtime == entry.known {
             continue;
@@ -288,6 +307,11 @@ pub fn recheck(entries: Vec<Recheck>) -> Rechecked {
                 },
             )),
         }
+    }
+    for batch in scan_photos(&replaced) {
+        let (arrivals, notes) = arrivals(batch);
+        read.arrivals.extend(arrivals);
+        read.notes.extend(notes);
     }
     read
 }
@@ -336,14 +360,37 @@ pub struct TrashFailure {
 }
 
 /// Moves each asset's files and sidecar to the trash. Nothing of an asset moves when one of
-/// its files is locked. The sidecar goes first, so a picture never leaves while its sidecar
-/// stays behind as an orphan that a later file of the same name would pick up.
-pub fn trash(assets: Vec<(AssetId, Asset)>) -> Vec<(AssetId, Result<(), TrashFailure>)> {
+/// its files is locked or when it is [`not_as_shown`]. The sidecar goes first, so a picture
+/// never leaves while its sidecar stays behind as an orphan that a later file of the same name
+/// would pick up.
+pub fn trash(photos: Vec<Doomed>) -> Vec<(AssetId, Result<(), TrashFailure>)> {
     let context = trash_context();
-    assets
+    photos
         .into_iter()
-        .map(|(id, asset)| (id, trash_one(&context, &trash_paths(&asset))))
+        .map(|Doomed { id, asset, file }| {
+            let result = if not_as_shown(&asset, file) {
+                let photo = asset.primary().path().display();
+                Err(TrashFailure {
+                    reason: format!("{photo} changed on disk meanwhile"),
+                    partial: false,
+                })
+            } else {
+                trash_one(&context, &trash_paths(&asset))
+            };
+            (id, result)
+        })
         .collect()
+}
+
+/// Whether `asset`, which was shown as `file`, is another photo by now, or has a file that
+/// joined it and that nobody saw.
+pub(crate) fn not_as_shown(asset: &Asset, file: FileStamp) -> bool {
+    let photo = asset.primary().path();
+    // By name, as the folder may be reached another way by now.
+    let shown = |now: &crema_core::File| asset.files().any(|file| file.name() == now.name());
+    FileStamp::read(photo).is_ok_and(|now| now != file)
+        || crema_library::asset_of(photo)
+            .is_ok_and(|now| now.is_some_and(|now| !now.files().all(shown)))
 }
 
 fn trash_one(context: &trash::TrashContext, paths: &[PathBuf]) -> Result<(), TrashFailure> {
@@ -417,7 +464,7 @@ fn portal_or_zenity(data: &[PathBuf], programs: &[PathBuf]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{TempDir, asset_at};
+    use crate::testing::{TempDir, asset_at, file_of};
     use crema_core::{Flag, Rating};
     use crema_io::xmp::SidecarChange;
 
@@ -689,12 +736,14 @@ mod tests {
                     id: a.id(),
                     revision: 0,
                     asset: a.clone(),
+                    file: file_of(&a),
                     known: known_a,
                 },
                 Recheck {
                     id: b.id(),
                     revision: 0,
                     asset: b.clone(),
+                    file: file_of(&b),
                     known: known_b,
                 },
             ]

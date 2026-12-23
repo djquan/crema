@@ -11,7 +11,7 @@ use crema_io::xmp::SidecarChange;
 use crema_library::Progress;
 
 use super::undoing::Change;
-use super::{App, Effect, Quit, Route, Severity, thousands};
+use super::{App, Effect, Route, Severity, thousands};
 use crate::culler::{Heard, Order};
 use crate::keymap::Step;
 use crate::selection::Selection;
@@ -233,6 +233,26 @@ impl App {
             self.tell_of_most(all);
         }
         vec![self.measure(wanted)]
+    }
+
+    /// Has the second photo of each pair be where the first was in the grid's selection and
+    /// among those the page is about, which are measured again if one of them changed so.
+    pub(super) fn measure_heirs(&mut self, heirs: &[(AssetId, AssetId)]) -> Option<Effect> {
+        let culling = &mut self.culling;
+        let mut changed = false;
+        for &(old, new) in heirs {
+            if let Some((_, selection)) = &mut culling.grid {
+                selection.replace(old, new);
+            }
+            for id in culling.scope.iter_mut().filter(|id| **id == old) {
+                *id = new;
+                changed = true;
+            }
+        }
+        changed.then(|| {
+            let scope = std::mem::take(&mut self.culling.scope);
+            self.measure(scope)
+        })
     }
 
     /// Leaves the page for the grid, as it was.
@@ -566,9 +586,13 @@ impl App {
             let words = format!("Nothing was changed: the suggested frame is not saved. {reason}");
             return self.refuse_suggestion(words);
         }
+        let Some(file) = self.library.file(id) else {
+            return Vec::new();
+        };
         let check = Effect::CheckPick {
             id,
             asset: asset.clone(),
+            file,
         };
         let group = &self.culling.groups[group];
         let others = group.frames.iter().zip(&group.ranking.marks);
@@ -611,16 +635,12 @@ impl App {
         let Change::Asked(asked) = self.changes.remove(at) else {
             return Vec::new();
         };
-        let mut effects = match result {
+        match result {
             Ok(()) => self.pick_asked(at, asked),
             Err(reason) => self.refuse_suggestion(format!(
                 "Nothing was changed: the suggested frame cannot be picked. {reason}"
             )),
-        };
-        if self.quit == Some(Quit::Saving) && self.all_saved() {
-            effects.extend(self.exit());
         }
-        effects
     }
 
     /// Picks the suggested frame and rejects the others that are free to be, as the one change

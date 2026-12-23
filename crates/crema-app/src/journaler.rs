@@ -23,13 +23,12 @@ const SYNCING: Duration = Duration::from_secs(1);
 /// What comes back.
 #[derive(Clone, Debug)]
 pub enum Heard {
-    /// What the last session left, once the journal was read, and later what this one could
-    /// not save because another file took the photo's name.
+    /// What the last session left, once the journal was read.
     Found(Vec<Kept>),
     /// Part of the last session's journal cannot be read. The whole of it is here.
     Unread(PathBuf),
     /// How many of the calls to [`Journaler::note`] a crash can no longer undo, or why the
-    /// newest are in memory only.
+    /// newest are in memory only. Every call is answered.
     Recording(Result<u64, String>),
 }
 
@@ -75,9 +74,10 @@ fn run(dir: &Path, rx: &Receiver<Order>, tell: &impl Fn(Heard)) {
     let mut notes = Vec::new();
     let mut flushes: Vec<oneshot::Sender<Result<(), String>>> = Vec::new();
     let mut taken = 0;
+    let mut asked = false;
     let mut said = Ok(0);
-    let mut say = |now: Result<u64, String>| {
-        if now != said {
+    let mut say = |now: Result<u64, String>, asked: bool| {
+        if asked || now != said {
             tell(Heard::Recording(now.clone()));
             said = now;
         }
@@ -105,21 +105,18 @@ fn run(dir: &Path, rx: &Receiver<Order>, tell: &impl Fn(Heard)) {
             if trouble.is_none() {
                 trouble = journal.note(std::mem::take(&mut notes)).err();
             }
-            let stranded = journal.take_stranded();
-            if !stranded.is_empty() {
-                tell(Heard::Found(stranded));
-            }
             if let Some(path) = journal.take_aside() {
                 tell(Heard::Unread(path));
             }
         }
         let behind = trouble.is_some();
-        say(trouble.map_or(Ok(taken), |e| Err(e.to_string())));
+        let now = trouble.map_or(Ok(taken), |e| Err(e.to_string()));
+        say(now, std::mem::take(&mut asked));
         if let Some(journal) = &mut journal {
             match journal.unsynced() {
                 Ok(None) => {}
                 Ok(Some(file)) => syncer.sync(file),
-                Err(e) => say(Err(e.to_string())),
+                Err(e) => say(Err(e.to_string()), false),
             }
         }
 
@@ -140,6 +137,7 @@ fn run(dir: &Path, rx: &Receiver<Order>, tell: &impl Fn(Heard)) {
             match order {
                 Order::Note(more) => {
                     taken += 1;
+                    asked = true;
                     notes.extend(more);
                 }
                 Order::Flush(reply) => flushes.push(reply),
@@ -198,12 +196,9 @@ impl Syncer {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-    use std::time::SystemTime;
-
     use crema_core::Rating;
     use crema_io::xmp::SidecarChange;
-    use crema_library::{FileStamp, Past, Unsaved};
+    use std::fs;
 
     use super::*;
     use crate::testing::TempDir;
@@ -213,16 +208,10 @@ mod tests {
             rating: Rating::new(stars),
             ..SidecarChange::default()
         };
-        Note::Keep(Box::new(Unsaved {
-            photo: Path::new("/p").join(name),
-            file: FileStamp {
-                modified: SystemTime::UNIX_EPOCH,
-                size: 0,
-            },
-            past: Past::default(),
-            was: rating(0),
-            change: rating(stars),
-        }))
+        let id = name.bytes().fold(0, |id, byte| id << 7 | u64::from(byte));
+        let mut kept = Kept::new(id, Path::new("/p").join(name));
+        kept.add(&rating(0), rating(stars));
+        Note::Keep(Box::new(kept))
     }
 
     fn started(dir: &Path) -> (Journaler, Receiver<Heard>) {
@@ -278,23 +267,6 @@ mod tests {
     }
 
     #[test]
-    fn what_is_stranded_comes_back_as_found_in_this_session_and_the_next() {
-        let dir = TempDir::new("journaler-stranded");
-        let (journaler, heard) = started(dir.path());
-        assert!(found(&heard).is_empty());
-        journaler.note(vec![rated("a.jpg", 3), rated("b.jpg", 4)]);
-        assert_eq!(recording(&heard), Ok(1));
-        let stranded = Path::new("/p/a.jpg").to_path_buf();
-        journaler.note(vec![Note::Stranded(stranded.clone())]);
-        assert_eq!(found(&heard), std::slice::from_ref(&stranded));
-        // What is said of the name from here on is about the other file.
-        journaler.note(vec![Note::Saved(stranded.clone())]);
-        ended(journaler, heard);
-        let (_journaler, heard) = started(dir.path());
-        assert_eq!(found(&heard), [stranded, "/p/b.jpg".into()]);
-    }
-
-    #[test]
     fn a_flush_answers_after_what_was_noted_before_it_is_in_the_file() {
         let dir = TempDir::new("journaler-flush");
         let (journaler, _heard) = started(dir.path());
@@ -313,9 +285,10 @@ mod tests {
         let data = dir.path().join("data");
         fs::write(&data, "a file where the folder goes").unwrap();
         let (journaler, heard) = started(&data);
-        assert!(recording(&heard).is_err());
+        let refused = recording(&heard);
+        assert!(refused.is_err());
         journaler.note(vec![rated("a.jpg", 3)]);
-        flushed(&journaler);
+        assert_eq!(recording(&heard), refused, "each time it is asked");
         fs::remove_file(&data).unwrap();
         journaler.note(vec![rated("b.jpg", 4)]);
         assert!(found(&heard).is_empty());
@@ -359,7 +332,7 @@ mod tests {
         assert_eq!(found(&heard).len(), 1);
         assert!(recording(&heard).is_err());
         journaler.note(vec![rated("b.jpg", 4)]);
-        flushed(&journaler);
+        assert!(recording(&heard).is_err());
         fs::remove_dir(&blocked).unwrap();
         assert!(matches!(next(&heard), Heard::Unread(_)));
         assert_eq!(recording(&heard), Ok(1), "tried again without being asked");

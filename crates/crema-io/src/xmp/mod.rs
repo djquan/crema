@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crema_core::{Asset, EditParams, Flag, Keyword, KeywordPath, Rating, fold_name};
 use serde::{Deserialize, Serialize};
@@ -24,6 +24,7 @@ use edits::{MergeError, decode_stored_edits, merge_edits};
 pub use scan::CREMA_NS;
 use scan::{Children, InsertionPoint, Item, Prop, RDF_NS, Site, Value, indent_at};
 
+use crate::FileStamp;
 use crate::embedded::embedded_xmp;
 use crate::untrusted::{O_NONBLOCK, read_regular};
 
@@ -45,6 +46,10 @@ pub enum XmpError {
     AmbiguousOwner(PathBuf),
     #[error("{}: the sidecar belongs to a different source file", .0.display())]
     SourceMismatch(PathBuf),
+    #[error("{}: another file has its name now", .0.display())]
+    Replaced(PathBuf),
+    #[error("{}: the sidecar was changed meanwhile", .0.display())]
+    Outdated(PathBuf),
     #[error("malformed XMP: {0}")]
     Xml(String),
     #[error("XMP has no top-level rdf:Description to hold properties")]
@@ -148,6 +153,23 @@ impl SidecarChange {
             keywords: self.keywords.then(later.keywords),
             edits: later.edits.or(self.edits),
         }
+    }
+
+    /// Takes out what `other` sets too, to whatever value.
+    pub fn drop_what(&mut self, other: &SidecarChange) {
+        if other.rating.is_some() {
+            self.rating = None;
+        }
+        if other.flag.is_some() {
+            self.flag = None;
+        }
+        if other.edits.is_some() {
+            self.edits = None;
+        }
+        let theirs = &other.keywords;
+        let kept = |k: &KeywordPath| !theirs.add.contains(k) && !theirs.remove.contains(k);
+        self.keywords.add.retain(kept);
+        self.keywords.remove.retain(kept);
     }
 }
 
@@ -693,7 +715,8 @@ pub fn read_descriptive(asset: &Asset) -> Descriptive {
 /// [`write_batch`]. Returns what the sidecar holds afterwards, which includes whatever
 /// other apps wrote since the asset was last read.
 pub fn write(asset: &Asset, change: &SidecarChange) -> Result<Sidecar, XmpError> {
-    write_batch(&[(asset, change)]).pop().expect("one job")
+    let job = Job::unbound(asset, change);
+    write_batch(&[job]).pop().expect("one job")
 }
 
 /// Whether [`write`] would take this change now, without making it. It goes as far as the
@@ -704,7 +727,8 @@ pub fn check_write(asset: &Asset, change: &SidecarChange) -> Result<(), XmpError
     let dir = parent_dir(&path).to_path_buf();
     let _turn = lock_dir(&dir).map_err(|source| XmpError::Io { path: dir, source })?;
     let mut staged = Vec::new();
-    let refused = stage(0, asset, change, path, &mut staged);
+    let job = Job::unbound(asset, change);
+    let refused = stage(0, &job, path, &mut staged);
     for s in staged {
         fs::remove_file(&s.tmp).map_err(|source| XmpError::Io {
             path: s.tmp,
@@ -735,14 +759,15 @@ const EMPTY_WAIT: Duration = Duration::from_secs(1);
 ///
 /// A job is refused, leaving the sidecar as it was, when the directory stays locked by
 /// another process for [`LOCK_WAIT`], when the sidecar is empty and stays so for
-/// [`EMPTY_WAIT`] (another app may be rewriting it in place), or when the sidecar is
-/// read-only.
-pub fn write_batch(jobs: &[(&Asset, &SidecarChange)]) -> Vec<Result<Sidecar, XmpError>> {
+/// [`EMPTY_WAIT`] (another app may be rewriting it in place), when the sidecar is read-only,
+/// when the photo is another file than the job says, or
+/// when the sidecar holds what the job does not expect.
+pub fn write_batch(jobs: &[Job]) -> Vec<Result<Sidecar, XmpError>> {
     let mut results: Vec<Option<Result<Sidecar, XmpError>>> =
         (0..jobs.len()).map(|_| None).collect();
     let mut by_dir: BTreeMap<PathBuf, Vec<usize>> = BTreeMap::new();
-    for (index, (asset, _)) in jobs.iter().enumerate() {
-        let dir = parent_dir(&follow_links(&asset.sidecar_path())).to_path_buf();
+    for (index, job) in jobs.iter().enumerate() {
+        let dir = parent_dir(&follow_links(&job.asset.sidecar_path())).to_path_buf();
         by_dir.entry(dir).or_default().push(index);
     }
     for (dir, indices) in by_dir {
@@ -762,23 +787,23 @@ pub fn write_batch(jobs: &[(&Asset, &SidecarChange)]) -> Vec<Result<Sidecar, Xmp
         let mut staged: Vec<Staged> = Vec::new();
         let mut written = false;
         for &index in &indices {
-            let (asset, change) = jobs[index];
-            let path = follow_links(&asset.sidecar_path());
-            let old = asset.old_sidecar_path().map(|old| follow_links(&old));
+            let job = &jobs[index];
+            let path = follow_links(&job.asset.sidecar_path());
+            let old = job.asset.old_sidecar_path().map(|old| follow_links(&old));
             if staged
                 .iter()
                 .any(|s| s.path == path || Some(&s.path) == old.as_ref())
             {
                 written |= commit(&dir, &mut staged, &mut results);
             }
-            results[index] = stage(index, asset, change, path, &mut staged);
+            results[index] = stage(index, job, path, &mut staged);
         }
         written |= commit(&dir, &mut staged, &mut results);
         if written && let Err(error) = flush_drive(&dir) {
             for index in indices {
                 if results[index].as_ref().is_some_and(Result::is_ok) {
                     results[index] = Some(Err(XmpError::Io {
-                        path: jobs[index].0.sidecar_path(),
+                        path: jobs[index].asset.sidecar_path(),
                         source: io::Error::new(error.kind(), error.to_string()),
                     }));
                 }
@@ -790,6 +815,32 @@ pub fn write_batch(jobs: &[(&Asset, &SidecarChange)]) -> Vec<Result<Sidecar, Xmp
         .into_iter()
         .map(|r| r.expect("every job ran"))
         .collect()
+}
+
+/// One change for [`write_batch`].
+#[derive(Clone, Copy)]
+pub struct Job<'a> {
+    pub asset: &'a Asset,
+    pub change: &'a SidecarChange,
+    /// The photo's file the change is for, if it is not for whichever one has the name.
+    pub file: Option<FileStamp>,
+    /// Whether the change may still go over what the sidecar holds, and since when it does.
+    /// It is not asked if there is no sidecar.
+    pub expects: Option<&'a Expects<'a>>,
+}
+
+/// See [`Job::expects`].
+pub type Expects<'a> = dyn Fn(&Sidecar, Option<SystemTime>) -> bool + 'a;
+
+impl<'a> Job<'a> {
+    pub fn unbound(asset: &'a Asset, change: &'a SidecarChange) -> Job<'a> {
+        Job {
+            asset,
+            change,
+            file: None,
+            expects: None,
+        }
+    }
 }
 
 /// A job's patched document in a temporary file beside its sidecar, waiting for [`commit`].
@@ -805,23 +856,37 @@ struct Staged {
 /// gets its result from [`commit`]; any other job's result comes back here.
 fn stage(
     index: usize,
-    asset: &Asset,
-    change: &SidecarChange,
+    &Job {
+        asset,
+        change,
+        file,
+        expects,
+    }: &Job,
     path: PathBuf,
     staged: &mut Vec<Staged>,
 ) -> Option<Result<Sidecar, XmpError>> {
     // Changes to a photo that moved away would be left behind in a sidecar of nothing.
     let photo = asset.primary().path();
-    if let Err(source) = fs::metadata(photo)
-        && source.kind() == io::ErrorKind::NotFound
-    {
-        let path = photo.to_path_buf();
-        return Some(Err(XmpError::Io { path, source }));
+    match FileStamp::read(photo) {
+        Err(source) if source.kind() == io::ErrorKind::NotFound => {
+            let path = photo.to_path_buf();
+            return Some(Err(XmpError::Io { path, source }));
+        }
+        Ok(now) if file.is_some_and(|file| file != now) => {
+            return Some(Err(XmpError::Replaced(photo.to_path_buf())));
+        }
+        Ok(_) | Err(_) => {}
     }
     let current = match current_document_for_write(asset) {
         Ok(current) => current,
         Err(e) => return Some(Err(e)),
     };
+    if let (Some(expects), Some(doc)) = (expects, &current)
+        && let Some(written) = written_at(&path).or_else(|| written_at(&asset.old_sidecar_path()?))
+        && parse(doc).is_ok_and(|now| !expects(&now, Some(written)))
+    {
+        return Some(Err(XmpError::Outdated(path)));
+    }
     let patched = match patch(current.as_deref().unwrap_or(MINIMAL_DOCUMENT), change) {
         Ok(patched) => patched,
         Err(e) => return Some(Err(e)),
@@ -986,6 +1051,10 @@ fn current_document_for_write(asset: &Asset) -> Result<Option<String>, XmpError>
         return Ok(Some(owned_document(asset, &old, doc)?));
     }
     embedded_seed(asset)
+}
+
+fn written_at(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).and_then(|meta| meta.modified()).ok()
 }
 
 fn source_file(asset: &Asset) -> String {

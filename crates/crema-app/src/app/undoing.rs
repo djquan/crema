@@ -1,6 +1,8 @@
 //! Undo outside the viewer: one history of the pastes of edits and of the flags and ratings
 //! given on the Bursts page. A picture that changed again since is left as it is.
 
+use std::collections::HashSet;
+
 use crema_core::{AssetId, Flag, Rating};
 use crema_io::xmp::SidecarChange;
 
@@ -90,6 +92,7 @@ impl App {
 
     /// Forgets photos that went to the Trash, which nothing can be put back on.
     pub(super) fn forget_changes(&mut self, gone: &[AssetId]) {
+        let gone: HashSet<&AssetId> = gone.iter().collect();
         self.changes = std::mem::take(&mut self.changes)
             .into_iter()
             .filter_map(|change| change.only(|id| !gone.contains(&id)))

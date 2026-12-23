@@ -481,6 +481,29 @@ impl App {
         Some((viewer, open))
     }
 
+    /// Opens the second picture of each pair wherever the first one is on screen.
+    pub(super) fn reopen(&mut self, heirs: &[(AssetId, AssetId)]) -> Vec<Effect> {
+        let stale: Vec<(u64, AssetId, Side)> = (self.sessions().iter())
+            .filter_map(|viewer| {
+                let &(_, new) = heirs.iter().find(|(old, _)| *old == viewer.asset)?;
+                Some((viewer.session, new, viewer.side))
+            })
+            .collect();
+        let mut effects = Vec::new();
+        for (session, id, side) in stale {
+            if let Some(viewer) = self.session_mut(session) {
+                self.panel_layout = viewer.layout();
+            }
+            if let Some((new, open)) = self.new_viewer(id, side, None)
+                && let Some(viewer) = self.session_mut(session)
+            {
+                *viewer = new;
+                effects.push(open);
+            }
+        }
+        effects
+    }
+
     /// Decodes each picture on screen again when the lens switch of its edits is not what its
     /// source was decoded with, unless its file has no lens data to change it. The picture
     /// stays up until the new one is ready.
@@ -647,12 +670,12 @@ impl App {
         let Some(asset) = self.library.asset(id).cloned() else {
             return Vec::new();
         };
+        if self.library.meta(id).is_none_or(|meta| meta.edits == edits) {
+            return Vec::new();
+        }
         let Some(meta) = self.library.meta_mut(id) else {
             return Vec::new();
         };
-        if meta.edits == edits {
-            return Vec::new();
-        }
         let was = std::mem::replace(&mut meta.edits, edits.clone());
         let mut effects = self.write(
             id,

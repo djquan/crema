@@ -5,13 +5,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use crema_core::{Asset, AssetId, AssetMeta};
+use crema_core::{Asset, AssetId};
+use crema_io::FileStamp;
 use crema_io::xmp::{EditsLock, Sidecar, SidecarChange};
-use crema_library::{FileStamp, Kept, Note, Past, Unsaved as Noted};
+use crema_library::{Kept, Note};
 
 use super::recovering::Recorded;
 use super::{App, Dialog, Effect, Reread, RootCheck, Severity};
-use crate::writer::{Cause, Written};
+use crate::library::Arrival;
+use crate::writer::{Cause, REPLACED, Written};
 
 /// The longest wait between retries of failed writes.
 const MAX_RETRY: Duration = Duration::from_secs(60);
@@ -20,41 +22,98 @@ const MAX_RETRY: Duration = Duration::from_secs(60);
 #[derive(Clone, Debug)]
 pub struct Unsaved {
     pub asset: Asset,
-    /// Every property changed since the sidecar last saved, newest value of each.
-    change: SidecarChange,
-    /// The photo's file, by which the photo is known again when it was away.
-    file: Option<FileStamp>,
-    /// A write of it failed, so another file may have the photo's name by the next one.
-    waited: bool,
+    /// Every property changed since the sidecar last saved, newest value of each, as the
+    /// journal has it.
+    kept: Kept,
+    /// The photo's file, which the library showed when the change was made. It is for that one
+    /// alone, as another may have its name by the time of the write.
+    file: FileStamp,
     /// The newest request sent for it.
     seq: u64,
+    /// The part of it that was not made just now, as it was then: a write of it failed, or it
+    /// comes from the journal or from another place. The sidecar may have been changed since,
+    /// so the write compares it with that first.
+    waited: Option<Box<Kept>>,
     /// Why the last write failed. `None` while a write is on its way.
     pub failure: Option<String>,
 }
 
 impl Unsaved {
+    fn new(asset: Asset, file: FileStamp, mut kept: Kept) -> Unsaved {
+        kept.photo = asset.primary().path().to_path_buf();
+        kept.set_file(file);
+        Unsaved {
+            asset,
+            kept,
+            file,
+            seq: 0,
+            waited: None,
+            failure: None,
+        }
+    }
+
+    /// Takes in a newer `change`, which has the last word on what it sets.
+    fn add(&mut self, was: &SidecarChange, change: SidecarChange) {
+        if let Some(waited) = &mut self.waited {
+            waited.change.drop_what(&change);
+        }
+        self.kept.add(was, change);
+    }
+
+    /// All of it has waited by now.
+    fn wait(&mut self) {
+        self.waited = Some(Box::new(self.kept.clone()));
+    }
+
+    /// The sidecar holds `now`, as an older write of this was saved.
+    fn saw(&mut self, now: &Sidecar) {
+        let waited = self.waited.as_deref_mut();
+        for kept in std::iter::once(&mut self.kept).chain(waited) {
+            kept.saw(now.rating, now.flag, now.edits.as_ref().ok());
+        }
+    }
+
+    fn fail(&mut self, reason: String) {
+        self.failure = Some(reason);
+        self.wait();
+    }
+
     fn write(&self, id: AssetId) -> Effect {
         Effect::Write {
             id,
             asset: self.asset.clone(),
-            change: Box::new(self.change.clone()),
-            file: self.file.filter(|_| self.waited),
+            change: Box::new(self.kept.change.clone()),
+            file: self.file,
             seq: self.seq,
+            waited: self.waited.clone(),
         }
     }
 }
 
-/// No photo's file.
-const UNKNOWN: FileStamp = FileStamp {
-    modified: SystemTime::UNIX_EPOCH,
-    size: 0,
-};
+/// Whether `change` sets something that `other` sets too.
+fn meets(change: &SidecarChange, other: &SidecarChange) -> bool {
+    let mut rest = change.clone();
+    rest.drop_what(other);
+    rest != *change
+}
 
-fn stamp_of(meta: &AssetMeta) -> FileStamp {
-    FileStamp {
-        modified: meta.modified,
-        size: meta.size,
-    }
+/// What the app last saved of a photo.
+#[derive(Debug)]
+struct Saved {
+    sidecar: Sidecar,
+    mtime: Option<SystemTime>,
+    /// The photo's file then. Another one under its name has a sidecar of its own.
+    file: FileStamp,
+}
+
+/// What came of a write.
+#[derive(Default)]
+struct Landed {
+    saved: bool,
+    /// The write to send again when the sidecar refused only the edits it carried.
+    resend: Option<Effect>,
+    /// What the photo's sidecar must not be given.
+    stranded: Option<Kept>,
 }
 
 /// The quit the user asked for, which waits for every change to save.
@@ -80,6 +139,8 @@ pub enum Quit {
 #[derive(Debug, Default)]
 pub struct Saves {
     unsaved: HashMap<AssetId, Unsaved>,
+    /// How many changes there were in this session, which numbers them for the journal.
+    made: u64,
     next_seq: u64,
     /// Retry rounds since the last write that saved; spaces the retries out.
     round: u32,
@@ -90,11 +151,9 @@ pub struct Saves {
     pub missing_folders: BTreeSet<PathBuf>,
     /// Assets whose sidecar edits this version must not replace, with why.
     locked: HashMap<AssetId, String>,
-    saved: HashMap<AssetId, (Sidecar, Option<SystemTime>)>,
+    saved: HashMap<AssetId, Saved>,
     /// What the recovery journal has not been told yet.
     pub(super) notes: Vec<Note>,
-    /// The journal cannot be written, so no change can be left to it.
-    pub(super) unjournaled: bool,
 }
 
 impl Saves {
@@ -108,6 +167,17 @@ impl Saves {
 
     pub fn is_empty(&self) -> bool {
         self.unsaved.is_empty()
+    }
+
+    /// Whether something else is unsaved of the photo `id`, and not `change`, or that waits.
+    /// The write may bring back what another app saved in place of the first, and would ask
+    /// about the second.
+    fn lacks(&self, id: AssetId, change: &SidecarChange) -> bool {
+        self.unsaved.get(&id).is_some_and(|unsaved| {
+            let has = &unsaved.kept.change;
+            let waits = |waited: &Kept| meets(&waited.change, change);
+            has.clone().then(change.clone()) != *has || unsaved.waited.as_deref().is_some_and(waits)
+        })
     }
 
     /// Why this asset's edits cannot be changed, when its sidecar holds edits this version
@@ -152,96 +222,102 @@ impl Saves {
         reasons
     }
 
+    fn next_change(&mut self) -> u64 {
+        self.made += 1;
+        self.made
+    }
+
     /// Records `change` as unsaved and returns the write for it, or `None` while the
     /// folder is missing and the change waits. The write carries every property still
     /// unsaved, so a newer write that lands saves what an older failed one held.
-    /// `was` is what the properties it sets held before, and `past` what an earlier session
-    /// knew of that.
+    /// `was` is what the properties it sets held before, and `file` the photo as it is shown.
+    /// What is unsaved of it is always for that file, as another file is another photo.
     fn change(
         &mut self,
         id: AssetId,
         asset: Asset,
-        file: Option<FileStamp>,
-        past: Past,
-        was: SidecarChange,
+        file: FileStamp,
+        was: &SidecarChange,
         change: SidecarChange,
     ) -> Option<Effect> {
-        if let Some(file) = file {
-            self.strand_unless(id, file);
-        }
+        let (kept, waited) = match self.unsaved.remove(&id) {
+            Some(unsaved) => {
+                debug_assert_eq!(unsaved.file, file);
+                (unsaved.kept, unsaved.waited)
+            }
+            None => (Kept::new(self.next_change(), PathBuf::new()), None),
+        };
+        let mut unsaved = Unsaved::new(asset, file, kept);
+        unsaved.waited = waited;
+        unsaved.add(was, change);
+        self.unsaved.insert(id, unsaved);
+        self.send(id)
+    }
+
+    /// Goes on with a change that was made before, for a photo that is `file` now. `was` is
+    /// what the photo has instead.
+    fn go_on(
+        &mut self,
+        id: AssetId,
+        asset: Asset,
+        file: FileStamp,
+        was: &SidecarChange,
+        kept: Kept,
+    ) -> Option<Effect> {
+        let mut unsaved = Unsaved::new(asset, file, kept);
+        unsaved.add(was, SidecarChange::default());
+        unsaved.wait();
+        self.unsaved.insert(id, unsaved);
+        self.send(id)
+    }
+
+    /// Notes what is unsaved of `id`, and returns the write of it unless it has to wait.
+    fn send(&mut self, id: AssetId) -> Option<Effect> {
+        let unsaved = self.unsaved.get_mut(&id)?;
         self.next_seq += 1;
-        let seq = self.next_seq;
-        let unsaved = self.unsaved.entry(id).or_insert_with(|| Unsaved {
-            asset: asset.clone(),
-            change: SidecarChange::default(),
-            file,
-            waited: false,
-            seq,
-            failure: None,
-        });
-        unsaved.asset = asset.clone();
-        unsaved.change = std::mem::take(&mut unsaved.change).then(change.clone());
-        unsaved.file = file.or(unsaved.file);
-        unsaved.seq = seq;
-        self.notes.push(Note::Keep(Box::new(Noted {
-            photo: asset.primary().path().to_path_buf(),
-            file: unsaved.file.unwrap_or(UNKNOWN),
-            past,
-            was,
-            change: unsaved.change.clone(),
-        })));
-        if self
-            .missing_folders
-            .iter()
-            .any(|folder| asset.primary().path().starts_with(folder))
-        {
-            unsaved.failure = Some(folder_missing_reason());
-            unsaved.waited = true;
+        unsaved.seq = self.next_seq;
+        self.notes.push(Note::Keep(Box::new(unsaved.kept.clone())));
+        let away = |folder: &PathBuf| unsaved.kept.photo.starts_with(folder);
+        if self.missing_folders.iter().any(away) {
+            unsaved.fail(folder_missing_reason());
             return None;
         }
         unsaved.failure = None;
         Some(unsaved.write(id))
     }
 
-    /// Leaves what waits for `id` to the journal if the photo's file is not `now`: another
-    /// photo took its name, or something rewrote it. The user chooses, as after a restart.
-    fn strand_unless(&mut self, id: AssetId, now: FileStamp) {
-        let another = |unsaved: &Unsaved| unsaved.file.is_some_and(|file| file != now);
-        if self
-            .unsaved
-            .get(&id)
-            .is_some_and(|u| u.waited && another(u))
-        {
-            self.strand(id);
-        }
+    /// The file that what is unsaved of `id` is for.
+    pub(super) fn file(&self, id: AssetId) -> Option<FileStamp> {
+        self.unsaved.get(&id).map(|unsaved| unsaved.file)
     }
 
-    /// Leaves the edits of `id`, which its sidecar must not be given, to the journal. Returns
-    /// the write of the rest.
-    fn strand_edits(&mut self, id: AssetId) -> Option<Effect> {
-        let unsaved = self.unsaved.get_mut(&id)?;
-        let photo = unsaved.asset.primary().path().to_path_buf();
-        self.notes.push(Note::StrandedEdits(photo));
-        unsaved.change.edits = None;
-        let (asset, file) = (unsaved.asset.clone(), unsaved.file);
-        if unsaved.change == SidecarChange::default() {
+    /// Takes out `part` of what is unsaved of `id`, as its sidecar must not be given that, and
+    /// returns the write of the rest.
+    fn strand_part(&mut self, id: AssetId, part: SidecarChange) -> (Option<Kept>, Option<Effect>) {
+        if part == SidecarChange::default() {
+            return (None, self.send(id));
+        }
+        let n = self.next_change();
+        let Some(unsaved) = self.unsaved.get_mut(&id) else {
+            return (None, None);
+        };
+        if let Some(waited) = &mut unsaved.waited {
+            waited.change.drop_what(&part);
+        }
+        let apart = unsaved.kept.split(n, part);
+        self.notes.push(Note::Keep(Box::new(apart.clone())));
+        if unsaved.kept.change == SidecarChange::default() {
             self.remove(id);
-            return None;
         }
-        let nothing = SidecarChange::default();
-        self.change(id, asset, file, Past::default(), nothing.clone(), nothing)
+        (Some(apart), self.send(id))
     }
 
-    /// Returns whether the change is the journal's now. It stays while that cannot be written.
-    fn strand(&mut self, id: AssetId) -> bool {
-        if self.unjournaled {
-            return false;
-        }
-        let gone = self.unsaved.remove(&id);
-        let photo = gone.map(|unsaved| unsaved.asset.primary().path().to_path_buf());
+    /// Takes out what is unsaved of `id`, as another photo has its name or something rewrote
+    /// it. The user chooses, as after a restart. The journal goes on having it.
+    #[must_use]
+    pub(super) fn strand(&mut self, id: AssetId) -> Option<Kept> {
         self.saved.remove(&id);
-        self.notes.extend(photo.map(Note::Stranded));
-        true
+        self.unsaved.remove(&id).map(|unsaved| unsaved.kept)
     }
 
     /// Writes every failed change again, with everything it holds.
@@ -287,23 +363,24 @@ impl Saves {
             .collect();
     }
 
-    pub(super) fn overlay(&mut self, arrival: &mut crate::library::Arrival) {
+    /// Gives `arrival` what was saved after it was read, and what is not saved yet.
+    pub(super) fn overlay(&self, arrival: &mut Arrival) {
         let id = arrival.scanned.asset.id();
-        self.strand_unless(id, stamp_of(&arrival.scanned.meta));
-        if let Some((sidecar, mtime)) = self.saved.get(&id)
-            && arrival.sidecar_mtime <= *mtime
-        {
+        let file = arrival.file();
+        if let Some(saved) = self.saved_since(id, arrival) {
+            let sidecar = &saved.sidecar;
             arrival.scanned.meta.rating = sidecar.rating;
             arrival.scanned.meta.flag = sidecar.flag;
             arrival.scanned.meta.keywords = sidecar.keywords.clone();
             if let Ok(edits) = &sidecar.edits {
                 arrival.scanned.meta.edits = edits.clone();
             }
-            arrival.sidecar_mtime = *mtime;
+            arrival.sidecar_mtime = saved.mtime;
             arrival.scanned.metadata_readable = true;
         }
         if let Some(unsaved) = self.unsaved.get(&id) {
-            let change = &unsaved.change;
+            debug_assert_eq!(unsaved.file, file);
+            let change = &unsaved.kept.change;
             let meta = &mut arrival.scanned.meta;
             if let Some(rating) = change.rating {
                 meta.rating = rating;
@@ -320,17 +397,24 @@ impl Saves {
         }
     }
 
-    /// Takes a write's outcome. Returns whether it saved, and the write to send again when
-    /// the sidecar refused only the edits it carried.
-    fn landed(&mut self, written: &Written) -> (bool, Option<Effect>) {
+    fn landed(&mut self, written: &Written) -> Landed {
         let id = written.id;
         if let Ok((sidecar, mtime)) = &written.result {
-            self.saved.insert(id, ((**sidecar).clone(), *mtime));
+            let saved = Saved {
+                sidecar: (**sidecar).clone(),
+                mtime: *mtime,
+                file: written.file,
+            };
+            self.saved.insert(id, saved);
         }
-        let Some(unsaved) = self.unsaved.get_mut(&id) else {
-            return (written.result.is_ok(), None);
+        let saved = Landed {
+            saved: written.result.is_ok(),
+            ..Landed::default()
         };
-        let newest = unsaved.seq;
+        let Some(unsaved) = self.unsaved.get_mut(&id) else {
+            return saved;
+        };
+        let newest = written.seq >= unsaved.seq;
         let cause = written.result.as_ref().err().map(|failure| failure.cause);
         if !matches!(cause, Some(Cause::FolderMissing | Cause::Failed)) {
             // The write reached the folder.
@@ -339,73 +423,143 @@ impl Saves {
                 .retain(|folder| !path.starts_with(folder));
         }
         let failure = match &written.result {
-            Ok(_) => {
-                if written.seq >= newest {
+            Ok((sidecar, _)) => {
+                if newest {
                     self.remove(id);
+                } else {
+                    unsaved.saw(sidecar);
+                    self.notes.push(Note::Keep(Box::new(unsaved.kept.clone())));
                 }
                 self.round = 0;
-                return (true, None);
+                return saved;
             }
             Err(failure) => failure,
+        };
+        let stranded = |kept| Landed {
+            stranded: kept,
+            ..Landed::default()
         };
         match failure.cause {
             Cause::EditsLocked => {
                 self.locked.insert(id, failure.reason.clone());
-                (false, self.strand_edits(id))
-            }
-            Cause::Replaced if written.seq >= newest && self.strand(id) => (false, None),
-            Cause::FolderMissing | Cause::Failed | Cause::Replaced => {
-                let Some(unsaved) = self.unsaved.get_mut(&id) else {
-                    return (false, None);
+                let edits = SidecarChange {
+                    edits: unsaved.kept.change.edits.clone(),
+                    ..SidecarChange::default()
                 };
-                unsaved.waited = true;
-                if written.seq >= unsaved.seq {
-                    unsaved.failure = Some(failure.reason.clone());
-                }
-                if failure.cause == Cause::FolderMissing
-                    && let Some(folder) = unsaved.asset.sidecar_path().parent()
-                {
-                    self.missing_folders.insert(folder.to_path_buf());
-                }
-                (false, None)
+                let (edits, resend) = self.strand_part(id, edits);
+                return Landed {
+                    resend,
+                    ..stranded(edits)
+                };
             }
+            Cause::Replaced if newest => return stranded(self.strand(id)),
+            // What was decided just now is not in doubt.
+            Cause::Outdated if newest => {
+                let waited = unsaved.waited.take().map(|waited| waited.change);
+                let (waited, resend) = self.strand_part(id, waited.unwrap_or_default());
+                return Landed {
+                    resend,
+                    ..stranded(waited)
+                };
+            }
+            Cause::FolderMissing => {
+                let folder = unsaved.asset.sidecar_path();
+                self.missing_folders
+                    .extend(folder.parent().map(Path::to_path_buf));
+            }
+            Cause::Failed | Cause::Replaced | Cause::Outdated => {}
         }
+        if newest {
+            unsaved.fail(failure.reason.clone());
+        }
+        Landed::default()
     }
 
     /// The photo known as `old` is where `arrival` was read now, a place known as `there` so
     /// far. What is not saved yet of either goes there, the newer changes made at that place
-    /// winning.
+    /// winning. The caller has made sure that what is unsaved of `old` is for this photo.
+    /// Returns the write, and what is to be looked at again: what was waiting there for another
+    /// photo, and what is older than something that is saved there.
     pub(super) fn follow(
         &mut self,
         old: AssetId,
         there: AssetId,
-        arrival: &crate::library::Arrival,
-    ) -> Option<Effect> {
+        arrival: &Arrival,
+    ) -> (Vec<Kept>, Option<Effect>) {
         let (asset, meta) = (&arrival.scanned.asset, &arrival.scanned.meta);
         let id = asset.id();
-        let file = stamp_of(meta);
-        self.strand_unless(there, file);
+        let file = arrival.file();
+        let mut stranded: Vec<Kept> = Vec::new();
+        if self.file(there).is_some_and(|there| there != file) {
+            stranded.extend(self.strand(there));
+        }
+        if old != there
+            && self.is_outdated(old, there, arrival)
+            && let Some(Unsaved { kept, .. }) = self.unsaved.remove(&old)
+        {
+            let kept = Unsaved::new(asset.clone(), file, kept).kept;
+            self.notes.push(Note::Keep(Box::new(kept.clone())));
+            stranded.push(kept);
+        }
         self.saved.remove(&old);
         if let Some(saved) = self.saved.remove(&there) {
             self.saved.insert(id, saved);
         }
-        let mut change: Option<SidecarChange> = None;
-        for id in [old, there] {
-            let Some(unsaved) = self.unsaved.remove(&id) else {
-                continue;
-            };
-            let was_at = unsaved.asset.primary().path().to_path_buf();
-            self.notes.push(Note::Saved(was_at));
-            change = Some(change.unwrap_or_default().then(unsaved.change));
-        }
-        let change = change?;
+        let mut both = [old, there]
+            .into_iter()
+            .filter_map(|id| self.unsaved.remove(&id));
+        let (first, second) = (both.next(), both.next());
+        let Some(Unsaved { mut kept, .. }) = first else {
+            return (stranded, None);
+        };
+        let settled = second.map(|other| {
+            let id = other.kept.id;
+            kept.absorb(other.kept);
+            Note::Settled(id)
+        });
+        let change = &kept.change;
         let was = SidecarChange {
             rating: change.rating.map(|_| meta.rating),
             flag: change.flag.map(|_| meta.flag),
             edits: change.edits.as_ref().map(|_| meta.edits.clone()),
             ..SidecarChange::default()
         };
-        self.change(id, asset.clone(), Some(file), Past::default(), was, change)
+        let write = self.go_on(id, asset.clone(), file, &was, kept);
+        self.notes.extend(settled);
+        (stranded, write)
+    }
+
+    /// What was saved of the photo `id` after `arrival` was read.
+    fn saved_since(&self, id: AssetId, arrival: &Arrival) -> Option<&Saved> {
+        let saved = self.saved.get(&id)?;
+        (saved.file == arrival.file() && arrival.sidecar_mtime <= saved.mtime).then_some(saved)
+    }
+
+    /// Whether the sidecar beside `arrival`, a place known as `there` so far, holds what the
+    /// change to `old` never saw: the same photo was decided about there, or by another app.
+    /// What is unsaved of `there` is newer than either.
+    fn is_outdated(&self, old: AssetId, there: AssetId, arrival: &Arrival) -> bool {
+        let Some(unsaved) = self.unsaved.get(&old) else {
+            return false;
+        };
+        let mut kept = unsaved.kept.clone();
+        if let Some(newer) = self.unsaved.get(&there) {
+            kept.change.drop_what(&newer.kept.change);
+        }
+        let meta = &arrival.scanned.meta;
+        let untouched = match self.saved_since(there, arrival) {
+            Some(Saved { sidecar, mtime, .. }) => {
+                let edits = sidecar.edits.as_ref().ok();
+                kept.untouched(sidecar.rating, sidecar.flag, edits, *mtime)
+            }
+            // The sidecar was left behind.
+            None if arrival.sidecar_mtime.is_none() => return false,
+            None => {
+                let edits = Some(&meta.edits);
+                kept.untouched(meta.rating, meta.flag, edits, arrival.sidecar_mtime)
+            }
+        };
+        !untouched.unwrap_or(false)
     }
 
     pub(super) fn asset(&self, id: AssetId) -> Option<&Asset> {
@@ -421,37 +575,48 @@ impl Saves {
 
     fn remove(&mut self, id: AssetId) {
         if let Some(unsaved) = self.unsaved.remove(&id) {
-            let photo = unsaved.asset.primary().path().to_path_buf();
-            self.notes.push(Note::Saved(photo));
+            self.notes.push(Note::Settled(unsaved.kept.id));
         }
     }
 
-    /// Takes on a change an earlier session left. `was` is what it replaces now.
+    /// Takes on a change that was kept apart, for a photo that is `file` now. `was` is what it
+    /// replaces. Returns the write.
     pub(super) fn recover(
         &mut self,
         id: AssetId,
         asset: Asset,
         file: FileStamp,
-        was: SidecarChange,
+        was: &SidecarChange,
         kept: Kept,
     ) -> Option<Effect> {
-        self.change(id, asset, Some(file), kept.past, was, kept.change)
+        let Some(unsaved) = self.unsaved.remove(&id) else {
+            return self.go_on(id, asset, file, was, kept);
+        };
+        let settled = Note::Settled(kept.id);
+        let mut both = unsaved.kept;
+        both.absorb(kept);
+        let write = self.go_on(id, asset, file, was, both);
+        self.notes.push(settled);
+        write
     }
 
-    /// What `id` holds, given its sidecar as it was read at some moment: with what was saved
-    /// after that, and with what is not saved yet.
+    /// What `id` holds, given its file and its sidecar as they were read at some moment: with
+    /// what was saved after that, and with what is not saved yet.
     pub(super) fn newest(
         &self,
         id: AssetId,
+        file: FileStamp,
         read: Sidecar,
         mtime: Option<SystemTime>,
     ) -> (Sidecar, Option<SystemTime>) {
         let (sidecar, mtime) = match self.saved.get(&id) {
-            Some((saved, at)) if *at > mtime => (saved.clone(), *at),
+            Some(saved) if saved.file == file && saved.mtime > mtime => {
+                (saved.sidecar.clone(), saved.mtime)
+            }
             _ => (read, mtime),
         };
         match self.unsaved.get(&id) {
-            Some(unsaved) => (sidecar.with(&unsaved.change), mtime),
+            Some(unsaved) => (sidecar.with(&unsaved.kept.change), mtime),
             None => (sidecar, mtime),
         }
     }
@@ -505,13 +670,89 @@ impl App {
         was: SidecarChange,
         change: SidecarChange,
     ) -> Vec<Effect> {
-        let file = self.library.meta(id).map(stamp_of);
-        let overtaken = self.recovering.overtake(&asset, &change);
-        let write = self
-            .saves
-            .change(id, asset, file, Past::default(), was, change);
+        let Some(file) = self.library.file(id) else {
+            return Vec::new();
+        };
+        let overtaken = self.recovering.overtake(&asset, file, &change);
+        let write = self.saves.change(id, asset, file, &was, change);
         self.saves.notes.extend(overtaken);
         write.into_iter().collect()
+    }
+
+    /// The person decided on what the photo `id` shows already. No write is needed for it,
+    /// unless something that is not saved, or is being read this moment, says the same or
+    /// something else: then this is the last word on it.
+    pub(super) fn confirm(
+        &mut self,
+        id: AssetId,
+        asset: Asset,
+        change: SidecarChange,
+    ) -> Vec<Effect> {
+        let Some(file) = self.library.file(id) else {
+            return Vec::new();
+        };
+        let overtaken = self.recovering.overtake(&asset, file, &change);
+        if overtaken.is_empty() && self.rereads_due == 0 && !self.saves.lacks(id, &change) {
+            return Vec::new();
+        }
+        let write = self.write(id, asset, change.clone(), change);
+        self.saves.notes.extend(overtaken);
+        write
+    }
+
+    /// Keeps `stranded` for the user to choose about, as it cannot go to its photo now. If that
+    /// one is on its way to the Trash it stays, as a change to it could not be saved.
+    pub(super) fn set_apart(&mut self, stranded: Option<Kept>, why: &str) {
+        if let Some(kept) = stranded {
+            self.refuse_trash(&kept.photo, why);
+            self.recovering.add(kept, true);
+        }
+    }
+
+    /// Gives each of `arrivals` the id its photo is known by. What is unsaved of another photo
+    /// that had its name is for the user to choose about.
+    pub(super) fn identify(&mut self, arrivals: &mut [Arrival]) {
+        let mut old = Vec::new();
+        for arrival in arrivals {
+            let file = arrival.file();
+            let asset = self.know(arrival.scanned.asset.clone(), file, &mut old);
+            arrival.scanned.asset = asset;
+        }
+        self.part_with(&old);
+    }
+
+    /// The same for one photo, which was read as `file`.
+    pub(super) fn identify_one(&mut self, asset: Asset, file: FileStamp) -> Asset {
+        let mut old = Vec::new();
+        let asset = self.know(asset, file, &mut old);
+        self.part_with(&old);
+        asset
+    }
+
+    /// Adds to `old` who had the name so far, if that was another photo, and a JPEG that has
+    /// something unsaved from when it was alone and is half of this pair now.
+    fn know(&mut self, asset: Asset, file: FileStamp, old: &mut Vec<AssetId>) -> Asset {
+        let (asset, before) = self.identities.know(asset, file);
+        old.extend(before);
+        let main = asset.primary().path();
+        let beside = asset.files().filter(|file| file.path() != main);
+        let beside = beside.map(|file| self.identities.of(file.path()));
+        old.extend(beside.filter(|&id| self.saves.contains(id)));
+        asset
+    }
+
+    /// Other photos have the names of the ones known as `old`, or something rewrote those.
+    /// Undo has nothing to put back any more.
+    pub(super) fn part_with(&mut self, old: &[AssetId]) {
+        if old.is_empty() {
+            return;
+        }
+        for &id in old {
+            let stranded = self.saves.strand(id);
+            self.set_apart(stranded, REPLACED);
+        }
+        self.histories.forget(old);
+        self.forget_changes(old);
     }
 
     /// A write's outcome. Once an asset has nothing left unsaved, the grid shows what its
@@ -526,15 +767,23 @@ impl App {
             self.tell(Severity::Error, words);
         }
         let known = self.saves.contains(written.id);
-        let (saved, resend) = self.saves.landed(&written);
+        let Landed {
+            saved,
+            resend,
+            stranded,
+        } = self.saves.landed(&written);
         let mut effects: Vec<Effect> = resend.into_iter().collect();
+        if let Err(failure) = &written.result {
+            self.set_apart(stranded, &failure.reason);
+        }
         if known && !saved && !self.saves.contains(written.id) {
             effects.extend(self.read_again(written.id));
         }
         if saved && !self.saves.contains(written.id) {
             self.recovering.landed(written.id);
         }
-        if saved && let Ok((sidecar, mtime)) = written.result {
+        let shown = self.library.file(written.id) == Some(written.file);
+        if shown && let Ok((sidecar, mtime)) = written.result {
             let sidecar = *sidecar;
             effects.extend(self.adopt(vec![Reread {
                 id: written.id,
@@ -547,19 +796,30 @@ impl App {
             }]));
         }
         effects.extend(self.check_roots(RootCheck::Timer));
-        let settled = self.saves.unsaved.values().all(|u| u.failure.is_some());
-        match self.quit {
-            Some(Quit::Saving | Quit::Recording) if self.all_saved() => {
-                effects.extend(self.exit());
-            }
-            Some(Quit::Saving) if settled && !self.saves.is_empty() => {
-                self.quit = Some(Quit::Asking);
-                self.dialog = Some(Dialog::Unsaved);
-            }
-            Some(_) => {}
-            None => effects.extend(self.saves.arm()),
+        if self.quit.is_none() {
+            effects.extend(self.saves.arm());
         }
         effects
+    }
+
+    /// Goes on with a quit once nothing is left to save, and asks once the rest cannot be.
+    /// Runs after every message, as many things can be the last one a quit waits for.
+    pub(super) fn settle_quit(&mut self) -> Vec<Effect> {
+        let waits = matches!(
+            self.quit,
+            Some(Quit::Saving | Quit::Asking | Quit::Recording)
+        );
+        if waits && self.all_saved() {
+            return self.exit();
+        }
+        let tried = self.saves.unsaved.values().all(|u| u.failure.is_some());
+        let unrecorded = matches!(self.recovering.recorded(), Recorded::No(_))
+            && self.recovering.at_risk().next().is_some();
+        if self.quit == Some(Quit::Saving) && tried && (!self.saves.is_empty() || unrecorded) {
+            self.quit = Some(Quit::Asking);
+            self.dialog = Some(Dialog::Unsaved);
+        }
+        Vec::new()
     }
 
     /// The retry timer for `round` went off.
@@ -581,13 +841,20 @@ impl App {
         let mut effects = self.saves.retry();
         if self.quit.is_some() {
             effects.push(Effect::FlushWrites);
+            if self.recovering.at_risk().next().is_some() {
+                self.recovering.ask_again();
+                effects.push(Effect::Journal(Vec::new()));
+            }
         }
         effects
     }
 
-    /// Whether nothing the person asked for still has to reach a sidecar.
+    /// Whether nothing the person asked for still has to reach a sidecar, or the journal where
+    /// it cannot reach that.
     pub(super) fn all_saved(&self) -> bool {
-        self.saves.is_empty() && self.picks_asked() == 0
+        self.saves.is_empty()
+            && self.picks_asked() == 0
+            && self.recovering.at_risk().next().is_none()
     }
 
     /// The window was asked to close: saves what is left, then quits, or asks first if

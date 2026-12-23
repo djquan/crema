@@ -9,8 +9,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use common::{TempDir, raw_fixture, xmp_fixture};
 use crema_core::{Asset, EditParams, File, Flag, KeywordPath, Rating, SidecarName};
-use crema_io::xmp::{self, EditsError, EditsLock, KeywordChange, SidecarChange, XmpError};
-use crema_io::{embedded_xmp, write_atomically};
+use crema_io::xmp::{self, EditsError, EditsLock, Job, KeywordChange, SidecarChange, XmpError};
+use crema_io::{FileStamp, embedded_xmp, write_atomically};
 
 const LIGHTROOM: &str = "lightroom-attribute-form.xmp";
 
@@ -1159,7 +1159,9 @@ fn a_batch_writes_each_job_like_a_lone_write_and_fails_jobs_on_their_own() {
         })
         .collect();
     let assets = setup(&batched);
-    let jobs: Vec<(&Asset, &SidecarChange)> = assets.iter().zip(&changes).collect();
+    let jobs: Vec<Job> = (assets.iter().zip(&changes))
+        .map(|(asset, change)| Job::unbound(asset, change))
+        .collect();
     let results = xmp::write_batch(&jobs);
     assert_eq!(results.len(), 4);
 
@@ -1220,7 +1222,7 @@ fn a_batch_holds_the_folders_turn_until_its_last_job() {
     let batch = thread::spawn({
         let assets = assets.clone();
         move || {
-            let jobs: Vec<(&Asset, &SidecarChange)> = assets.iter().map(|a| (a, &change)).collect();
+            let jobs: Vec<Job> = assets.iter().map(|a| Job::unbound(a, &change)).collect();
             let results = xmp::write_batch(&jobs);
             assert!(results.iter().all(Result::is_ok), "{results:?}");
         }
@@ -1259,11 +1261,11 @@ fn a_batch_naming_a_sidecar_twice_applies_both_changes_in_order() {
         ..SidecarChange::default()
     };
     let results = xmp::write_batch(&[
-        (&a, &two),
-        (&b, &two),
-        (&a, &picked),
-        (&b, &five),
-        (&a, &five),
+        Job::unbound(&a, &two),
+        Job::unbound(&b, &two),
+        Job::unbound(&a, &picked),
+        Job::unbound(&b, &five),
+        Job::unbound(&a, &five),
     ]);
     let seen: Vec<(Rating, Flag)> = results
         .into_iter()
@@ -1318,7 +1320,7 @@ fn a_batch_never_seeds_a_jpeg_from_an_earlier_raw_owned_stem_write() {
         flag: Some(Flag::Picked),
         ..SidecarChange::default()
     };
-    let results = xmp::write_batch(&[(&raw, &three), (&jpeg, &picked)]);
+    let results = xmp::write_batch(&[Job::unbound(&raw, &three), Job::unbound(&jpeg, &picked)]);
     assert!(results[0].is_ok());
     assert!(matches!(results[1], Err(XmpError::SourceMismatch(_))));
     assert!(!jpeg.sidecar_path().exists());
@@ -2969,4 +2971,70 @@ fn an_old_edit_with_the_lens_off_and_nothing_else_set_is_stored_as_just_that() {
         "{doc}"
     );
     assert_eq!(xmp::read(&asset).unwrap().edits.unwrap(), off);
+}
+
+#[test]
+fn changes_one_after_the_other_are_one_change_and_the_later_wins() {
+    let paths = |names: &[&str]| -> BTreeSet<KeywordPath> {
+        names
+            .iter()
+            .map(|n| KeywordPath::parse(n).unwrap())
+            .collect()
+    };
+    let keywords = |add: &[&str], remove: &[&str]| SidecarChange {
+        keywords: KeywordChange {
+            add: paths(add),
+            remove: paths(remove),
+        },
+        ..SidecarChange::default()
+    };
+    let rated = |stars| SidecarChange {
+        rating: Some(rating(stars)),
+        ..SidecarChange::default()
+    };
+    let all = keywords(&["Beach", "Dog"], &["Old"])
+        .then(rated(3))
+        .then(keywords(&["Animals > Dog", "Old"], &["Dog"]))
+        .then(rated(4));
+    assert_eq!(all.rating, Some(rating(4)));
+    assert_eq!(all.keywords.add, paths(&["Animals > Dog", "Beach", "Old"]));
+    assert_eq!(all.keywords.remove, paths(&["Dog"]));
+}
+
+#[test]
+fn a_change_for_one_file_is_refused_when_another_takes_the_name_while_the_folder_is_locked() {
+    let dir = TempDir::new("xmp-another-file");
+    let photo = dir.path().join("a.jpg");
+    fs::write(&photo, b"one").unwrap();
+    let asset = Asset::Single {
+        file: File::new(photo.clone()).unwrap(),
+        sidecar: SidecarName::FileName,
+    };
+    let change = SidecarChange {
+        rating: Some(rating(5)),
+        ..SidecarChange::default()
+    };
+    let file = FileStamp::read(&photo).ok();
+    let write = |file| {
+        let job = Job {
+            file,
+            ..Job::unbound(&asset, &change)
+        };
+        xmp::write_batch(&[job]).remove(0)
+    };
+    let holder = fs::File::open(dir.path()).unwrap();
+    holder.lock().unwrap();
+    thread::scope(|scope| {
+        let waits = scope.spawn(|| write(file));
+        thread::sleep(Duration::from_millis(300));
+        fs::write(&photo, b"another").unwrap();
+        holder.unlock().unwrap();
+        let refused = waits.join().unwrap();
+        assert!(matches!(refused, Err(XmpError::Replaced(_))), "{refused:?}");
+    });
+    assert!(!asset.sidecar_path().exists());
+    assert_eq!(
+        write(FileStamp::read(&photo).ok()).unwrap().rating,
+        rating(5)
+    );
 }

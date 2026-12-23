@@ -5,13 +5,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use crema_core::{Brush, EditParams, Flag, KeywordPath, Mask, MaskShape, Rating, Stroke};
+use crema_io::FileStamp;
 use crema_io::xmp::{self, KeywordChange, SidecarChange};
-use crema_library::{
-    FileStamp, Journal, Kept, Note, OpenedJournal, Past, Unsaved, Verdict, check_kept,
-};
+use crema_library::{Journal, Kept, Note, OpenedJournal, Verdict, check_kept};
 
 mod common;
-use common::TempDir;
+use common::{Change, Session, TempDir, Told};
 
 fn rate(stars: u8) -> SidecarChange {
     SidecarChange {
@@ -70,7 +69,7 @@ fn modified(photo: &Path) -> SystemTime {
     fs::metadata(photo).unwrap().modified().unwrap()
 }
 
-fn keep(photo: &Path, was: SidecarChange, change: SidecarChange) -> Note {
+fn keep(photo: &Path, was: SidecarChange, change: SidecarChange) -> Told {
     let nowhere = FileStamp {
         modified: SystemTime::UNIX_EPOCH,
         size: 0,
@@ -79,19 +78,18 @@ fn keep(photo: &Path, was: SidecarChange, change: SidecarChange) -> Note {
         modified: meta.modified().unwrap(),
         size: meta.len(),
     });
-    Note::Keep(Box::new(Unsaved {
+    Told::Change(Box::new(Change {
         photo: photo.to_path_buf(),
         file,
-        past: Past::default(),
         was,
         change,
     }))
 }
 
 /// What the next session finds of a change made step by step.
-fn found(notes: Vec<Note>) -> Kept {
+fn found(notes: Vec<Told>) -> Kept {
     let dir = TempDir::new("journal-of-one");
-    let mut journal = Journal::open(dir.path()).unwrap().journal;
+    let mut journal = Session::open(&dir);
     for note in notes {
         journal.note(vec![note]).unwrap();
     }
@@ -103,6 +101,12 @@ fn found(notes: Vec<Note>) -> Kept {
 
 fn kept(photo: &Path, was: SidecarChange, change: SidecarChange) -> Kept {
     found(vec![keep(photo, was, change)])
+}
+
+/// `kept`, found by a session that changes it on.
+fn taken_over(mut kept: Kept, was: SidecarChange, change: SidecarChange) -> Told {
+    kept.add(&was, change);
+    Told::Note(Note::Keep(Box::new(kept)))
 }
 
 fn aside(opened: &mut OpenedJournal) -> Option<PathBuf> {
@@ -148,13 +152,13 @@ fn verdict(kept: Kept) -> Verdict {
 #[test]
 fn what_was_not_saved_is_found_by_the_next_session_newest_value_first_place() {
     let dir = TempDir::new("journal-found");
-    let mut journal = Journal::open(dir.path()).unwrap().journal;
+    let mut journal = Session::open(&dir);
     let (a, b) = (Path::new("/p/a.jpg"), Path::new("/p/b.jpg"));
     journal
         .note(vec![keep(a, rate(0), rate(3)), keep(b, rate(0), rate(5))])
         .unwrap();
     journal.note(vec![keep(a, rate(3), rate(4))]).unwrap();
-    journal.note(vec![Note::Saved(b.to_path_buf())]).unwrap();
+    journal.note(vec![Told::Saved(b.to_path_buf())]).unwrap();
     drop(journal);
     assert_eq!(left(&dir), [(a.to_path_buf(), rate(4))]);
     assert_eq!(left(&dir).len(), 1, "looking does not use it up");
@@ -171,7 +175,7 @@ fn every_kind_of_change_comes_back_as_it_was() {
         use std::os::unix::ffi::OsStrExt;
         Path::new(std::ffi::OsStr::from_bytes(b"/p/caf\xe9 \"x\"\n.jpg"))
     };
-    let mut journal = Journal::open(dir.path()).unwrap().journal;
+    let mut journal = Session::open(&dir);
     journal
         .note(vec![keep(odd, unedited(), edits.clone())])
         .unwrap();
@@ -182,7 +186,7 @@ fn every_kind_of_change_comes_back_as_it_was() {
 #[test]
 fn a_journal_with_nothing_unsaved_takes_no_more_room_than_a_new_one() {
     let dir = TempDir::new("journal-empty");
-    let mut journal = Journal::open(dir.path()).unwrap().journal;
+    let mut journal = Session::open(&dir);
     let empty = fs::metadata(log(&dir)).unwrap().len();
     for stars in 0..5 {
         let a = Path::new("/p/a.jpg");
@@ -190,7 +194,7 @@ fn a_journal_with_nothing_unsaved_takes_no_more_room_than_a_new_one() {
             .note(vec![keep(a, rate(stars), rate(stars + 1))])
             .unwrap();
         assert!(fs::metadata(log(&dir)).unwrap().len() > empty);
-        journal.note(vec![Note::Saved(a.to_path_buf())]).unwrap();
+        journal.note(vec![Told::Saved(a.to_path_buf())]).unwrap();
         assert_eq!(fs::metadata(log(&dir)).unwrap().len(), empty);
     }
     drop(journal);
@@ -201,13 +205,12 @@ fn a_journal_with_nothing_unsaved_takes_no_more_room_than_a_new_one() {
 fn a_change_made_now_does_not_replace_one_found_for_the_same_photo() {
     let dir = TempDir::new("journal-apart");
     let a = Path::new("/p/a.jpg");
-    let mut journal = Journal::open(dir.path()).unwrap().journal;
+    let mut journal = Session::open(&dir);
     journal.note(vec![keep(a, rate(0), rate(3))]).unwrap();
     drop(journal);
 
-    let OpenedJournal {
-        mut journal, found, ..
-    } = Journal::open(dir.path()).unwrap();
+    let OpenedJournal { journal, found, .. } = Journal::open(dir.path()).unwrap();
+    let mut journal = Session::new(journal);
     journal
         .note(vec![keep(a, flag(Flag::None), flag(Flag::Picked))])
         .unwrap();
@@ -218,9 +221,12 @@ fn a_change_made_now_does_not_replace_one_found_for_the_same_photo() {
     ];
     assert_eq!(left(&dir), both);
 
-    let mut journal = Journal::open(dir.path()).unwrap().journal;
-    journal.note(vec![Note::Saved(a.to_path_buf())]).unwrap();
-    journal.note(vec![Note::Settled(found[0].id)]).unwrap();
+    let mut journal = Session::open(&dir);
+    journal.note(vec![keep(a, rate(3), rate(1))]).unwrap();
+    journal.note(vec![Told::Saved(a.to_path_buf())]).unwrap();
+    journal
+        .note(vec![Told::Note(Note::Settled(found[0].id))])
+        .unwrap();
     drop(journal);
     assert_eq!(left(&dir), both[1..], "only the settled one is gone");
 }
@@ -238,7 +244,7 @@ fn a_second_crema_is_refused_while_the_first_has_the_journal() {
 #[test]
 fn a_journal_cut_anywhere_gives_back_its_whole_records_and_is_kept_when_it_had_more() {
     let dir = TempDir::new("journal-cut");
-    let mut journal = Journal::open(dir.path()).unwrap().journal;
+    let mut journal = Session::open(&dir);
     let mut ends = vec![fs::metadata(log(&dir)).unwrap().len() as usize];
     for name in ["/p/a.jpg", "/p/b.jpg", "/p/c.jpg"] {
         journal
@@ -266,7 +272,7 @@ fn a_journal_cut_anywhere_gives_back_its_whole_records_and_is_kept_when_it_had_m
 #[test]
 fn a_damaged_byte_never_changes_what_is_recovered_and_the_file_is_kept() {
     let dir = TempDir::new("journal-damage");
-    let mut journal = Journal::open(dir.path()).unwrap().journal;
+    let mut journal = Session::open(&dir);
     let names = ["/p/a.jpg", "/p/b.jpg", "/p/c.jpg"];
     let mut ends = Vec::new();
     for name in names {
@@ -300,13 +306,13 @@ fn a_damaged_byte_never_changes_what_is_recovered_and_the_file_is_kept() {
 /// A rating given and saved, and then taken back and saved, beside one that waits all along.
 /// Returns where each record starts.
 fn rated_and_taken_back(dir: &TempDir, a: &Path, waiting: &Path) -> Vec<usize> {
-    let mut journal = Journal::open(dir.path()).unwrap().journal;
+    let mut journal = Session::open(dir);
     let steps = [
         keep(waiting, rate(0), rate(1)),
         keep(a, rate(0), rate(4)),
-        Note::Saved(a.to_path_buf()),
+        Told::Saved(a.to_path_buf()),
         keep(a, rate(4), rate(0)),
-        Note::Saved(a.to_path_buf()),
+        Told::Saved(a.to_path_buf()),
     ];
     let mut starts = Vec::new();
     for step in steps {
@@ -425,7 +431,7 @@ fn edits_with_a_part_this_version_does_not_know_are_not_written_without_it() {
 #[test]
 fn a_long_session_on_one_photo_does_not_grow_the_journal_without_end() {
     let dir = TempDir::new("journal-long");
-    let mut journal = Journal::open(dir.path()).unwrap().journal;
+    let mut journal = Session::open(&dir);
     let waiting = Path::new("/p/waiting.jpg");
     journal.note(vec![keep(waiting, rate(0), rate(1))]).unwrap();
     let path = PathBuf::from(format!("/p/{}.jpg", "a".repeat(4000)));
@@ -445,7 +451,7 @@ fn a_long_session_on_one_photo_does_not_grow_the_journal_without_end() {
 #[test]
 fn what_a_full_or_lost_disk_refused_is_written_once_it_can_be() {
     let dir = TempDir::new("journal-behind");
-    let mut journal = Journal::open(dir.path()).unwrap().journal;
+    let mut journal = Session::open(&dir);
     let (a, b) = (Path::new("/p/a.jpg"), Path::new("/p/b.jpg"));
     journal.note(vec![keep(a, rate(0), rate(3))]).unwrap();
     // The new file cannot be made while a folder has its name.
@@ -453,7 +459,7 @@ fn what_a_full_or_lost_disk_refused_is_written_once_it_can_be() {
     fs::create_dir(&blocked).unwrap();
     journal.distrust();
     assert!(journal.note(vec![keep(b, rate(0), rate(4))]).is_err());
-    assert!(journal.note(vec![Note::Saved(a.to_path_buf())]).is_err());
+    assert!(journal.note(vec![Told::Saved(a.to_path_buf())]).is_err());
     fs::remove_dir(&blocked).unwrap();
     journal.note(Vec::new()).unwrap();
     drop(journal);
@@ -487,7 +493,7 @@ fn a_photo_written_again_between_two_changes_is_known_by_its_newer_time() {
 fn what_the_last_session_left_is_found_when_nothing_can_be_written() {
     let dir = TempDir::new("journal-full");
     let a = Path::new("/p/a.jpg");
-    let mut journal = Journal::open(dir.path()).unwrap().journal;
+    let mut journal = Session::open(&dir);
     journal.note(vec![keep(a, rate(0), rate(3))]).unwrap();
     drop(journal);
     let damaged = [fs::read(log(&dir)).unwrap(), b"damage".to_vec()].concat();
@@ -514,7 +520,7 @@ fn what_the_last_session_left_is_found_when_nothing_can_be_written() {
 fn a_new_file_that_a_crash_left_half_written_is_no_hindrance() {
     let dir = TempDir::new("journal-stale");
     let a = Path::new("/p/a.jpg");
-    let mut journal = Journal::open(dir.path()).unwrap().journal;
+    let mut journal = Session::open(&dir);
     journal.note(vec![keep(a, rate(0), rate(3))]).unwrap();
     fs::write(dir.path().join("recovery.new"), "crema recovery 1half").unwrap();
     journal.distrust();
@@ -527,7 +533,7 @@ fn a_new_file_that_a_crash_left_half_written_is_no_hindrance() {
 #[test]
 fn many_photos_changed_over_and_over_take_no_more_than_twice_their_room() {
     let dir = TempDir::new("journal-many");
-    let mut journal = Journal::open(dir.path()).unwrap().journal;
+    let mut journal = Session::open(&dir);
     let live = 40 * keep_size(&painted(2, 5000, 0.0));
     for round in 0..8 {
         for n in 0..40 {
@@ -546,7 +552,7 @@ fn many_photos_changed_over_and_over_take_no_more_than_twice_their_room() {
 
 fn keep_size(change: &SidecarChange) -> u64 {
     let dir = TempDir::new("journal-size");
-    let mut journal = Journal::open(dir.path()).unwrap().journal;
+    let mut journal = Session::open(&dir);
     let photo = Path::new("/p/a.arw");
     journal
         .note(vec![keep(photo, unedited(), change.clone())])
@@ -580,7 +586,7 @@ fn painted(masks: usize, points: usize, ev: f32) -> SidecarChange {
 fn a_photo_painted_all_over_is_kept_through_many_steps_beside_the_others() {
     let dir = TempDir::new("journal-painted");
     let (a, b) = (Path::new("/p/painted.arw"), Path::new("/p/b.jpg"));
-    let mut journal = Journal::open(dir.path()).unwrap().journal;
+    let mut journal = Session::open(&dir);
     journal.note(vec![keep(b, rate(0), rate(4))]).unwrap();
     for step in 0..40 {
         let ev = step as f32 / 10.0;
@@ -602,7 +608,7 @@ fn a_photo_painted_all_over_is_kept_through_many_steps_beside_the_others() {
 #[test]
 fn a_change_larger_than_a_record_is_told_and_does_not_stop_the_others() {
     let dir = TempDir::new("journal-huge");
-    let mut journal = Journal::open(dir.path()).unwrap().journal;
+    let mut journal = Session::open(&dir);
     let b = Path::new("/p/b.jpg");
     let huge = PathBuf::from(format!("/p/{}", "x".repeat(65 << 20)));
     let refused = journal
@@ -616,15 +622,29 @@ fn a_change_larger_than_a_record_is_told_and_does_not_stop_the_others() {
         journal.note(Vec::new()).is_err(),
         "still not on disk, and still said"
     );
-    journal.note(vec![Note::Saved(huge)]).unwrap();
+    journal.note(vec![Told::Saved(huge)]).unwrap();
     drop(journal);
     assert_eq!(left(&dir), [(b.to_path_buf(), rate(4))]);
 }
 
 #[test]
+fn a_change_that_was_too_large_is_written_once_it_is_not() {
+    let dir = TempDir::new("journal-shrunk");
+    let mut journal = Session::open(&dir);
+    let mut kept = Kept::new(1, format!("/p/{}", "x".repeat(65 << 20)).into());
+    kept.add(&rate(0), rate(4));
+    let note = |kept: &Kept| vec![Told::Note(Note::Keep(Box::new(kept.clone())))];
+    assert!(journal.note(note(&kept)).is_err());
+    kept.photo = "/p/a.jpg".into();
+    journal.note(note(&kept)).unwrap();
+    drop(journal);
+    assert_eq!(left(&dir), [(kept.photo, rate(4))]);
+}
+
+#[test]
 fn what_is_added_is_to_be_synced_once_and_what_is_rewritten_is_already() {
     let dir = TempDir::new("journal-sync");
-    let mut journal = Journal::open(dir.path()).unwrap().journal;
+    let mut journal = Session::open(&dir);
     assert!(journal.unsynced().unwrap().is_none());
     let a = Path::new("/p/a.jpg");
     journal.note(vec![keep(a, rate(0), rate(3))]).unwrap();
@@ -645,13 +665,12 @@ fn what_is_decided_anew_leaves_the_older_change_for_good() {
     let mut both = expose(1.0);
     both.rating = Rating::new(4);
     both.keywords = keyword("Dog", "Cat").keywords;
-    let mut journal = Journal::open(dir.path()).unwrap().journal;
+    let mut journal = Session::open(&dir);
     journal.note(vec![keep(a, unedited(), both)]).unwrap();
     drop(journal);
 
-    let OpenedJournal {
-        mut journal, found, ..
-    } = Journal::open(dir.path()).unwrap();
+    let OpenedJournal { journal, found, .. } = Journal::open(dir.path()).unwrap();
+    let mut journal = Session::new(journal);
     let mut old = found.into_iter().next().unwrap();
     assert!(!old.overtake(&flag(Flag::Picked)), "it set no flag");
     assert!(old.overtake(&rate(1)));
@@ -659,7 +678,9 @@ fn what_is_decided_anew_leaves_the_older_change_for_good() {
     assert!(!old.overtaken);
     assert!(old.overtake(&expose(2.0)));
     assert!(!old.overtake(&expose(3.0)), "it is marked already");
-    journal.note(vec![Note::Amend(Box::new(old))]).unwrap();
+    journal
+        .note(vec![Told::Note(Note::Keep(Box::new(old)))])
+        .unwrap();
     // All of it is written again.
     journal.distrust();
     journal.note(Vec::new()).unwrap();
@@ -787,13 +808,11 @@ fn a_change_recovered_twice_still_knows_what_the_photo_held_at_first() {
     let dir = TempDir::new("check-twice");
     let a = photo(&dir, "a.png");
     let first = kept(&a, unedited(), expose(1.0));
-    let again = found(vec![Note::Keep(Box::new(Unsaved {
-        photo: a.clone(),
-        file: first.file(),
-        past: first.past,
-        was: unedited(),
-        change: first.change,
-    }))]);
+    let again = found(vec![taken_over(
+        first,
+        unedited(),
+        SidecarChange::default(),
+    )]);
     write(&a, &unedited());
     assert!(matches!(verdict(again), Verdict::Ready(_)));
 }
@@ -803,15 +822,21 @@ fn a_recovered_change_made_anew_still_knows_the_value_before_the_first_crash() {
     let dir = TempDir::new("check-first-crash");
     let a = photo(&dir, "a.png");
     let first = kept(&a, rate(2), rate(4));
-    let again = found(vec![Note::Keep(Box::new(Unsaved {
-        photo: a.clone(),
-        file: first.file(),
-        past: first.past,
-        was: rate(4),
-        change: rate(5),
-    }))]);
+    let again = found(vec![taken_over(first, rate(4), rate(5))]);
     write(&a, &rate(2));
     assert!(matches!(verdict(again), Verdict::Ready(_)));
+}
+
+#[test]
+fn two_changes_made_one_still_know_what_each_of_them_replaced() {
+    let dir = TempDir::new("check-both");
+    let a = photo(&dir, "a.png");
+    let mut both = kept(&a, flag(Flag::None), flag(Flag::Picked));
+    both.absorb(kept(&a, rate(2), rate(4)));
+    write(&a, &rate(2));
+    assert!(matches!(verdict(both.clone()), Verdict::Ready(_)));
+    write(&a, &both.change);
+    assert_eq!(verdict(both), Verdict::Saved);
 }
 
 #[test]
@@ -829,6 +854,17 @@ fn a_change_made_elsewhere_since_is_never_written_over_unasked() {
         verdict(kept(&a, flag(Flag::None), flag(Flag::Picked))),
         Verdict::Changed(_)
     ));
+}
+
+#[test]
+fn a_rating_is_not_saved_because_another_photo_of_the_name_has_the_same() {
+    let dir = TempDir::new("check-same-rating");
+    let a = photo(&dir, "a.png");
+    let waits = kept(&a, rate(0), rate(4));
+    fs::rename(&a, dir.path().join("away.png")).unwrap();
+    image::RgbImage::new(9, 9).save(&a).unwrap();
+    write(&a, &rate(4));
+    assert!(matches!(verdict(waits), Verdict::Changed(_)));
 }
 
 #[test]

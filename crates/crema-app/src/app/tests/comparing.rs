@@ -525,6 +525,6 @@ fn trash_and_copy_edits_act_on_the_focused_side() {
     assert_eq!(h.app.dialog, Some(Dialog::Trash(vec![h.id("a.jpg")])));
     h.key("Enter");
     h.flush_writes();
-    let moved: Vec<AssetId> = h.trash[0].iter().map(|(id, _)| *id).collect();
+    let moved: Vec<AssetId> = h.trash[0].iter().map(|photo| photo.id).collect();
     assert_eq!(moved, [h.id("a.jpg")]);
 }

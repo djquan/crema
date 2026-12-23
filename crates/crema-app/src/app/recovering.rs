@@ -1,12 +1,13 @@
-//! What an earlier session could not save, as the user sees it: saved on its own where
-//! nothing else touched the photo since, offered where something did, and kept while the
-//! photo is away.
+//! What an earlier session could not save, and what this one could not give to the file that
+//! has the photo's name now, as the user sees it: saved on its own where nothing else touched
+//! the photo since, offered where something did, and kept while the photo is away.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crema_core::{Asset, AssetId};
+use crema_io::FileStamp;
 use crema_io::xmp::SidecarChange;
 use crema_library::{Current, Kept, Note, Verdict};
 
@@ -18,16 +19,16 @@ const AT_ONCE: usize = 8;
 /// A folder that takes longer, as one on a dead network share, no longer holds up the others.
 const SLOW: Duration = Duration::from_secs(5);
 
-/// The changes of earlier sessions that are not settled yet, and how far the journal is with
-/// those of this one.
+/// The changes that are kept apart from their photos and not settled yet, and how far the
+/// journal is with those of this session.
 #[derive(Debug, Default)]
 pub struct Recovering {
     entries: BTreeMap<u64, Entry>,
     by_photo: HashMap<PathBuf, Vec<u64>>,
     /// The journal was read.
     read: bool,
-    /// What was changed before that, by file.
-    early: HashMap<PathBuf, SidecarChange>,
+    /// What was changed before that, by path, and to which file if that is known.
+    early: HashMap<PathBuf, Vec<(FileStamp, SidecarChange)>>,
     /// The number of the newest look.
     looks: u64,
     /// While a timer runs for the looks up to this one.
@@ -61,12 +62,17 @@ struct Entry {
     wanted: bool,
     /// The dialog opened by itself for it.
     shown: bool,
+    /// It was set apart in this session, so the journal may not have it as it is now.
+    ours: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Look {
     Idle,
     Due,
+    /// Its photo is there, but the window shows the one that had the name before. It is
+    /// looked at again once that is read.
+    Behind,
     Under {
         number: u64,
         slow: bool,
@@ -151,6 +157,12 @@ impl Recovering {
         self.sent += 1;
     }
 
+    /// The journal is to answer whether it can be written by now. Nobody knows until then.
+    pub(super) fn ask_again(&mut self) {
+        self.trouble = None;
+        self.noted();
+    }
+
     /// Where the part of the last journal is that could not be read.
     pub fn unread(&self) -> Option<&Path> {
         self.unread.as_ref().map(|unread| unread.path.as_path())
@@ -203,46 +215,104 @@ impl Recovering {
         let mut notes = Vec::new();
         for kept in kept {
             let id = kept.id;
-            let photo = kept.photo.clone();
-            self.by_photo.entry(photo.clone()).or_default().push(id);
-            self.entries.insert(
-                id,
-                Entry {
-                    kept,
-                    look: Look::Due,
-                    stand: Stand::New,
-                    wanted: false,
-                    shown: false,
-                },
-            );
-            if let Some(change) = early.get(&photo) {
+            let changes: Vec<&SidecarChange> = (early.get(&kept.photo).into_iter().flatten())
+                .filter(|(file, _)| kept.is_of(*file))
+                .map(|(_, change)| change)
+                .collect();
+            self.add(kept, false);
+            for change in changes {
                 notes.extend(self.overtake_one(id, change));
             }
         }
         notes
     }
 
-    /// Takes in that `change` was made to `asset` now, which an older one must not undo, at
-    /// this start or any later one.
-    pub(super) fn overtake(&mut self, asset: &Asset, change: &SidecarChange) -> Vec<Note> {
+    /// Takes on a change that is not with its photo, and is `ours` if this session set it apart.
+    pub(super) fn add(&mut self, kept: Kept, ours: bool) {
+        let id = kept.id;
+        self.by_photo
+            .entry(kept.photo.clone())
+            .or_default()
+            .push(id);
+        let entry = Entry {
+            kept,
+            look: Look::Due,
+            stand: Stand::New,
+            wanted: false,
+            shown: false,
+            ours,
+        };
+        self.entries.insert(id, entry);
+    }
+
+    /// The changes that would go with Crema now, because the journal is not known to have them:
+    /// their photos, and why they are not saved.
+    pub fn at_risk(&self) -> impl Iterator<Item = (&Path, &str)> {
+        let recorded = self.recorded() == Recorded::Yes;
+        self.entries
+            .values()
+            .filter(move |entry| !recorded && entry.ours)
+            .map(|entry| {
+                let why = entry.line().map_or("still being looked at", |(why, _)| why);
+                (entry.kept.photo.as_path(), why)
+            })
+    }
+
+    /// Takes in that `change` was made to `asset` now, which is `file`, and which an older one
+    /// must not undo, at this start or any later one.
+    pub(super) fn overtake(
+        &mut self,
+        asset: &Asset,
+        file: FileStamp,
+        change: &SidecarChange,
+    ) -> Vec<Note> {
+        if !self.read {
+            let at = asset.primary().path().to_path_buf();
+            let early = self.early.entry(at).or_default();
+            match early.last_mut() {
+                Some((last, all)) if *last == file => {
+                    *all = std::mem::take(all).then(change.clone());
+                }
+                _ => early.push((file, change.clone())),
+            }
+        }
         let mut notes = Vec::new();
-        for file in asset.files() {
-            if !self.read {
-                let early = self.early.entry(file.path().to_path_buf()).or_default();
-                *early = std::mem::take(early).then(change.clone());
-                continue;
-            }
-            for id in self.by_photo.get(file.path()).cloned().unwrap_or_default() {
-                notes.extend(self.overtake_one(id, change));
-            }
+        for id in self.waiting_for(asset, file) {
+            notes.extend(self.overtake_one(id, change));
         }
         notes
     }
 
-    /// What waits for the photo at `from` waits for it at `to` now.
-    pub(super) fn follow(&mut self, from: &Path, to: &Path) -> Vec<Note> {
+    /// The changes that wait for `asset`, which is `file`, and not for another photo of its
+    /// name. Of a pair only the main file is known, so what waits for the other one stays, and
+    /// is never used without asking.
+    fn waiting_for(&self, asset: &Asset, file: FileStamp) -> Vec<u64> {
+        let is_its = |id: &&u64| {
+            let entry = self.entries.get(id);
+            entry.is_some_and(|entry| entry.kept.is_of(file))
+        };
+        (self.by_photo.get(asset.primary().path()).into_iter())
+            .flatten()
+            .filter(is_its)
+            .copied()
+            .collect()
+    }
+
+    /// What waits for the photo at `from` waits for it at `to` now. `known` is what its file
+    /// was. What waits for another photo of that name stays.
+    pub(super) fn follow(&mut self, from: &Path, to: &Path, known: &[FileStamp]) -> Vec<Note> {
         let mut notes = Vec::new();
-        for id in self.by_photo.remove(from).unwrap_or_default() {
+        let (its, others): (Vec<u64>, Vec<u64>) = (self.by_photo.remove(from))
+            .unwrap_or_default()
+            .into_iter()
+            .partition(|id| {
+                let entry = self.entries.get(id);
+                entry.is_some_and(|entry| known.iter().any(|&file| entry.kept.is_of(file)))
+            });
+        if !others.is_empty() {
+            self.by_photo.insert(from.to_path_buf(), others);
+        }
+        for id in its {
             let Some(entry) = self.entries.get_mut(&id) else {
                 continue;
             };
@@ -251,7 +321,7 @@ impl Recovering {
                 Look::Under { stale, .. } => *stale = true,
                 look => *look = Look::Due,
             }
-            notes.push(Note::Amend(Box::new(entry.kept.clone())));
+            notes.push(Note::Keep(Box::new(entry.kept.clone())));
             self.by_photo.entry(to.to_path_buf()).or_default().push(id);
         }
         notes
@@ -259,18 +329,23 @@ impl Recovering {
 
     fn overtake_one(&mut self, id: u64, change: &SidecarChange) -> Option<Note> {
         let entry = self.entries.get_mut(&id)?;
-        if !entry.kept.overtake(change) {
-            return None;
+        // Newer edits also take back that these were asked for since the last ones.
+        let edited = change.edits.is_some() && entry.kept.change.edits.is_some();
+        let news = entry.kept.overtake(change);
+        if news || edited {
+            entry.wanted = false;
+            if let Look::Under { stale, .. } = &mut entry.look {
+                *stale = true;
+            }
         }
-        entry.wanted = false;
-        if let Look::Under { stale, .. } = &mut entry.look {
-            *stale = true;
+        if !news {
+            return None;
         }
         if entry.kept.change == SidecarChange::default() {
             self.entries.remove(&id);
             return Some(Note::Settled(id));
         }
-        Some(Note::Amend(Box::new(entry.kept.clone())))
+        Some(Note::Keep(Box::new(entry.kept.clone())))
     }
 
     /// The next folders to look at. Photos in `held` are being edited this moment.
@@ -385,7 +460,6 @@ impl App {
             }
             Heard::Recording(Ok(recorded)) => {
                 self.recovering.trouble = None;
-                self.saves.unjournaled = false;
                 self.recovering.recorded = recorded;
                 if self.quit == Some(Quit::Recording) && recorded >= self.recovering.sent {
                     return self.exit();
@@ -399,7 +473,6 @@ impl App {
                     );
                 }
                 self.recovering.trouble = Some(reason);
-                self.saves.unjournaled = true;
                 if self.quit == Some(Quit::Recording) {
                     self.quit = Some(Quit::Asking);
                     self.dialog = Some(Dialog::Unsaved);
@@ -412,7 +485,16 @@ impl App {
     /// Looks again at the photos that were away or were changed by something else.
     pub(super) fn recheck_recovery(&mut self) {
         for entry in self.recovering.entries.values_mut() {
-            if entry.look == Look::Idle {
+            if matches!(entry.look, Look::Idle | Look::Behind) {
+                entry.look = Look::Due;
+            }
+        }
+    }
+
+    /// The photos that were not on screen yet have been read.
+    pub(super) fn recovery_caught_up(&mut self) {
+        for entry in self.recovering.entries.values_mut() {
+            if entry.look == Look::Behind {
                 entry.look = Look::Due;
             }
         }
@@ -501,6 +583,7 @@ impl App {
         let hold = self.quit.is_some() || self.trashing.is_some();
         let held = self.held_photos();
         let mut usable = Vec::new();
+        let mut behind = BTreeSet::new();
         for (id, verdict) in checked {
             let Some(entry) = self.recovering.entries.get_mut(&id) else {
                 continue;
@@ -532,10 +615,19 @@ impl App {
             {
                 entry.look = Look::Due;
             } else {
-                usable.push((id, *current));
+                let photo = self.identities.of(current.asset.primary().path());
+                let shown = self.library.file(photo);
+                if shown.is_some_and(|shown| shown != current.file) {
+                    entry.look = Look::Behind;
+                    behind.insert(photo);
+                } else {
+                    usable.push((id, *current));
+                }
             }
         }
-        self.recover(usable)
+        let mut effects = self.recover(usable);
+        effects.extend(self.recheck_photos(&behind));
+        effects
     }
 
     /// Makes recovered changes ordinary unsaved ones, shown at once and written.
@@ -546,19 +638,20 @@ impl App {
             let Some(entry) = self.recovering.entries.remove(&id) else {
                 continue;
             };
-            let photo = self.identities.know(current.asset);
+            let photo = self.identify_one(current.asset, current.file);
             let asset = photo.id();
             let (sidecar, sidecar_mtime) =
                 self.saves
-                    .newest(asset, current.sidecar, current.sidecar_mtime);
+                    .newest(asset, current.file, current.sidecar, current.sidecar_mtime);
             let was = entry.kept.change.held_by(&sidecar);
             writes.extend(
                 self.saves
-                    .recover(asset, photo, current.file, was, entry.kept),
+                    .recover(asset, photo, current.file, &was, entry.kept),
             );
-            self.saves.settle(id);
             self.recovering.landing.insert(asset);
-            let (sidecar, _) = self.saves.newest(asset, sidecar, sidecar_mtime);
+            let (sidecar, _) = self
+                .saves
+                .newest(asset, current.file, sidecar, sidecar_mtime);
             shown.insert(
                 asset,
                 Reread {
@@ -599,13 +692,15 @@ impl App {
         }
     }
 
-    /// Forgets what waits for files that went to the Trash.
-    pub(super) fn forget_recovered(&mut self, files: &[PathBuf]) {
-        for file in files {
-            for id in self.recovering.by_photo.remove(file).unwrap_or_default() {
-                if self.recovering.entries.remove(&id).is_some() {
-                    self.saves.settle(id);
-                }
+    /// Forgets what waits for photos that went to the Trash.
+    pub(super) fn forget_recovered(&mut self, gone: &[AssetId]) {
+        for &id in gone {
+            let (Some(asset), Some(file)) = (self.library.asset(id), self.library.file(id)) else {
+                continue;
+            };
+            for id in self.recovering.waiting_for(asset, file) {
+                self.recovering.entries.remove(&id);
+                self.saves.settle(id);
             }
         }
     }

@@ -11,6 +11,7 @@ mod lens;
 mod opcode;
 mod png;
 mod sps;
+mod stamp;
 mod tiff;
 mod untrusted;
 pub mod xmp;
@@ -29,6 +30,7 @@ pub use export::{
     Rgb16Image, Tags, encode, encode_to, export, publish_new,
 };
 pub use image::RgbImage;
+pub use stamp::FileStamp;
 pub use untrusted::{open_regular, read_regular};
 pub use xmp::write_atomically;
 

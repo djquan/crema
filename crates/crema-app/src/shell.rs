@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crema_core::{Asset, AssetId, EditParams};
 use crema_library::{
@@ -367,7 +367,10 @@ impl Shell {
                             reason: format!("The photo scan crashed: {message}"),
                         });
                     }
-                    let _ = tx.unbounded_send(Message::ScanFinished { generation });
+                    let _ = tx.unbounded_send(Message::ScanFinished {
+                        generation,
+                        at: SystemTime::now(),
+                    });
                 });
                 Task::run(rx, Event::App)
             }
@@ -396,16 +399,19 @@ impl Shell {
                 change,
                 file,
                 seq,
+                waited,
             } => {
                 if let Some(writer) = &self.writer {
-                    writer.submit(id, asset, *change, file, seq);
+                    writer.submit_after(waited, id, asset, *change, file, seq);
                 }
                 Task::none()
             }
             Effect::Recheck {
                 generation,
                 entries,
+                after,
             } => background("rereading sidecars", move || {
+                thread::sleep(after);
                 Some(Event::App(Message::Reread {
                     generation,
                     read: disk::recheck(entries),
@@ -481,9 +487,9 @@ impl Shell {
                 thread::sleep(after);
                 Some(Event::App(Message::LooksTimed))
             }),
-            Effect::CheckPick { id, asset } => {
+            Effect::CheckPick { id, asset, file } => {
                 background("checking the suggested frame", move || {
-                    let result = disk::check_pick(&asset);
+                    let result = disk::check_pick(&asset, file);
                     Some(Event::App(Message::PickChecked { id, result }))
                 })
             }
@@ -492,7 +498,7 @@ impl Shell {
                 Some(Event::App(Message::NoticeExpired(serial)))
             }),
             Effect::Trash(assets) => {
-                let ids = assets.iter().map(|(id, _)| *id).collect();
+                let ids = assets.iter().map(|photo| photo.id).collect();
                 background("moving to the Trash", move || {
                     let result = panic::catch_unwind(AssertUnwindSafe(|| disk::trash(assets)));
                     Some(Event::App(trash_end(ids, result)))

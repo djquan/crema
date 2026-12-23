@@ -1,9 +1,16 @@
 #![allow(dead_code)]
 
-use std::fs;
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+use std::{fs, io};
+
+use crema_io::FileStamp;
+use crema_io::xmp::SidecarChange;
+use crema_library::{Journal, Kept, Note};
 
 /// A file in `fixtures/raw/`, which `scripts/fetch-fixtures.sh` copies from the photo library.
 pub fn raw_fixture(name: &str) -> PathBuf {
@@ -203,4 +210,103 @@ pub fn may_mount(test: &str) -> bool {
         String::from_utf8_lossy(&out.stderr)
     );
     false
+}
+
+/// A journal, and what the app has unsaved of each photo beside it.
+pub struct Session {
+    journal: Journal,
+    unsaved: HashMap<PathBuf, Kept>,
+    made: u64,
+}
+
+pub struct Change {
+    pub photo: PathBuf,
+    pub file: FileStamp,
+    /// What the properties it sets held before.
+    pub was: SidecarChange,
+    pub change: SidecarChange,
+}
+
+/// What happens to a photo, or a note as it is.
+pub enum Told {
+    Change(Box<Change>),
+    Saved(PathBuf),
+    Note(Note),
+}
+
+impl Session {
+    pub fn new(journal: Journal) -> Session {
+        Session {
+            journal,
+            unsaved: HashMap::new(),
+            made: 0,
+        }
+    }
+
+    pub fn open(dir: &TempDir) -> Session {
+        Session::new(Journal::open(dir.path()).unwrap().journal)
+    }
+
+    /// What was found is unsaved work of this session now, under its own id, or `anew` as one
+    /// more change that was made here.
+    pub fn take_over(&mut self, kept: Kept, anew: bool) -> Vec<Told> {
+        let id = kept.id;
+        let ours = match self.unsaved.entry(kept.photo.clone()) {
+            Entry::Occupied(ours) => {
+                let ours = ours.into_mut();
+                ours.absorb(kept);
+                ours
+            }
+            Entry::Vacant(free) if anew => {
+                self.made += 1;
+                let ours = free.insert(Kept::new(self.made, kept.photo.clone()));
+                ours.absorb(kept);
+                ours
+            }
+            Entry::Vacant(free) => free.insert(kept),
+        };
+        let mut notes = vec![Told::Note(Note::Keep(Box::new(ours.clone())))];
+        if ours.id != id {
+            notes.push(Told::Note(Note::Settled(id)));
+        }
+        notes
+    }
+
+    pub fn note(&mut self, told: Vec<Told>) -> io::Result<()> {
+        let notes = told.into_iter().map(|told| match told {
+            Told::Change(told) => {
+                let Change {
+                    photo,
+                    file,
+                    was,
+                    change,
+                } = *told;
+                let kept = self.unsaved.entry(photo).or_insert_with_key(|photo| {
+                    self.made += 1;
+                    Kept::new(self.made, photo.clone())
+                });
+                kept.set_file(file);
+                kept.add(&was, change);
+                Note::Keep(Box::new(kept.clone()))
+            }
+            Told::Saved(photo) => Note::Settled(self.unsaved.remove(&photo).unwrap().id),
+            Told::Note(note) => note,
+        });
+        let notes = notes.collect();
+        self.journal.note(notes)
+    }
+}
+
+impl Deref for Session {
+    type Target = Journal;
+
+    fn deref(&self) -> &Journal {
+        &self.journal
+    }
+}
+
+impl DerefMut for Session {
+    fn deref_mut(&mut self) -> &mut Journal {
+        &mut self.journal
+    }
 }

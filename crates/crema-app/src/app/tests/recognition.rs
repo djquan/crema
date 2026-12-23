@@ -546,3 +546,22 @@ fn a_photo_that_moved_still_shows_the_animal_that_is_looked_at() {
     r.h.relocate(&mut keys);
     assert_eq!(r.h.app.library.shown().len(), 1);
 }
+
+#[test]
+fn people_are_looked_for_again_in_a_photo_that_is_another_one_now() {
+    let mut r = family();
+    r.turn_on();
+    assert_eq!(r.recognition().photo_count(Who::Species(Species::Bird)), 1);
+    image::RgbImage::from_pixel(96, 48, image::Rgb([8, 9, 100]))
+        .save(r.h.path("5.png"))
+        .unwrap();
+    r.h.orders.clear();
+    r.h.send(Message::WindowFocused);
+    let file = fs::metadata(r.h.path("5.png")).unwrap().len();
+    assert_eq!(r.h.meta("5.png").size, file, "the window knows");
+    assert!(
+        r.h.orders.iter().any(|o| matches!(o, Order::Look { .. })),
+        "no look was asked for; the new 5.png still counts as a bird: {}",
+        r.recognition().photo_count(Who::Species(Species::Bird))
+    );
+}

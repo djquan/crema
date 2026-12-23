@@ -9,14 +9,12 @@ use std::sync::atomic::AtomicBool;
 use std::time::SystemTime;
 
 use crema_core::{Flag, KeywordPath, Rating};
+use crema_io::FileStamp;
 use crema_io::xmp::SidecarChange;
-use crema_library::{
-    AlbumId, FileStamp, Journal, Kept, KeyBook, Left, Membership, Note, Past, Request, Unsaved,
-    look,
-};
+use crema_library::{AlbumId, Journal, Kept, KeyBook, Left, Membership, Note, Request, look};
 
 mod common;
-use common::TempDir;
+use common::{Change, Session, TempDir, Told};
 
 const NOWHERE: FileStamp = FileStamp {
     modified: SystemTime::UNIX_EPOCH,
@@ -30,13 +28,24 @@ fn rate(stars: u8) -> SidecarChange {
     }
 }
 
-fn keep(photo: usize, was: u8, now: u8) -> Note {
-    Note::Keep(Box::new(Unsaved {
+fn keep(photo: usize, was: u8, now: u8) -> Told {
+    Told::Change(Box::new(Change {
         photo: path(photo),
         file: NOWHERE,
-        past: Past::default(),
         was: rate(was),
         change: rate(now),
+    }))
+}
+
+fn pick(photo: usize) -> Told {
+    Told::Change(Box::new(Change {
+        photo: path(photo),
+        file: NOWHERE,
+        was: SidecarChange::default(),
+        change: SidecarChange {
+            flag: Some(Flag::Picked),
+            ..SidecarChange::default()
+        },
     }))
 }
 
@@ -60,7 +69,7 @@ fn disk(label: &str, size: &str) -> TempDir {
 
 /// Leaves no room, and notes changes to photos from 1 on until one is refused, which it
 /// returns.
-fn fill(dir: &TempDir, journal: &mut Journal) -> usize {
+fn fill(dir: &TempDir, journal: &mut Session) -> usize {
     assert!(fs::write(filler(dir), vec![0; 1 << 20]).is_err());
     (1..400)
         .find(|&n| journal.note(vec![keep(n, 0, 3)]).is_err())
@@ -84,7 +93,7 @@ fn a_disk_that_was_full_for_a_moment_loses_nothing_noted_meanwhile() {
         return;
     }
     let dir = small_disk("journal-full");
-    let mut journal = Journal::open(dir.path()).unwrap().journal;
+    let mut journal = Session::open(&dir);
     journal.note(vec![keep(0, 0, 3)]).unwrap();
     let refused = fill(&dir, &mut journal);
     let several = (401..405).map(|n| keep(n, 0, 3)).collect();
@@ -105,17 +114,13 @@ fn what_is_saved_while_the_disk_is_full_never_comes_back() {
         return;
     }
     let dir = small_disk("journal-stale");
-    let mut journal = Journal::open(dir.path()).unwrap().journal;
+    let mut journal = Session::open(&dir);
     journal.note(vec![keep(0, 0, 4)]).unwrap();
     journal.note(vec![keep(0, 4, 5)]).unwrap();
-    let Note::Keep(mut both) = keep(500, 0, 3) else {
-        unreachable!()
-    };
-    both.change.flag = Some(Flag::Picked);
-    journal.note(vec![Note::Keep(both)]).unwrap();
+    journal.note(vec![keep(500, 0, 3), pick(500)]).unwrap();
     let refused = fill(&dir, &mut journal);
     assert!(journal.note(vec![keep(0, 5, 0)]).is_err());
-    assert!(journal.note(vec![Note::Saved(path(0))]).is_err());
+    assert!(journal.note(vec![Told::Saved(path(0))]).is_err());
     drop(journal);
     let found = left(&dir);
     assert_eq!(found.len(), refused, "the others that had room");
@@ -126,7 +131,7 @@ fn what_is_saved_while_the_disk_is_full_never_comes_back() {
     let at = opened.found.iter().position(|kept| kept.photo == path(500));
     let mut anew = opened.found.remove(at.unwrap());
     assert!(anew.overtake(&rate(1)));
-    let _ = opened.journal.note(vec![Note::Amend(Box::new(anew))]);
+    let _ = opened.journal.note(vec![Note::Keep(Box::new(anew))]);
     let settled = opened.found.iter().map(|kept| Note::Settled(kept.id));
     let _ = opened.journal.note(settled.collect());
     drop(opened);
@@ -145,28 +150,13 @@ fn what_the_first_notes_a_full_disk_refuses_call_saved_does_not_come_back() {
         return;
     }
     let dir = small_disk("journal-batch");
-    let mut journal = Journal::open(dir.path()).unwrap().journal;
+    let mut journal = Session::open(&dir);
     journal.note(vec![keep(0, 0, 3)]).unwrap();
     assert!(fs::write(filler(&dir), vec![0; 1 << 20]).is_err());
-    let next = |n: usize| vec![keep(n, 0, 3), Note::Saved(path(n - 1))];
+    let next = |n: usize| vec![keep(n, 0, 3), Told::Saved(path(n - 1))];
     assert!((1..400).any(|n| journal.note(next(n)).is_err()));
     drop(journal);
     assert_eq!(left(&dir).len(), 0);
-}
-
-/// What the app says as it takes over what was found: each is unsaved work of its own now.
-fn taken_over(found: &[Kept]) -> Vec<Note> {
-    let anew = |kept: &Kept| {
-        let change = Unsaved {
-            photo: kept.photo.clone(),
-            file: kept.file(),
-            past: kept.past.clone(),
-            was: rate(0),
-            change: kept.change.clone(),
-        };
-        [Note::Keep(Box::new(change)), Note::Settled(kept.id)]
-    };
-    found.iter().flat_map(anew).collect()
 }
 
 #[test]
@@ -175,20 +165,23 @@ fn a_start_on_a_full_disk_loses_nothing_that_the_last_session_kept() {
         return;
     }
     let dir = small_disk("journal-again");
-    let mut journal = Journal::open(dir.path()).unwrap().journal;
+    let mut journal = Session::open(&dir);
     journal
         .note((0..100).map(|n| keep(n, 0, 4)).collect())
         .unwrap();
     drop(journal);
     assert!(fs::write(filler(&dir), vec![0; 1 << 20]).is_err());
 
-    let mut opened = Journal::open(dir.path()).unwrap();
-    let notes = taken_over(&opened.found);
-    assert!(opened.journal.note(notes).is_err());
+    let opened = Journal::open(dir.path()).unwrap();
+    let mut journal = Session::new(opened.journal);
+    let notes = (opened.found.into_iter())
+        .flat_map(|kept| journal.take_over(kept, true))
+        .collect();
+    assert!(journal.note(notes).is_err());
     // One is changed again, and one is saved.
-    assert!(opened.journal.note(vec![keep(98, 4, 2)]).is_err());
-    assert!(opened.journal.note(vec![Note::Saved(path(99))]).is_err());
-    drop(opened);
+    assert!(journal.note(vec![keep(98, 4, 2)]).is_err());
+    assert!(journal.note(vec![Told::Saved(path(99))]).is_err());
+    drop(journal);
     let found = left(&dir);
     let photos: BTreeSet<&PathBuf> = found.iter().map(|kept| &kept.photo).collect();
     assert_eq!(
@@ -207,15 +200,11 @@ fn a_value_taken_back_on_a_full_disk_is_only_offered() {
         return;
     }
     let dir = small_disk("journal-back");
-    let mut journal = Journal::open(dir.path()).unwrap().journal;
+    let mut journal = Session::open(&dir);
     journal.note(vec![keep(0, 0, 3), keep(500, 0, 3)]).unwrap();
     fill(&dir, &mut journal);
     assert!(journal.note(vec![keep(0, 3, 0)]).is_err());
-    let Note::Keep(mut more) = keep(500, 3, 3) else {
-        unreachable!()
-    };
-    more.change.flag = Some(Flag::Picked);
-    assert!(journal.note(vec![Note::Keep(more)]).is_err());
+    assert!(journal.note(vec![pick(500)]).is_err());
     drop(journal);
     let found = left(&dir);
     let of = |n: usize| found.iter().find(|kept| kept.photo == path(n)).unwrap();
@@ -229,13 +218,14 @@ fn a_journal_that_cannot_be_written_anew_leaves_the_room_there_was() {
         return;
     }
     let dir = disk("journal-room", "7m");
-    let mut journal = Journal::open(dir.path()).unwrap().journal;
+    let mut journal = Session::open(&dir);
     let long = |n: usize, was: u8, now: u8| {
-        let Note::Keep(mut note) = keep(n, was, now) else {
-            unreachable!()
-        };
-        note.photo = PathBuf::from(format!("/p/{n}{}.jpg", "a".repeat(3000)));
-        Note::Keep(note)
+        Told::Change(Box::new(Change {
+            photo: format!("/p/{n}{}.jpg", "a".repeat(3000)).into(),
+            file: NOWHERE,
+            was: rate(was),
+            change: rate(now),
+        }))
     };
     // 3 MB of changes, and then one made over and over until the file is looked at for waste.
     let all = (0..1000).map(|n| long(n, 0, 3)).collect();
@@ -322,7 +312,7 @@ fn no_order_of_events_on_a_full_disk_brings_back_what_is_no_longer_so() {
     let (mut full, mut crashes, mut offers) = (0, 0, 0);
     for round in 0..60 {
         let dir = disk("journal-any", "64k");
-        let mut opened = Journal::open(dir.path()).unwrap();
+        let mut journal = Session::open(&dir);
         let mut unsaved: BTreeMap<PathBuf, SidecarChange> = BTreeMap::new();
         let mut written = true;
         for step in 0..120 {
@@ -337,14 +327,12 @@ fn no_order_of_events_on_a_full_disk_brings_back_what_is_no_longer_so() {
                     continue;
                 }
                 2 => {
-                    drop(opened);
+                    drop(journal);
                     crashes += 1;
-                    opened = Journal::open(dir.path()).unwrap();
-                    let (offered, ready): (Vec<Kept>, Vec<Kept>) = opened
-                        .found
-                        .iter()
-                        .cloned()
-                        .partition(|kept| kept.overtaken);
+                    let opened = Journal::open(dir.path()).unwrap();
+                    journal = Session::new(opened.journal);
+                    let (offered, ready): (Vec<Kept>, Vec<Kept>) =
+                        opened.found.into_iter().partition(|kept| kept.overtaken);
                     let at = format!("round {round}, step {step}");
                     let mut found: BTreeMap<PathBuf, SidecarChange> = BTreeMap::new();
                     for kept in &ready {
@@ -361,13 +349,19 @@ fn no_order_of_events_on_a_full_disk_brings_back_what_is_no_longer_so() {
                     }
                     offers += offered.len();
                     unsaved = found;
-                    let mut notes = taken_over(&ready);
-                    notes.extend(offered.iter().map(|kept| Note::Settled(kept.id)));
+                    let mut notes = Vec::new();
+                    for kept in ready {
+                        notes.extend(journal.take_over(kept, roll(2) == 0));
+                    }
+                    let settled = offered.iter().map(|kept| Note::Settled(kept.id));
+                    notes.extend(settled.map(Told::Note));
                     notes
                 }
                 3 | 4 => {
-                    unsaved.remove(&photo);
-                    vec![Note::Saved(photo)]
+                    if unsaved.remove(&photo).is_none() {
+                        continue;
+                    }
+                    vec![Told::Saved(photo)]
                 }
                 _ => {
                     let mut change = rate(roll(6) as u8);
@@ -380,16 +374,15 @@ fn no_order_of_events_on_a_full_disk_brings_back_what_is_no_longer_so() {
                     }
                     let all = unsaved.entry(photo.clone()).or_default();
                     *all = all.clone().then(change);
-                    vec![Note::Keep(Box::new(Unsaved {
+                    vec![Told::Change(Box::new(Change {
                         photo,
                         file: NOWHERE,
-                        past: Past::default(),
                         was: rate(0),
                         change: all.clone(),
                     }))]
                 }
             };
-            written = opened.journal.note(notes).is_ok();
+            written = journal.note(notes).is_ok();
             full += usize::from(!written);
         }
     }
@@ -397,4 +390,46 @@ fn no_order_of_events_on_a_full_disk_brings_back_what_is_no_longer_so() {
         full > 500 && crashes > 300 && offers > 20,
         "{full} {crashes} {offers}"
     );
+}
+
+/// The new change has the number of one that the last session settled.
+#[test]
+fn what_a_new_change_took_over_is_not_struck_out_while_that_has_no_room() {
+    if !common::may_mount("what_a_new_change_took_over_is_not_struck_out_while_that_has_no_room") {
+        return;
+    }
+    let long = |letter: &str, len: usize| {
+        let mut change = SidecarChange::default();
+        change
+            .keywords
+            .add
+            .extend(KeywordPath::parse(&letter.repeat(len)));
+        change
+    };
+    let nothing = SidecarChange::default();
+    let dir = small_disk("journal-numbers");
+    let mut journal = Journal::open(dir.path()).unwrap().journal;
+    let mut waits = Kept::new(1, path(1));
+    waits.add(&rate(0), rate(3));
+    let mut saved = Kept::new(2, path(2));
+    saved.add(&nothing, long("b", 9000));
+    let settled = Note::Settled(saved.id);
+    let both = [waits, saved].map(|kept| Note::Keep(Box::new(kept)));
+    journal.note(both.to_vec()).unwrap();
+    journal.note(vec![settled]).unwrap();
+    drop(journal);
+    assert!(fs::write(filler(&dir), vec![0; 1 << 20]).is_err());
+
+    let mut opened = Journal::open(dir.path()).unwrap();
+    let old = opened.found.remove(0);
+    // Keywords were added to the photo before the rating found for it came back to it.
+    let mut newer = Kept::new(1, path(1));
+    newer.add(&nothing, long("a", 8000));
+    let settled = Note::Settled(old.id);
+    newer.absorb(old);
+    let notes = vec![Note::Keep(Box::new(newer)), settled];
+    assert!(opened.journal.note(notes).is_err());
+    drop(opened);
+    let found = left(&dir);
+    assert_eq!(found.len(), 1, "the rating was on the disk before");
 }

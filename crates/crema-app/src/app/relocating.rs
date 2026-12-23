@@ -4,14 +4,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crema_core::{Asset, AssetId, File};
+use crema_io::FileStamp;
 use crema_library::{
-    ActiveSource, AlbumId, AlbumKind, Chosen, FileStamp, Left, Membership, Repair, Report, Request,
+    ActiveSource, AlbumId, AlbumKind, Chosen, Left, Membership, Repair, Report, Request,
 };
 
 use super::organization::{AlbumDrag, AlbumSheet};
 use super::{App, Dialog, Effect, Reread, ScanNote, Severity, warned_about};
 use crate::library::Arrival;
 use crate::relocator::{Heard, Mark, Order};
+use crate::writer::REPLACED;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Repaired {
@@ -178,10 +180,7 @@ impl App {
         }
         let chosen = paths.iter().map(|path| Chosen {
             member: Membership::new(album, path),
-            seen: (self.library.meta(self.identities.of(path))).map(|meta| FileStamp {
-                modified: meta.modified,
-                size: meta.size,
-            }),
+            seen: self.library.file(self.identities.of(path)),
         });
         vec![Effect::Relocate(Order::Mark(Mark::Choose(
             chosen.collect(),
@@ -297,23 +296,44 @@ impl App {
         mut notes: Vec<ScanNote>,
     ) -> Vec<Effect> {
         let origins = origins(moves);
+        let known = |from: &Path, to: &Path| -> Vec<FileStamp> {
+            let at_new = |arrival: &&Arrival| arrival.scanned.asset.primary().path() == to;
+            let now = arrivals.iter().find(at_new);
+            let was = moves
+                .iter()
+                .filter(|moved| moved.from == from && moved.to == to);
+            (was.filter_map(|moved| moved.was))
+                .chain(now.map(|arrival| arrival.file()))
+                .collect()
+        };
+        let known: BTreeMap<&Path, Vec<FileStamp>> = (origins.iter())
+            .flat_map(|(&to, from)| from.iter().map(move |&from| (from, to)))
+            .map(|(from, to)| (from, known(from, to)))
+            .collect();
         for (to, from) in &origins {
-            for from in from {
-                let recovered = self.recovering.follow(from, to);
+            for &from in from {
+                let recovered = self.recovering.follow(from, to, &known[from]);
                 self.saves.notes.extend(recovered);
                 self.follow_who(from, to);
             }
         }
         self.follow_held(&origins);
         let mut effects = Vec::new();
-        let (mut shown, mut new, mut covered) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut shown, mut new, mut heirs) = (Vec::new(), Vec::new(), Vec::new());
         for mut arrival in arrivals {
+            let file = arrival.file();
             let at = arrival.scanned.asset.primary().path().to_path_buf();
             let there = self.identities.of(&at);
             let mut before: Vec<(AssetId, &Path)> = (origins.get(at.as_path()).into_iter())
                 .flatten()
                 .map(|&from| (self.identities.of(from), from))
                 .collect();
+            // Another photo may have the old name by now, on screen or with changes to save.
+            before.retain(|&(old, from)| {
+                let shown = self.library.file(old);
+                let mut files = shown.into_iter().chain(self.saves.file(old));
+                files.all(|file| known[from].contains(&file))
+            });
             let came: Vec<(AssetId, &Path)> = (before.iter().copied())
                 .filter(|&(old, from)| self.came_whole(old, from, &arrival, &origins))
                 .collect();
@@ -328,32 +348,57 @@ impl App {
                 && !open(there)
                 && !alone
             {
-                self.identities.moved(from, &at);
+                self.identities.moved(from, &at, file);
                 before.sort_by_key(|(id, _)| *id != old);
+            } else if open(there) && self.library.file(there) != Some(file) {
+                effects.extend(self.end_drag());
+                effects.extend(self.finish_crop());
             }
-            arrival.scanned.asset = self.identities.know(arrival.scanned.asset);
+            // The other file of a pair may have been shown on its own. What is unsaved of it is
+            // for a sidecar that the pair does not use.
+            let beside = arrival.scanned.asset.files().filter(|f| f.path() != at);
+            let beside: Vec<AssetId> = beside.map(|f| self.identities.of(f.path())).collect();
+            if self.sessions().iter().any(|v| beside.contains(&v.asset)) {
+                let mut in_hand = self.end_drag();
+                in_hand.extend(self.finish_crop());
+                in_hand.retain(
+                    |effect| !matches!(effect, Effect::Write { id, .. } if beside.contains(id)),
+                );
+                effects.extend(in_hand);
+            }
+            self.identify(std::slice::from_mut(&mut arrival));
             let id = arrival.scanned.asset.id();
+            let here = self.library.asset(there).is_some();
+            if id != there && here {
+                heirs.push((there, id));
+            }
             if !came.is_empty() {
-                if id == there && on_screen(there) {
-                    covered.push(id);
-                }
                 self.show_at(id, &arrival, &origins);
             }
             // Of the changes to several, those to the one that is kept count most.
             let mut newer = there;
             for (old, _) in before {
-                effects.extend(self.saves.follow(old, newer, &arrival));
+                let (stranded, write) = self.saves.follow(old, newer, &arrival);
+                effects.extend(write);
+                for kept in stranded {
+                    self.set_apart(Some(kept), REPLACED);
+                }
                 newer = id;
             }
-            for gone in came.iter().map(|&(old, _)| old).chain([there]) {
-                if gone != id {
-                    self.drop_photo(gone);
+            let mut gone: Vec<AssetId> = came.iter().map(|&(old, _)| old).collect();
+            gone.push(there);
+            for beside in beside {
+                if beside != id && self.library.asset(beside).is_some() {
+                    heirs.push((beside, id));
+                    gone.push(beside);
                 }
             }
+            gone.retain(|gone| *gone != id);
+            self.drop_photos(&gone);
             let asset = &arrival.scanned.asset;
             if self.library.asset(asset.id()).is_some() {
                 shown.push(arrival);
-            } else if self.in_open_album(asset) {
+            } else if here || self.in_open_album(asset) {
                 new.push(arrival);
             }
         }
@@ -362,9 +407,9 @@ impl App {
         notes.retain(|note| shown.iter().chain(&new).any(|arrival| about(arrival, note)));
         effects.extend(self.reread(shown));
         self.arrive(new, notes);
+        effects.extend(self.hand_over(&heirs));
         self.note_emptied(moves);
         effects.extend(self.arrange_followed());
-        effects.extend(self.forget_thumbs(&covered));
         effects.extend(self.look_for_new());
         effects
     }
@@ -431,11 +476,7 @@ impl App {
     /// Has the library and the viewers read the photo `id` from where `arrival` found it.
     fn show_at(&mut self, id: AssetId, arrival: &Arrival, origins: &Origins) {
         let asset = &arrival.scanned.asset;
-        if let Some(old) = self.library.asset(id) {
-            self.scan_warnings
-                .retain(|note| !warned_about(old, &note.path));
-            self.warned.remove(&id);
-        }
+        self.forget_warnings(&[id]);
         self.library.moved(asset.clone(), &arrival.scanned.meta);
         let now = |path: &PathBuf| {
             let to = self.file_now(&File::new(path.clone())?, asset, origins)?;
@@ -486,11 +527,13 @@ impl App {
         })
     }
 
-    fn drop_photo(&mut self, id: AssetId) {
-        self.thumbs.remove(&id);
-        self.thumb_seen.remove(&id);
-        self.abandoned_thumbs.remove(&id);
-        self.library.remove(&[id]);
+    pub(super) fn drop_photos(&mut self, gone: &[AssetId]) {
+        for id in gone {
+            self.thumbs.remove(id);
+            self.thumb_seen.remove(id);
+            self.abandoned_thumbs.remove(id);
+        }
+        self.library.remove(gone);
     }
 
     /// Drops the warnings about folders of the open album that its last photo left.

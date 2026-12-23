@@ -10,7 +10,8 @@ use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
-use crate::journal::FileStamp;
+use crema_io::FileStamp;
+
 use crate::log::{Log, Record, read_all};
 use crate::organization::AlbumId;
 use crate::readings::{Readings, State};
@@ -379,11 +380,7 @@ mod tests {
     }
 
     fn seen(path: &Path) -> Option<FileStamp> {
-        let meta = fs::metadata(path).unwrap();
-        Some(FileStamp {
-            modified: meta.modified().unwrap(),
-            size: meta.len(),
-        })
+        FileStamp::read(path).ok()
     }
 
     #[test]

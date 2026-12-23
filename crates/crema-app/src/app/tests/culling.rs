@@ -518,7 +518,7 @@ fn trash(h: &mut Harness) {
     h.flush_writes();
     for batch in std::mem::take(&mut h.trash) {
         let mut results = Vec::new();
-        for (id, asset) in batch {
+        for Doomed { id, asset, .. } in batch {
             fs::remove_file(asset.primary().path()).unwrap();
             results.push((id, Ok(())));
         }

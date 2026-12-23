@@ -28,15 +28,16 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use crema_core::{Format, fold_name};
+use crema_io::FileStamp;
 
 use crate::keybook::{Fingerprint, Follow, KeyBook, Known, Membership};
 use crate::organization::AlbumId;
 use crate::readings::{Readings, State};
 use crate::scan::{Root, walk};
-use crate::sightings::PhotoKey;
+use crate::sightings::{PhotoKey, Stamp};
 use crate::volume::{Mounts, Volume, same_drive};
 
 /// How far one search goes before it stops and repairs nothing.
@@ -83,6 +84,8 @@ pub struct Repair {
     pub album: AlbumId,
     pub from: PathBuf,
     pub to: PathBuf,
+    /// The photo's file when it was last seen at `from`, if it was.
+    pub was: Option<FileStamp>,
 }
 
 /// Why a missing member was not repaired.
@@ -274,7 +277,9 @@ fn survey(
 /// tell them apart. The album would not find it under the old spelling.
 fn respell(book: &mut KeyBook, member: &Membership, to: &Path, report: &mut Report) {
     let new = Membership::new(member.album, to);
-    let recorded = match book.get(member).cloned() {
+    let known = book.get(member).cloned();
+    let was = known.as_ref().map(seen);
+    let recorded = match known {
         Some(known) => book.insert(&new, known),
         None => Ok(()),
     };
@@ -285,7 +290,16 @@ fn respell(book: &mut KeyBook, member: &Membership, to: &Path, report: &mut Repo
         album: member.album,
         from: member.path.clone(),
         to: to.to_path_buf(),
+        was,
     });
+}
+
+fn seen(known: &Known) -> FileStamp {
+    let Stamp { len, modified } = known.state.stamp;
+    FileStamp {
+        modified: UNIX_EPOCH + Duration::from_nanos(modified),
+        size: len,
+    }
 }
 
 /// The names in a folder by their folded form.
@@ -773,6 +787,7 @@ fn settle(
                     album: member.album,
                     from: member.path,
                     to,
+                    was: Some(seen(&known)),
                 });
                 book.insert(&new, moved)
             }
@@ -1856,12 +1871,19 @@ mod tests {
         w.book.choose(&[Chosen { member, seen: None }]).unwrap();
         w.reopen();
         assert_eq!(w.look(&request).recorded, 1);
+        let was = FileStamp::read(&one).ok();
         fs::rename(&one, w.at("a/second.arw")).unwrap();
         let report = w.look(&request);
         let to = w.at("a/second.arw");
         let from = one.clone();
         let album = second;
-        assert_eq!(report.repairs, [Repair { album, from, to }]);
+        let repair = Repair {
+            album,
+            from,
+            to,
+            was,
+        };
+        assert_eq!(report.repairs, [repair]);
         assert_eq!(left(&report, &one), &Left::Unsure);
     }
 
@@ -2127,16 +2149,21 @@ mod tests {
         request.albums.insert(second, [two.clone()].into());
         w.look(&request);
         let to = w.at("c.arw");
+        let were = [&one, &two].map(|at| FileStamp::read(at).ok());
         fs::rename(&one, &to).unwrap();
         fs::remove_file(&two).unwrap();
-        let repair = |album, from: &PathBuf| Repair {
+        let repair = |album, from: &PathBuf, was| Repair {
             album,
             from: from.clone(),
             to: to.clone(),
+            was,
         };
         let mut found = w.look(&request).repairs;
         found.sort_by_key(|repair| repair.album);
-        assert_eq!(found, [repair(ALBUM, &one), repair(second, &two)]);
+        assert_eq!(
+            found,
+            [repair(ALBUM, &one, were[0]), repair(second, &two, were[1])]
+        );
     }
 
     #[test]

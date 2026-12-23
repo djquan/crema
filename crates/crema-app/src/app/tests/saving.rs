@@ -147,6 +147,7 @@ fn a_success_for_an_older_request_leaves_the_newer_one_unsaved() {
     h.send(Message::Written(Written {
         id,
         seq,
+        file: h.app.library.file(id).unwrap(),
         result: Ok((Box::default(), None)),
     }));
     assert!(
@@ -329,6 +330,7 @@ fn a_write_result_does_not_undo_a_newer_change_still_pending() {
     h.send(Message::Written(Written {
         id,
         seq,
+        file: h.app.library.file(id).unwrap(),
         result: Ok((Box::new(stale), None)),
     }));
     assert_eq!(h.meta(A).rating.stars(), 4, "the pending 4 stays on screen");
@@ -920,6 +922,7 @@ fn a_delayed_sidecar_reread_cannot_undo_newer_saved_edits() {
             Effect::Recheck {
                 generation,
                 entries,
+                ..
             } => Some((generation, disk::recheck(entries))),
             _ => None,
         })
@@ -994,6 +997,7 @@ fn a_delayed_failed_reread_cannot_hide_a_later_successful_save() {
             Effect::Recheck {
                 generation,
                 entries,
+                ..
             } => Some((generation, disk::recheck(entries))),
             _ => None,
         })

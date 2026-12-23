@@ -668,7 +668,10 @@ fn the_page_never_says_there_are_no_bursts_while_photos_come_in() {
     assert!(!words.contains("No bursts found"), "{words}");
     assert!(!screen.app.bursts_settled());
     let generation = screen.app.scan_generation;
-    screen.send(Message::ScanFinished { generation });
+    screen.send(Message::ScanFinished {
+        generation,
+        at: SystemTime::now(),
+    });
     screen.draw();
     let words = screen.texts().join("\n");
     assert!(words.contains("No bursts found"), "{words}");

@@ -162,21 +162,21 @@ impl App {
             let Some(asset) = self.library.asset(id).cloned() else {
                 continue;
             };
-            let Some(meta) = self.library.meta_mut(id) else {
+            let Some(now) = self.library.meta(id).map(|meta| meta.keywords.clone()) else {
                 continue;
             };
-            let after = keywords.apply(meta.keywords.clone());
+            let after = keywords.apply(now.clone());
             let change = SidecarChange {
                 keywords,
                 ..SidecarChange::default()
             };
-            if meta.keywords == after {
-                // It is a decision all the same, which nothing recovered may undo.
-                let overtaken = self.recovering.overtake(&asset, &change);
-                self.saves.notes.extend(overtaken);
+            if now == after {
+                effects.extend(self.confirm(id, asset, change));
                 continue;
             }
-            meta.keywords = after;
+            if let Some(meta) = self.library.meta_mut(id) {
+                meta.keywords = after;
+            }
             effects.extend(self.write(id, asset, SidecarChange::default(), change));
         }
         if !effects.is_empty() {

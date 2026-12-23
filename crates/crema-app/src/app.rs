@@ -1,19 +1,19 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use crema_core::{
     Asset, AssetId, Direction, EditParams, Flag, KeywordPath, Query, Rating, RatingFilter, SortKey,
 };
 use crema_core::{LinearImage, WhiteBalance};
-use crema_io::LensCorrection;
 use crema_io::xmp::{EditsLock, SidecarChange};
+use crema_io::{FileStamp, LensCorrection};
 use crema_library::{
-    ActiveSource, AlbumId, AlbumKind, Config, ExportItem, ExportSettings, FileStamp, Kept, Note,
-    Root, Verdict, WindowPlacement,
+    ActiveSource, AlbumId, AlbumKind, Config, ExportItem, ExportSettings, Kept, Note, Root,
+    Verdict, WindowPlacement,
 };
 use crema_pipeline::crop::Field;
 use crema_pipeline::{AutoAdjustments, Pyramid, Window};
@@ -24,7 +24,7 @@ use crate::compare::{Compare, Pane};
 use crate::crop::{Guides, Preset};
 use crate::culler;
 use crate::disk::TrashFailure;
-use crate::export::{ExportSheet, FormEdit};
+use crate::export::{ExportSheet, FormEdit, Phase};
 use crate::grid::{self, Layout};
 use crate::identities::Identities;
 use crate::journaler;
@@ -65,6 +65,7 @@ mod relocating;
 pub use relocating::Relocation;
 mod saving;
 mod trashing;
+pub use trashing::Doomed;
 use trashing::Trashing;
 mod undoing;
 use undoing::{Tag, Tagged};
@@ -170,10 +171,10 @@ pub enum Severity {
 
 impl Severity {
     /// How long a notice stays, unless it stays until dismissed.
-    fn lifetime(self) -> Option<std::time::Duration> {
+    fn lifetime(self) -> Option<Duration> {
         match self {
-            Severity::Info => Some(std::time::Duration::from_secs(4)),
-            Severity::Warning => Some(std::time::Duration::from_secs(10)),
+            Severity::Info => Some(Duration::from_secs(4)),
+            Severity::Warning => Some(Duration::from_secs(10)),
             Severity::Error => None,
         }
     }
@@ -312,9 +313,16 @@ pub struct Reread {
     pub edits_lock: Option<EditsLock>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Rechecked {
+    /// When they were read.
+    pub at: SystemTime,
     pub rereads: Vec<Reread>,
+    /// Those that are other files now.
+    pub others: Vec<AssetId>,
+    /// The photos that have the names of these now, read as a whole.
+    pub arrivals: Vec<Arrival>,
+    pub notes: Vec<ScanNote>,
     pub failures: Vec<(AssetId, ScanNote)>,
     pub revisions: HashMap<AssetId, u64>,
 }
@@ -330,10 +338,10 @@ pub enum RootCheck {
 
 impl RootCheck {
     /// How long to wait before checking.
-    pub fn delay(self) -> std::time::Duration {
+    pub fn delay(self) -> Duration {
         match self {
-            RootCheck::Focus => std::time::Duration::ZERO,
-            RootCheck::Timer => std::time::Duration::from_secs(5),
+            RootCheck::Focus => Duration::ZERO,
+            RootCheck::Timer => Duration::from_secs(5),
         }
     }
 }
@@ -375,6 +383,7 @@ pub enum Message {
     FolderPicked(Result<Option<PathBuf>, String>),
     ScanFinished {
         generation: u64,
+        at: SystemTime,
     },
     /// A thumbnail for the request with this ticket.
     Thumb {
@@ -606,6 +615,9 @@ pub struct Recheck {
     pub id: AssetId,
     pub revision: u64,
     pub asset: Asset,
+    /// The photo's file, as the library has it.
+    pub file: FileStamp,
+    /// The sidecar's mtime, as the library has it.
     pub known: Option<SystemTime>,
 }
 
@@ -627,13 +639,16 @@ pub enum Effect {
         id: AssetId,
         asset: Asset,
         change: Box<SidecarChange>,
-        /// Refuse it if the photo is another file by then.
-        file: Option<FileStamp>,
+        /// Refuse it if the photo is not this file by then.
+        file: FileStamp,
         seq: u64,
+        /// The change waited: refuse it if its sidecar was changed since.
+        waited: Option<Box<Kept>>,
     },
     Recheck {
         generation: u64,
         entries: Vec<Recheck>,
+        after: Duration,
     },
     /// Write what is waiting now instead of after the debounce, as when quitting.
     FlushWrites,
@@ -646,27 +661,27 @@ pub enum Effect {
     /// Send `Message::RetryWrites(round)` after `after`.
     RetryWrites {
         round: u32,
-        after: std::time::Duration,
+        after: Duration,
     },
     /// Tell the recovery journal what is unsaved and what no longer is.
     Journal(Vec<Note>),
     /// Send `Message::KeptChecked` for these changes, all to photos of one folder.
     CheckKept(Vec<Kept>),
     /// Send `Message::LooksTimed` after this long.
-    TimeLooks(std::time::Duration),
+    TimeLooks(Duration),
     /// Send `Message::FolderProbed` saying whether this is a folder.
     ProbeFolder(PathBuf),
     PickFolder,
     /// Send `Message::NoticeExpired(serial)` after `after`.
     ExpireNotice {
         serial: u64,
-        after: std::time::Duration,
+        after: Duration,
     },
     /// Write albums and settings, then close the window and end the program.
     Exit,
     /// End the program without waiting for anything.
     ExitNow,
-    Trash(Vec<(AssetId, Asset)>),
+    Trash(Vec<Doomed>),
     SaveConfig(Box<Config>),
     ScrollTo(f32),
     /// Scroll the help overlay.
@@ -722,6 +737,7 @@ pub enum Effect {
     CheckPick {
         id: AssetId,
         asset: Asset,
+        file: FileStamp,
     },
     /// Put the keyboard focus in the text field with this id.
     Focus(&'static str),
@@ -740,6 +756,8 @@ pub struct App {
     pub(crate) scan_generation: u64,
     pub(crate) scanning: bool,
     pub(crate) identities: Identities,
+    /// How many answers to rechecks are on their way.
+    rereads_due: usize,
     pub(crate) scan_warnings: Vec<ScanNote>,
     /// Why an asset's tile shows less than its files hold.
     pub(crate) warned: HashMap<AssetId, String>,
@@ -841,6 +859,7 @@ impl App {
             scan_generation: 0,
             scanning: false,
             identities: Identities::default(),
+            rereads_due: 0,
             scan_warnings: Vec::new(),
             warned: HashMap::new(),
             selection: Selection::default(),
@@ -923,6 +942,7 @@ impl App {
         effects.extend(self.sync_lens());
         effects.extend(self.continue_trash());
         effects.extend(self.continue_recovery());
+        effects.extend(self.settle_quit());
         let notes = std::mem::take(&mut self.saves.notes);
         if !notes.is_empty() {
             self.recovering.noted();
@@ -1143,10 +1163,7 @@ impl App {
                 if generation != self.scan_generation {
                     return Vec::new();
                 }
-                for arrival in &mut arrivals {
-                    let asset = arrival.scanned.asset.clone();
-                    arrival.scanned.asset = self.identities.know(asset);
-                }
+                self.identify(&mut arrivals);
                 warnings.retain(|warning| !self.relocation.emptied.contains(&warning.path));
                 if arrivals.is_empty()
                     && self.library.total() == 0
@@ -1157,12 +1174,14 @@ impl App {
                 self.arrive(arrivals, warnings);
                 self.requery()
             }
-            Message::ScanFinished { generation } => {
+            Message::ScanFinished { generation, at } => {
                 if generation == self.scan_generation {
                     self.scanning = false;
                     self.note_missing_members();
                     self.recheck_recovery();
-                    return self.look_for_new();
+                    let mut effects = self.look_for_new();
+                    effects.extend(self.settle_new(at));
+                    return effects;
                 }
                 Vec::new()
             }
@@ -1253,7 +1272,11 @@ impl App {
                     |id: &AssetId| self.library.revision(*id) == read.revisions.get(id).copied();
                 read.rereads.retain(|reread| current(&reread.id));
                 read.failures.retain(|(id, _)| current(id));
-                let mut effects = self.adopt(read.rereads);
+                self.rereads_due = self.rereads_due.saturating_sub(1);
+                self.recovery_caught_up();
+                let mut effects =
+                    self.show_replaced(&read.others, read.arrivals, read.notes, read.at);
+                effects.extend(self.adopt(read.rereads));
                 let failed = !read.failures.is_empty();
                 for (id, note) in read.failures {
                     self.unknown_metadata.insert(id);
@@ -1270,27 +1293,20 @@ impl App {
                 let quit_after = self.trashing.take().is_some_and(|trash| trash.quit_after);
                 let mut gone = Vec::new();
                 let mut failures = Vec::new();
+                let mut stayed = BTreeSet::new();
                 for (id, result) in results {
                     match result {
                         Ok(()) => gone.push(id),
-                        Err(failure) => failures.push(failure),
+                        Err(failure) => {
+                            stayed.insert(id);
+                            failures.push(failure);
+                        }
                     }
-                }
-                for id in &gone {
-                    self.thumbs.remove(id);
-                    self.thumb_seen.remove(id);
-                    self.abandoned_thumbs.remove(id);
                 }
                 self.saves.forget(&gone);
                 self.forget_changes(&gone);
-                let paths: Vec<PathBuf> = gone
-                    .iter()
-                    .filter_map(|&id| self.library.asset(id))
-                    .flat_map(|asset| asset.files())
-                    .map(|file| file.path().to_path_buf())
-                    .collect();
-                self.forget_recovered(&paths);
-                self.library.remove(&gone);
+                self.forget_recovered(&gone);
+                self.drop_photos(&gone);
                 if let Some(first) = failures.first() {
                     let words = match failures.len() {
                         1 => format!("Not moved to the Trash: {}", first.reason),
@@ -1306,6 +1322,7 @@ impl App {
                     Some(source) if failures.iter().any(|f| f.partial) => self.open_source(source),
                     _ => self.requery(),
                 };
+                effects.extend(self.recheck_photos(&stayed));
                 effects.extend(self.look_for_moves());
                 // Leaving the viewer of a trashed picture keeps its history.
                 self.histories.forget(&gone);
@@ -1927,7 +1944,11 @@ impl App {
         if folders.is_empty() {
             return Vec::new();
         }
-        self.root_timer |= by == RootCheck::Timer;
+        match by {
+            RootCheck::Timer => self.root_timer = true,
+            // A reread follows the answer.
+            RootCheck::Focus => self.rereads_due += 1,
+        }
         vec![Effect::CheckRoots {
             generation: self.scan_generation,
             folders: folders.into_iter().collect(),
@@ -1958,6 +1979,9 @@ impl App {
         }
         if returned || by == RootCheck::Focus {
             effects.extend(self.recheck());
+        }
+        if by == RootCheck::Focus {
+            self.rereads_due = self.rereads_due.saturating_sub(1);
         }
         if returned {
             self.thumbs
@@ -1996,6 +2020,7 @@ impl App {
         let mut effects = self.close_viewer();
         effects.extend(self.running_batch().map(Effect::CancelExport));
         self.scan_generation += 1;
+        self.rereads_due = 0;
         self.scanning = false;
         self.scan_warnings.clear();
         self.warned.clear();
@@ -2274,53 +2299,180 @@ impl App {
         }
     }
 
-    fn recheck(&self) -> Vec<Effect> {
+    fn recheck(&mut self) -> Vec<Effect> {
         let entries: Vec<Recheck> = self
             .library
             .assets()
             .iter()
-            .map(|asset| (asset.id(), asset))
-            .filter(|(id, asset)| {
-                !self.saves.contains(*id)
-                    && !self
-                        .saves
-                        .missing_folders
-                        .iter()
-                        .any(|folder| asset.primary().path().starts_with(folder))
+            .filter(|asset| {
+                let missing = &self.saves.missing_folders;
+                !(missing.iter()).any(|folder| asset.primary().path().starts_with(folder))
             })
-            .map(|(id, asset)| Recheck {
-                id,
-                revision: self.library.revision(id).unwrap(),
-                asset: asset.clone(),
-                known: self.library.sidecar_mtime(id),
+            .map(|asset| (asset.id(), asset))
+            .map(|(id, asset)| self.recheck_of(id, asset, self.library.sidecar_mtime(id)))
+            .collect();
+        self.recheck_all(entries, Duration::ZERO)
+    }
+
+    /// Reads the photos `ids` again where they are other files by now.
+    pub(super) fn recheck_photos(&mut self, ids: &BTreeSet<AssetId>) -> Vec<Effect> {
+        let entry = |&id: &AssetId| {
+            let asset = self.library.asset(id)?;
+            Some(self.recheck_of(id, asset, self.library.sidecar_mtime(id)))
+        };
+        let entries = ids.iter().filter_map(entry).collect();
+        self.recheck_all(entries, Duration::ZERO)
+    }
+
+    /// Reads the photos again soon that were written just before `at`, as when they are being
+    /// copied into the folder, until they stay as they are.
+    fn settle_new(&mut self, at: SystemTime) -> Vec<Effect> {
+        let new = |asset: &&Asset| {
+            let file = self.library.file(asset.id());
+            file.is_some_and(|file| file.modified.checked_add(SETTLED).is_none_or(|by| by > at))
+        };
+        let assets = self.library.assets().iter().filter(new);
+        let entries: Vec<Recheck> = assets
+            .map(|asset| {
+                let id = asset.id();
+                self.recheck_of(id, asset, self.library.sidecar_mtime(id))
             })
             .collect();
+        self.recheck_all(entries, SETTLE)
+    }
+
+    fn recheck_all(&mut self, entries: Vec<Recheck>, after: Duration) -> Vec<Effect> {
         if entries.is_empty() {
             return Vec::new();
         }
+        self.rereads_due += 1;
         vec![Effect::Recheck {
             generation: self.scan_generation,
             entries,
+            after,
         }]
     }
 
     /// Shows what the photo `id` holds on disk, once something else than what was read has its
     /// name.
     fn read_again(&mut self, id: AssetId) -> Vec<Effect> {
-        let Some(asset) = self.library.asset(id).cloned() else {
+        let Some(asset) = self.library.asset(id) else {
             return Vec::new();
         };
+        // No sidecar was written then, so it is read whatever its time.
+        let entry = self.recheck_of(id, asset, Some(SystemTime::UNIX_EPOCH));
         let mut effects = self.forget_thumbs(&[id]);
-        effects.push(Effect::Recheck {
-            generation: self.scan_generation,
-            entries: vec![Recheck {
-                id,
-                revision: self.library.revision(id).unwrap(),
-                asset,
-                // No sidecar was written then, so it is read whatever its time.
-                known: Some(SystemTime::UNIX_EPOCH),
-            }],
-        });
+        effects.extend(self.recheck_all(vec![entry], Duration::ZERO));
+        effects
+    }
+
+    fn recheck_of(&self, id: AssetId, asset: &Asset, known: Option<SystemTime>) -> Recheck {
+        Recheck {
+            id,
+            revision: self.library.revision(id).unwrap(),
+            asset: asset.clone(),
+            file: self.library.file(id).unwrap(),
+            known,
+        }
+    }
+
+    /// Drops what was said to be wrong with the files of the photos `ids`.
+    pub(super) fn forget_warnings(&mut self, ids: &[AssetId]) {
+        let photos = ids.iter().filter_map(|&id| self.library.asset(id));
+        let paths: BTreeSet<PathBuf> = photos.flat_map(warning_paths).collect();
+        self.scan_warnings
+            .retain(|note| !paths.contains(&note.path));
+        for id in ids {
+            self.warned.remove(id);
+            self.unknown_metadata.remove(id);
+        }
+    }
+
+    /// Shows `arrivals`, which have the names of the photos `others` that are shown so far and
+    /// were read at `at`. They are other photos: what was decided about the old ones, also while
+    /// these were read, is not for them.
+    fn show_replaced(
+        &mut self,
+        others: &[AssetId],
+        arrivals: Vec<Arrival>,
+        notes: Vec<ScanNote>,
+        at: SystemTime,
+    ) -> Vec<Effect> {
+        let shown: HashMap<PathBuf, (AssetId, FileStamp)> = (others.iter())
+            .filter_map(|&id| {
+                let (asset, file) = (self.library.asset(id)?, self.library.file(id)?);
+                Some((asset.primary().path().to_path_buf(), (id, file)))
+            })
+            .collect();
+        let mut new = Vec::new();
+        let mut taken: Vec<(AssetId, usize)> = Vec::new();
+        for arrival in arrivals {
+            let its: Vec<AssetId> = (arrival.scanned.asset.files())
+                .filter_map(|now| shown.get(now.path()))
+                .filter(|(_, file)| *file != arrival.file())
+                .map(|&(id, _)| id)
+                .collect();
+            if !its.is_empty() {
+                taken.extend(its.into_iter().map(|id| (id, new.len())));
+                new.push(arrival);
+            }
+        }
+        if new.is_empty() {
+            return Vec::new();
+        }
+        let old: Vec<AssetId> = taken.iter().map(|&(id, _)| id).collect();
+        let mut effects = Vec::new();
+        if self.sessions().iter().any(|v| old.contains(&v.asset)) {
+            effects.extend(self.end_drag());
+            effects.extend(self.finish_crop());
+        }
+        self.identify(&mut new);
+        self.part_with(&old);
+        self.forget_warnings(&old);
+        self.drop_photos(&old);
+        let heirs: Vec<(AssetId, AssetId)> = (taken.iter())
+            .map(|&(id, to)| (id, new[to].scanned.asset.id()))
+            .collect();
+        self.arrive(new, notes);
+        effects.extend(self.hand_over(&heirs));
+        effects.extend(self.requery());
+        self.look_is_due();
+        effects.extend(self.look_for_new());
+        effects.extend(self.settle_new(at));
+        effects
+    }
+
+    /// Has each second photo, which is in the library, be where the first one was in the
+    /// window: selected, open and among the bursts. What was asked about the first one is not
+    /// about the second.
+    pub(super) fn hand_over(&mut self, heirs: &[(AssetId, AssetId)]) -> Vec<Effect> {
+        let mut heirs = heirs.to_vec();
+        heirs.retain(|(_, new)| self.library.asset(*new).is_some());
+        if heirs.is_empty() {
+            return Vec::new();
+        }
+        let old: HashSet<AssetId> = heirs.iter().map(|&(old, _)| old).collect();
+        self.spare(&old);
+        let asked = match &self.dialog {
+            Some(Dialog::Trash(ids)) => ids.clone(),
+            Some(Dialog::Keywords(sheet)) => sheet.ids.clone(),
+            Some(Dialog::Export(sheet)) if sheet.phase == Phase::Editing => sheet.ids.clone(),
+            Some(Dialog::PasteSpecial(_)) => self.targets(),
+            _ => Vec::new(),
+        };
+        for &(old, new) in &heirs {
+            self.library.take_place(old, new);
+            self.selection.replace(old, new);
+        }
+        if asked.iter().any(|id| old.contains(id)) {
+            self.dialog = None;
+            self.tell(
+                Severity::Warning,
+                "One of these photos changed on disk meanwhile. Look at it and ask again.",
+            );
+        }
+        let mut effects = self.reopen(&heirs);
+        effects.extend(self.measure_heirs(&heirs));
         effects
     }
 
@@ -2563,18 +2715,21 @@ impl App {
             let Some(asset) = self.library.asset(id).cloned() else {
                 continue;
             };
+            let Some(before) = self.library.meta(id).map(|meta| (meta.rating, meta.flag)) else {
+                continue;
+            };
+            let after = (
+                change.rating.unwrap_or(before.0),
+                change.flag.unwrap_or(before.1),
+            );
+            if after == before {
+                effects.extend(self.confirm(id, asset, change.clone()));
+                continue;
+            }
             let Some(meta) = self.library.meta_mut(id) else {
                 continue;
             };
-            let before = (meta.rating, meta.flag);
-            meta.rating = change.rating.unwrap_or(meta.rating);
-            meta.flag = change.flag.unwrap_or(meta.flag);
-            if (meta.rating, meta.flag) == before {
-                // It is a decision all the same, which nothing recovered may undo.
-                let overtaken = self.recovering.overtake(&asset, &change);
-                self.saves.notes.extend(overtaken);
-                continue;
-            }
+            (meta.rating, meta.flag) = after;
             let ratings = (Tag::Rating(before.0), Tag::Rating(meta.rating));
             let flags = (Tag::Flag(before.1), Tag::Flag(meta.flag));
             let changed = [ratings, flags].into_iter().filter(|(was, set)| was != set);
@@ -2735,11 +2890,27 @@ pub fn thousands(n: usize) -> String {
 /// default grid, for a sweep back to find its tiles.
 pub(crate) const THUMBS_HELD: usize = 720;
 
+/// How long a photo has to stay as it is before it counts as wholly written.
+const SETTLED: Duration = Duration::from_secs(10);
+
+/// How soon the photos that do not are read again.
+const SETTLE: Duration = Duration::from_secs(2);
+
 /// Whether a scan warning about `path` is about one of `asset`'s files.
+/// The files of `asset` that a warning of a scan can be about.
+fn warning_paths(asset: &Asset) -> impl Iterator<Item = PathBuf> {
+    let photo = asset.primary().path().to_path_buf();
+    [
+        Some(asset.sidecar_path()),
+        asset.old_sidecar_path(),
+        Some(photo),
+    ]
+    .into_iter()
+    .flatten()
+}
+
 fn warned_about(asset: &Asset, path: &Path) -> bool {
-    asset.sidecar_path() == path
-        || asset.old_sidecar_path().is_some_and(|old| old == path)
-        || asset.primary().path() == path
+    warning_paths(asset).any(|its| its == path)
 }
 
 #[cfg(test)]

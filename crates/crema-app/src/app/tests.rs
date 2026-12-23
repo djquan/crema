@@ -27,7 +27,7 @@ struct Harness {
     dir: TempDir,
     writes: Vec<Effect>,
     thumbs: Vec<Effect>,
-    trash: Vec<Vec<(AssetId, Asset)>>,
+    trash: Vec<Vec<Doomed>>,
     saved: Vec<Config>,
     scrolls: Vec<f32>,
     /// Decodes and renders wait here until a test runs them, so it can interleave them.
@@ -57,6 +57,10 @@ struct Harness {
     root_timers: Vec<(u64, Vec<PathBuf>)>,
     /// How many files each reread of the library covered.
     rechecks: Vec<usize>,
+    /// While set, answers of rereads wait here.
+    rereads: Option<Vec<Message>>,
+    /// The rechecks of new photos that are to come.
+    settling: Vec<Effect>,
     /// When the notices on screen go away.
     notice_timers: Vec<(u64, Duration)>,
     /// What the recognizer was asked for.
@@ -70,10 +74,26 @@ struct Harness {
     noted: u64,
     /// Whether the app hears that it was written.
     answers: bool,
+    /// Whether every note fails, as after a sync that did: what is there can only be written
+    /// over in place.
+    fails: bool,
     /// While set, looks at recovered changes wait here for `look`.
     looks: Option<Vec<Vec<Kept>>>,
     /// What the look for moved album photos was asked for.
     relocations: Vec<relocator::Order>,
+}
+
+/// Opens the journal in `data`. A program that another test starts at this moment holds what is
+/// open in this one until it runs, the lock of a journal that was just closed included.
+fn open_journal(data: &Path) -> OpenedJournal {
+    let wait = |e: &std::io::Error| e.kind() == std::io::ErrorKind::WouldBlock;
+    for _ in 0..100 {
+        match Journal::open(data) {
+            Err(e) if wait(&e) => std::thread::sleep(Duration::from_millis(10)),
+            opened => return opened.unwrap(),
+        }
+    }
+    panic!("the journal stays locked");
 }
 
 impl Harness {
@@ -153,7 +173,7 @@ impl Harness {
     }
 
     fn begin(dir: TempDir, data: TempDir, looks: Option<Vec<Vec<Kept>>>) -> (Harness, Vec<Kept>) {
-        let OpenedJournal { journal, found, .. } = Journal::open(data.path()).unwrap();
+        let OpenedJournal { journal, found, .. } = open_journal(data.path());
         let (app, effects) = App::new(Config::default(), vec![dir.path().to_path_buf()], WINDOW);
         let mut harness = Harness {
             app,
@@ -180,6 +200,8 @@ impl Harness {
             exits_now: 0,
             root_timers: Vec::new(),
             rechecks: Vec::new(),
+            rereads: None,
+            settling: Vec::new(),
             notice_timers: Vec::new(),
             orders: Vec::new(),
             culls: Vec::new(),
@@ -187,10 +209,12 @@ impl Harness {
             journal,
             noted: 0,
             answers: true,
+            fails: false,
             looks,
             relocations: Vec::new(),
         };
         harness.perform(effects);
+        harness.settle();
         (harness, found)
     }
 
@@ -225,20 +249,29 @@ impl Harness {
                         });
                         ControlFlow::Continue(())
                     });
-                    messages.push(Message::ScanFinished { generation });
+                    messages.push(Message::ScanFinished {
+                        generation,
+                        at: SystemTime::now(),
+                    });
                     for message in messages {
                         self.send(message);
                     }
                 }
+                Effect::Recheck { after, .. } if !after.is_zero() => self.settling.push(effect),
                 Effect::Recheck {
                     generation,
                     entries,
+                    ..
                 } => {
                     self.rechecks.push(entries.len());
-                    self.send(Message::Reread {
+                    let answer = Message::Reread {
                         generation,
                         read: disk::recheck(entries),
-                    });
+                    };
+                    match &mut self.rereads {
+                        Some(held) => held.push(answer),
+                        None => self.send(answer),
+                    }
                 }
                 Effect::Write { .. } => self.writes.push(effect),
                 Effect::Thumbs { .. } => self.thumbs.push(effect),
@@ -294,16 +327,15 @@ impl Harness {
                 Effect::Recognize(order) => self.orders.push(order),
                 Effect::Cull(order) => self.culls.push(order),
                 Effect::Journal(notes) => {
-                    self.journal.note(notes).unwrap();
-                    let stranded = self.journal.take_stranded();
-                    if !stranded.is_empty() {
-                        self.send(Message::Journal(journaler::Heard::Found(stranded)));
-                    }
                     self.noted += 1;
+                    if self.fails {
+                        self.journal.distrust();
+                    }
+                    let result = self.journal.note(notes).map(|()| self.noted);
+                    assert!(self.fails || result.is_ok(), "{result:?}");
                     if self.answers {
-                        self.send(Message::Journal(journaler::Heard::Recording(
-                            Ok(self.noted),
-                        )));
+                        let result = result.map_err(|e| e.to_string());
+                        self.send(Message::Journal(journaler::Heard::Recording(result)));
                     }
                 }
                 Effect::TimeLooks(_) => {}
@@ -312,9 +344,9 @@ impl Harness {
                     None => self.send(Message::KeptChecked(crema_library::check_kept(&kept))),
                 },
                 Effect::Relocate(order) => self.relocations.push(order),
-                Effect::CheckPick { id, asset } => self.send(Message::PickChecked {
+                Effect::CheckPick { id, asset, file } => self.send(Message::PickChecked {
                     id,
-                    result: disk::check_pick(&asset),
+                    result: disk::check_pick(&asset, file),
                 }),
                 Effect::Focus(id) => self.focuses.push(id),
                 Effect::Unfocus => self.unfocuses += 1,
@@ -367,6 +399,31 @@ impl Harness {
                 request,
                 result,
             });
+        }
+    }
+
+    /// Reads the new photos again, as is due some time after a scan.
+    fn settle(&mut self) {
+        for effect in std::mem::take(&mut self.settling) {
+            let Effect::Recheck {
+                generation,
+                entries,
+                ..
+            } = effect
+            else {
+                unreachable!()
+            };
+            self.send(Message::Reread {
+                generation,
+                read: disk::recheck(entries),
+            });
+        }
+    }
+
+    /// Has the answers of rereads that were held back arrive.
+    fn answer_rereads(&mut self) {
+        for answer in self.rereads.take().unwrap_or_default() {
+            self.send(answer);
         }
     }
 
@@ -454,15 +511,26 @@ impl Harness {
                 change,
                 file,
                 seq,
+                waited,
             } = effect
             {
-                writer.submit(id, asset, *change, file, seq);
+                writer.submit_after(waited, id, asset, *change, file, seq);
             }
         }
         drop(writer);
         for written in rx {
             self.send(Message::Written(written));
         }
+    }
+
+    /// The oldest write lands, and those sent after it are still on their way.
+    fn land_first(&mut self) {
+        if self.writes.is_empty() {
+            return;
+        }
+        let rest = self.writes.split_off(1);
+        self.flush_writes();
+        self.writes.splice(..0, rest);
     }
 
     fn names(&self) -> Vec<String> {
@@ -1051,7 +1119,7 @@ fn rate_then_trash(h: &mut Harness, name: &str, sidecar: &str) {
     assert_eq!(h.trash.len(), 1);
     let batches = std::mem::take(&mut h.trash);
     for batch in batches {
-        for (id, asset) in batch {
+        for Doomed { id, asset, .. } in batch {
             assert_eq!(xmp::read(&asset).unwrap().rating, Rating::MAX);
             let result = disk::trash_paths(&asset)
                 .into_iter()
@@ -1130,10 +1198,10 @@ fn delete_asks_first_and_trashes_the_selection_with_its_pairs() {
     assert_eq!(h.app.dialog, None);
     let batch = h.trash.pop().expect("confirmed");
     assert_eq!(
-        batch.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        batch.iter().map(|photo| photo.id).collect::<Vec<_>>(),
         [single, pair]
     );
-    let (_, pair_asset) = &batch[1];
+    let pair_asset = &batch[1].asset;
     let mut paths = disk::trash_paths(pair_asset);
     paths.sort();
     assert_eq!(
@@ -1408,6 +1476,7 @@ fn a_malformed_sidecar_names_its_file_and_marks_its_tile_until_it_is_fixed() {
             id,
             revision: h.app.library.revision(id).unwrap(),
             asset: h.app.library.asset(id).unwrap().clone(),
+            file: h.app.library.file(id).unwrap(),
             known: None,
         }]),
     });
@@ -1611,7 +1680,10 @@ fn big_library(count: usize) -> App {
         arrivals,
         warnings: Vec::new(),
     });
-    app.update(Message::ScanFinished { generation });
+    app.update(Message::ScanFinished {
+        generation,
+        at: SystemTime::now(),
+    });
     app
 }
 
@@ -2783,6 +2855,7 @@ mod pasting;
 mod recognition;
 mod recovering;
 mod relocating;
+mod replacing;
 mod saving;
 mod screen;
 mod settings;

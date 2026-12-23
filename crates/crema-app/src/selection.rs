@@ -84,6 +84,18 @@ impl Selection {
         self.focus = Some(id);
     }
 
+    /// Has `new` be all that `old` was.
+    pub fn replace(&mut self, old: AssetId, new: AssetId) {
+        if self.set.remove(&old) {
+            self.set.insert(new);
+        }
+        for id in [&mut self.focus, &mut self.anchor].into_iter().flatten() {
+            if *id == old {
+                *id = new;
+            }
+        }
+    }
+
     pub fn select_all(&mut self, order: &[AssetId]) {
         self.set = order.iter().copied().collect();
         if self.focus.is_none_or(|f| !self.set.contains(&f)) {

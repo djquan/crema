@@ -1131,6 +1131,12 @@ impl App {
                 )
             })
             .collect();
+        if quitting {
+            failed.extend(self.recovering().at_risk().map(|(photo, why)| {
+                let name = photo.file_name().unwrap_or(photo.as_os_str());
+                (name.to_string_lossy().into_owned(), why.to_owned())
+            }));
+        }
         failed.sort();
         let headline = format!("{} not saved", changes(failed.len()));
         let mut rows: Vec<Element<'_, Message>> = failed
