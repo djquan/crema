@@ -314,6 +314,19 @@ impl Sensor {
         }
     }
 
+    /// The bytes a decode of `extent` holds at its peak besides the file. With a lens
+    /// correction, a region is developed as wide as the correction reads.
+    fn cost(&self, extent: Extent, correction: Option<&Profile>) -> u64 {
+        let Some(profile) = correction else {
+            return self.develop_cost(extent);
+        };
+        let develops = match extent {
+            Extent::Region(region) => Extent::Region(profile.most_read(region)),
+            whole => whole,
+        };
+        self.develop_cost(develops) + self.correction_cost(extent)
+    }
+
     /// The bytes the lens correction of `extent` adds at its peak: a second picture in floats.
     fn correction_cost(&self, extent: Extent) -> u64 {
         let (width, height) = self.picture;
@@ -900,12 +913,8 @@ fn decode_raw(path: &Path, extent: Extent, lens: LensCorrection) -> Result<Decod
         });
     }
     let profile = lens_profile(decoder.as_ref(), &source);
-    let correction_cost = if lens == LensCorrection::On && profile.is_some() {
-        sensor.correction_cost(extent)
-    } else {
-        0
-    };
-    let cost = sensor.develop_cost(extent) + correction_cost + source.buf().len() as u64;
+    let correcting = profile.as_ref().filter(|_| lens == LensCorrection::On);
+    let cost = sensor.cost(extent, correcting) + source.buf().len() as u64;
     let _permit = GATE.admit(cost, DECODE_BUDGET);
     let params = RawDecodeParams::default();
     let mut raw = decoder
@@ -2033,6 +2042,7 @@ fn box_downsample(src: &LinearImage, factor: u32) -> LinearImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::opcode::WarpRectilinear;
     use crate::{dng, fixture};
     use std::io::Cursor;
 
@@ -2534,6 +2544,49 @@ mod tests {
                     (measured..measured * 4).contains(&cost),
                     "{sensor:?} {extent:?}: {cost} against {measured}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn a_corrected_part_is_priced_for_all_the_correction_reads_to_make_it() {
+        let sensor = Sensor {
+            pixels: 6000 * 4000,
+            samples_per_pixel: 1,
+            kind: SensorKind::Bayer,
+            picture: (6000, 4000),
+        };
+        let place = Placement {
+            frame: (6000.0, 4000.0),
+            left: 0.0,
+            top: 0.0,
+            width: 6000.0,
+            height: 4000.0,
+        };
+        for radial in [
+            [1.0, 0.02, 0.0, 0.0],
+            [1.0, -0.1, 0.0, 0.0],
+            [1.0, 0.4, 0.2, 0.0],
+            [0.6, 0.9, 0.0, 0.0],
+        ] {
+            let profile = Profile::of_warp(&WarpRectilinear {
+                radial: vec![radial],
+                centre: (0.5, 0.5),
+            });
+            let correction = Correction::new(profile.clone(), place).unwrap();
+            for (x, y) in [(0, 0), (2500, 1500), (4800, 3000), (5000, 0)] {
+                let region = Region {
+                    x,
+                    y,
+                    width: 1000,
+                    height: 1000,
+                };
+                let priced = sensor.cost(Extent::Region(region), Some(&profile));
+                let read = sensor.develop_cost(Extent::Region(correction.needs(region)));
+                assert!(priced >= read, "{radial:?} {region:?}: {priced} for {read}");
+            }
+            for extent in [Extent::Full, Extent::LongEdge(1500)] {
+                assert!(sensor.cost(extent, Some(&profile)) > sensor.cost(extent, None));
             }
         }
     }

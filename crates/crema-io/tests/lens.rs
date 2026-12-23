@@ -6,7 +6,7 @@ mod common;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use common::dng::{Photometric, Tag, file, tags};
+use common::dng::{Photometric, Tag, file, long, short, tags};
 use common::{TempDir, raw_fixture};
 use crema_io::{Extent, LensCorrection, Region, decode, decode_extent, decode_lens};
 
@@ -196,6 +196,103 @@ fn with_the_lens_off_a_dng_is_the_pixels_it_would_be_without_the_warp() {
     let on = decode_lens(&with, Extent::Full, LensCorrection::On).unwrap();
     assert_ne!(on.image, plain.image);
     assert_eq!(on.exif, plain.exif);
+}
+
+/// Channel `c` of `image` at the point `(x, y)`, between its four nearest pixels.
+fn read_at(image: &crema_core::LinearImage, x: f64, y: f64, c: usize) -> f64 {
+    let (u, v) = (x - 0.5, y - 0.5);
+    let (i, j) = (u.floor(), v.floor());
+    let (fx, fy) = (u - i, v - j);
+    let at = |i: f64, j: f64| {
+        let i = i.clamp(0.0, f64::from(image.width - 1)) as usize;
+        let j = j.clamp(0.0, f64::from(image.height - 1)) as usize;
+        f64::from(image.pixels[j * image.width as usize + i][c])
+    };
+    let above = at(i, j) * (1.0 - fx) + at(i + 1.0, j) * fx;
+    let below = at(i, j + 1.0) * (1.0 - fx) + at(i + 1.0, j + 1.0) * fx;
+    above * (1.0 - fy) + below * fy
+}
+
+#[test]
+fn a_warp_is_centered_and_measured_in_the_active_area_whatever_part_of_it_is_shown() {
+    let dir = TempDir::new("placed");
+    let samples: Vec<u16> = (0..W * H * 3)
+        .map(|i| {
+            let (x, y) = ((i / 3 % W) as f64, (i / 3 / W) as f64);
+            let wave = (x / (17.0 + (i % 3) as f64)).sin() * (y / 13.0).cos();
+            ((0.45 + 0.35 * wave) * 65535.0) as u16
+        })
+        .collect();
+    let (top, left, bottom, right) = (2u32, 40u32, 140u32, 236u32);
+    let (crop_x, crop_y, width, height) = (12u32, 9u32, 150u32, 120u32);
+    let centre = (0.3, 0.75);
+    let k1 = [-0.18, -0.15, -0.21];
+    let planes = k1.map(|k1| [1.0, k1, 0.0, 0.0, 0.0, 0.0]);
+    let path = dng(
+        &dir,
+        "placed.dng",
+        &samples,
+        vec![
+            long(50829, &[top, left, bottom, right]),
+            long(50719, &[crop_x, crop_y]),
+            long(50720, &[width, height]),
+            opcodes_tag(warp_opcode(&planes, centre)),
+        ],
+    );
+    let on = decode_lens(&path, Extent::Full, LensCorrection::On).unwrap();
+    let off = decode_lens(&path, Extent::Full, LensCorrection::Off).unwrap();
+    assert_eq!((on.image.width, on.image.height), (width, height));
+    assert!(on.lens.distortion && on.lens.fringing);
+
+    let (area_w, area_h) = (f64::from(right - left), f64::from(bottom - top));
+    let (cx, cy) = (
+        centre.0 * area_w - f64::from(crop_x),
+        centre.1 * area_h - f64::from(crop_y),
+    );
+    let far = (0.7 * area_w).hypot(0.75 * area_h);
+    let mut moved = 0.0f64;
+    for y in (4..height - 4).step_by(5) {
+        for x in (4..width - 4).step_by(5) {
+            let (px, py) = (f64::from(x) + 0.5, f64::from(y) + 0.5);
+            let (dx, dy) = (px - cx, py - cy);
+            for (c, k1) in k1.into_iter().enumerate() {
+                let scale = 1.0 + k1 * (dx.hypot(dy) / far).powi(2);
+                let want = read_at(&off.image, cx + dx * scale, cy + dy * scale, c);
+                let got = f64::from(on.image.pixels[(y * width + x) as usize][c]);
+                assert!(
+                    (want - got).abs() < 0.01,
+                    "({x}, {y}) {c}: {got} for {want}"
+                );
+                moved = moved.max((want - read_at(&off.image, px, py, c)).abs());
+            }
+        }
+    }
+    assert!(moved > 0.05, "the warp moves this picture: {moved}");
+}
+
+#[test]
+fn a_picture_with_no_color_gains_none_from_a_warp_that_differs_by_color() {
+    let dir = TempDir::new("gray");
+    let gray: Vec<u16> = lens_grid(PINCUSHION).chunks(3).map(|p| p[0]).collect();
+    let mut all = tags(W as u32, H as u32, Photometric::Linear);
+    all.retain(|tag| ![258, 277, 50717, 50721, 50728].contains(&tag.0));
+    let plane = |k1: f64| [1.0, k1, 0.0, 0.0, 0.0, 0.0];
+    all.extend([
+        short(258, &[16]),
+        short(277, &[1]),
+        short(50717, &[65535]),
+        opcodes_tag(warp_opcode(
+            &[plane(0.05), plane(0.03), plane(-0.05)],
+            (0.5, 0.5),
+        )),
+    ]);
+    let path = dir.path().join("gray.dng");
+    fs::write(&path, file(all, &gray)).unwrap();
+    let on = decode_lens(&path, Extent::Full, LensCorrection::On).unwrap();
+    let off = decode_lens(&path, Extent::Full, LensCorrection::Off).unwrap();
+    assert!(on.lens.distortion && !on.lens.fringing, "{:?}", on.lens);
+    assert_ne!(on.image.pixels, off.image.pixels);
+    assert!(on.image.pixels.iter().all(|p| p[0] == p[1] && p[1] == p[2]));
 }
 
 #[test]

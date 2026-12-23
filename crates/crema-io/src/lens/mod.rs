@@ -121,6 +121,36 @@ impl Profile {
         }
     }
 
+    /// A region at least as large as the one a correction by this profile reads to make
+    /// `region`, wherever that lies in the picture. Its position is not meant.
+    pub(crate) fn most_read(&self, region: Region) -> Region {
+        if !self.scale.iter().all(Curve::is_sound) {
+            return region;
+        }
+        // Along the radius a step in the picture reads a step of the slope of r · scale(r),
+        // and across it one of scale(r). The zoom only shrinks both.
+        let radius = |i: usize| i as f64 / SAMPLES as f64;
+        let source = |curve: &Curve, i: usize| radius(i) * curve.at(radius(i));
+        let steps = self.scale.iter().flat_map(|curve| {
+            (0..SAMPLES).flat_map(move |i| {
+                let slope = (source(curve, i + 1) - source(curve, i)) * SAMPLES as f64;
+                [slope, curve.at(radius(i)), curve.at(radius(i + 1))]
+            })
+        });
+        let (least, most) = steps.fold((1.0f64, 1.0f64), |(least, most), step| {
+            (least.min(step), most.max(step))
+        });
+        let (width, height) = (f64::from(region.width), f64::from(region.height));
+        let slant = (most - least) / 2.0;
+        let side =
+            |along: f64, across: f64| (along * most + across * slant + 2.0 * REACH).ceil() as u32;
+        Region {
+            width: side(width, height),
+            height: side(height, width),
+            ..region
+        }
+    }
+
     /// The same profile for a picture with no color, which fringing cannot touch.
     pub(crate) fn monochrome(mut self) -> Profile {
         self.scale = [
@@ -818,6 +848,20 @@ mod tests {
         let corner = out[0][1];
         assert!((corner - 0.2 * 1.5).abs() < 0.005, "{corner}");
         assert!(out[0][0] == out[0][1] && out[0][1] == out[0][2]);
+    }
+
+    #[test]
+    fn the_gain_is_the_one_where_the_light_fell_not_where_it_belongs() {
+        let both = Profile {
+            gain: Some(Curve::Knots(vec![1.0, 2.0])),
+            ..profile([1.0, -0.3, 0.0, 0.0])
+        };
+        let correction = Correction::new(both, picture()).unwrap();
+        let out = correction
+            .apply(&vec![[0.2f32; 3]; W * H], whole(), whole())
+            .unwrap();
+        // The corner reads at 0.7 of its own radius.
+        assert!((out[0][1] - 0.2 * 1.7).abs() < 0.005, "{:?}", out[0]);
     }
 
     #[test]
