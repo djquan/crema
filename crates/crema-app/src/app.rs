@@ -2234,12 +2234,12 @@ impl App {
                 if self.bursts_page() {
                     return self.close_bursts();
                 }
-                let back = self.culling.from_bursts && self.viewer().is_some();
-                let mut effects = self.close_viewer();
-                if back {
+                if self.culling.from_bursts && self.viewer().is_some() {
+                    let mut effects = self.release_viewer();
                     effects.extend(self.return_to_bursts());
                     return effects;
                 }
+                let mut effects = self.close_viewer();
                 effects.extend(self.reveal_focus());
                 effects.extend(self.refresh_thumbs());
                 effects

@@ -15,6 +15,10 @@ use crate::keymap::Step;
 use crate::selection::Selection;
 use crate::shelf::Shelf;
 
+/// The most photos one pass looks at. A folder of more is looked at in its first photos, and
+/// the page says so; select the rest to look at them.
+pub(crate) const MOST_PHOTOS: usize = 10_000;
+
 /// How far a pass has come.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Pass {
@@ -121,11 +125,13 @@ impl App {
             return Vec::new();
         }
         let picked = self.selection.in_order(self.library.shown());
-        let wanted = if picked.len() > 1 {
+        let mut wanted = if picked.len() > 1 {
             picked
         } else {
             self.library.shown().to_vec()
         };
+        let all = wanted.len();
+        wanted.truncate(MOST_PHOTOS);
         let (scope, photos): (Vec<AssetId>, Vec<Asset>) = wanted
             .into_iter()
             .filter_map(|id| Some((id, self.library.asset(id)?.clone())))
@@ -142,6 +148,16 @@ impl App {
         };
         self.route = Route::Cull;
         self.scroll_y = 0.0;
+        if all > MOST_PHOTOS {
+            self.tell(
+                Severity::Warning,
+                format!(
+                    "Looking at the first {} of {} photos. Select some to look at others.",
+                    thousands(MOST_PHOTOS),
+                    thousands(all)
+                ),
+            );
+        }
         let mut effects = vec![Effect::Cull(Order::Measure {
             turn: self.culling.turn,
             photos,
@@ -162,7 +178,7 @@ impl App {
 
     /// Stops the pass and puts the grid's selection and scroll back, if the page is open.
     pub(super) fn leave_bursts(&mut self) -> Vec<Effect> {
-        if !self.bursts_page() {
+        if !self.bursts_page() && !self.culling.from_bursts {
             return Vec::new();
         }
         if let Some((scroll, selection)) = self.culling.grid.take() {
@@ -182,6 +198,7 @@ impl App {
     /// Back from a picture opened from the page.
     pub(super) fn return_to_bursts(&mut self) -> Vec<Effect> {
         self.route = Route::Cull;
+        self.culling.from_bursts = false;
         self.scroll_y = self.culling.scroll;
         let mut effects = Vec::new();
         if let Some(id) = self.selection.focus()
@@ -222,6 +239,9 @@ impl App {
                     .collect();
                 found.sort_by_key(|&(first, _)| first);
                 self.culling.groups = found.into_iter().map(|(_, group)| group).collect();
+                if !self.bursts_page() {
+                    return Vec::new();
+                }
                 let focused = self
                     .selection
                     .focus()
@@ -247,7 +267,7 @@ impl App {
     }
 
     fn current_pass(&self, turn: u64) -> bool {
-        self.bursts_page() && turn == self.culling.turn
+        (self.bursts_page() || self.culling.from_bursts) && turn == self.culling.turn
     }
 
     /// Focuses the first frame of the first burst, when there is one.

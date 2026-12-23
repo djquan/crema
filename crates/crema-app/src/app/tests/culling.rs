@@ -340,6 +340,59 @@ fn a_picture_opened_from_the_page_returns_to_the_page_on_the_same_frame() {
 }
 
 #[test]
+fn moving_through_pictures_opened_from_the_page_keeps_measuring_and_the_way_back() {
+    let mut h = bursting(two_bursts());
+    h.key("Enter");
+    h.key("Right");
+    assert!(h.app.viewer().is_some());
+    assert!(
+        !matches!(h.culls.last(), Some(culler::Order::Stop)),
+        "the pass goes on"
+    );
+    h.key("Escape");
+    assert!(matches!(h.app.route, Route::Cull), "back on the page");
+}
+
+#[test]
+fn what_the_pass_finds_while_a_picture_is_open_waits_for_the_page_and_moves_nothing() {
+    let mut h = bursting(vec![burst(&[0, 1], Verdict::Suggest(0))]);
+    h.key("Enter");
+    let open = h.app.selection.clone();
+    tell(&mut h, two_bursts());
+    assert_eq!(h.app.selection, open);
+    assert!(h.app.viewer().is_some());
+    assert_eq!(
+        h.app.culling.groups.len(),
+        2,
+        "kept for when the page is back"
+    );
+}
+
+#[test]
+fn going_from_a_picture_opened_on_the_page_to_the_people_page_stops_the_pass() {
+    let mut h = bursting(two_bursts());
+    h.key("Enter");
+    h.send(Message::Recognize(Ask::OpenPage));
+    assert!(matches!(h.culls.last(), Some(culler::Order::Stop)));
+    assert!(!h.app.culling.from_bursts);
+}
+
+#[test]
+fn a_folder_of_more_photos_than_a_pass_takes_is_looked_at_in_part_and_says_so() {
+    let mut app = big_library(10_050);
+    let effects = app.update(Message::Action(Action::ShowBursts));
+    let Some(Effect::Cull(culler::Order::Measure { photos, .. })) = effects
+        .iter()
+        .find(|effect| matches!(effect, Effect::Cull(_)))
+    else {
+        panic!("no pass was asked for");
+    };
+    assert_eq!(photos.len(), super::super::culling::MOST_PHOTOS);
+    let words = app.notice_words().unwrap();
+    assert!(words.contains("first 10,000 of 10,050"), "{words}");
+}
+
+#[test]
 fn the_pick_keys_work_in_the_picture_opened_from_the_page() {
     let mut h = bursting(two_bursts());
     h.key("Enter");

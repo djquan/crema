@@ -413,7 +413,7 @@ impl App {
         if self.bursts_page() {
             self.leave_page_for_picture();
         }
-        let mut effects = if self.bursts_page() {
+        let mut effects = if from_bursts {
             self.release_viewer()
         } else {
             self.close_viewer()
