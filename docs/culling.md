@@ -74,7 +74,7 @@ These are copies made from real pictures, not frames a photographer would call m
 
 ## How fast it is
 
-On a 24-core machine with three measuring threads, in a release build, 600 different 1200 by 800 JPEGs took 13.0 seconds, 46 photos a second, and the pass held 87 MB at its peak. One thread did 16 a second. Reading the same 600 again from what was kept took no measurable time. A 12-megapixel JPEG takes about 0.3 seconds on one thread, since it is decoded in full, and a RAW takes as long as its preview takes to read and decode. The pass uses a quarter of the cores, at most three, so the app stays responsive while it runs.
+On a 24-core machine with three measuring threads, in a release build, 600 different 1200 by 800 JPEGs took 13.0 seconds, 46 photos a second, and the pass held 87 MB at its peak. One thread did 16 a second. Reading the same 600 again from what was kept took no measurable time. A 12-megapixel JPEG takes about 0.3 seconds on one thread, since it is decoded in full, and a RAW takes as long as its preview takes to read and decode. The pass uses a quarter of the cores, at most three, and runs apart from the window; how the window feels meanwhile was not timed.
 
 ## What the ranking cannot judge
 
