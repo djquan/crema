@@ -62,10 +62,10 @@ impl App {
         ]
         .spacing(12)
         .align_y(Alignment::Center);
-        if matches!(group.ranking.verdict, Verdict::Suggest(_)) {
+        if let Verdict::Suggest(best) = group.ranking.verdict {
             header = header.push(
-                button(text("Pick Suggested, Reject the Rest").size(12))
-                    .on_press(Message::PickSuggested(index))
+                button(text("Pick Suggested, Reject Unmarked").size(12))
+                    .on_press(Message::PickSuggested(group.frames[best]))
                     .padding([4, 10])
                     .style(style::secondary),
             );

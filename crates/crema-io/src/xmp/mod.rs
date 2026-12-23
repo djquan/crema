@@ -674,6 +674,27 @@ pub fn write(asset: &Asset, change: &SidecarChange) -> Result<Sidecar, XmpError>
     write_batch(&[(asset, change)]).pop().expect("one job")
 }
 
+/// Whether [`write`] would take this change now, without making it. It goes as far as the
+/// temporary file that a write renames into place, then removes it, so a read-only sidecar,
+/// a folder that cannot be written, and a sidecar Crema must leave alone all say so here.
+pub fn check_write(asset: &Asset, change: &SidecarChange) -> Result<(), XmpError> {
+    let path = follow_links(&asset.sidecar_path());
+    let dir = parent_dir(&path).to_path_buf();
+    let _turn = lock_dir(&dir).map_err(|source| XmpError::Io { path: dir, source })?;
+    let mut staged = Vec::new();
+    let refused = stage(0, asset, change, path, &mut staged);
+    for s in staged {
+        fs::remove_file(&s.tmp).map_err(|source| XmpError::Io {
+            path: s.tmp,
+            source,
+        })?;
+    }
+    match refused {
+        Some(Err(e)) => Err(e),
+        _ => Ok(()),
+    }
+}
+
 /// How long a writer waits for another process to finish with a directory before giving up.
 const LOCK_WAIT: Duration = Duration::from_secs(10);
 

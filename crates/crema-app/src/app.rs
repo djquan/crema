@@ -448,7 +448,12 @@ pub enum Message {
     /// Word from the pass that measures photos for culling.
     Culled(culler::Heard),
     /// The button of a burst that picks its suggested frame and rejects the rest.
-    PickSuggested(usize),
+    PickSuggested(AssetId),
+    /// Whether the suggested frame in `id` can take the pick just asked for.
+    PickChecked {
+        id: AssetId,
+        result: Result<(), String>,
+    },
     ScrollHelp(f32),
     ScaleFactor(f32),
     /// A held key, one `keymap::held` names, came up.
@@ -679,6 +684,11 @@ pub enum Effect {
     Reveal(Vec<PathBuf>),
     Recognize(Order),
     Cull(culler::Order),
+    /// Send `Message::PickChecked` saying whether `asset` can take a pick.
+    CheckPick {
+        id: AssetId,
+        asset: Asset,
+    },
     /// Put the keyboard focus in the text field with this id.
     Focus(&'static str),
     Unfocus,
@@ -989,7 +999,8 @@ impl App {
             Message::Recognize(ask) => self.ask(ask),
             Message::Heard(heard) => self.heard(heard),
             Message::Culled(heard) => self.heard_bursts(heard),
-            Message::PickSuggested(group) => self.accept_suggestion_of(group),
+            Message::PickSuggested(id) => self.accept_suggestion_of(id),
+            Message::PickChecked { id, result } => self.pick_checked(id, result),
             Message::NewAlbum {
                 smart,
                 from_selection,
@@ -1915,6 +1926,7 @@ impl App {
     /// to the asset that takes its place.
     fn requery(&mut self) -> Vec<Effect> {
         self.dismiss_photo_context();
+        self.drop_gone_frames();
         self.album_drag = None;
         self.album_pointer = None;
         let old = self

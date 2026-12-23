@@ -368,7 +368,7 @@ impl Action {
             Action::ShowBursts => "Bursts".into(),
             Action::NextBurst => "Next burst".into(),
             Action::PreviousBurst => "Previous burst".into(),
-            Action::AcceptSuggestion => "Pick the suggested frame, reject the rest".into(),
+            Action::AcceptSuggestion => "Pick the suggested frame, reject the unmarked".into(),
             Action::UndoBursts => "Undo the last pick or reject here".into(),
             Action::Help => "Keyboard help".into(),
             Action::Quit => "Quit".into(),

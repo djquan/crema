@@ -361,6 +361,43 @@ fn a_frame_with_almost_no_edges_is_left_out_rather_than_called_soft() {
     assert_eq!(ranking.marks[1], Mark::Left(Skip::NoEdges));
 }
 
+#[test]
+fn a_ranking_follows_its_frames_as_others_leave_and_never_moves_a_suggestion_to_another() {
+    let frames = [sharp(3.0), sharp(4.6), sharp(4.3), sharp(4.3)];
+    let ranked = rank(&contend(&frames));
+    assert_eq!(ranked.verdict, Verdict::Suggest(1));
+    let mut without_the_first = ranked.clone();
+    without_the_first.keep(&[1, 2, 3]);
+    assert_eq!(without_the_first.verdict, Verdict::Suggest(0));
+    assert_eq!(
+        without_the_first.marks,
+        [Mark::Sharpest, Mark::Fine, Mark::Fine]
+    );
+    let mut without_the_best = ranked;
+    without_the_best.keep(&[0, 2, 3]);
+    assert_eq!(without_the_best.verdict, Verdict::Gone);
+    assert_eq!(without_the_best.marks, [Mark::Soft, Mark::Fine, Mark::Fine]);
+}
+
+#[test]
+fn a_tie_that_loses_all_but_one_of_its_frames_is_not_a_win_for_the_last() {
+    let frames = [sharp(4.0), sharp(4.0), sharp(4.0), sharp(3.7)];
+    let ranked = rank(&contend(&frames));
+    assert_eq!(ranked.verdict, Verdict::Tie(vec![0, 1, 2]));
+    let mut two = ranked.clone();
+    two.keep(&[1, 2, 3]);
+    assert_eq!(two.verdict, Verdict::Tie(vec![0, 1]));
+    let mut one = ranked;
+    one.keep(&[2, 3]);
+    assert_eq!(one.verdict, Verdict::Gone);
+    assert_eq!(one.marks, [Mark::Fine, Mark::Fine]);
+    let moved = [with_patch(3.0, 5.0, 4), with_patch(5.0, 3.0, 4), sharp(4.8)];
+    let mut left = rank(&contend(&moved));
+    left.keep(&[1, 2]);
+    assert_eq!(left.verdict, Verdict::Gone);
+    assert_eq!(left.marks, [Mark::Fine, Mark::Fine]);
+}
+
 fn face(x: f32) -> Region {
     Region {
         x,

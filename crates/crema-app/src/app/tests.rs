@@ -216,6 +216,10 @@ impl Harness {
                 Effect::Reveal(paths) => self.reveals.push(paths),
                 Effect::Recognize(order) => self.orders.push(order),
                 Effect::Cull(order) => self.culls.push(order),
+                Effect::CheckPick { id, asset } => self.send(Message::PickChecked {
+                    id,
+                    result: disk::check_pick(&asset),
+                }),
                 Effect::Focus(id) => self.focuses.push(id),
                 Effect::Unfocus => self.unfocuses += 1,
                 Effect::RetryWrites { round, after } => self.retries.push((round, after)),

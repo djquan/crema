@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 use std::{fs, iter, thread};
 
-use crema_core::{Asset, AssetId, EditParams, LinearImage, WhiteBalance};
+use crema_core::{Asset, AssetId, EditParams, Flag, LinearImage, WhiteBalance};
 use crema_io::{
     Extent, LensCorrection, Parts, Region, decode_lens, embedded_preview, read_exif, xmp,
 };
@@ -29,6 +29,18 @@ pub fn canonical_folder(path: &Path) -> Result<PathBuf, String> {
         return Err(format!("Not a folder: {}", path.display()));
     }
     Ok(canonical)
+}
+
+/// Why the photo cannot be flagged as picked now, if it cannot: it is gone, or its sidecar
+/// would refuse the flag. Nothing is changed.
+pub fn check_pick(asset: &Asset) -> Result<(), String> {
+    let photo = asset.primary().path();
+    fs::metadata(photo).map_err(|e| format!("{}: {e}", photo.display()))?;
+    let pick = xmp::SidecarChange {
+        flag: Some(Flag::Picked),
+        ..xmp::SidecarChange::default()
+    };
+    xmp::check_write(asset, &pick).map_err(|e| e.to_string())
 }
 
 /// Asks whether folders are there. A dead network share may never answer, so each folder is

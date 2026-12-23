@@ -258,7 +258,7 @@ impl Tally {
             Verdict::Tie(tied) if tied.contains(&original) => self.tie += 1,
             Verdict::Tie(_) => self.wrong += 1,
             Verdict::Differs(_) => self.differs += 1,
-            Verdict::Unjudged => self.tie += 1,
+            Verdict::Unjudged | Verdict::Gone => self.tie += 1,
         }
     }
 

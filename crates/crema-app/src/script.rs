@@ -1520,6 +1520,7 @@ fn bursts_dump(app: &App) -> String {
             Verdict::Tie(_) => "tie".into(),
             Verdict::Differs(_) => "focus-differs".into(),
             Verdict::Unjudged => "unjudged".into(),
+            Verdict::Gone => "gone".into(),
         };
         let _ = writeln!(
             out,

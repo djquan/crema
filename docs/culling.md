@@ -22,12 +22,16 @@ Photos shot alone do not show. A page with no bursts says whether it is still me
 | --- | --- |
 | Left, Right | Previous, next frame, through each burst in turn |
 | Up, Down | The same frame of the previous, next burst |
-| `A` | Pick the suggested frame and reject the rest of its burst. One undo takes it all back |
+| `A` | Pick the suggested frame and reject the frames of its burst that nobody has marked. One undo takes it all back |
 | `P`, `X`, `U`, `0` to `5` | Pick, reject, unflag, or rate the frame in focus |
 | `Enter`, `Esc` | Open the frame, back to the grid |
 | `Cmd+Z` | Undo the last pick or reject made on this page |
 
-The **Pick Suggested, Reject the Rest** button on a card does the same as `A` for that burst. Picks and rejects are ordinary flags, written to the sidecar like the grid's.
+The **Pick Suggested, Reject Unmarked** button on a card does the same as `A` for that burst. Picks and rejects are ordinary flags, written to the sidecar like the grid's.
+
+`A` never overrides you. It leaves alone every frame that already has a flag or a rating, and every frame that could not be judged, and says how many it left. It changes nothing, and says why, when you rejected the suggested frame yourself, when that frame has left the library, when its photo is not on the disk, or when its sidecar cannot be written.
+
+A photo you move to the Trash leaves its burst, and a burst with one frame left leaves the page. When the frame that led is gone, the burst suggests nothing: Crema does not move the suggestion to the next best.
 
 Scripts can drive it with `key:g`, `wait-bursts`, and `bursts-dump:PATH`.
 

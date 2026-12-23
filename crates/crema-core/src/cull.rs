@@ -241,6 +241,8 @@ pub enum Verdict {
     Differs(Vec<usize>),
     /// Fewer than two frames could be compared.
     Unjudged,
+    /// A frame the answer rested on has left the burst since.
+    Gone,
 }
 
 /// Why a frame was left out of the comparison.
@@ -274,6 +276,35 @@ pub struct Ranking {
     pub verdict: Verdict,
     /// One per frame, in the frames' order.
     pub marks: Vec<Mark>,
+}
+
+impl Ranking {
+    /// What still holds once only the frames at the positions `kept`, in order, are left.
+    pub fn keep(&mut self, kept: &[usize]) {
+        let now = |at: &usize| kept.iter().position(|k| k == at);
+        let still = |led: &[usize]| led.iter().filter_map(now).collect::<Vec<usize>>();
+        self.marks = kept.iter().map(|&at| self.marks[at]).collect();
+        self.verdict = match &self.verdict {
+            Verdict::Suggest(best) => now(best).map_or(Verdict::Gone, Verdict::Suggest),
+            Verdict::Tie(led) => match still(led) {
+                led if led.len() > 1 => Verdict::Tie(led),
+                _ => Verdict::Gone,
+            },
+            Verdict::Differs(led) => match still(led) {
+                led if led.len() > 1 => Verdict::Differs(led),
+                _ => Verdict::Gone,
+            },
+            Verdict::Unjudged => Verdict::Unjudged,
+            Verdict::Gone => Verdict::Gone,
+        };
+        if self.verdict == Verdict::Gone {
+            for mark in &mut self.marks {
+                if matches!(mark, Mark::Tied | Mark::Differs) {
+                    *mark = Mark::Fine;
+                }
+            }
+        }
+    }
 }
 
 /// Ranks the frames of one burst by sharpness. It gives no answer where the frames cannot be

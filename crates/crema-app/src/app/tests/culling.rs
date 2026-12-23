@@ -384,6 +384,195 @@ fn a_picture_opened_from_the_page_walks_through_frames_the_filter_leaves_out() {
     assert_eq!(h.viewing(), Some("b.jpg".into()));
 }
 
+/// Moves the photo the window is about to the Trash, as the disk would.
+fn trash(h: &mut Harness) {
+    h.send(Message::Action(Action::Trash));
+    h.key("Enter");
+    h.flush_writes();
+    for batch in std::mem::take(&mut h.trash) {
+        let mut results = Vec::new();
+        for (id, asset) in batch {
+            fs::remove_file(asset.primary().path()).unwrap();
+            results.push((id, Ok(())));
+        }
+        h.send(Message::Trashed(results));
+    }
+}
+
+/// The names of the frames of each burst on the page.
+fn page(h: &Harness) -> Vec<Vec<String>> {
+    let frames = |group: &crate::app::culling::Group| {
+        group.frames.iter().map(|&id| name(&h.app, id)).collect()
+    };
+    h.app.culling.groups.iter().map(frames).collect()
+}
+
+#[test]
+fn a_burst_whose_suggested_frame_went_to_the_trash_changes_nothing_when_asked_to_pick_it() {
+    let mut h = bursting(two_bursts());
+    h.key("Right");
+    h.key("Enter");
+    trash(&mut h);
+    h.key("Escape");
+    assert_eq!(page(&h), [vec!["a.jpg", "c.jpg"], vec!["d.jpg", "e.jpg"]]);
+    h.key("Home");
+    h.key("a");
+    for name in ["a.jpg", "c.jpg"] {
+        assert_eq!(h.meta(name).flag, Flag::None);
+    }
+    let words = h.app.notice_words().unwrap();
+    assert!(words.contains("gone, so nothing was changed"), "{words}");
+    let header = verdict_words(&h.app.culling.groups[0].ranking);
+    assert_eq!(header, "The frame that led is gone, nothing suggested");
+}
+
+#[test]
+fn a_burst_left_with_one_frame_leaves_the_page_and_the_keyboard_goes_to_the_next() {
+    let mut h = bursting(two_bursts());
+    h.key("End");
+    h.key("Left");
+    assert_eq!(focused(&h), "d.jpg");
+    trash(&mut h);
+    assert_eq!(page(&h), [["a.jpg", "b.jpg", "c.jpg"]]);
+    assert_eq!(
+        focused(&h),
+        "c.jpg",
+        "nothing comes after, so the one before"
+    );
+    h.key("Left");
+    h.key("Left");
+    trash(&mut h);
+    assert_eq!(page(&h), [["b.jpg", "c.jpg"]]);
+    assert_eq!(focused(&h), "b.jpg", "the next frame");
+    assert_eq!(
+        h.app.culling.groups[0].ranking.verdict,
+        Verdict::Suggest(0),
+        "the suggestion is still for b"
+    );
+    h.key("a");
+    assert_eq!(h.meta("b.jpg").flag, Flag::Picked);
+    assert_eq!(h.meta("c.jpg").flag, Flag::Rejected);
+}
+
+#[test]
+fn a_frame_trashed_while_the_pass_runs_does_not_come_back_with_its_next_word() {
+    let mut h = bursting(two_bursts());
+    trash(&mut h);
+    tell(&mut h, two_bursts());
+    assert_eq!(page(&h), [vec!["b.jpg", "c.jpg"], vec!["d.jpg", "e.jpg"]]);
+}
+
+/// `a` on the first burst changed nothing, on the page or on the disk, and said why.
+fn assert_refused(h: &mut Harness, why: &str) {
+    h.key("a");
+    assert_eq!(flags(h)[0], Flag::None);
+    assert_eq!(flags(h)[2], Flag::None);
+    assert!(h.writes.is_empty(), "{:?}", h.writes);
+    let words = h.app.notice_words().unwrap();
+    assert!(words.starts_with("Nothing was changed"), "{words}");
+    assert!(words.contains(why), "{words}");
+    assert!(!h.app.culling.can_undo());
+}
+
+#[test]
+fn a_suggested_frame_that_is_no_longer_on_the_disk_gets_nothing_rejected_for_it() {
+    let mut h = bursting(two_bursts());
+    fs::remove_file(h.path("b.jpg")).unwrap();
+    assert_refused(&mut h, "b.jpg");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_suggested_frame_whose_sidecar_cannot_be_written_gets_nothing_rejected_for_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut h = Harness::generated(&NAMES);
+    h.click(1, Mods::NONE);
+    h.key("3");
+    h.flush_writes();
+    h.writes.clear();
+    let id = h.id("b.jpg");
+    let sidecar = h.app.library.asset(id).unwrap().sidecar_path();
+    fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o444)).unwrap();
+    h.key("g");
+    tell(&mut h, two_bursts());
+    assert_refused(&mut h, "b.jpg.xmp");
+}
+
+#[test]
+fn a_suggested_frame_rejected_by_hand_is_not_picked_and_nothing_is_rejected_for_it() {
+    let mut h = bursting(two_bursts());
+    h.key("Right");
+    h.key("x");
+    h.key("a");
+    assert_eq!(
+        flags(&h)[..3],
+        [Flag::None, Flag::Rejected, Flag::None],
+        "as they were"
+    );
+    let words = h.app.notice_words().unwrap();
+    assert!(
+        words.contains("You rejected the suggested frame"),
+        "{words}"
+    );
+}
+
+#[test]
+fn frames_marked_by_hand_keep_their_marks_when_the_suggestion_is_picked() {
+    let mut h = Harness::generated(&NAMES);
+    h.click(2, Mods::NONE);
+    h.key("p");
+    h.click(3, Mods::NONE);
+    h.key("4");
+    h.key("g");
+    tell(&mut h, vec![burst(&[0, 1, 2, 3, 4], Verdict::Suggest(1))]);
+    h.key("a");
+    assert_eq!(
+        flags(&h)[..5],
+        [
+            Flag::Rejected,
+            Flag::Picked,
+            Flag::Picked,
+            Flag::None,
+            Flag::Rejected
+        ]
+    );
+    assert_eq!(h.meta("d.jpg").rating.stars(), 4);
+    assert_eq!(
+        h.app.notice_words(),
+        Some("Picked the suggested frame, rejected 2; left alone 2 you had flagged or rated")
+    );
+    h.key("cmd+z");
+    assert_eq!(h.meta("c.jpg").flag, Flag::Picked);
+    h.key("a");
+    h.key("a");
+    assert_eq!(
+        h.app.notice_words(),
+        Some("Nothing left to change in this burst; left alone 4 you had flagged or rated")
+    );
+}
+
+#[test]
+fn frames_that_could_not_be_judged_are_left_when_the_suggestion_is_picked() {
+    let mut by_faces = burst(&[0, 1, 2, 3], Verdict::Suggest(0));
+    by_faces.ranking.basis = Basis::Faces;
+    by_faces.ranking.marks = vec![
+        Mark::Sharpest,
+        Mark::Soft,
+        Mark::Left(Skip::NoFace),
+        Mark::Left(Skip::TooSmall),
+    ];
+    let mut h = bursting(vec![by_faces]);
+    h.key("a");
+    assert_eq!(
+        flags(&h)[..4],
+        [Flag::Picked, Flag::Rejected, Flag::None, Flag::None]
+    );
+    assert_eq!(
+        h.app.notice_words(),
+        Some("Picked the suggested frame, rejected 1; left alone 2 that could not be judged")
+    );
+}
+
 #[test]
 fn a_burst_too_close_to_call_suggests_nothing_and_says_so_when_asked_to_pick_it() {
     let mut h = bursting(two_bursts());
@@ -409,7 +598,8 @@ fn the_button_of_a_burst_picks_its_suggestion_wherever_the_keyboard_is() {
         burst(&[3, 4], Verdict::Suggest(1)),
     ]);
     assert_eq!(focused(&h), "a.jpg");
-    h.send(Message::PickSuggested(1));
+    let suggested = h.id("e.jpg");
+    h.send(Message::PickSuggested(suggested));
     assert_eq!(h.meta("d.jpg").flag, Flag::Rejected);
     assert_eq!(h.meta("e.jpg").flag, Flag::Picked);
     assert_eq!(h.meta("a.jpg").flag, Flag::None);

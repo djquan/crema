@@ -967,6 +967,40 @@ fn a_read_only_sidecar_is_left_alone_with_an_error() {
     fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o644)).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn asking_whether_a_write_would_succeed_changes_nothing_and_answers_as_the_write_does() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new("check-write");
+    let sidecar = dir.copy_raw_fixture("DSC00294.xmp");
+    let asset = single(dir.path().join("DSC00294.ARW"));
+    let before = fs::read(&sidecar).unwrap();
+    xmp::check_write(&asset, &full_change()).unwrap();
+    assert_eq!(fs::read(&sidecar).unwrap(), before);
+    assert_eq!(dir.entries(), ["DSC00294.xmp"], "no temp left");
+
+    let bare = single(dir.copy_raw_fixture("P8020007.ORF"));
+    xmp::check_write(&bare, &full_change()).unwrap();
+    assert_eq!(
+        dir.entries(),
+        ["DSC00294.xmp", "P8020007.ORF"],
+        "no sidecar made"
+    );
+
+    fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o444)).unwrap();
+    let asked = xmp::check_write(&asset, &full_change()).unwrap_err();
+    let written = xmp::write(&asset, &full_change()).unwrap_err();
+    assert_eq!(asked.to_string(), written.to_string());
+    fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o644)).unwrap();
+
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+    let refused = xmp::check_write(&asset, &full_change());
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(refused.is_err(), "the folder takes no new file");
+    fs::write(&sidecar, "not xmp").unwrap();
+    assert!(xmp::check_write(&asset, &full_change()).is_err());
+}
+
 /// The temporary file's name must fit NAME_MAX even when the sidecar's own name nearly does.
 #[test]
 fn a_sidecar_whose_name_nearly_fills_name_max_is_written() {

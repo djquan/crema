@@ -437,6 +437,12 @@ impl Shell {
                     },
                 )
             }
+            Effect::CheckPick { id, asset } => {
+                background("checking the suggested frame", move || {
+                    let result = disk::check_pick(&asset);
+                    Some(Event::App(Message::PickChecked { id, result }))
+                })
+            }
             Effect::ExpireNotice { serial, after } => background("the notice timer", move || {
                 thread::sleep(after);
                 Some(Event::App(Message::NoticeExpired(serial)))
