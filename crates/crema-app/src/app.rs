@@ -26,6 +26,7 @@ use crate::culler;
 use crate::disk::TrashFailure;
 use crate::export::{ExportSheet, FormEdit};
 use crate::grid::{self, Layout};
+use crate::identities::Identities;
 use crate::journaler;
 use crate::keymap::{self, Action, KeySpec, Mods, Scope, Step};
 use crate::library::{Arrival, Library};
@@ -736,6 +737,7 @@ pub struct App {
     pub(crate) library: Library,
     pub(crate) scan_generation: u64,
     pub(crate) scanning: bool,
+    pub(crate) identities: Identities,
     pub(crate) scan_warnings: Vec<ScanNote>,
     /// Why an asset's tile shows less than its files hold.
     pub(crate) warned: HashMap<AssetId, String>,
@@ -836,6 +838,7 @@ impl App {
             library: Library::default(),
             scan_generation: 0,
             scanning: false,
+            identities: Identities::default(),
             scan_warnings: Vec::new(),
             warned: HashMap::new(),
             selection: Selection::default(),
@@ -976,8 +979,7 @@ impl App {
                 Message::Action(Action::Cancel)
                     | Message::Key(KeySpec::Named(iced::keyboard::key::Named::Escape), _)
             ) {
-                self.cancel_trash();
-                return Vec::new();
+                return self.cancel_trash();
             }
             if let Message::Key(key, mods) = message
                 && self.bound(key, mods) == Some(Action::Quit)
@@ -1133,12 +1135,17 @@ impl App {
             Message::RetrySettings => vec![self.save()],
             Message::Scanned {
                 generation,
-                arrivals,
-                warnings,
+                mut arrivals,
+                mut warnings,
             } => {
                 if generation != self.scan_generation {
                     return Vec::new();
                 }
+                for arrival in &mut arrivals {
+                    let asset = arrival.scanned.asset.clone();
+                    arrival.scanned.asset = self.identities.know(asset);
+                }
+                warnings.retain(|warning| !self.relocation.emptied.contains(&warning.path));
                 if arrivals.is_empty()
                     && self.library.total() == 0
                     && let Some(first) = warnings.first()
@@ -1297,7 +1304,7 @@ impl App {
                     Some(source) if failures.iter().any(|f| f.partial) => self.open_source(source),
                     _ => self.requery(),
                 };
-                effects.extend(self.trashed_from_albums(paths));
+                effects.extend(self.look_for_moves());
                 // Leaving the viewer of a trashed picture keeps its history.
                 self.histories.forget(&gone);
                 if quit_after && failures.is_empty() {
@@ -1994,6 +2001,7 @@ impl App {
         self.root_timer = false;
         self.saves.close_source();
         self.library = Library::default();
+        self.relocation.close_source();
         self.thumbs.clear();
         self.thumb_seen.clear();
         self.abandoned_thumbs.clear();

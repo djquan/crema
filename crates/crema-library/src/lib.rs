@@ -13,6 +13,7 @@ mod organization;
 mod people;
 mod pool;
 mod private_dir;
+mod readings;
 mod recognition;
 mod relocate;
 mod scan;
@@ -20,6 +21,7 @@ mod sightings;
 mod stored_path;
 mod thumb_files;
 mod thumbs;
+mod volume;
 
 pub use border::{Border, BorderWidth, Srgb8, add_border};
 pub use config::{
@@ -35,7 +37,7 @@ pub use export::{
 pub use journal::{
     Current, FileStamp, Journal, Kept, Note, OpenedJournal, Past, Unsaved, Verdict, check_kept,
 };
-pub use keybook::{Fingerprint, KeyBook};
+pub use keybook::{KeyBook, Membership};
 pub use models::{ModelError, ModelFile, ModelStore, PET_FILES, PeopleModel, Recognition};
 pub use people::{Being, People, PeopleError, Person, PersonId, Spot};
 pub use pool::{
@@ -46,11 +48,11 @@ pub use recognition::{
     unseen,
 };
 pub use relocate::{
-    Bounds, LARGEST_HASHED, Learned, Left, Look, Repair, Report, Request, Searched, learn, look,
+    Bounds, LARGEST_HASHED, Left, Repair, Replaced, Report, Request, Searched, look,
 };
 pub use scan::{
     BATCH_ASSETS, DirBatch, Listing, Problem, Root, ScanWarning, Scanned, Walk, asset_of, scan,
-    walk,
+    scan_photos, walk,
 };
 pub use sightings::{PhotoKey, PhotoKeys, Sightings, Subject};
 pub use thumbs::{THUMB_EDGE, ThumbCache, ThumbError, ThumbSource, Thumbnail, image_orientation};

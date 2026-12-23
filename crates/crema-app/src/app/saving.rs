@@ -307,6 +307,48 @@ impl Saves {
         }
     }
 
+    /// The photo known as `old` is where `arrival` was read now, a place known as `there` so
+    /// far. What is not saved yet of either goes there, the newer changes made at that place
+    /// winning.
+    pub(super) fn follow(
+        &mut self,
+        old: AssetId,
+        there: AssetId,
+        arrival: &crate::library::Arrival,
+    ) -> Option<Effect> {
+        let (asset, meta) = (&arrival.scanned.asset, &arrival.scanned.meta);
+        let id = asset.id();
+        self.saved.remove(&old);
+        if let Some(saved) = self.saved.remove(&there) {
+            self.saved.insert(id, saved);
+        }
+        let mut change: Option<SidecarChange> = None;
+        for id in [old, there] {
+            let Some(unsaved) = self.unsaved.remove(&id) else {
+                continue;
+            };
+            let was_at = unsaved.asset.primary().path().to_path_buf();
+            self.notes.push(Note::Saved(was_at));
+            change = Some(change.unwrap_or_default().then(unsaved.change));
+        }
+        let change = change?;
+        let was = SidecarChange {
+            rating: change.rating.map(|_| meta.rating),
+            flag: change.flag.map(|_| meta.flag),
+            edits: change.edits.as_ref().map(|_| meta.edits.clone()),
+            ..SidecarChange::default()
+        };
+        let file = FileStamp {
+            modified: meta.modified,
+            size: meta.size,
+        };
+        self.change(id, asset.clone(), file, Past::default(), was, change)
+    }
+
+    pub(super) fn asset(&self, id: AssetId) -> Option<&Asset> {
+        self.unsaved.get(&id).map(|unsaved| &unsaved.asset)
+    }
+
     /// Forgets the changes to assets that left, as to the trash.
     pub fn forget(&mut self, ids: &[AssetId]) {
         for &id in ids {

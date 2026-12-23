@@ -264,7 +264,11 @@ impl Shell {
         self.config_writer
             .iter()
             .map(LatestWriter::flush)
-            .chain([self.recognizer.flush_names(), self.journaler.flush()])
+            .chain([
+                self.recognizer.flush_names(),
+                self.journaler.flush(),
+                self.relocator.flush(),
+            ])
             .collect()
     }
 
@@ -882,6 +886,7 @@ mod tests {
     use crema_library::{ActiveSource, ExportSettings};
 
     use super::*;
+    use crate::relocator::Order;
     use crate::testing::TempDir;
 
     fn dirs(dir: &TempDir) -> Dirs {
@@ -1115,6 +1120,71 @@ mod tests {
                 "{round}: {newest}"
             );
         }
+    }
+
+    #[test]
+    fn an_exit_waits_until_a_photo_is_down_as_not_to_be_followed() {
+        let dir = TempDir::new("shell-decline");
+        let album = crema_library::AlbumId(1);
+        let photos: Vec<_> = (0..12_u8)
+            .map(|n| {
+                let path = dir.path().join(format!("{n}.png"));
+                fs::write(&path, vec![n; 16 << 20]).unwrap();
+                path
+            })
+            .collect();
+        let options = Options {
+            open: Vec::new(),
+            config_lease: None,
+            dirs: dirs(&dir),
+            window: Size::new(800.0, 600.0),
+            script: None,
+            notice: None,
+        };
+        let (mut shell, _) = Shell::new(options, Config::default());
+        let keys = dirs(&dir).album_keys();
+        let look = |shell: &mut Shell, turn: u64| {
+            shell.relocator.run(Order::Look {
+                turn,
+                request: crema_library::Request {
+                    albums: [(album, photos.iter().cloned().collect())].into(),
+                    ..Default::default()
+                },
+                missing: Default::default(),
+            });
+        };
+        let size = || fs::metadata(&keys).map_or(0, |meta| meta.len());
+        look(&mut shell, 1);
+        let started = Instant::now();
+        while size() < 100 {
+            assert!(started.elapsed() < Duration::from_secs(60));
+            thread::sleep(Duration::from_millis(5));
+        }
+        // So many that the one that counts is not written down at once.
+        let member = |path: &Path| crema_library::Membership::new(album, path);
+        let mut declined = vec![member(Path::new("/nowhere")); 300_000];
+        declined.push(member(&photos[0]));
+        let decline = Order::Mark(crate::relocator::Mark::Decline(declined));
+        shell.relocator.run(decline);
+        look(&mut shell, 2);
+        for wait in shell.exit_waits() {
+            iced::futures::executor::block_on(wait).unwrap().unwrap();
+        }
+        let (mut book, _) = crema_library::KeyBook::open(&keys).unwrap();
+        fs::remove_file(&photos[0]).unwrap();
+        let request = crema_library::Request {
+            roots: vec![Root {
+                path: dir.path().to_path_buf(),
+                subfolders: false,
+            }],
+            albums: [(album, [photos[0].clone()].into())].into(),
+            ..Default::default()
+        };
+        let report = crema_library::look(&mut book, &request, &AtomicBool::new(false));
+        assert_eq!(
+            report.left[&crema_library::Membership::new(album, &photos[0])],
+            crema_library::Left::Declined
+        );
     }
 
     #[test]

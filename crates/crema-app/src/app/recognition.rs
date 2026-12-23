@@ -542,6 +542,13 @@ impl App {
         Vec::new()
     }
 
+    /// The photo at `from` is at `to` now, and still shows the person that is looked at.
+    pub(super) fn follow_who(&mut self, from: &std::path::Path, to: &std::path::Path) {
+        if self.recognition.who_paths.remove(from) {
+            self.recognition.who_paths.insert(to.to_path_buf());
+        }
+    }
+
     /// The next finished scan is followed by a look, as files may have changed.
     pub(super) fn look_is_due(&mut self) {
         self.recognition.due = true;

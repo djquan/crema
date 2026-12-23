@@ -58,6 +58,19 @@ impl Library {
         }
     }
 
+    /// The files of the asset with this id are now those of `asset`, which `meta` was read of.
+    /// What is known of its rating, keywords and edits stays.
+    pub fn moved(&mut self, asset: Asset, read: &AssetMeta) {
+        let id = asset.id();
+        if let Some(&at) = self.by_id.get(&id) {
+            self.assets[at] = asset;
+            self.revise(id);
+        }
+        if let Some(meta) = self.meta.get_mut(&id) {
+            (meta.modified, meta.size) = (read.modified, read.size);
+        }
+    }
+
     pub fn remove(&mut self, ids: &[AssetId]) {
         self.recount_touched();
         for id in ids {

@@ -1,0 +1,246 @@
+//! What files were found to hold since Crema started, so that a look that is cut short, or
+//! made again, does not read them again.
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::keybook::Fingerprint;
+use crate::sightings::{PhotoKey, Stamp};
+
+const READ_BLOCK: usize = 1 << 20;
+
+/// A file as it was when it was read. The time of the last change to the file or its name is
+/// in it because, unlike the modified time, no tool can put it back after a rewrite.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct State {
+    stamp: Stamp,
+    changed: (i64, i64),
+    inode: u64,
+}
+
+impl State {
+    fn of(path: &Path) -> io::Result<State> {
+        let meta = fs::metadata(path)?;
+        Ok(State {
+            stamp: Stamp::of_metadata(&meta)?,
+            changed: (meta.ctime(), meta.ctime_nsec()),
+            inode: meta.ino(),
+        })
+    }
+}
+
+struct Reading {
+    state: State,
+    key: PhotoKey,
+    full: Option<[u8; 32]>,
+}
+
+/// A file read in part.
+struct Underway {
+    path: PathBuf,
+    state: State,
+    hasher: blake3::Hasher,
+    at: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct Readings {
+    done: HashMap<PathBuf, Reading>,
+    underway: Option<Underway>,
+    /// How many files were read at both ends, and how many whole.
+    pub(crate) keyed: usize,
+    pub(crate) hashed: usize,
+}
+
+impl Readings {
+    /// Whether [`Readings::key`] would have to read the file.
+    pub(crate) fn unread(&self, path: &Path) -> bool {
+        self.known(path).is_none()
+    }
+
+    fn known(&self, path: &Path) -> Option<&Reading> {
+        let reading = self.done.get(path)?;
+        (State::of(path).ok()? == reading.state).then_some(reading)
+    }
+
+    pub(crate) fn key(&mut self, path: &Path) -> io::Result<PhotoKey> {
+        if let Some(reading) = self.known(path) {
+            return Ok(reading.key);
+        }
+        self.keyed += 1;
+        let state = State::of(path)?;
+        let key = PhotoKey::of(path)?;
+        unchanged(path, state)?;
+        let full = None;
+        self.done
+            .insert(path.to_path_buf(), Reading { state, key, full });
+        Ok(key)
+    }
+
+    /// The hash of every byte with the key, or `None` when `cancel` was set first. The next
+    /// call for the same file goes on where this one stopped.
+    pub(crate) fn whole(
+        &mut self,
+        path: &Path,
+        cancel: &AtomicBool,
+    ) -> io::Result<Option<Fingerprint>> {
+        let key = self.key(path)?;
+        if let Some(full) = self.done[path].full {
+            return Ok(Some(Fingerprint { key, full }));
+        }
+        let state = State::of(path)?;
+        let mut underway = self
+            .underway
+            .take()
+            .filter(|underway| underway.path == path && underway.state == state)
+            .unwrap_or_else(|| {
+                self.hashed += 1;
+                Underway {
+                    path: path.to_path_buf(),
+                    state,
+                    hasher: blake3::Hasher::new(),
+                    at: 0,
+                }
+            });
+        let mut file = File::open(path)?;
+        file.seek(SeekFrom::Start(underway.at))?;
+        let mut block = vec![0; READ_BLOCK];
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                self.underway = Some(underway);
+                return Ok(None);
+            }
+            let read = file.read(&mut block)?;
+            if read == 0 {
+                break;
+            }
+            underway.hasher.update(&block[..read]);
+            underway.at += read as u64;
+        }
+        unchanged(path, state)?;
+        let full = *underway.hasher.finalize().as_bytes();
+        let full = Some(full);
+        self.done
+            .insert(path.to_path_buf(), Reading { state, key, full });
+        Ok(full.map(|full| Fingerprint { key, full }))
+    }
+}
+
+fn unchanged(path: &Path, state: State) -> io::Result<()> {
+    if State::of(path)? == state {
+        return Ok(());
+    }
+    Err(io::Error::other("it changed while it was read"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::SystemTime;
+
+    use super::*;
+    use crate::sightings::tests::Folder;
+
+    static GO: AtomicBool = AtomicBool::new(false);
+    static STOP: AtomicBool = AtomicBool::new(true);
+
+    #[test]
+    fn a_byte_in_the_middle_changes_the_whole_but_not_the_key() {
+        let folder = Folder::new("readings-middle");
+        let mut bytes = vec![7_u8; 400 << 10];
+        let a = folder.photo("a.dng", &bytes);
+        bytes[200 << 10] ^= 1;
+        let b = folder.photo("b.dng", &bytes);
+        let mut readings = Readings::default();
+        let a = readings.whole(&a, &GO).unwrap().unwrap();
+        let b = readings.whole(&b, &GO).unwrap().unwrap();
+        assert_eq!(a.key, b.key, "the key reads only the ends");
+        assert_ne!(a.full, b.full);
+        assert_eq!(b.full, *blake3::hash(&bytes).as_bytes());
+    }
+
+    #[test]
+    fn a_file_is_read_once_until_it_changes_even_when_its_time_is_put_back() {
+        let folder = Folder::new("readings-once");
+        let path = folder.photo("a.dng", &[1; 9000]);
+        let when = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let put_back = || {
+            let file = File::options().write(true).open(&path).unwrap();
+            file.set_modified(when).unwrap();
+        };
+        put_back();
+        let mut readings = Readings::default();
+        let first = readings.whole(&path, &GO).unwrap();
+        assert_eq!(readings.whole(&path, &GO).unwrap(), first);
+        assert!(!readings.unread(&path));
+        assert_eq!((readings.keyed, readings.hashed), (1, 1));
+        let stamp = Stamp::of(&path).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&path, [2; 9000]).unwrap();
+        put_back();
+        assert_eq!(
+            Stamp::of(&path).unwrap(),
+            stamp,
+            "size and time say nothing"
+        );
+        assert!(readings.unread(&path));
+        assert_ne!(readings.whole(&path, &GO).unwrap(), first);
+    }
+
+    #[test]
+    fn reading_stops_when_asked_and_goes_on_where_it_was() {
+        let folder = Folder::new("readings-stop");
+        let bytes: Vec<u8> = (0..5_000_000_u32).map(|n| (n % 251) as u8).collect();
+        let path = folder.photo("a.dng", &bytes);
+        let mut readings = Readings::default();
+        assert_eq!(readings.whole(&path, &STOP).unwrap(), None);
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&bytes[..3 << 20]);
+        let underway = readings.underway.as_mut().unwrap();
+        (underway.hasher, underway.at) = (hasher, 3 << 20);
+        let read = readings.whole(&path, &GO).unwrap().unwrap();
+        assert_eq!(read.full, *blake3::hash(&bytes).as_bytes());
+        assert_eq!(readings.hashed, 1, "it was not begun again");
+    }
+
+    #[test]
+    fn what_was_read_of_a_file_that_changed_since_is_not_used() {
+        let folder = Folder::new("readings-half");
+        let path = folder.photo("a.dng", &[1; 3 << 20]);
+        let mut readings = Readings::default();
+        assert_eq!(readings.whole(&path, &STOP).unwrap(), None);
+        let underway = readings.underway.as_mut().unwrap();
+        underway.hasher.update(&[1; 1 << 20]);
+        underway.at = 1 << 20;
+        let bytes = vec![2; 2 << 20];
+        fs::write(&path, &bytes).unwrap();
+        let read = readings.whole(&path, &GO).unwrap().unwrap();
+        assert_eq!(read.full, *blake3::hash(&bytes).as_bytes());
+    }
+    #[test]
+    fn a_file_is_not_gone_on_with_in_the_middle_of_another_of_its_size() {
+        let folder = Folder::new("readings-other");
+        let one = folder.photo("a.dng", &[1; 3 << 20]);
+        let two = folder.photo("b.dng", &[2; 3 << 20]);
+        let mut readings = Readings::default();
+        assert_eq!(readings.whole(&one, &STOP).unwrap(), None);
+        let underway = readings.underway.as_mut().unwrap();
+        underway.hasher.update(&[1; 1 << 20]);
+        underway.at = 1 << 20;
+        let read = readings.whole(&two, &GO).unwrap().unwrap();
+        assert_eq!(read.full, *blake3::hash(&[2; 3 << 20]).as_bytes());
+    }
+
+    #[test]
+    fn a_file_that_changed_while_it_was_read_was_not_read() {
+        let folder = Folder::new("readings-during");
+        let path = folder.photo("a.dng", &[1; 9000]);
+        let state = State::of(&path).unwrap();
+        assert!(unchanged(&path, state).is_ok());
+        fs::write(&path, [2; 9001]).unwrap();
+        assert!(unchanged(&path, state).is_err());
+    }
+}

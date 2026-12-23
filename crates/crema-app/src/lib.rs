@@ -9,6 +9,7 @@ mod culler;
 mod disk;
 mod export;
 mod grid;
+mod identities;
 mod journaler;
 mod keymap;
 mod latest_writer;

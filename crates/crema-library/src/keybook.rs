@@ -4,119 +4,147 @@
 //! Unlike what recognition saw, this cannot be found again once the photo has moved: it is
 //! the only proof of which photo a missing path was.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
-use std::fs::File;
-use std::io::{self, Read};
+use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::log::{Log, Record, read_all, set_aside};
+use crate::log::{Log, Record, read_all};
+use crate::organization::AlbumId;
+use crate::readings::Readings;
 use crate::sightings::{PhotoKey, Stamp};
+use crate::volume::Volume;
 
 const MAGIC: &[u8; 16] = b"crema albumkeys1";
-const READ_BLOCK: usize = 1 << 20;
 
 /// A photo's content, twice over. The key (length, first and last 64 KB) finds candidates
 /// cheaply. The full hash is what proves one: two different photos that agree at both ends
 /// and in length, such as a retouched copy of an uncompressed file, have different full
 /// hashes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Fingerprint {
-    pub key: PhotoKey,
-    pub full: [u8; 32],
+pub(crate) struct Fingerprint {
+    pub(crate) key: PhotoKey,
+    pub(crate) full: [u8; 32],
 }
 
-impl Fingerprint {
-    /// `None` when `cancel` was set before the whole file was read.
-    pub fn of(path: &Path, cancel: &AtomicBool) -> io::Result<Option<Fingerprint>> {
-        let key = PhotoKey::of(path)?;
-        let full = match full_hash(path, cancel)? {
-            Some(full) => full,
-            None => return Ok(None),
-        };
-        Ok(Some(Fingerprint { key, full }))
+/// A path in a manual album. Two albums may mean two photos by one path, one that moved away
+/// and one that took its name.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Membership {
+    pub album: AlbumId,
+    pub path: PathBuf,
+}
+
+impl Membership {
+    pub fn new(album: AlbumId, path: &Path) -> Membership {
+        Membership {
+            album,
+            path: path.to_path_buf(),
+        }
     }
 }
 
-/// The hash of every byte of the file, or `None` when `cancel` was set first.
-pub(crate) fn full_hash(path: &Path, cancel: &AtomicBool) -> io::Result<Option<[u8; 32]>> {
-    let mut file = File::open(path)?;
-    let mut hasher = blake3::Hasher::new();
-    let mut block = vec![0; READ_BLOCK];
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            return Ok(None);
-        }
-        let read = file.read(&mut block)?;
-        if read == 0 {
-            return Ok(Some(*hasher.finalize().as_bytes()));
-        }
-        hasher.update(&block[..read]);
-    }
-}
-
-/// What was known of one path: the file's size and time when its content was read.
+/// What was known of one member: the file's size and time when its content was read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Known {
     pub(crate) stamp: Stamp,
     pub(crate) fingerprint: Fingerprint,
-    /// The mount point the file lived under, or `None` on the system's own volume. Where
-    /// that is gone, the file is on a drive that is away, not moved.
-    pub(crate) volume: Option<PathBuf>,
-    /// The photo is not to be followed from here: the person undid its repair, or moved it
-    /// to the Trash. A new record of the file, once it is back, ends that.
-    pub(crate) declined: bool,
+    /// The drive the file was on, or `None` for the system's own. While that is not mounted,
+    /// the file is away, not moved.
+    pub(crate) volume: Option<Volume>,
+    pub(crate) follow: Follow,
 }
 
-impl Known {
-    fn encode(&self, path: &Path) -> Vec<u8> {
-        let volume = self
-            .volume
-            .as_deref()
-            .map_or(&[][..], |v| v.as_os_str().as_bytes());
-        let mut record = vec![u8::from(self.declined)];
-        record.extend(self.stamp.len.to_le_bytes());
-        record.extend(self.stamp.modified.to_le_bytes());
-        record.extend(self.fingerprint.key.bytes());
-        record.extend(self.fingerprint.full);
-        record.extend((volume.len() as u16).to_le_bytes());
-        record.extend(volume);
-        record.extend(path.as_os_str().as_bytes());
-        record
-    }
+/// Whether a photo that is not where it was is looked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Follow {
+    Yes,
+    /// The person undid its repair, or moved it to the Trash. The photo itself, once it is
+    /// back, ends that.
+    Declined,
+    /// Another file has its name, while the content that was recorded is elsewhere. That is
+    /// a photo that moved and a new one in its place, or a photo that was edited after a
+    /// copy was made, and nothing says which.
+    Unsure,
+}
 
-    fn decode(record: &[u8]) -> Option<(PathBuf, Known)> {
-        let mut record = Record(record);
-        let declined = match record.take()? {
-            [0] => false,
-            [1] => true,
-            _ => return None,
+const FOLLOWS: [Follow; 3] = [Follow::Yes, Follow::Declined, Follow::Unsure];
+
+/// The first byte of a record that takes back what was known of a member.
+const FORGOTTEN: u8 = 255;
+
+fn encode(member: &Membership, known: Option<&Known>) -> Vec<u8> {
+    let mut record = vec![known.map_or(FORGOTTEN, |known| known.follow as u8)];
+    record.extend(member.album.0.to_le_bytes());
+    if let Some(known) = known {
+        record.extend(known.stamp.len.to_le_bytes());
+        record.extend(known.stamp.modified.to_le_bytes());
+        record.extend(known.fingerprint.key.bytes());
+        record.extend(known.fingerprint.full);
+        let (mount, id) = match &known.volume {
+            Some(volume) => (volume.mount.as_os_str().as_bytes(), volume.id),
+            None => (&[][..], None),
         };
-        let stamp = Stamp {
-            len: u64::from_le_bytes(record.take()?),
-            modified: u64::from_le_bytes(record.take()?),
-        };
-        let key = PhotoKey::from_bytes(record.take()?);
-        let full = record.take()?;
-        let volume_len = u16::from_le_bytes(record.take()?) as usize;
-        let volume = record.slice(volume_len)?;
-        let volume = (!volume.is_empty()).then(|| OsString::from_vec(volume.to_vec()).into());
-        let path = OsString::from_vec(record.0.to_vec()).into();
-        let known = Known {
-            stamp,
-            fingerprint: Fingerprint { key, full },
-            volume,
-            declined,
-        };
-        Some((path, known))
+        record.push(u8::from(id.is_some()));
+        record.extend(id.unwrap_or_default());
+        record.extend((mount.len() as u16).to_le_bytes());
+        record.extend(mount);
     }
+    record.extend(member.path.as_os_str().as_bytes());
+    record
+}
+
+fn decode(record: &[u8]) -> Option<(Membership, Option<Known>)> {
+    let mut record = Record(record);
+    let [follow] = record.take()?;
+    let album = AlbumId(u64::from_le_bytes(record.take()?));
+    let known = if follow == FORGOTTEN {
+        None
+    } else {
+        Some(decode_known(
+            *FOLLOWS.get(usize::from(follow))?,
+            &mut record,
+        )?)
+    };
+    let path = OsString::from_vec(record.0.to_vec()).into();
+    Some((Membership { album, path }, known))
+}
+
+fn decode_known(follow: Follow, record: &mut Record) -> Option<Known> {
+    let stamp = Stamp {
+        len: u64::from_le_bytes(record.take()?),
+        modified: u64::from_le_bytes(record.take()?),
+    };
+    let key = PhotoKey::from_bytes(record.take()?);
+    let full = record.take()?;
+    let has_id = match record.take()? {
+        [0] => false,
+        [1] => true,
+        _ => return None,
+    };
+    let id = record.take()?;
+    let id = has_id.then_some(id);
+    let mount_len = u16::from_le_bytes(record.take()?) as usize;
+    let mount = record.slice(mount_len)?;
+    let volume = (!mount.is_empty()).then(|| Volume {
+        mount: OsString::from_vec(mount.to_vec()).into(),
+        id,
+    });
+    Some(Known {
+        stamp,
+        fingerprint: Fingerprint { key, full },
+        volume,
+        follow,
+    })
 }
 
 pub struct KeyBook {
     log: Log,
-    known: HashMap<PathBuf, Known>,
+    known: HashMap<Membership, Known>,
+    /// Members of which the file does not say yet what `known` does.
+    unwritten: BTreeSet<Membership>,
+    pub(crate) readings: Readings,
 }
 
 impl KeyBook {
@@ -126,18 +154,35 @@ impl KeyBook {
     pub fn open(path: &Path) -> io::Result<(KeyBook, Option<PathBuf>)> {
         let mut known = HashMap::new();
         let whole = read_all(path, MAGIC, |record| {
-            let (path, entry) = Known::decode(record)?;
-            known.insert(path, entry);
+            match decode(record)? {
+                (member, Some(entry)) => known.insert(member, entry),
+                (member, None) => known.remove(&member),
+            };
             Some(())
         })?;
-        let aside = if whole { None } else { Some(set_aside(path)?) };
-        let records = known.iter().map(|(path, entry)| Ok(entry.encode(path)));
-        let log = Log::replace(path, MAGIC, records)?;
-        Ok((KeyBook { log, known }, aside))
+        let records = known
+            .iter()
+            .map(|(member, entry)| Ok(encode(member, Some(entry))));
+        let (log, aside) = if whole {
+            (Log::replace(path, MAGIC, records)?, None)
+        } else {
+            let (log, aside) = Log::start_over(path, MAGIC, records)?;
+            (log, Some(aside))
+        };
+        let readings = Readings::default();
+        Ok((
+            KeyBook {
+                log,
+                known,
+                unwritten: BTreeSet::new(),
+                readings,
+            },
+            aside,
+        ))
     }
 
-    pub(crate) fn get(&self, path: &Path) -> Option<&Known> {
-        self.known.get(path)
+    pub(crate) fn get(&self, member: &Membership) -> Option<&Known> {
+        self.known.get(member)
     }
 
     #[cfg(test)]
@@ -145,19 +190,55 @@ impl KeyBook {
         self.known.len()
     }
 
-    /// Remembers `entry` for `path`. The newest entry for a path wins.
-    pub(crate) fn insert(&mut self, path: &Path, entry: Known) -> io::Result<()> {
-        let written = self.log.append(&entry.encode(path)).map(drop);
-        // Kept for this run even when the disk would not take it.
-        self.known.insert(path.to_path_buf(), entry);
-        written
+    /// Remembers `entry` for `member`. The newest entry of a member wins.
+    pub(crate) fn insert(&mut self, member: &Membership, entry: Known) -> io::Result<()> {
+        self.known.insert(member.clone(), entry);
+        self.unwritten.insert(member.clone());
+        self.write_down()
+    }
+
+    /// Writes down all that a disk without room did not take before.
+    pub(crate) fn write_down(&mut self) -> io::Result<()> {
+        while let Some(member) = self.unwritten.first() {
+            let record = encode(member, self.known.get(member));
+            self.log.append(&record)?;
+            self.unwritten.pop_first();
+        }
+        Ok(())
+    }
+
+    /// Stops following each of `members` until its photo is where the album says again.
+    pub fn decline(&mut self, members: &[Membership]) -> io::Result<()> {
+        for member in members {
+            if let Some(known) = self.known.get_mut(member)
+                && known.follow != Follow::Declined
+            {
+                known.follow = Follow::Declined;
+                self.unwritten.insert(member.clone());
+            }
+        }
+        self.write_down()
+    }
+
+    /// The person put the photos that are at the paths of `members` now in the album, so what
+    /// was known of other ones by those paths no longer counts.
+    pub fn choose(&mut self, members: &[Membership]) -> io::Result<()> {
+        for member in members {
+            let one = |known: &Known| {
+                known.follow == Follow::Yes && Stamp::of(&member.path).ok() == Some(known.stamp)
+            };
+            if !self.known.get(member).is_none_or(one) {
+                self.known.remove(member);
+                self.unwritten.insert(member.clone());
+            }
+        }
+        self.write_down()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::sync::atomic::AtomicBool;
 
     use super::*;
     use crate::sightings::tests::Folder;
@@ -172,11 +253,16 @@ mod tests {
                 key: PhotoKey::from_bytes([n; 16]),
                 full: [n; 32],
             },
-            volume: n
-                .is_multiple_of(2)
-                .then(|| PathBuf::from(format!("/mnt/drive{n}"))),
-            declined: n.is_multiple_of(3),
+            volume: n.is_multiple_of(2).then(|| Volume {
+                mount: format!("/mnt/drive{n}").into(),
+                id: n.is_multiple_of(4).then_some([n; 16]),
+            }),
+            follow: FOLLOWS[usize::from(n % 3)],
         }
+    }
+
+    fn at(folder: &Folder, name: &str) -> Membership {
+        Membership::new(AlbumId(3), &folder.0.join(name))
     }
 
     fn book_with(folder: &Folder, count: u8) -> PathBuf {
@@ -184,7 +270,7 @@ mod tests {
         let (mut book, aside) = KeyBook::open(&file).unwrap();
         assert!(aside.is_none());
         for n in 1..=count {
-            book.insert(&folder.0.join(format!("{n}.arw")), known(n))
+            book.insert(&at(folder, &format!("{n}.arw")), known(n))
                 .unwrap();
         }
         file
@@ -202,16 +288,46 @@ mod tests {
     #[test]
     fn what_was_recorded_is_there_after_a_restart_with_the_newest_entry_of_a_path() {
         let folder = Folder::new("keybook-restart");
-        let file = book_with(&folder, 3);
-        let path = folder.0.join("2.arw");
+        let file = book_with(&folder, 5);
+        let path = at(&folder, "2.arw");
         let (mut book, _) = KeyBook::open(&file).unwrap();
-        assert_eq!(book.get(&path), Some(&known(2)), "a volume comes back too");
+        for n in 1..=5 {
+            let path = at(&folder, &format!("{n}.arw"));
+            assert_eq!(book.get(&path), Some(&known(n)), "with its drive");
+        }
         book.insert(&path, known(9)).unwrap();
         let (book, aside) = KeyBook::open(&file).unwrap();
         assert!(aside.is_none());
-        assert_eq!(book.len(), 3);
+        assert_eq!(book.len(), 5);
         assert_eq!(book.get(&path), Some(&known(9)));
-        assert_eq!(book.get(&folder.0.join("1.arw")), Some(&known(1)));
+        assert_eq!(book.get(&at(&folder, "1.arw")), Some(&known(1)));
+    }
+
+    #[test]
+    fn a_path_in_two_albums_is_known_apart_and_forgotten_for_one_of_them() {
+        let folder = Folder::new("keybook-two-albums");
+        let file = folder.0.join("keys.log");
+        let path = folder.photo("1.arw", b"another photo by now");
+        let of = |album| Membership::new(AlbumId(album), &path);
+        let (mut book, _) = KeyBook::open(&file).unwrap();
+        book.insert(&of(1), known(3)).unwrap();
+        book.insert(&of(2), known(3)).unwrap();
+        book.choose(&[of(2)]).unwrap();
+        let (mut book, _) = KeyBook::open(&file).unwrap();
+        assert_eq!(
+            (book.get(&of(1)), book.get(&of(2))),
+            (Some(&known(3)), None)
+        );
+        let same = Known {
+            stamp: Stamp::of(&path).unwrap(),
+            ..known(3)
+        };
+        book.insert(&of(2), same.clone()).unwrap();
+        book.choose(&[of(2)]).unwrap();
+        assert_eq!(book.get(&of(2)), Some(&same), "nothing to read again");
+        book.decline(&[of(2)]).unwrap();
+        book.choose(&[of(2)]).unwrap();
+        assert_eq!(book.get(&of(2)), None, "it is wanted after all");
     }
 
     #[test]
@@ -219,6 +335,7 @@ mod tests {
         let folder = Folder::new("keybook-bytes");
         let file = folder.0.join("keys.log");
         let odd = PathBuf::from(OsString::from_vec(b"/p/caf\xe9.arw".to_vec()));
+        let odd = Membership::new(AlbumId(1), &odd);
         let (mut book, _) = KeyBook::open(&file).unwrap();
         book.insert(&odd, known(2)).unwrap();
         let (book, _) = KeyBook::open(&file).unwrap();
@@ -230,7 +347,7 @@ mod tests {
         let folder = Folder::new("keybook-torn");
         let file = book_with(&folder, 4);
         let bytes = fs::read(&file).unwrap();
-        let last = 8 + known(4).encode(&folder.0.join("4.arw")).len();
+        let last = 8 + encode(&at(&folder, "4.arw"), Some(&known(4))).len();
         for cut in 1..last {
             let torn = &bytes[..bytes.len() - cut];
             fs::write(&file, torn).unwrap();
@@ -241,7 +358,7 @@ mod tests {
             assert_eq!(book.len(), 3, "cut {cut}");
         }
         let (mut book, _) = KeyBook::open(&file).unwrap();
-        book.insert(&folder.0.join("5.arw"), known(5)).unwrap();
+        book.insert(&at(&folder, "5.arw"), known(5)).unwrap();
         let (book, _) = KeyBook::open(&file).unwrap();
         assert_eq!(book.len(), 4, "a record written after the cut is whole");
     }
@@ -270,7 +387,7 @@ mod tests {
         fs::write(&file, &MAGIC[..7]).unwrap();
         let (mut book, aside) = KeyBook::open(&file).unwrap();
         assert!(aside.is_some());
-        book.insert(&folder.0.join("1.arw"), known(1)).unwrap();
+        book.insert(&at(&folder, "1.arw"), known(1)).unwrap();
         let (book, _) = KeyBook::open(&file).unwrap();
         assert_eq!(book.len(), 1);
     }
@@ -282,7 +399,7 @@ mod tests {
         let once = fs::metadata(&file).unwrap().len();
         let (mut book, _) = KeyBook::open(&file).unwrap();
         for _ in 0..50 {
-            book.insert(&folder.0.join("1.arw"), known(1)).unwrap();
+            book.insert(&at(&folder, "1.arw"), known(1)).unwrap();
         }
         assert!(fs::metadata(&file).unwrap().len() > 10 * once);
         KeyBook::open(&file).unwrap();
@@ -295,15 +412,15 @@ mod tests {
         let file = book_with(&folder, 4);
         let original = fs::read(&file).unwrap();
         let first = 8 + u32::from_le_bytes(original[16..20].try_into().unwrap()) as usize;
-        for (at, kept) in [(16 + first + 12, 1), (original.len() - 3, 3)] {
+        for (spot, kept) in [(16 + first + 12, 1), (original.len() - 3, 3)] {
             let mut damaged = original.clone();
-            damaged[at] ^= 0xff;
+            damaged[spot] ^= 0xff;
             fs::write(&file, &damaged).unwrap();
             let (book, aside) = KeyBook::open(&file).unwrap();
             let aside = aside.expect("the damaged file is set aside");
             assert_eq!(fs::read(&aside).unwrap(), damaged, "nothing was lost");
             assert_eq!(book.len(), kept);
-            assert_eq!(book.get(&folder.0.join("1.arw")), Some(&known(1)));
+            assert_eq!(book.get(&at(&folder, "1.arw")), Some(&known(1)));
             let (again, none) = KeyBook::open(&file).unwrap();
             assert!(none.is_none(), "the new file is sound");
             assert_eq!(again.len(), kept);
@@ -326,7 +443,7 @@ mod tests {
             let aside = aside.unwrap();
             assert_eq!(fs::read(&aside).unwrap(), content, "case {n}");
             assert_eq!(book.len(), 0);
-            book.insert(&folder.0.join("1.arw"), known(1)).unwrap();
+            book.insert(&at(&folder, "1.arw"), known(1)).unwrap();
         }
         assert_eq!(
             files_in(&folder)
@@ -356,28 +473,16 @@ mod tests {
     }
 
     #[test]
-    fn a_fingerprint_changes_with_a_byte_in_the_middle_that_the_key_cannot_see() {
-        let folder = Folder::new("keybook-middle");
-        let mut bytes = vec![7_u8; 400 << 10];
-        let a = folder.0.join("a.dng");
-        fs::write(&a, &bytes).unwrap();
-        bytes[200 << 10] ^= 1;
-        let b = folder.0.join("b.dng");
-        fs::write(&b, &bytes).unwrap();
-        let no = AtomicBool::new(false);
-        let (fa, fb) = (
-            Fingerprint::of(&a, &no).unwrap().unwrap(),
-            Fingerprint::of(&b, &no).unwrap().unwrap(),
-        );
-        assert_eq!(fa.key, fb.key, "the key reads only the ends");
-        assert_ne!(fa.full, fb.full);
-    }
-
-    #[test]
-    fn reading_a_fingerprint_stops_when_asked() {
-        let folder = Folder::new("keybook-cancel");
-        let file = folder.photo("a.dng", &vec![1; 3 << 20]);
-        let yes = AtomicBool::new(true);
-        assert_eq!(Fingerprint::of(&file, &yes).unwrap(), None);
+    fn a_new_file_that_cannot_be_made_does_not_leave_one_more_copy_at_every_try() {
+        let folder = Folder::new("keybook-full");
+        let file = folder.0.join("keys.log");
+        fs::write(&file, b"damaged").unwrap();
+        // Stands where the new file is written, so that every try fails as on a full disk.
+        fs::create_dir(folder.0.join("keys.new")).unwrap();
+        for _ in 0..3 {
+            assert!(KeyBook::open(&file).is_err());
+        }
+        assert_eq!(files_in(&folder), ["keys.log", "keys.new"]);
+        assert_eq!(fs::read(&file).unwrap(), b"damaged");
     }
 }

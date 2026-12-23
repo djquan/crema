@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io;
 use std::ops::ControlFlow;
@@ -203,6 +203,19 @@ pub(crate) fn assets_in(dir: &Path) -> io::Result<Vec<Asset>> {
     Ok(group_into_assets(list(dir)?.0))
 }
 
+/// The assets that hold any of `photos`, with their metadata, a batch for each folder. A
+/// photo that is not there is left out.
+pub fn scan_photos(photos: &BTreeSet<PathBuf>) -> Vec<DirBatch> {
+    let folders: BTreeSet<&Path> = photos.iter().filter_map(|photo| photo.parent()).collect();
+    let mut batches = Vec::new();
+    for dir in folders {
+        let mut assets = assets_in(dir).unwrap_or_default();
+        assets.retain(|asset| asset.files().any(|file| photos.contains(file.path())));
+        batches.push(read_assets(dir, assets));
+    }
+    batches
+}
+
 /// Walks `roots` and hands each directory's assets to `on_batch` as they are read, at most
 /// `BATCH_ASSETS` at a time, so a caller can show results before the whole library is read.
 /// Metadata within a batch is read in parallel. An empty directory produces no batch. The scan
@@ -233,22 +246,26 @@ fn scan_dir(
 ) -> ControlFlow<()> {
     let mut assets = group_into_assets(listing.files).into_iter().peekable();
     while assets.peek().is_some() {
-        let chunk: Vec<Asset> = assets.by_ref().take(BATCH_ASSETS).collect();
-        let read: Vec<(Option<Scanned>, Vec<ScanWarning>)> =
-            chunk.into_par_iter().map(read_asset).collect();
-        let mut scanned = Vec::with_capacity(read.len());
-        let mut warnings = Vec::new();
-        for (asset, asset_warnings) in read {
-            scanned.extend(asset);
-            warnings.extend(asset_warnings);
-        }
-        on_batch(DirBatch {
-            dir: listing.dir.clone(),
-            assets: scanned,
-            warnings,
-        })?;
+        let chunk = assets.by_ref().take(BATCH_ASSETS).collect();
+        on_batch(read_assets(&listing.dir, chunk))?;
     }
     ControlFlow::Continue(())
+}
+
+fn read_assets(dir: &Path, assets: Vec<Asset>) -> DirBatch {
+    let read: Vec<(Option<Scanned>, Vec<ScanWarning>)> =
+        assets.into_par_iter().map(read_asset).collect();
+    let mut scanned = Vec::with_capacity(read.len());
+    let mut warnings = Vec::new();
+    for (asset, asset_warnings) in read {
+        scanned.extend(asset);
+        warnings.extend(asset_warnings);
+    }
+    DirBatch {
+        dir: dir.to_path_buf(),
+        assets: scanned,
+        warnings,
+    }
 }
 
 /// Rating, flag, keywords, and edits from the sidecar (or the embedded packet), capture date and camera

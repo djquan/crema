@@ -3,15 +3,20 @@
 //!
 //! A member is missing only when it can be told to be: its folder can be read and the file is
 //! not in it, or its folder is gone while a configured folder above it is there. A drive that
-//! is away is not a move, so a member whose recorded mount point is not mounted is left alone,
-//! whatever else is found.
+//! is away is not a move, and neither is another drive in its place, so a member is judged
+//! only while the drive it was recorded on is certainly the one that is mounted.
 //!
 //! A missing member is repaired when exactly one file in the folders Crema looks at has its
 //! content: the same length, the same key, and the same hash of every byte. A copy beside the
 //! original never starts a search, because the original is still there. Two copies, or none,
 //! change nothing.
+//!
+//! A member that holds something else than was recorded was edited, or a new photo took the
+//! name of one that moved. It counts as edited only when what it held is nowhere else. If it
+//! is elsewhere, nothing is repaired, since nobody can say which of the two was meant.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt;
@@ -21,9 +26,12 @@ use std::time::{Duration, Instant};
 
 use crema_core::{Format, fold_name};
 
-use crate::keybook::{Fingerprint, KeyBook, Known, full_hash};
+use crate::keybook::{Fingerprint, Follow, KeyBook, Known, Membership};
+use crate::organization::AlbumId;
+use crate::readings::Readings;
 use crate::scan::{Root, walk};
 use crate::sightings::{PhotoKey, Stamp};
+use crate::volume::{Mounts, Volume, same_drive};
 
 /// How far one search goes before it stops and repairs nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,15 +68,13 @@ pub struct Request {
     /// The configured folders, with their Show Subfolders settings.
     pub roots: Vec<Root>,
     /// The members of each manual album.
-    pub albums: Vec<BTreeSet<PathBuf>>,
-    /// Paths not to be repaired from now on: their repair was undone, or the photo went to
-    /// the Trash.
-    pub declined: BTreeSet<PathBuf>,
+    pub albums: BTreeMap<AlbumId, BTreeSet<PathBuf>>,
     pub bounds: Bounds,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Repair {
+    pub album: AlbumId,
     pub from: PathBuf,
     pub to: PathBuf,
 }
@@ -78,8 +84,12 @@ pub struct Repair {
 pub enum Left {
     /// Its content was recorded, and no file has it in the folders looked at.
     Nowhere,
-    /// Two or more files have its content, or other missing members share it.
+    /// Two or more files have its content.
     Several(Vec<PathBuf>),
+    /// This one file has its content, and another missing member of the album had the same.
+    Shared(PathBuf),
+    /// Only this file has its content, and it is in the same album already.
+    Twin(PathBuf),
     /// It went missing before its content was recorded. Files of the same name, which may
     /// or may not be the photo.
     NotRecorded { same_name: Vec<PathBuf> },
@@ -87,6 +97,15 @@ pub enum Left {
     Unsearched(String),
     /// The person undid the repair, or moved the photo to the Trash.
     Declined,
+    /// Another file had taken its name before, so which photo the album meant is not known.
+    Unsure,
+}
+
+/// A member whose place another file took, while what it held is elsewhere.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Replaced {
+    pub path: PathBuf,
+    pub elsewhere: PathBuf,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -100,23 +119,71 @@ pub struct Searched {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Report {
     pub repairs: Vec<Repair>,
-    pub left: BTreeMap<PathBuf, Left>,
+    pub left: BTreeMap<Membership, Left>,
+    /// Members that are not followed from now on, though a file is where the album says.
+    pub replaced: Vec<Replaced>,
     /// Members whose drive or folder could not be judged, which are left alone.
     pub unjudged: usize,
     pub searched: Searched,
-    /// Why a repair could not be recorded, or `None`.
+    /// How many members had their content recorded.
+    pub recorded: usize,
+    /// Files whose content was not recorded, and why.
+    pub skipped: Vec<(PathBuf, String)>,
+    /// Why something could not be written down, or `None`.
     pub recording: Option<String>,
 }
 
-pub struct Look {
-    pub report: Report,
-    /// The members that are there, to have their content recorded.
-    pub present: Vec<PathBuf>,
+/// The file that is where an album says, as it was when it was judged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct There {
+    stamp: Stamp,
+    volume: Option<Volume>,
+    online: bool,
 }
 
-/// The photos of `request`'s albums that moved, and where to.
-pub fn look(book: &mut KeyBook, request: &Request, cancel: &AtomicBool) -> Look {
-    let started = Instant::now();
+/// A member whose recorded content is to be found.
+struct Wanted {
+    member: Membership,
+    known: Known,
+    /// The file that is there now, unless none is.
+    there: Option<There>,
+}
+
+/// Finds the photos of `request`'s albums that moved, and records what the others hold. The
+/// recording comes first, so that a search that is cut short again and again does not keep a
+/// new member from being recorded. Stops when `cancel` is set, with every record made so far
+/// written, and the next look goes on in the middle of the file this one was reading.
+pub fn look(book: &mut KeyBook, request: &Request, cancel: &AtomicBool) -> Report {
+    let read_before = (book.readings.keyed, book.readings.hashed);
+    let mut report = Report::default();
+    let mut mounts = Mounts::now();
+    let survey = survey(book, request, &mut mounts, &mut report, cancel);
+    learn(book, &survey.sound, &mut report, cancel);
+    if !cancel.load(Ordering::Relaxed)
+        && !(survey.wanted.is_empty() && survey.unrecorded.is_empty())
+    {
+        follow(book, request, survey, &mut mounts, &mut report, cancel);
+    }
+    report.searched.keyed = book.readings.keyed - read_before.0;
+    report.searched.hashed = book.readings.hashed - read_before.1;
+    report
+}
+
+/// The members by what is to be done about them.
+#[derive(Default)]
+struct Survey {
+    sound: Vec<(Membership, There)>,
+    wanted: Vec<Wanted>,
+    unrecorded: Vec<Membership>,
+}
+
+fn survey(
+    book: &mut KeyBook,
+    request: &Request,
+    mounts: &mut Mounts,
+    report: &mut Report,
+    cancel: &AtomicBool,
+) -> Survey {
     let places: Vec<PathBuf> = request
         .roots
         .iter()
@@ -126,131 +193,256 @@ pub fn look(book: &mut KeyBook, request: &Request, cancel: &AtomicBool) -> Look 
             Some(path)
         })
         .collect();
-    let members: BTreeSet<&PathBuf> = request.albums.iter().flatten().collect();
-    let mut report = Report::default();
-    for path in &request.declined {
-        if let Some(known) = book.get(path)
-            && !known.declined
-        {
-            let declined = Known {
-                declined: true,
-                ..known.clone()
-            };
-            if let Err(e) = book.insert(path, declined) {
-                report.recording = Some(e.to_string());
-            }
+    let mut holders: BTreeMap<&PathBuf, Vec<AlbumId>> = BTreeMap::new();
+    for (&album, members) in &request.albums {
+        for path in members {
+            holders.entry(path).or_default().push(album);
         }
     }
-    let mut present = BTreeSet::new();
-    let mut wanted = Vec::new();
-    let mut unrecorded = Vec::new();
-    for &path in &members {
+    let mut spellings = Spellings::default();
+    let mut survey = Survey::default();
+    for (path, albums) in holders {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        let known = book.get(path);
-        match standing(path, &places, known.and_then(|k| k.volume.as_deref())) {
-            Standing::Present => {
-                present.insert(path.clone());
-            }
-            Standing::Unjudged => report.unjudged += 1,
-            Standing::Missing => match known {
-                Some(known) if known.declined => {
-                    report.left.insert(path.clone(), Left::Declined);
+        let standing = standing(path, &places, mounts);
+        let respelled = match &standing {
+            Standing::There(_) => spellings.listed_as(path),
+            _ => None,
+        };
+        for album in albums {
+            let member = Membership::new(album, path);
+            match &standing {
+                Standing::Unjudged => report.unjudged += 1,
+                Standing::There(there) => {
+                    if let Some(to) = &respelled
+                        && !request.albums[&album].contains(to)
+                    {
+                        respell(book, &member, to, report);
+                        continue;
+                    }
+                    match judge(book, &member, there, cancel) {
+                        Judged::Sound => survey.sound.push((member, there.clone())),
+                        Judged::Changed(known) => survey.wanted.push(Wanted {
+                            member,
+                            known,
+                            there: Some(there.clone()),
+                        }),
+                        Judged::Replaced => {}
+                        Judged::Unknown => report.unjudged += 1,
+                    }
                 }
-                Some(known) => wanted.push((path.clone(), known.clone())),
-                None => unrecorded.push(path.clone()),
-            },
+                Standing::Missing(volume) => match book.get(&member) {
+                    None => survey.unrecorded.push(member),
+                    Some(known) if !same_drive(known.volume.as_ref(), volume.as_ref()) => {
+                        report.unjudged += 1;
+                    }
+                    Some(known) => match known.follow {
+                        Follow::Declined => {
+                            report.left.insert(member, Left::Declined);
+                        }
+                        Follow::Unsure => {
+                            report.left.insert(member, Left::Unsure);
+                        }
+                        Follow::Yes => survey.wanted.push(Wanted {
+                            known: known.clone(),
+                            member,
+                            there: None,
+                        }),
+                    },
+                },
+            }
         }
     }
-    if !cancel.load(Ordering::Relaxed) && !(wanted.is_empty() && unrecorded.is_empty()) {
-        let mut folders: Vec<Root> = request.roots.clone();
-        folders.extend(
-            present
-                .iter()
-                .filter_map(|path| path.parent())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .map(|path| Root {
-                    path: path.to_path_buf(),
-                    subfolders: false,
-                }),
-        );
-        let search = Search::run(request, &folders, &wanted, &unrecorded, cancel, started);
-        report.searched = search.searched.clone();
-        resolve(
-            book,
-            request,
-            &search,
-            &wanted,
-            &present,
-            cancel,
-            &mut report,
-        );
-        for path in unrecorded {
-            let same_name = search.same_name(&path);
-            report.left.insert(path, Left::NotRecorded { same_name });
-        }
+    survey
+}
+
+/// Follows a photo of which only the capitals of the path changed, on a drive that does not
+/// tell them apart. The album would not find it under the old spelling.
+fn respell(book: &mut KeyBook, member: &Membership, to: &Path, report: &mut Report) {
+    let new = Membership::new(member.album, to);
+    let recorded = match book.get(member).cloned() {
+        Some(known) => book.insert(&new, known),
+        None => Ok(()),
+    };
+    if let Err(e) = recorded {
+        report.recording = Some(e.to_string());
     }
-    Look {
-        report,
-        present: present.into_iter().collect(),
+    report.repairs.push(Repair {
+        album: member.album,
+        from: member.path.clone(),
+        to: to.to_path_buf(),
+    });
+}
+
+/// How the folders spell the files in them.
+#[derive(Default)]
+struct Spellings(HashMap<PathBuf, Option<(PathBuf, Vec<OsString>)>>);
+
+impl Spellings {
+    /// The path of the file at `path` as its folder lists it, if that differs in capitals or
+    /// in Unicode normalization.
+    fn listed_as(&mut self, path: &Path) -> Option<PathBuf> {
+        let (dir, name) = (path.parent()?, path.file_name()?);
+        let listed = self.0.entry(dir.to_path_buf()).or_insert_with(|| {
+            let real = fs::canonicalize(dir).ok()?;
+            // A link to another place is not another spelling.
+            let same = fold_name(real.as_os_str()) == fold_name(dir.as_os_str());
+            let real = if same { real } else { dir.to_path_buf() };
+            let entries = fs::read_dir(&real).ok()?;
+            let names = entries.map(|entry| entry.map(|entry| entry.file_name()));
+            Some((real, names.collect::<io::Result<_>>().ok()?))
+        });
+        let (real, names) = listed.as_ref()?;
+        let spelled = if names.iter().any(|listed| listed == name) {
+            name
+        } else {
+            let folded = fold_name(name);
+            let mut alike = names.iter().filter(|listed| fold_name(listed) == folded);
+            let one = alike.next()?;
+            if alike.next().is_some() {
+                return None;
+            }
+            one
+        };
+        let spelled = real.join(spelled);
+        let one_file = |a: fs::Metadata, b: fs::Metadata| (a.dev(), a.ino()) == (b.dev(), b.ino());
+        (spelled != path && one_file(fs::metadata(path).ok()?, fs::metadata(&spelled).ok()?))
+            .then_some(spelled)
     }
 }
 
+/// Looks for the wanted members and settles each.
+fn follow(
+    book: &mut KeyBook,
+    request: &Request,
+    survey: Survey,
+    mounts: &mut Mounts,
+    report: &mut Report,
+    cancel: &AtomicBool,
+) {
+    let started = Instant::now();
+    let Survey {
+        wanted, unrecorded, ..
+    } = survey;
+    // A photo may have been renamed in a folder that is none of the configured ones.
+    let around: BTreeSet<&Path> = request
+        .albums
+        .values()
+        .flatten()
+        .filter_map(|path| path.parent())
+        .filter(|folder| folder.is_dir())
+        .collect();
+    let mut folders = request.roots.clone();
+    folders.extend(around.into_iter().map(|path| Root {
+        path: path.to_path_buf(),
+        subfolders: false,
+    }));
+    let search = Search::run(request, &folders, &wanted, &unrecorded, cancel, started);
+    report.searched = search.searched.clone();
+    let outcomes = resolve(
+        &mut book.readings,
+        request,
+        &search,
+        &wanted,
+        cancel,
+        started,
+    );
+    for member in unrecorded {
+        let same_name = search.same_name(&member.path);
+        report.left.insert(member, Left::NotRecorded { same_name });
+    }
+    let edited = settle(book, wanted, outcomes, mounts, report);
+    learn(book, &edited, report, cancel);
+}
+
 enum Standing {
-    Present,
-    Missing,
+    There(There),
+    /// With the drive its folder is on, or would be.
+    Missing(Option<Volume>),
     Unjudged,
 }
 
 /// Whether `path` is there, is missing, or cannot be told. `places` are the configured
-/// folders that can be read now; `volume` is the mount point it was recorded under.
-fn standing(path: &Path, places: &[PathBuf], volume: Option<&Path>) -> Standing {
-    match fs::symlink_metadata(path) {
-        Ok(_) => return Standing::Present,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(_) => return Standing::Unjudged,
-    }
+/// folders that can be read now.
+fn standing(path: &Path, places: &[PathBuf], mounts: &mut Mounts) -> Standing {
     let Some(dir) = path.parent() else {
         return Standing::Unjudged;
     };
-    match fs::read_dir(dir) {
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            if !places.iter().any(|place| dir.starts_with(place)) {
-                return Standing::Unjudged;
-            }
+    let Ok(volume) = mounts.of(dir) else {
+        return Standing::Unjudged;
+    };
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            let meta = fs::metadata(path).unwrap_or(meta);
+            return match Stamp::of_metadata(&meta) {
+                Ok(stamp) => Standing::There(There {
+                    stamp,
+                    volume,
+                    online: online_only(&meta),
+                }),
+                Err(_) => Standing::Unjudged,
+            };
         }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(_) => return Standing::Unjudged,
     }
-    if volume.is_some_and(|volume| !mounted(volume)) {
-        return Standing::Unjudged;
-    }
-    Standing::Missing
-}
-
-/// The mount point `dir` is under, which is `None` on the volume the system started from.
-pub(crate) fn volume_of(dir: &Path) -> Option<PathBuf> {
-    let device = fs::metadata(dir).ok()?.dev();
-    let mut current = dir;
-    while let Some(parent) = current.parent() {
-        match fs::metadata(parent) {
-            Ok(meta) if meta.dev() == device => current = parent,
-            Ok(_) => return Some(current.to_path_buf()),
-            Err(_) => return None,
+    match fs::read_dir(dir) {
+        Ok(_) => Standing::Missing(volume),
+        Err(e)
+            if e.kind() == io::ErrorKind::NotFound
+                && places.iter().any(|place| dir.starts_with(place)) =>
+        {
+            Standing::Missing(volume)
         }
+        Err(_) => Standing::Unjudged,
     }
-    None
 }
 
-/// Whether a volume is mounted at `mount`: it is a folder on another device than its parent.
-/// An empty folder left where a drive was is not.
-fn mounted(mount: &Path) -> bool {
-    let (Ok(here), Some(parent)) = (fs::metadata(mount), mount.parent()) else {
-        return false;
+enum Judged {
+    /// It is the photo that was recorded, or one nothing was recorded of.
+    Sound,
+    /// It holds something else than was recorded, on the same drive.
+    Changed(Known),
+    /// It is another file than the one that is, or was, not to be looked for.
+    Replaced,
+    /// It may be a photo on another drive that has the same place and name.
+    Unknown,
+}
+
+fn judge(book: &mut KeyBook, member: &Membership, there: &There, cancel: &AtomicBool) -> Judged {
+    let Some(known) = book.get(member).cloned() else {
+        return Judged::Sound;
     };
-    fs::metadata(parent).is_ok_and(|above| above.dev() != here.dev())
+    let one_stamp = known.stamp == there.stamp;
+    if one_stamp && known.volume == there.volume {
+        // The size and time of an unsure record are those of the file that took the name.
+        return match known.follow {
+            Follow::Yes | Follow::Declined => Judged::Sound,
+            Follow::Unsure => Judged::Replaced,
+        };
+    }
+    if there.online {
+        return Judged::Unknown;
+    }
+    let one_drive = same_drive(known.volume.as_ref(), there.volume.as_ref());
+    let one_content = known.stamp.len == there.stamp.len
+        && match book.readings.key(&member.path) {
+            Ok(key) if key != known.fingerprint.key => false,
+            // On another drive, with the size and time agreeing too, the ends are enough.
+            Ok(_) if one_stamp && known.follow == Follow::Yes => true,
+            Ok(_) => match book.readings.whole(&member.path, cancel) {
+                Ok(Some(read)) => read == known.fingerprint,
+                Ok(None) | Err(_) => return Judged::Unknown,
+            },
+            Err(_) => return Judged::Unknown,
+        };
+    match known.follow {
+        _ if one_content => Judged::Sound,
+        _ if !one_drive => Judged::Unknown,
+        Follow::Yes => Judged::Changed(known),
+        Follow::Declined | Follow::Unsure => Judged::Replaced,
+    }
 }
 
 /// A file that is a stand-in for one kept elsewhere: reading it would fetch it.
@@ -258,16 +450,11 @@ fn online_only(meta: &fs::Metadata) -> bool {
     meta.len() > 0 && meta.blocks() == 0
 }
 
-struct Candidate {
-    path: PathBuf,
-    stamp: Stamp,
-}
-
 /// What looking through the folders found.
 struct Search {
-    by_len: HashMap<u64, Vec<Candidate>>,
-    /// Files of a wanted size that could not be read: online only, or unreadable.
-    unread: HashMap<u64, usize>,
+    by_len: HashMap<u64, Vec<PathBuf>>,
+    /// The wanted sizes of which a file is online only.
+    unread: BTreeSet<u64>,
     names: HashMap<Vec<u8>, Vec<PathBuf>>,
     /// Why the search did not cover everything, or `None`.
     stopped: Option<String>,
@@ -278,20 +465,20 @@ impl Search {
     fn run(
         request: &Request,
         folders: &[Root],
-        wanted: &[(PathBuf, Known)],
-        unrecorded: &[PathBuf],
+        wanted: &[Wanted],
+        unrecorded: &[Membership],
         cancel: &AtomicBool,
         started: Instant,
     ) -> Search {
-        let sizes: BTreeSet<u64> = wanted.iter().map(|(_, known)| known.stamp.len).collect();
+        let sizes: BTreeSet<u64> = wanted.iter().map(|w| w.known.stamp.len).collect();
         let wanted_names: BTreeSet<Vec<u8>> = unrecorded
             .iter()
-            .filter_map(|path| path.file_name().map(fold_name))
+            .filter_map(|member| member.path.file_name().map(fold_name))
             .collect();
         let bounds = request.bounds;
         let mut search = Search {
             by_len: HashMap::new(),
-            unread: HashMap::new(),
+            unread: BTreeSet::new(),
             names: HashMap::new(),
             stopped: None,
             searched: Searched::default(),
@@ -304,8 +491,11 @@ impl Search {
                     let crate::Problem::Unlistable(e) = &warning.problem else {
                         continue;
                     };
-                    let skippable = e.kind() == io::ErrorKind::PermissionDenied
-                        && !configured.contains(warning.path.as_path());
+                    let gone_or_locked = matches!(
+                        e.kind(),
+                        io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound
+                    );
+                    let skippable = gone_or_locked && !configured.contains(warning.path.as_path());
                     if !skippable {
                         search.stop(format!("{} could not be read", warning.path.display()));
                         break 'walk;
@@ -348,13 +538,10 @@ impl Search {
                 if !sizes.contains(&meta.len()) {
                     continue;
                 }
-                match Stamp::of_metadata(&meta) {
-                    Ok(stamp) if !online_only(&meta) => search
-                        .by_len
-                        .entry(meta.len())
-                        .or_default()
-                        .push(Candidate { path: file, stamp }),
-                    _ => *search.unread.entry(meta.len()).or_default() += 1,
+                if online_only(&meta) {
+                    search.unread.insert(meta.len());
+                } else {
+                    search.by_len.entry(meta.len()).or_default().push(file);
                 }
             }
         }
@@ -380,271 +567,272 @@ impl Search {
     }
 }
 
-/// The key of each file read so far, and the hash of every byte of those that needed one.
-struct Proof<'a> {
-    book: &'a KeyBook,
-    cancel: &'a AtomicBool,
-    keys: HashMap<PathBuf, Option<PhotoKey>>,
-    fulls: HashMap<PathBuf, Option<[u8; 32]>>,
-    searched: Searched,
-    most_keyed: usize,
-    stopped: Option<String>,
-}
+/// The files of one wanted size by their keys.
+type ByKey = HashMap<PhotoKey, Vec<PathBuf>>;
 
-impl Proof<'_> {
-    /// The key of `candidate`, from the book when the file is what it was, or `None` when
-    /// it cannot be read or the bound on reads is reached.
-    fn key(&mut self, candidate: &Candidate) -> Option<PhotoKey> {
-        if let Some(known) = self.book.get(&candidate.path)
-            && known.stamp == candidate.stamp
-        {
-            return Some(known.fingerprint.key);
-        }
-        if let Some(key) = self.keys.get(&candidate.path) {
-            return *key;
-        }
-        if self.searched.keyed >= self.most_keyed {
-            let most = self.most_keyed;
-            self.stopped
-                .get_or_insert_with(|| format!("more than {most} photos of one size to compare"));
-            return None;
-        }
-        self.searched.keyed += 1;
-        let key = PhotoKey::of(&candidate.path).ok();
-        self.keys.insert(candidate.path.clone(), key);
-        key
-    }
-
-    fn full(&mut self, candidate: &Candidate) -> Option<[u8; 32]> {
-        if let Some(known) = self.book.get(&candidate.path)
-            && known.stamp == candidate.stamp
-        {
-            return Some(known.fingerprint.full);
-        }
-        if let Some(full) = self.fulls.get(&candidate.path) {
-            return *full;
-        }
-        self.searched.hashed += 1;
-        let full = full_hash(&candidate.path, self.cancel).ok().flatten();
-        self.fulls.insert(candidate.path.clone(), full);
-        full
-    }
-
-    /// Whether a file of this size could not be read, so that it cannot be ruled out.
-    fn unreadable(&self, candidates: &[Candidate]) -> bool {
-        candidates
-            .iter()
-            .any(|c| matches!(self.keys.get(&c.path), Some(None)))
-    }
-}
-
-/// What one missing member came to.
+/// What one wanted member came to.
 enum Outcome {
+    /// The one file with its content that it can be.
     Found(PathBuf),
     Left(Left),
 }
 
+/// Finds the content of each of `wanted`. What was read stays in `readings`, so that a look
+/// that was cut short is not begun again by the next.
 fn resolve(
-    book: &mut KeyBook,
+    readings: &mut Readings,
     request: &Request,
     search: &Search,
-    wanted: &[(PathBuf, Known)],
-    present: &BTreeSet<PathBuf>,
+    wanted: &[Wanted],
     cancel: &AtomicBool,
-    report: &mut Report,
-) {
-    let mut proof = Proof {
-        book,
-        cancel,
-        keys: HashMap::new(),
-        fulls: HashMap::new(),
-        searched: search.searched.clone(),
-        most_keyed: request.bounds.keyed,
-        stopped: None,
-    };
-    let none: &[Candidate] = &[];
-    let mut outcomes: Vec<Outcome> = Vec::new();
-    for (_, known) in wanted {
-        let size = known.stamp.len;
-        let candidates = search.by_len.get(&size).map_or(none, Vec::as_slice);
-        outcomes.push(if let Some(why) = &search.stopped {
-            Outcome::Left(Left::Unsearched(why.clone()))
-        } else if search.unread.contains_key(&size) {
-            Outcome::Left(Left::Unsearched(
-                "a photo of the same size is online only or cannot be read".into(),
-            ))
-        } else {
-            let mut alike = Vec::new();
-            for candidate in candidates {
+    started: Instant,
+) -> Vec<Outcome> {
+    let mut stopped = search.stopped.clone();
+    let mut sizes: HashMap<u64, Result<ByKey, String>> = HashMap::new();
+    if stopped.is_none() {
+        let mut keyed = 0;
+        for (&size, paths) in &search.by_len {
+            if search.unread.contains(&size) {
+                continue;
+            }
+            let mut by_key = Ok(ByKey::new());
+            for path in paths {
                 if cancel.load(Ordering::Relaxed) {
+                    stopped = Some("stopped".into());
+                } else if readings.unread(path) {
+                    keyed += 1;
+                    if keyed > request.bounds.keyed {
+                        let most = request.bounds.keyed;
+                        stopped = Some(format!("more than {most} photos of one size to compare"));
+                    } else if started.elapsed() > request.bounds.time {
+                        let most = request.bounds.time.as_secs();
+                        stopped = Some(format!("more than {most} seconds"));
+                    }
+                }
+                if stopped.is_some() {
                     break;
                 }
-                if proof.key(candidate) == Some(known.fingerprint.key)
-                    && !present.contains(&candidate.path)
-                {
-                    alike.push(candidate);
-                    if alike.len() > MOST_ALIKE {
-                        break;
-                    }
+                match (readings.key(path), &mut by_key) {
+                    (Ok(key), Ok(by_key)) => by_key.entry(key).or_default().push(path.clone()),
+                    (Err(_), _) => by_key = Err(cannot_read(path)),
+                    _ => {}
                 }
             }
-            let mut proven = Vec::new();
-            if alike.len() <= MOST_ALIKE {
-                for candidate in alike.iter().copied() {
-                    if proof.full(candidate) == Some(known.fingerprint.full) {
-                        proven.push(candidate.path.clone());
-                    }
-                }
-            }
-            if cancel.load(Ordering::Relaxed) {
-                Outcome::Left(Left::Unsearched("stopped".into()))
-            } else if let Some(why) = proof.stopped.clone() {
-                Outcome::Left(Left::Unsearched(why))
-            } else if proof.unreadable(candidates) {
-                Outcome::Left(Left::Unsearched(
-                    "a photo of the same size cannot be read".into(),
-                ))
-            } else if alike.len() > MOST_ALIKE {
-                Outcome::Left(Left::Several(
-                    alike.iter().map(|c| c.path.clone()).collect(),
-                ))
-            } else {
-                match proven.len() {
-                    0 => Outcome::Left(Left::Nowhere),
-                    1 => Outcome::Found(proven.remove(0)),
-                    _ => Outcome::Left(Left::Several(proven)),
-                }
-            }
-        });
-    }
-    let stamps: HashMap<&Path, Stamp> = search
-        .by_len
-        .values()
-        .flatten()
-        .map(|c| (c.path.as_path(), c.stamp))
-        .collect();
-    // Two missing photos with one content cannot both be told from one file.
-    let mut shares: HashMap<[u8; 32], usize> = HashMap::new();
-    for ((_, known), outcome) in wanted.iter().zip(&outcomes) {
-        if matches!(outcome, Outcome::Found(_)) {
-            *shares.entry(known.fingerprint.full).or_default() += 1;
+            sizes.insert(size, by_key);
         }
     }
-    report.searched.keyed = proof.searched.keyed;
-    report.searched.hashed = proof.searched.hashed;
-    let mut learned = Vec::new();
-    for ((path, known), outcome) in wanted.iter().zip(outcomes) {
-        match outcome {
-            Outcome::Found(to) if shares[&known.fingerprint.full] > 1 => {
-                report.left.insert(path.clone(), Left::Several(vec![to]));
+    wanted
+        .iter()
+        .map(|wanted| {
+            if let Some(why) = &stopped {
+                return Outcome::Left(Left::Unsearched(why.clone()));
             }
-            Outcome::Found(to) => {
-                if let Some(stamp) = stamps.get(to.as_path()) {
-                    let volume = to.parent().and_then(volume_of);
-                    learned.push((
-                        to.clone(),
-                        Known {
-                            stamp: *stamp,
-                            fingerprint: known.fingerprint,
-                            volume,
-                            declined: false,
-                        },
-                    ));
-                }
-                report.repairs.push(Repair {
-                    from: path.clone(),
-                    to,
-                });
+            let size = wanted.known.stamp.len;
+            if search.unread.contains(&size) {
+                return Outcome::Left(Left::Unsearched(
+                    "a photo of the same size is online only".into(),
+                ));
             }
-            Outcome::Left(left) => {
-                report.left.insert(path.clone(), left);
-            }
-        }
-    }
-    for (path, known) in learned {
-        if let Err(e) = book.insert(&path, known) {
-            report.recording = Some(e.to_string());
-        }
-    }
+            let alike = match sizes.get(&size) {
+                Some(Err(why)) => return Outcome::Left(Left::Unsearched(why.clone())),
+                Some(Ok(by_key)) => by_key.get(&wanted.known.fingerprint.key),
+                None => None,
+            };
+            let alike = alike.map_or(&[][..], Vec::as_slice);
+            prove(readings, request, wanted, alike, cancel)
+        })
+        .collect()
 }
 
-/// What a pass over the members that are there recorded.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Learned {
-    pub recorded: usize,
-    /// Members of which nothing was recorded, and why.
-    pub skipped: Vec<(PathBuf, String)>,
-}
-
-/// Records what each of `paths` holds, unless the record is of the file as it is now. A photo
-/// edited in place gets a new record under its path, so it stays the same photo. Files that
-/// are online only, or larger than `LARGEST_HASHED`, are not read. Stops when `cancel` is set,
-/// with every record made so far on disk.
-pub fn learn(book: &mut KeyBook, paths: &[PathBuf], cancel: &AtomicBool) -> io::Result<Learned> {
-    let mut learned = Learned::default();
-    let mut volumes: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
-    for path in paths {
-        if cancel.load(Ordering::Relaxed) {
+/// Reads every byte of the files that agree with `wanted` at their ends.
+fn prove(
+    readings: &mut Readings,
+    request: &Request,
+    wanted: &Wanted,
+    alike: &[PathBuf],
+    cancel: &AtomicBool,
+) -> Outcome {
+    let has_content = |readings: &mut Readings, path: &Path| match readings.whole(path, cancel) {
+        Ok(Some(read)) => Ok(read == wanted.known.fingerprint),
+        Ok(None) => Err(Outcome::Left(Left::Unsearched("stopped".into()))),
+        Err(_) => Err(Outcome::Left(Left::Unsearched(cannot_read(path)))),
+    };
+    let mut proven = Vec::new();
+    for path in alike {
+        match has_content(readings, path) {
+            Ok(true) => proven.push(path.clone()),
+            Ok(false) => {}
+            Err(cut_short) => return cut_short,
+        }
+        if proven.len() == MOST_ALIKE {
             break;
         }
-        let skip = |learned: &mut Learned, why: &str| {
-            learned.skipped.push((path.clone(), why.to_owned()));
-        };
-        let meta = match fs::metadata(path) {
-            Ok(meta) => meta,
-            Err(e) => {
-                skip(&mut learned, &e.to_string());
+    }
+    let beside = |path: &PathBuf| request.albums[&wanted.member.album].contains(path);
+    let (members, mut others): (Vec<_>, Vec<_>) = proven.into_iter().partition(beside);
+    match (others.len(), members.into_iter().next()) {
+        (0, None) => Outcome::Left(Left::Nowhere),
+        (0, Some(member)) => Outcome::Left(Left::Twin(member)),
+        (1, _) => Outcome::Found(others.remove(0)),
+        _ => Outcome::Left(Left::Several(others)),
+    }
+}
+
+fn cannot_read(path: &Path) -> String {
+    format!("{} has the same size and cannot be read", path.display())
+}
+
+/// Turns what was found of each of `wanted` into repairs, records and reasons. Returns the
+/// members that were edited where they are, to be recorded anew.
+fn settle(
+    book: &mut KeyBook,
+    wanted: Vec<Wanted>,
+    outcomes: Vec<Outcome>,
+    mounts: &mut Mounts,
+    report: &mut Report,
+) -> Vec<(Membership, There)> {
+    // Two missing photos of an album with one content cannot both be told from one file.
+    let mut shares: HashMap<(AlbumId, [u8; 32]), usize> = HashMap::new();
+    let share = |member: &Membership, known: &Known| (member.album, known.fingerprint.full);
+    for (wanted, outcome) in wanted.iter().zip(&outcomes) {
+        if wanted.there.is_none() && matches!(outcome, Outcome::Found(_)) {
+            *shares
+                .entry(share(&wanted.member, &wanted.known))
+                .or_default() += 1;
+        }
+    }
+    let mut edited = Vec::new();
+    for (wanted, outcome) in wanted.into_iter().zip(outcomes) {
+        let Wanted {
+            member,
+            known,
+            there,
+        } = wanted;
+        let record = match (there, outcome) {
+            // Nothing else holds what it held.
+            (Some(there), Outcome::Left(Left::Nowhere)) => {
+                edited.push((member, there));
+                continue;
+            }
+            (Some(there), found) => {
+                let elsewhere = match found {
+                    Outcome::Found(at) | Outcome::Left(Left::Twin(at)) => at,
+                    Outcome::Left(Left::Several(mut at)) => at.remove(0),
+                    // Looked at again next time.
+                    Outcome::Left(_) => continue,
+                };
+                let path = member.path.clone();
+                let replaced = Replaced { path, elsewhere };
+                if !report.replaced.contains(&replaced) {
+                    report.replaced.push(replaced);
+                }
+                let unsure = Known {
+                    stamp: there.stamp,
+                    follow: Follow::Unsure,
+                    ..known
+                };
+                book.insert(&member, unsure)
+            }
+            (None, Outcome::Found(to)) if shares[&share(&member, &known)] > 1 => {
+                report.left.insert(member, Left::Shared(to));
+                continue;
+            }
+            (None, Outcome::Found(to)) => {
+                let moved = found_at(&to, known.fingerprint, mounts);
+                let new = Membership::new(member.album, &to);
+                report.repairs.push(Repair {
+                    album: member.album,
+                    from: member.path,
+                    to,
+                });
+                // Where it cannot be told what it is now, the next look records it.
+                moved.map_or(Ok(()), |moved| book.insert(&new, moved))
+            }
+            (None, Outcome::Left(left)) => {
+                report.left.insert(member, left);
                 continue;
             }
         };
-        if online_only(&meta) {
-            skip(&mut learned, "it is kept online and was not read");
-            continue;
+        if let Err(e) = record {
+            report.recording = Some(e.to_string());
         }
-        if meta.len() > LARGEST_HASHED {
-            skip(&mut learned, "it is too large to read whole");
-            continue;
-        }
-        let stamp = Stamp::of_metadata(&meta)?;
-        let volume = match path.parent() {
-            Some(dir) => volumes
-                .entry(dir.to_path_buf())
-                .or_insert_with(|| volume_of(dir))
-                .clone(),
-            None => None,
-        };
-        let fingerprint = match book.get(path) {
+    }
+    edited
+}
+
+fn found_at(to: &Path, fingerprint: Fingerprint, mounts: &mut Mounts) -> Option<Known> {
+    Some(Known {
+        stamp: Stamp::of(to).ok()?,
+        fingerprint,
+        volume: mounts.of(to.parent()?).ok()?,
+        follow: Follow::Yes,
+    })
+}
+
+/// Records what each of `members` holds, unless that is recorded already. Files that are
+/// online only, or larger than `LARGEST_HASHED`, are not read, and neither is one that
+/// changed since it was judged.
+fn learn(
+    book: &mut KeyBook,
+    members: &[(Membership, There)],
+    report: &mut Report,
+    cancel: &AtomicBool,
+) {
+    if let Err(e) = book.write_down() {
+        report.recording = Some(e.to_string());
+        return;
+    }
+    for (member, there) in members {
+        let (stamp, volume) = (there.stamp, there.volume.clone());
+        let fingerprint = match book.get(member) {
             Some(known) if known.stamp == stamp => {
-                if known.volume == volume && !known.declined {
+                if known.volume == volume && known.follow == Follow::Yes {
                     continue;
                 }
                 known.fingerprint
             }
-            _ => match Fingerprint::of(path, cancel) {
+            _ => match read_for_record(&mut book.readings, &member.path, there, cancel) {
                 Ok(Some(fingerprint)) => fingerprint,
                 Ok(None) => break,
-                Err(e) => {
-                    skip(&mut learned, &e.to_string());
+                Err(why) => {
+                    report.skipped.push((member.path.clone(), why));
                     continue;
                 }
             },
         };
-        if Stamp::of(path).ok() != Some(stamp) {
-            skip(&mut learned, "it changed while it was read");
-            continue;
+        let known = Known {
+            stamp,
+            fingerprint,
+            volume,
+            follow: Follow::Yes,
+        };
+        match book.insert(member, known) {
+            Ok(()) => report.recorded += 1,
+            Err(e) => {
+                report.recording = Some(e.to_string());
+                break;
+            }
         }
-        book.insert(
-            path,
-            Known {
-                stamp,
-                fingerprint,
-                volume,
-                declined: false,
-            },
-        )?;
-        learned.recorded += 1;
     }
-    Ok(learned)
+}
+
+fn read_for_record(
+    readings: &mut Readings,
+    path: &Path,
+    there: &There,
+    cancel: &AtomicBool,
+) -> Result<Option<Fingerprint>, String> {
+    if there.online {
+        return Err("it is kept online and was not read".into());
+    }
+    if there.stamp.len > LARGEST_HASHED {
+        return Err("it is too large to read whole".into());
+    }
+    let read = readings.whole(path, cancel).map_err(|e| e.to_string())?;
+    if Stamp::of(path).ok() != Some(there.stamp) {
+        return Err("it changed since it was looked at".into());
+    }
+    Ok(read)
 }
 
 #[cfg(test)]
@@ -670,6 +858,15 @@ mod tests {
     }
 
     const LEN: usize = 300 << 10;
+    const ALBUM: AlbumId = AlbumId(1);
+
+    fn of(path: &Path) -> Membership {
+        Membership::new(ALBUM, path)
+    }
+
+    fn left<'a>(report: &'a Report, path: &Path) -> &'a Left {
+        &report.left[&of(path)]
+    }
 
     struct World {
         folder: Folder,
@@ -714,9 +911,8 @@ mod tests {
         }
 
         fn record(&mut self, paths: &[&PathBuf]) {
-            let paths: Vec<PathBuf> = paths.iter().map(|p| (*p).clone()).collect();
-            let learned = learn(&mut self.book, &paths, &self.no).unwrap();
-            assert!(learned.skipped.is_empty(), "{:?}", learned.skipped);
+            let skipped = self.look(&self.request(paths)).skipped;
+            assert!(skipped.is_empty(), "{skipped:?}");
         }
 
         fn request(&self, members: &[&PathBuf]) -> Request {
@@ -725,13 +921,13 @@ mod tests {
                     path: self.root.clone(),
                     subfolders: true,
                 }],
-                albums: vec![members.iter().map(|p| (*p).clone()).collect()],
+                albums: BTreeMap::from([(ALBUM, members.iter().map(|p| (*p).clone()).collect())]),
                 ..Request::default()
             }
         }
 
         fn look(&mut self, request: &Request) -> Report {
-            look(&mut self.book, request, &self.no).report
+            look(&mut self.book, request, &self.no)
         }
     }
 
@@ -774,8 +970,8 @@ mod tests {
         assert_eq!(repairs(&report), [(one.clone(), w.at("b/deep/one.arw"))]);
         let new = w.at("b/deep/one.arw");
         assert_eq!(
-            w.book.get(&new).map(|k| k.fingerprint),
-            w.book.get(&one).map(|k| k.fingerprint),
+            w.book.get(&of(&new)).map(|k| k.fingerprint),
+            w.book.get(&of(&one)).map(|k| k.fingerprint),
             "the next move is found from the new path too"
         );
         fs::rename(&new, w.at("c.arw")).unwrap();
@@ -811,8 +1007,8 @@ mod tests {
         let report = w.look(&w.request(&[&one]));
         assert!(report.repairs.is_empty());
         assert_eq!(
-            report.left[&one],
-            Left::Several(vec![w.at("b/one.arw"), w.at("c/one-again.arw")])
+            left(&report, &one),
+            &Left::Several(vec![w.at("b/one.arw"), w.at("c/one-again.arw")])
         );
     }
 
@@ -827,7 +1023,7 @@ mod tests {
         fs::remove_file(&one).unwrap();
         let report = w.look(&w.request(&[&one, &copy]));
         assert!(report.repairs.is_empty());
-        assert_eq!(report.left[&one], Left::Nowhere);
+        assert_eq!(left(&report, &one), &Left::Twin(copy.clone()));
         fs::create_dir_all(w.at("c")).unwrap();
         fs::copy(&copy, w.at("c/moved.arw")).unwrap();
         let report = w.look(&w.request(&[&one, &copy]));
@@ -847,7 +1043,9 @@ mod tests {
         let report = w.look(&w.request(&[&first, &second]));
         assert!(report.repairs.is_empty());
         assert_eq!(report.left.len(), 2);
-        assert!(matches!(report.left[&first], Left::Several(_)));
+        for gone in [&first, &second] {
+            assert_eq!(left(&report, gone), &Left::Shared(w.at("b/only.arw")));
+        }
     }
 
     #[test]
@@ -862,10 +1060,10 @@ mod tests {
         fs::remove_file(&one).unwrap();
         let report = w.look(&w.request(&[&one]));
         assert!(report.repairs.is_empty());
-        assert_eq!(report.left[&one], Left::Nowhere);
+        assert_eq!(left(&report, &one), &Left::Nowhere);
         assert_eq!(
             PhotoKey::of(&w.at("b/retouched.dng")).unwrap(),
-            w.book.get(&one).unwrap().fingerprint.key,
+            w.book.get(&of(&one)).unwrap().fingerprint.key,
             "only the full hash tells them apart"
         );
         let found = w.photo_of("c/original-back.dng", &original);
@@ -882,7 +1080,7 @@ mod tests {
         w.record(&[&one]);
         fs::remove_file(&one).unwrap();
         let report = w.look(&w.request(&[&one]));
-        assert_eq!(report.left[&one], Left::Nowhere);
+        assert_eq!(left(&report, &one), &Left::Nowhere);
         assert_eq!(report.searched.keyed, 2, "both were read, nothing else was");
         assert_eq!(report.searched.hashed, 0);
     }
@@ -909,17 +1107,13 @@ mod tests {
         let drive = w.at("drive");
         let one = w.photo("drive/trip/one.arw", 1);
         w.record(&[&one]);
-        let known = w.book.get(&one).unwrap().clone();
+        let known = w.book.get(&of(&one)).unwrap().clone();
         // As recorded while the drive was mounted there.
-        w.book
-            .insert(
-                &one,
-                Known {
-                    volume: Some(drive.clone()),
-                    ..known
-                },
-            )
-            .unwrap();
+        let volume = Some(Volume {
+            mount: drive.clone(),
+            id: Some([1; 16]),
+        });
+        w.book.insert(&of(&one), Known { volume, ..known }).unwrap();
         fs::create_dir_all(w.at("elsewhere")).unwrap();
         fs::rename(&one, w.at("elsewhere/one-copy.arw")).unwrap();
         fs::remove_dir(w.at("drive/trip")).unwrap();
@@ -936,11 +1130,8 @@ mod tests {
         fs::create_dir_all(w.at("drive/trip")).unwrap();
         fs::rename(w.at("elsewhere/one-copy.arw"), &one).unwrap();
         let report = w.look(&w.request(&[&one]));
-        assert_eq!(
-            report,
-            Report::default(),
-            "the drive is back, so is the photo"
-        );
+        assert_eq!((report.unjudged, report.left.len()), (0, 0));
+        assert_eq!((report.repairs, report.replaced), (vec![], vec![]));
     }
 
     #[test]
@@ -958,18 +1149,21 @@ mod tests {
         let folder = Folder::new("relocate-mounted");
         let (mut book, _) = KeyBook::open(&folder.0.join("keys.log")).unwrap();
         let no = AtomicBool::new(false);
-        learn(&mut book, std::slice::from_ref(&one), &no).unwrap();
-        assert_eq!(book.get(&one).unwrap().volume.as_deref(), Some(shm));
-        fs::rename(root.join("a"), root.join("b")).unwrap();
         let request = Request {
             roots: vec![Root {
                 path: root.clone(),
                 subfolders: true,
             }],
-            albums: vec![BTreeSet::from([one.clone()])],
+            albums: BTreeMap::from([(ALBUM, BTreeSet::from([one.clone()]))]),
             ..Request::default()
         };
-        let report = look(&mut book, &request, &no).report;
+        look(&mut book, &request, &no);
+        assert_eq!(
+            book.get(&of(&one)).unwrap().volume.as_ref().unwrap().mount,
+            shm
+        );
+        fs::rename(root.join("a"), root.join("b")).unwrap();
+        let report = look(&mut book, &request, &no);
         let _ = fs::remove_dir_all(&base);
         assert_eq!(repairs(&report), [(one, root.join("b/one.arw"))]);
     }
@@ -996,7 +1190,9 @@ mod tests {
         assert_eq!(report.unjudged, 1);
         fs::create_dir_all(w.at("a")).unwrap();
         fs::write(&one, bytes(1, LEN)).unwrap();
-        assert_eq!(w.look(&request), Report::default());
+        let report = w.look(&request);
+        assert_eq!((report.unjudged, report.left.len()), (0, 0));
+        assert_eq!((report.repairs, report.replaced), (vec![], vec![]));
     }
 
     #[test]
@@ -1017,7 +1213,7 @@ mod tests {
         let mut w = World::new("relocate-edited");
         let one = w.photo("a/one.arw", 1);
         w.record(&[&one]);
-        let before = w.book.get(&one).unwrap().fingerprint;
+        let before = w.book.get(&of(&one)).unwrap().fingerprint;
         let edited = bytes(9, LEN);
         fs::write(&one, &edited).unwrap();
         let later = SystemTime::now() + Duration::from_secs(60);
@@ -1028,9 +1224,9 @@ mod tests {
             .set_modified(later)
             .unwrap();
         let report = w.look(&w.request(&[&one]));
-        assert_eq!(report, Report::default(), "the same path is the same photo");
-        w.record(&[&one]);
-        assert_ne!(w.book.get(&one).unwrap().fingerprint, before);
+        assert_eq!((report.repairs, report.left.len()), (vec![], 0));
+        assert_eq!(report.replaced, [], "nothing else holds what it held");
+        assert_ne!(w.book.get(&of(&one)).unwrap().fingerprint, before);
         fs::rename(w.at("a"), w.at("b")).unwrap();
         let report = w.look(&w.request(&[&one]));
         assert_eq!(repairs(&report), [(one, w.at("b/one.arw"))]);
@@ -1040,11 +1236,13 @@ mod tests {
     fn recording_a_photo_that_has_not_changed_reads_nothing() {
         let mut w = World::new("relocate-unchanged");
         let one = w.photo("a/one.arw", 1);
-        let paths = [one.clone()];
-        assert_eq!(learn(&mut w.book, &paths, &w.no).unwrap().recorded, 1);
-        assert_eq!(learn(&mut w.book, &paths, &w.no).unwrap().recorded, 0);
+        let request = w.request(&[&one]);
+        assert_eq!(w.look(&request).recorded, 1);
+        let read = (w.book.readings.keyed, w.book.readings.hashed);
+        assert_eq!(w.look(&request).recorded, 0);
+        assert_eq!((w.book.readings.keyed, w.book.readings.hashed), read);
         let (book, _) = KeyBook::open(&w.folder.0.join("data/keys.log")).unwrap();
-        assert!(book.get(&one).is_some(), "it is on disk");
+        assert!(book.get(&of(&one)).is_some(), "it is on disk");
     }
 
     #[test]
@@ -1057,8 +1255,8 @@ mod tests {
         let report = w.look(&w.request(&[&one]));
         assert!(report.repairs.is_empty());
         assert_eq!(
-            report.left[&one],
-            Left::NotRecorded {
+            left(&report, &one),
+            &Left::NotRecorded {
                 same_name: vec![w.at("b/ONE.ARW")]
             }
         );
@@ -1114,9 +1312,10 @@ mod tests {
             for n in 0..300 {
                 w.photo_of(&format!("filler/{n}.txt"), b"x");
             }
+            w.reopen();
             let report = w.look(&request);
             assert!(report.repairs.is_empty(), "{name}");
-            let Some(Left::Unsearched(why)) = report.left.get(&one) else {
+            let Some(Left::Unsearched(why)) = report.left.get(&of(&one)) else {
                 panic!("{name}: {report:?}");
             };
             assert!(why.contains("more than"), "{name}: {why}");
@@ -1131,7 +1330,7 @@ mod tests {
         fs::rename(&one, w.at("moved.arw")).unwrap();
         let request = w.request(&[&one]);
         let yes = AtomicBool::new(true);
-        let report = look(&mut w.book, &request, &yes).report;
+        let report = look(&mut w.book, &request, &yes);
         assert!(report.repairs.is_empty());
         assert_eq!(
             fs::read(w.at("moved.arw")).unwrap(),
@@ -1162,7 +1361,7 @@ mod tests {
         }
         assert_eq!(repairs(&report), [(one.clone(), w.at("b.arw"))]);
         assert!(stopped.repairs.is_empty());
-        let Some(Left::Unsearched(why)) = stopped.left.get(&one) else {
+        let Some(Left::Unsearched(why)) = stopped.left.get(&of(&one)) else {
             panic!("{stopped:?}");
         };
         assert!(why.contains("closed"), "{why}");
@@ -1185,12 +1384,11 @@ mod tests {
         fs::rename(&one, w.at("c.arw")).unwrap();
         let report = w.look(&w.request(&[&one]));
         assert!(report.repairs.is_empty());
-        assert!(matches!(report.left[&one], Left::Unsearched(_)));
+        assert!(matches!(left(&report, &one), Left::Unsearched(_)));
         assert_eq!(report.searched.keyed, 0, "it was not opened");
-        let learned = learn(&mut w.book, std::slice::from_ref(&stand_in), &w.no).unwrap();
-        assert_eq!(learned.recorded, 0);
-        assert_eq!(learned.skipped.len(), 1);
-        assert!(w.book.get(&stand_in).is_none());
+        let report = w.look(&w.request(&[&stand_in]));
+        assert_eq!((report.recorded, report.skipped.len()), (0, 1));
+        assert!(w.book.get(&of(&stand_in)).is_none());
     }
 
     #[test]
@@ -1221,7 +1419,7 @@ mod tests {
         fs::remove_file(&jpeg).unwrap();
         let report = w.look(&w.request(&[&raw, &jpeg]));
         assert_eq!(repairs(&report), [(raw, w.at("b/IMG_1.arw"))]);
-        assert_eq!(report.left[&jpeg], Left::Nowhere);
+        assert_eq!(left(&report, &jpeg), &Left::Nowhere);
     }
 
     #[test]
@@ -1247,20 +1445,16 @@ mod tests {
         let one = w.photo("a/one.arw", 1);
         w.record(&[&one]);
         fs::rename(w.at("a"), w.at("b")).unwrap();
-        let mut request = w.request(&[&one]);
-        request.declined.insert(one.clone());
+        w.book.decline(&[of(&one)]).unwrap();
+        let request = w.request(&[&one]);
         let report = w.look(&request);
         assert!(report.repairs.is_empty());
-        assert_eq!(report.left[&one], Left::Declined);
+        assert_eq!(left(&report, &one), &Left::Declined);
         assert_eq!(report.searched, Searched::default());
 
         w.reopen();
-        let request = w.request(&[&one]);
-        assert_eq!(
-            w.look(&request).left[&one],
-            Left::Declined,
-            "after a restart"
-        );
+        let report = w.look(&request);
+        assert_eq!(left(&report, &one), &Left::Declined, "after a restart");
 
         fs::rename(w.at("b"), w.at("a")).unwrap();
         w.record(&[&one]);
@@ -1299,7 +1493,7 @@ mod tests {
         fs::copy(w.at(".cache/one.arw"), w.at("a/one.txt")).unwrap();
         let report = w.look(&w.request(&[&one]));
         assert!(report.repairs.is_empty());
-        assert_eq!(report.left[&one], Left::Nowhere);
+        assert_eq!(left(&report, &one), &Left::Nowhere);
     }
 
     #[test]
@@ -1321,5 +1515,627 @@ mod tests {
         assert_eq!(report.searched.keyed, 1);
         assert!(took < Duration::from_secs(30), "{took:?}");
         eprintln!("searched 10,001 files in {took:?}");
+    }
+
+    /// Runs the calling test again where it may mount drives, and says whether this is that
+    /// run. Where the system does not allow it, the test does nothing.
+    fn may_mount(test: &str) -> bool {
+        if std::env::var_os("CREMA_TEST_MAY_MOUNT").is_some() {
+            return true;
+        }
+        let apart = |args: &[&str]| {
+            std::process::Command::new("unshare")
+                .arg("-Urm")
+                .args(args)
+                .env("CREMA_TEST_MAY_MOUNT", "1")
+                .output()
+        };
+        if !apart(&["true"]).is_ok_and(|out| out.status.success()) {
+            eprintln!("skipped: {test} may not mount a drive here");
+            return false;
+        }
+        let me = std::env::current_exe().unwrap();
+        let name = format!("relocate::tests::{test}");
+        let out = apart(&[me.to_str().unwrap(), "--exact", &name, "--nocapture"]).unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(
+            out.status.success() && said.contains("1 passed"),
+            "{said}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        false
+    }
+
+    fn run(command: &str, args: &[&dyn AsRef<std::ffi::OsStr>]) {
+        let mut command = std::process::Command::new(command);
+        assert!(command.args(args).status().unwrap().success());
+    }
+
+    fn mount(at: &Path) {
+        run("mount", &[&"-t", &"tmpfs", &"tmpfs", &at]);
+    }
+
+    fn unmount(at: &Path) {
+        run("umount", &[&at]);
+    }
+
+    #[test]
+    fn another_drive_in_the_place_of_the_one_a_photo_is_on_changes_nothing() {
+        if !may_mount("another_drive_in_the_place_of_the_one_a_photo_is_on_changes_nothing") {
+            return;
+        }
+        let mut w = World::new("relocate-cards");
+        let card = w.at("card");
+        fs::create_dir_all(&card).unwrap();
+        mount(&card);
+        let one = w.photo("card/DCIM/1.arw", 1);
+        let two = w.photo("card/DCIM/2.arw", 2);
+        w.record(&[&one, &two]);
+        let recorded = w.book.get(&of(&two)).cloned();
+        w.photo("backup/one.arw", 1);
+        let request = w.request(&[&one, &two]);
+        unmount(&card);
+        assert_eq!(w.look(&request).unjudged, 2, "the card is away");
+        mount(&card);
+        w.photo("card/DCIM/2.arw", 7);
+        w.photo("card/DCIM/two.arw", 2);
+        for _ in 0..2 {
+            let report = w.look(&request);
+            assert_eq!(report.unjudged, 2, "neither missing nor edited");
+            assert_eq!((report.repairs, report.replaced), (vec![], vec![]));
+            assert_eq!(report.recorded, 0);
+        }
+        assert_eq!(w.book.get(&of(&two)).cloned(), recorded);
+        unmount(&card);
+    }
+
+    #[test]
+    fn a_library_copied_to_a_new_drive_at_the_same_place_is_followed_there() {
+        if !may_mount("a_library_copied_to_a_new_drive_at_the_same_place_is_followed_there") {
+            return;
+        }
+        let mut w = World::new("relocate-new-drive");
+        let disk = w.at("disk");
+        fs::create_dir_all(&disk).unwrap();
+        mount(&disk);
+        let one = w.photo("disk/a/one.arw", 1);
+        w.record(&[&one]);
+        unmount(&disk);
+        mount(&disk);
+        w.photo("disk/a/one.arw", 1);
+        w.record(&[&one]);
+        fs::rename(w.at("disk/a"), w.at("disk/b")).unwrap();
+        let report = w.look(&w.request(&[&one]));
+        assert_eq!(repairs(&report), [(one, w.at("disk/b/one.arw"))]);
+        unmount(&disk);
+    }
+
+    #[test]
+    fn a_folder_of_the_same_disk_mounted_elsewhere_is_away_when_it_is_not_mounted() {
+        if !may_mount("a_folder_of_the_same_disk_mounted_elsewhere_is_away_when_it_is_not_mounted")
+        {
+            return;
+        }
+        let mut w = World::new("relocate-bind");
+        let (store, share) = (w.folder.0.join("store"), w.at("share"));
+        fs::create_dir_all(&store).unwrap();
+        fs::create_dir_all(&share).unwrap();
+        run("mount", &[&"--bind", &store, &share]);
+        let one = w.photo("share/one.arw", 1);
+        w.record(&[&one]);
+        w.photo("backup/one.arw", 1);
+        unmount(&share);
+        let report = w.look(&w.request(&[&one]));
+        assert_eq!((report.repairs, report.unjudged), (vec![], 1));
+    }
+
+    #[test]
+    fn a_drive_mounted_over_the_folder_of_a_photo_hides_it_and_does_not_move_it() {
+        if !may_mount("a_drive_mounted_over_the_folder_of_a_photo_hides_it_and_does_not_move_it") {
+            return;
+        }
+        let mut w = World::new("relocate-hidden-under");
+        let one = w.photo("a/one.arw", 1);
+        w.record(&[&one]);
+        w.photo("backup/one.arw", 1);
+        mount(&w.at("a"));
+        let report = w.look(&w.request(&[&one]));
+        assert_eq!((report.repairs, report.unjudged), (vec![], 1));
+        unmount(&w.at("a"));
+        assert_eq!(w.look(&w.request(&[&one])), Report::default());
+    }
+
+    #[test]
+    fn a_new_photo_under_the_name_of_one_that_moved_is_never_taken_for_it() {
+        let mut w = World::new("relocate-name-taken");
+        let one = w.photo("inbox/1.arw", 1);
+        let request = w.request(&[&one]);
+        w.record(&[&one]);
+        fs::create_dir_all(w.at("archive")).unwrap();
+        fs::rename(&one, w.at("archive/first.arw")).unwrap();
+        w.photo("inbox/1.arw", 2);
+        let report = w.look(&request);
+        let elsewhere = w.at("archive/first.arw");
+        let path = one.clone();
+        assert_eq!(report.replaced, [Replaced { path, elsewhere }]);
+        assert_eq!((report.repairs, report.left.len()), (vec![], 0));
+        w.reopen();
+        let report = w.look(&request);
+        assert_eq!(report, Report::default());
+        fs::rename(&one, w.at("archive/second.arw")).unwrap();
+        let report = w.look(&request);
+        assert_eq!(report.repairs, [], "neither photo is guessed to be the one");
+        assert_eq!(left(&report, &one), &Left::Unsure);
+        fs::rename(w.at("archive/first.arw"), &one).unwrap();
+        w.look(&request);
+        fs::rename(w.at("inbox"), w.at("outbox")).unwrap();
+        let report = w.look(&request);
+        assert_eq!(repairs(&report), [(one, w.at("outbox/1.arw"))]);
+    }
+
+    #[test]
+    fn a_photo_whose_time_alone_changed_is_the_photo_it_was_beside_any_copy() {
+        let mut w = World::new("relocate-touched");
+        let one = w.photo("a/one.arw", 1);
+        w.photo("b/copy.arw", 1);
+        let request = w.request(&[&one]);
+        w.record(&[&one]);
+        let later = SystemTime::now() + Duration::from_secs(60);
+        let file = File::options().write(true).open(&one).unwrap();
+        file.set_modified(later).unwrap();
+        let report = w.look(&request);
+        assert_eq!((report.replaced, report.recorded), (vec![], 1));
+    }
+
+    #[test]
+    fn a_file_with_an_old_record_is_read_and_not_believed() {
+        let mut w = World::new("relocate-old-record");
+        let one = w.photo("a/one.dng", 1);
+        let twin = w.photo("b/twin.dng", 1);
+        let when = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let put_back = || {
+            let file = File::options().write(true).open(&twin).unwrap();
+            file.set_modified(when).unwrap();
+        };
+        put_back();
+        w.record(&[&one, &twin]);
+        // The twin left its album, and a tool that keeps the time wrote another picture.
+        fs::write(&twin, bytes(7, LEN)).unwrap();
+        put_back();
+        fs::remove_file(&one).unwrap();
+        for _ in 0..2 {
+            let report = w.look(&w.request(&[&one]));
+            assert_eq!(
+                (report.repairs.len(), left(&report, &one)),
+                (0, &Left::Nowhere)
+            );
+            w.reopen();
+        }
+    }
+
+    #[test]
+    fn a_file_of_the_same_size_that_cannot_be_read_stops_a_repair() {
+        let mut w = World::new("relocate-unreadable");
+        let one = w.photo("a/one.arw", 1);
+        w.record(&[&one]);
+        fs::rename(&one, w.at("a/moved.arw")).unwrap();
+        let locked = w.photo("b/locked.arw", 3);
+        fs::set_permissions(&locked, PermissionsExt::from_mode(0o000)).unwrap();
+        if File::open(&locked).is_ok() {
+            return;
+        }
+        let report = w.look(&w.request(&[&one]));
+        assert_eq!(report.repairs, [], "it may be the photo too");
+        assert!(matches!(left(&report, &one), Left::Unsearched(why) if why.contains("locked.arw")));
+        fs::set_permissions(&locked, PermissionsExt::from_mode(0o600)).unwrap();
+        assert_eq!(w.look(&w.request(&[&one])).repairs.len(), 1);
+    }
+
+    #[test]
+    fn what_one_look_read_the_next_one_does_not_read_again() {
+        let mut w = World::new("relocate-again");
+        let one = w.photo("a/one.arw", 1);
+        w.record(&[&one]);
+        fs::remove_file(&one).unwrap();
+        for n in 0..50 {
+            w.photo(&format!("many/{n}.arw"), n + 2);
+        }
+        let mut twin = bytes(1, LEN);
+        twin[LEN / 2] ^= 1;
+        w.photo_of("many/twin.arw", &twin);
+        let request = w.request(&[&one]);
+        let first = w.look(&request).searched;
+        assert_eq!((first.keyed, first.hashed), (51, 1));
+        let second = w.look(&request).searched;
+        assert_eq!((second.keyed, second.hashed), (0, 0));
+        assert_eq!(second.files, first.files, "it did look");
+    }
+
+    #[test]
+    fn a_search_out_of_time_reads_nothing_more_and_repairs_nothing() {
+        let mut w = World::new("relocate-time");
+        let one = w.photo("a/one.arw", 1);
+        w.record(&[&one]);
+        fs::rename(&one, w.at("a/moved.arw")).unwrap();
+        let mut request = w.request(&[&one]);
+        request.bounds.time = Duration::ZERO;
+        let report = w.look(&request);
+        assert_eq!((report.repairs.len(), report.searched.keyed), (0, 0));
+        assert!(matches!(left(&report, &one), Left::Unsearched(_)));
+    }
+
+    #[test]
+    fn a_photo_of_another_album_can_be_the_one_that_moved() {
+        let mut w = World::new("relocate-two-albums");
+        let old = w.photo("trip/one.arw", 1);
+        w.record(&[&old]);
+        fs::rename(w.at("trip"), w.at("trip-2024")).unwrap();
+        let new = w.at("trip-2024/one.arw");
+        let mut request = w.request(&[&old]);
+        let other = BTreeSet::from([new.clone()]);
+        request.albums.insert(AlbumId(2), other);
+        assert_eq!(repairs(&w.look(&request)), [(old, new)]);
+    }
+
+    #[test]
+    fn a_declined_photo_is_followed_again_once_it_is_back_but_a_new_one_of_its_name_is_not() {
+        let mut w = World::new("relocate-back");
+        let one = w.photo("a/one.arw", 1);
+        w.record(&[&one]);
+        w.book.decline(&[of(&one)]).unwrap();
+        let request = w.request(&[&one]);
+        for content in [bytes(2, LEN), bytes(2, LEN + 1)] {
+            fs::write(&one, content).unwrap();
+            let report = w.look(&request);
+            assert_eq!((report.replaced, report.recorded), (vec![], 0));
+            assert_eq!(w.book.get(&of(&one)).unwrap().follow, Follow::Declined);
+        }
+        fs::rename(&one, w.at("a/new.arw")).unwrap();
+        assert_eq!(left(&w.look(&request), &one), &Left::Declined);
+        w.photo("a/one.arw", 1);
+        assert_eq!(w.look(&request).recorded, 1);
+        assert_eq!(w.book.get(&of(&one)).unwrap().follow, Follow::Yes);
+    }
+
+    #[test]
+    fn a_photo_put_in_an_album_under_a_name_used_before_is_followed_there_alone() {
+        let mut w = World::new("relocate-chosen");
+        let one = w.photo("a/one.arw", 1);
+        let second = AlbumId(2);
+        let mut request = w.request(&[&one]);
+        let members = request.albums[&ALBUM].clone();
+        request.albums.insert(second, members);
+        w.look(&request);
+        fs::rename(&one, w.at("a/first.arw")).unwrap();
+        w.photo("a/one.arw", 2);
+        let report = w.look(&request);
+        assert_eq!(report.replaced.len(), 1, "told once for both albums");
+        w.book.choose(&[Membership::new(second, &one)]).unwrap();
+        w.reopen();
+        assert_eq!(w.look(&request).recorded, 1);
+        fs::rename(&one, w.at("a/second.arw")).unwrap();
+        let report = w.look(&request);
+        let to = w.at("a/second.arw");
+        let from = one.clone();
+        let album = second;
+        assert_eq!(report.repairs, [Repair { album, from, to }]);
+        assert_eq!(left(&report, &one), &Left::Unsure);
+    }
+
+    #[test]
+    fn a_photo_of_an_album_outside_the_library_is_found_in_its_own_folder() {
+        let mut w = World::new("relocate-own-folder");
+        let outside = fs::canonicalize(&w.folder.0).unwrap().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let one = outside.join("one.arw");
+        fs::write(&one, bytes(1, LEN)).unwrap();
+        w.record(&[&one]);
+        fs::rename(&one, outside.join("renamed.arw")).unwrap();
+        let report = w.look(&w.request(&[&one]));
+        assert_eq!(repairs(&report), [(one, outside.join("renamed.arw"))]);
+    }
+
+    #[test]
+    fn a_new_member_is_recorded_before_the_search_so_that_no_search_keeps_it_from_that() {
+        let mut w = World::new("relocate-record-first");
+        let gone = w.photo("a/gone.arw", 1);
+        let new = w.photo("a/new.arw", 2);
+        w.record(&[&gone]);
+        fs::remove_file(&gone).unwrap();
+        let mut request = w.request(&[&gone, &new]);
+        request.bounds.folders = 0;
+        let report = w.look(&request);
+        assert!(matches!(left(&report, &gone), Left::Unsearched(_)));
+        assert_eq!(report.recorded, 1);
+        assert!(w.book.get(&of(&new)).is_some());
+    }
+
+    #[test]
+    fn a_photo_of_which_only_the_capitals_changed_is_followed_where_drives_ignore_them() {
+        if !may_mount(
+            "a_photo_of_which_only_the_capitals_changed_is_followed_where_drives_ignore_them",
+        ) {
+            return;
+        }
+        let mut w = World::new("relocate-capitals");
+        let drive = w.at("drive");
+        fs::create_dir_all(&drive).unwrap();
+        let mounted = std::process::Command::new("mount")
+            .args(["-t", "tmpfs", "-o", "casefold", "tmpfs"])
+            .arg(&drive)
+            .status();
+        if !mounted.is_ok_and(|status| status.success()) {
+            eprintln!("skipped: no drive here ignores capitals");
+            return;
+        }
+        fs::create_dir_all(w.at("drive/a")).unwrap();
+        run("chattr", &[&"+F", &w.at("drive/a")]);
+        let one = w.photo("drive/a/one.arw", 1);
+        let two = w.photo("drive/a/two.arw", 2);
+        w.record(&[&one, &two]);
+        // This kind of drive keeps the old name unless the photo goes over another one.
+        fs::rename(&one, w.at("drive/a/other")).unwrap();
+        fs::rename(w.at("drive/a/other"), w.at("drive/a/One.ARW")).unwrap();
+        assert!(one.is_file(), "the old name still opens it");
+        let report = w.look(&w.request(&[&one, &two]));
+        let new = w.at("drive/a/One.ARW");
+        let known = w.book.get(&of(&new)).cloned();
+        unmount(&drive);
+        assert_eq!(repairs(&report), [(one, new)]);
+        assert_eq!(known.unwrap().follow, Follow::Yes);
+    }
+
+    #[test]
+    fn a_new_photo_under_a_name_is_followed_once_what_was_there_is_on_no_drive_that_is_in() {
+        let mut w = World::new("relocate-edited-or-new");
+        let one = w.photo("inbox/1.arw", 1);
+        w.record(&[&one]);
+        fs::remove_file(&one).unwrap();
+        w.photo("inbox/1.arw", 2);
+        let request = w.request(&[&one]);
+        let report = w.look(&request);
+        assert_eq!((report.replaced, report.recorded), (vec![], 1));
+        fs::rename(&one, w.at("inbox/second.arw")).unwrap();
+        w.photo("drive/first.arw", 1);
+        let report = w.look(&request);
+        assert_eq!(repairs(&report), [(one, w.at("inbox/second.arw"))]);
+    }
+
+    #[test]
+    fn a_photo_on_another_drive_is_the_recorded_one_only_when_its_content_is() {
+        let mut w = World::new("relocate-other-drive");
+        let one = w.photo("a/one.arw", 1);
+        w.record(&[&one]);
+        let was = w.book.get(&of(&one)).unwrap().clone();
+        let other = Known {
+            volume: Some(Volume {
+                mount: w.at("a"),
+                id: Some([1; 16]),
+            }),
+            ..was.clone()
+        };
+        let mut middle = bytes(1, LEN);
+        middle[LEN / 2] ^= 1;
+        let hour = Duration::from_secs(3600);
+        let time = fs::metadata(&one).unwrap().modified().unwrap();
+        for (content, time, unjudged) in [
+            (bytes(2, LEN), time, 1),
+            (middle, time + hour, 1),
+            (bytes(1, LEN), time + hour, 0),
+            (bytes(1, LEN), time, 0),
+        ] {
+            w.book.insert(&of(&one), other.clone()).unwrap();
+            fs::write(&one, content).unwrap();
+            let file = File::options().write(true).open(&one).unwrap();
+            file.set_modified(time).unwrap();
+            let report = w.look(&w.request(&[&one]));
+            assert_eq!(report.unjudged, unjudged);
+            assert_eq!(report.recorded, 1 - unjudged);
+            let on = if unjudged == 0 { &was } else { &other };
+            assert_eq!(w.book.get(&of(&one)).unwrap().volume, on.volume);
+        }
+        assert_eq!(w.book.get(&of(&one)).unwrap().fingerprint, was.fingerprint);
+    }
+
+    #[test]
+    fn a_photo_in_a_folder_that_may_not_be_entered_is_not_missing() {
+        let mut w = World::new("relocate-locked");
+        let one = w.photo("a/one.arw", 1);
+        w.record(&[&one]);
+        w.photo("b/copy.arw", 1);
+        let rights = |mode| fs::Permissions::from_mode(mode);
+        fs::set_permissions(w.at("a"), rights(0o000)).unwrap();
+        // The rights of the superuser open it all the same.
+        let open = fs::read_dir(w.at("a")).is_ok();
+        let report = w.look(&w.request(&[&one]));
+        fs::set_permissions(w.at("a"), rights(0o755)).unwrap();
+        assert_eq!((report.repairs, report.left.len()), (vec![], 0));
+        assert_eq!(report.unjudged, usize::from(!open));
+    }
+
+    #[test]
+    fn a_file_over_the_limit_is_not_read_whole_to_be_recorded() {
+        let mut w = World::new("relocate-large");
+        let one = w.photo("a/one.arw", 1);
+        let file = File::options().write(true).open(&one).unwrap();
+        file.set_len(LARGEST_HASHED + 1).unwrap();
+        let report = w.look(&w.request(&[&one]));
+        assert_eq!((report.recorded, report.skipped.len()), (0, 1));
+        assert!(report.skipped[0].1.contains("too large"));
+    }
+
+    #[test]
+    fn a_file_that_changed_after_it_was_judged_is_not_recorded_as_the_photo() {
+        let mut w = World::new("relocate-late-change");
+        let one = w.photo("a/one.arw", 1);
+        w.record(&[&one]);
+        let before = w.book.get(&of(&one)).cloned();
+        fs::write(&one, bytes(2, LEN + 1)).unwrap();
+        let standing = standing(&one, &[w.root.clone()], &mut Mounts::now());
+        let Standing::There(there) = standing else {
+            panic!()
+        };
+        fs::write(&one, bytes(3, LEN + 2)).unwrap();
+        let mut report = Report::default();
+        learn(&mut w.book, &[(of(&one), there)], &mut report, &w.no);
+        assert_eq!((report.recorded, report.skipped.len()), (0, 1));
+        assert_eq!(w.book.get(&of(&one)).cloned(), before);
+    }
+
+    #[test]
+    fn a_repaired_photo_is_recorded_with_the_drive_it_went_to() {
+        if !may_mount("a_repaired_photo_is_recorded_with_the_drive_it_went_to") {
+            return;
+        }
+        let mut w = World::new("relocate-to-drive");
+        let one = w.photo("a/one.arw", 1);
+        w.record(&[&one]);
+        let drive = w.at("drive");
+        fs::create_dir_all(&drive).unwrap();
+        mount(&drive);
+        let new = w.photo("drive/one.arw", 1);
+        fs::remove_file(&one).unwrap();
+        let report = w.look(&w.request(&[&one]));
+        assert_eq!(repairs(&report), [(one, new.clone())]);
+        w.photo("backup/one.arw", 1);
+        unmount(&drive);
+        let report = w.look(&w.request(&[&new]));
+        assert_eq!((report.repairs, report.unjudged), (vec![], 1));
+    }
+
+    #[test]
+    fn thousands_of_moved_photos_of_one_size_are_found_in_one_pass_each() {
+        let mut w = World::new("relocate-one-size");
+        fs::create_dir_all(w.at("m")).unwrap();
+        let paths: Vec<PathBuf> = (0..3000_u32)
+            .map(|n| w.photo_of(&format!("m/{n}.arw"), &n.to_le_bytes().repeat(600)))
+            .collect();
+        let paths: Vec<&PathBuf> = paths.iter().collect();
+        w.record(&paths);
+        fs::rename(w.at("m"), w.at("n")).unwrap();
+        let report = w.look(&w.request(&paths));
+        assert_eq!(report.repairs.len(), 3000);
+        assert_eq!(
+            (report.searched.keyed, report.searched.hashed),
+            (3000, 3000)
+        );
+    }
+    #[test]
+    fn a_search_through_other_files_only_stops_in_time_too() {
+        let mut w = World::new("relocate-time-walking");
+        let one = w.photo("a/one.arw", 1);
+        w.record(&[&one]);
+        fs::remove_file(&one).unwrap();
+        for n in 0..300 {
+            fs::write(w.at(&format!("a/{n}.txt")), b"").unwrap();
+        }
+        let mut request = w.request(&[&one]);
+        request.bounds.time = Duration::ZERO;
+        let report = w.look(&request);
+        assert!(matches!(left(&report, &one), Left::Unsearched(_)));
+    }
+
+    #[test]
+    fn a_look_that_is_stopped_on_the_way_takes_nothing_for_settled() {
+        let mut w = World::new("relocate-stopped-midway");
+        let one = w.photo("a/one.arw", 1);
+        w.record(&[&one]);
+        let moved = w.at("a/moved.arw");
+        fs::rename(&one, &moved).unwrap();
+        let request = w.request(&[&one]);
+        let member = of(&one);
+        let known = w.book.get(&member).unwrap().clone();
+        let wanted = Wanted {
+            member,
+            known,
+            there: None,
+        };
+        let yes = AtomicBool::new(true);
+        let stopped = |outcome: Outcome| matches!(outcome, Outcome::Left(Left::Unsearched(why)) if why == "stopped");
+        let mut readings = Readings::default();
+        assert!(stopped(prove(
+            &mut readings,
+            &request,
+            &wanted,
+            &[moved],
+            &yes
+        )));
+        let wanted = [wanted];
+        let started = Instant::now();
+        let search = Search::run(&request, &[], &wanted, &[], &yes, started);
+        let outcomes = resolve(&mut readings, &request, &search, &wanted, &yes, started);
+        assert!(outcomes.into_iter().all(stopped));
+    }
+
+    #[test]
+    fn photos_of_two_albums_with_one_content_are_both_followed_to_the_file_left() {
+        let mut w = World::new("relocate-two-albums");
+        let one = w.photo("a/one.arw", 1);
+        let two = w.photo("b/two.arw", 1);
+        let mut request = w.request(&[&one]);
+        let second = AlbumId(2);
+        request.albums.insert(second, [two.clone()].into());
+        w.look(&request);
+        let to = w.at("c.arw");
+        fs::rename(&one, &to).unwrap();
+        fs::remove_file(&two).unwrap();
+        let repair = |album, from: &PathBuf| Repair {
+            album,
+            from: from.clone(),
+            to: to.clone(),
+        };
+        let mut found = w.look(&request).repairs;
+        found.sort_by_key(|repair| repair.album);
+        assert_eq!(found, [repair(ALBUM, &one), repair(second, &two)]);
+    }
+
+    #[test]
+    fn a_new_photo_is_not_taken_for_an_edit_while_the_search_cannot_end() {
+        let mut w = World::new("relocate-unsearched-change");
+        let one = w.photo("a/one.arw", 1);
+        w.record(&[&one]);
+        fs::rename(&one, w.at("a/moved.arw")).unwrap();
+        w.photo("a/one.arw", 2);
+        let mut request = w.request(&[&one]);
+        request.bounds.files = 0;
+        assert_eq!(w.look(&request).recorded, 0);
+        let report = w.look(&w.request(&[&one]));
+        assert_eq!(report.replaced.len(), 1);
+    }
+
+    #[test]
+    fn a_declined_photo_on_another_drive_is_back_only_when_every_byte_is() {
+        let mut w = World::new("relocate-declined-drive");
+        let one = w.photo("a/one.arw", 1);
+        w.record(&[&one]);
+        let time = fs::metadata(&one).unwrap().modified().unwrap();
+        let declined = Known {
+            volume: Some(Volume {
+                mount: w.at("a"),
+                id: Some([1; 16]),
+            }),
+            follow: Follow::Declined,
+            ..w.book.get(&of(&one)).unwrap().clone()
+        };
+        w.book.insert(&of(&one), declined).unwrap();
+        let mut middle = bytes(1, LEN);
+        middle[LEN / 2] ^= 1;
+        for (content, recorded) in [(middle, 0), (bytes(1, LEN), 1)] {
+            fs::write(&one, content).unwrap();
+            let file = File::options().write(true).open(&one).unwrap();
+            file.set_modified(time).unwrap();
+            assert_eq!(w.look(&w.request(&[&one])).recorded, recorded);
+        }
+    }
+
+    #[test]
+    fn a_file_named_alike_that_is_another_one_is_not_another_spelling() {
+        let w = World::new("relocate-alike");
+        let one = w.photo("a/one.arw", 1);
+        w.photo("a/One.arw", 2);
+        let listed = vec![OsString::from("One.arw")];
+        let folder = w.at("a");
+        let mut before = Spellings(HashMap::from([(folder.clone(), Some((folder, listed)))]));
+        assert_eq!(before.listed_as(&one), None);
     }
 }

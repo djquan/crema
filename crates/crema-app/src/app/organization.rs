@@ -473,7 +473,14 @@ impl App {
                 let rules_changed =
                     matches!(sheet.kind, AlbumKind::Smart { .. }) && album.kind != sheet.kind;
                 album.name = sheet.name.trim().to_owned();
-                album.kind = sheet.kind;
+                // The members may have changed since the sheet was opened.
+                let both_manual = matches!(
+                    (&album.kind, &sheet.kind),
+                    (AlbumKind::Manual { .. }, AlbumKind::Manual { .. })
+                );
+                if !both_manual {
+                    album.kind = sheet.kind;
+                }
                 if !matches!(album.kind, AlbumKind::Manual { .. })
                     && self
                         .removed_album_members
@@ -496,7 +503,12 @@ impl App {
                 }
             },
         };
-        let mut effects = self.open_source(ActiveSource::Album(id));
+        let chosen = match self.config.organization.album(id).map(|album| &album.kind) {
+            Some(AlbumKind::Manual { members }) => members.clone(),
+            _ => BTreeSet::new(),
+        };
+        let mut effects = self.choose(id, &chosen);
+        effects.extend(self.open_source(ActiveSource::Album(id)));
         effects.push(self.save());
         effects
     }
@@ -513,6 +525,7 @@ impl App {
         {
             self.removed_album_members = None;
         }
+        self.relocation.forget_album(id);
         let mut effects = if self.source == Some(ActiveSource::Album(id)) {
             self.open_source(ActiveSource::AllPhotos)
         } else {
@@ -543,13 +556,14 @@ impl App {
             return Vec::new();
         };
         let before = members.len();
-        members.extend(paths);
+        members.extend(paths.iter().cloned());
         let count = members.len() - before;
         let name = album.name.clone();
         self.dialog = None;
         let noun = if count == 1 { "photo" } else { "photos" };
         self.tell(Severity::Info, format!("Added {count} {noun} to {name}"));
         let mut effects = vec![self.save()];
+        effects.extend(self.choose(id, &paths));
         effects.extend(self.requery());
         effects.extend(self.look_for_moves());
         effects
@@ -648,8 +662,10 @@ impl App {
                 effects.extend(self.requery());
             } else {
                 effects.extend(self.open_source(ActiveSource::Album(removed.album)));
+                return effects;
             }
         }
+        effects.extend(self.look_for_moves());
         effects
     }
 
@@ -665,7 +681,11 @@ impl App {
         }
     }
 
+    /// Says which members of the open album are not there, in place of what was said before.
     pub(super) fn note_missing_members(&mut self) {
+        let before = std::mem::take(&mut self.relocation.missing);
+        self.scan_warnings
+            .retain(|note| !before.contains(&note.path));
         let Some(ActiveSource::Album(id)) = self.source else {
             return;
         };
@@ -681,15 +701,22 @@ impl App {
             .iter()
             .flat_map(|a| a.files().map(|f| f.path().to_path_buf()))
             .collect();
+        let noted: BTreeSet<_> = self.scan_warnings.iter().map(|w| w.path.clone()).collect();
+        let missing = members.difference(&found);
+        let missing: BTreeSet<PathBuf> = missing
+            .filter(|path| !noted.contains(*path))
+            .cloned()
+            .collect();
         self.scan_warnings
-            .extend(members.difference(&found).map(|path| ScanNote {
+            .extend(missing.iter().map(|path| ScanNote {
                 path: path.clone(),
-                text: self.relocation.words_for(path).unwrap_or_else(|| {
+                text: self.relocation.words_for(id, path).unwrap_or_else(|| {
                     format!(
                         "{} is unavailable. Album membership is retained.",
                         path.display()
                     )
                 }),
             }));
+        self.relocation.missing = missing;
     }
 }

@@ -1007,11 +1007,10 @@ fn background_undo_merges_later_members_and_keeps_the_current_name_and_browsing_
     let selected = h.app.selection.in_order(h.app.library.shown());
     let generation = h.app.scan_generation;
     let effects = h.app.update(Message::UndoAlbumChange);
-    assert!(
-        effects
-            .iter()
-            .all(|e| matches!(e, Effect::SaveConfig(_) | Effect::ExpireNotice { .. }))
-    );
+    assert!(effects.iter().all(|e| matches!(
+        e,
+        Effect::SaveConfig(_) | Effect::ExpireNotice { .. } | Effect::Relocate(_)
+    )));
     h.perform(effects);
     assert_eq!(members(&h, id).len(), 2);
     assert_eq!(h.app.config.organization.album(id).unwrap().name, "After");

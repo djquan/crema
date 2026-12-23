@@ -6,7 +6,7 @@ use unicode_normalization::UnicodeNormalization;
 
 /// Identifies an asset for the lifetime of a library. A blake3 hash of the asset's primary
 /// file path (the RAW of a pair), so it is stable across processes and unique even when
-/// several assets share a stem.
+/// several assets share a stem. Only [`Asset::known_as`] gives an asset another one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AssetId(u64);
 
@@ -130,6 +130,7 @@ pub struct File {
     path: PathBuf,
     format: Format,
     sidecars: Spellings,
+    id: AssetId,
 }
 
 /// How the sidecars beside a file are spelled on disk, where that is not `STEM.xmp` or
@@ -147,6 +148,7 @@ impl File {
         path.file_stem()?;
         let format = Format::from_extension(path.extension()?)?;
         Some(File {
+            id: AssetId::of_path(&path),
             path,
             format,
             sidecars: Spellings::default(),
@@ -227,7 +229,16 @@ pub enum Asset {
 
 impl Asset {
     pub fn id(&self) -> AssetId {
-        AssetId::of_path(self.primary().path())
+        self.primary().id
+    }
+
+    /// The same asset with the id it had before its files moved.
+    pub fn known_as(mut self, id: AssetId) -> Asset {
+        match &mut self {
+            Asset::Single { file, .. } => file.id = id,
+            Asset::Pair { raw, .. } => raw.id = id,
+        }
+        self
     }
 
     /// The file that names the asset and that edits develop: the RAW of a pair.

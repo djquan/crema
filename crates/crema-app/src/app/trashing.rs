@@ -58,7 +58,7 @@ impl App {
             return if quit_after {
                 self.request_quit()
             } else {
-                Vec::new()
+                self.look_for_moves()
             };
         }
         if trash.assets.iter().any(|(id, _)| self.saves.contains(*id)) {
@@ -66,7 +66,12 @@ impl App {
         }
         let trash = self.trashing.as_mut().unwrap();
         trash.phase = Phase::Moving;
-        vec![Effect::Trash(trash.assets.clone())]
+        let assets = trash.assets.clone();
+        let files = assets.iter().flat_map(|(_, asset)| asset.files());
+        let paths: Vec<_> = files.map(|file| file.path().to_path_buf()).collect();
+        let mut effects = self.decline(&paths);
+        effects.push(Effect::Trash(assets));
+        effects
     }
 
     pub(crate) fn can_cancel_trash(&self) -> bool {
@@ -75,10 +80,12 @@ impl App {
             .is_some_and(|trash| matches!(trash.phase, Phase::Saving))
     }
 
-    pub(super) fn cancel_trash(&mut self) {
-        if self.can_cancel_trash() {
-            self.trashing = None;
+    pub(super) fn cancel_trash(&mut self) -> Vec<Effect> {
+        if !self.can_cancel_trash() {
+            return Vec::new();
         }
+        self.trashing = None;
+        self.look_for_moves()
     }
 
     pub(crate) fn trash_progress(&self) -> Option<&'static str> {

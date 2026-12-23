@@ -151,7 +151,7 @@ impl Log {
         self.file.try_clone()
     }
 
-    pub(crate) fn sync(&self) -> io::Result<()> {
+    fn sync(&self) -> io::Result<()> {
         self.file.sync_data()
     }
 
@@ -249,7 +249,7 @@ fn one_file(a: &Path, b: &Path) -> bool {
 
 /// Gives the file a second name, one that nothing has yet, or where a file can have only one,
 /// that name in place of its own.
-pub(crate) fn set_aside(path: &Path) -> io::Result<PathBuf> {
+fn set_aside(path: &Path) -> io::Result<PathBuf> {
     let mut n = 1;
     loop {
         let mut name = OsString::from(path.file_stem().unwrap_or_default());

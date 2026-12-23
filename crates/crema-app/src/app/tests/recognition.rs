@@ -519,3 +519,21 @@ fn every_page_and_state_draws() {
     r.h.send(Message::Recognize(Ask::Download));
     let _ = r.h.app.view();
 }
+
+#[test]
+fn a_photo_that_moved_still_shows_the_animal_that_is_looked_at() {
+    let mut r = family();
+    r.turn_on();
+    let mut keys = relocating::Keys::new();
+    relocating::album_of_everything(&mut r.h, "Everything");
+    r.h.relocate(&mut keys);
+    r.settle();
+    r.ask(Ask::Show(Some(Who::Species(Species::Bird))));
+    assert_eq!(r.h.app.library.shown().len(), 1);
+    let dir = r.h.dir.path();
+    fs::create_dir(dir.join("birds")).unwrap();
+    fs::rename(dir.join("5.png"), dir.join("birds/5.png")).unwrap();
+    r.h.send(Message::WindowFocused);
+    r.h.relocate(&mut keys);
+    assert_eq!(r.h.app.library.shown().len(), 1);
+}

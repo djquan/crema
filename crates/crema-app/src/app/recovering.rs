@@ -239,6 +239,24 @@ impl Recovering {
         notes
     }
 
+    /// What waits for the photo at `from` waits for it at `to` now.
+    pub(super) fn follow(&mut self, from: &Path, to: &Path) -> Vec<Note> {
+        let mut notes = Vec::new();
+        for id in self.by_photo.remove(from).unwrap_or_default() {
+            let Some(entry) = self.entries.get_mut(&id) else {
+                continue;
+            };
+            entry.kept.photo = to.to_path_buf();
+            match &mut entry.look {
+                Look::Under { stale, .. } => *stale = true,
+                look => *look = Look::Due,
+            }
+            notes.push(Note::Amend(Box::new(entry.kept.clone())));
+            self.by_photo.entry(to.to_path_buf()).or_default().push(id);
+        }
+        notes
+    }
+
     fn overtake_one(&mut self, id: u64, change: &SidecarChange) -> Option<Note> {
         let entry = self.entries.get_mut(&id)?;
         if !entry.kept.overtake(change) {
@@ -526,7 +544,7 @@ impl App {
             let Some(entry) = self.recovering.entries.remove(&id) else {
                 continue;
             };
-            let photo = current.asset;
+            let photo = self.identities.know(current.asset);
             let asset = photo.id();
             let (sidecar, sidecar_mtime) =
                 self.saves

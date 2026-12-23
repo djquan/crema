@@ -73,13 +73,16 @@ requested filename instead of silently choosing a suffix.
   stroke still in progress. If the journal cannot be written, Crema says so, keeps
   trying, and until then has unsaved changes only in memory.
 - Albums live in the local configuration file, separately from sidecars. Back up
-  that configuration, and `album-keys.log` beside it, with the library. Membership
+  that configuration, and `album-keys.log` in the data folder, with the library. Membership
   uses absolute paths. Crema repairs them after a move or rename outside Crema
   only when the content of exactly one file proves which photo it is, and it
   checks at start, Refresh, window focus, opening a source, and joining an album.
   It cannot follow a photo that was never recorded, one kept online only, one over
-  2 GiB, or one whose copies are ambiguous. A guess by file name is offered as
-  text only. An undone repair is made again at the next start.
+  2 GiB, one whose copies are ambiguous, or one on a drive that nothing tells from
+  another, such as a FAT card on macOS. It does not look for a photo on a drive that
+  is mounted under a new name, or bring a sidecar that was left behind. A guess by
+  file name is offered as text only. An undone repair is not made again, also after a
+  restart, until the photo is back where the album has it.
 - JPEG, PNG, and TIFF decoding applies matrix-and-curve ICC profiles. Files with
   other profiles, or marked Adobe RGB only in EXIF, are read as sRGB without a
   warning. Check such files before relying on their output.

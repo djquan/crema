@@ -1,29 +1,57 @@
 //! Looks for album photos that moved, and records what the others hold, on a thread of its
 //! own.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
-use crema_library::{Dirs, KeyBook, Look, Report, Request, caught, learn, look};
+use crema_library::{Dirs, KeyBook, Membership, Report, Request, caught, look, scan_photos};
+use iced::futures::channel::oneshot;
 
-/// What the app asks for. `turn` numbers the looks, so that the answers to an earlier one can
-/// be told apart.
+use crate::app::ScanNote;
+use crate::disk;
+use crate::library::Arrival;
+
+/// What the app asks for. Any order stops the look under way, so a look has to follow every
+/// `Mark` sooner or later.
 #[derive(Clone, Debug)]
 pub enum Order {
-    /// Look for the members of these albums that moved, in place of any earlier look, and
-    /// then record what the ones that are there hold.
-    Look { turn: u64, request: Request },
+    /// Record what the members of these albums hold and look for the ones that moved. `turn`
+    /// numbers the orders, so that the answers to an earlier one can be told apart. The photos
+    /// in `missing` are read if they are back.
+    Look {
+        turn: u64,
+        request: Request,
+        missing: BTreeSet<PathBuf>,
+    },
+    Mark(Mark),
+}
+
+/// What the person decided about members of albums. Unlike a look, it is never left out, and
+/// it is written down before Crema closes.
+#[derive(Clone, Debug)]
+pub enum Mark {
+    /// These are not to be followed: their repair was undone, or they went to the Trash.
+    Decline(Vec<Membership>),
+    /// The photos at these paths now are the ones the album means.
+    Choose(Vec<Membership>),
 }
 
 /// What comes back.
 #[derive(Clone, Debug)]
 pub enum Heard {
     /// Which members moved, and which could not be followed.
-    Looked { turn: u64, report: Box<Report> },
-    /// The look and the recording after it are over.
+    Looked {
+        turn: u64,
+        report: Box<Report>,
+        /// The photos that were found again, as they are there.
+        arrivals: Vec<Arrival>,
+        notes: Vec<ScanNote>,
+    },
+    /// The look is over.
     Settled { turn: u64 },
     /// Album photos cannot be followed, for this reason.
     Unavailable { turn: u64, reason: String },
@@ -39,9 +67,16 @@ pub struct Relocator {
     cancel: Arc<AtomicBool>,
 }
 
-struct Job {
+enum Job {
+    Look(LookJob),
+    Mark(Mark),
+    Flush(oneshot::Sender<Result<(), String>>),
+}
+
+struct LookJob {
     turn: u64,
     request: Request,
+    missing: BTreeSet<PathBuf>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -60,25 +95,49 @@ impl Relocator {
     pub fn run(&mut self, order: Order) {
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::default();
-        let Order::Look { turn, request } = order;
-        let _ = self.jobs.send(Job {
-            turn,
-            request,
-            cancel: self.cancel.clone(),
+        let _ = self.jobs.send(match order {
+            Order::Look {
+                turn,
+                request,
+                missing,
+            } => Job::Look(LookJob {
+                turn,
+                request,
+                missing,
+                cancel: self.cancel.clone(),
+            }),
+            Order::Mark(mark) => Job::Mark(mark),
         });
+    }
+
+    /// Stops the look under way, and answers when everything else asked for is on disk.
+    pub fn flush(&self) -> oneshot::Receiver<Result<(), String>> {
+        self.cancel.store(true, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        if let Err(mpsc::SendError(Job::Flush(tx))) = self.jobs.send(Job::Flush(tx)) {
+            let _ = tx.send(Ok(()));
+        }
+        rx
     }
 }
 
 fn run(file: &Path, orders: &Receiver<Job>, tell: &Tell) {
     let mut book = None;
-    while let Ok(mut job) = orders.recv() {
+    while let Ok(job) = orders.recv() {
         // Only the newest look waiting is wanted.
-        while let Ok(newer) = orders.try_recv() {
-            job = newer;
+        let mut newest = None;
+        for job in std::iter::once(job).chain(orders.try_iter()) {
+            match job {
+                Job::Look(look) => newest = Some(look),
+                Job::Mark(decided) => mark(file, &mut book, &decided, &mut |heard| tell(heard)),
+                Job::Flush(done) => {
+                    let _ = done.send(Ok(()));
+                }
+            }
         }
-        if job.cancel.load(Ordering::Relaxed) {
+        let Some(job) = newest.filter(|look| !look.cancel.load(Ordering::Relaxed)) else {
             continue;
-        }
+        };
         let ended = caught(|| pass(file, &mut book, &job, &mut |heard| tell(heard)));
         if let Err(reason) = ended
             && !job.cancel.load(Ordering::Relaxed)
@@ -92,69 +151,326 @@ fn run(file: &Path, orders: &Receiver<Job>, tell: &Tell) {
     }
 }
 
-/// One look, told to `tell` as it goes. The key file is opened by the first look that can,
-/// and kept for the next ones. A look that was stopped says nothing more.
+/// Carries out `order` at once, as the thread does.
 #[cfg(test)]
-pub(crate) fn pass_once(
+pub(crate) fn carry_out(
     file: &Path,
     book: &mut Option<KeyBook>,
-    turn: u64,
-    request: &Request,
-    cancel: &Arc<AtomicBool>,
+    order: Order,
     tell: &mut dyn FnMut(Heard),
 ) {
-    let job = Job {
-        turn,
-        request: request.clone(),
-        cancel: cancel.clone(),
-    };
-    pass(file, book, &job, tell);
+    match order {
+        Order::Look {
+            turn,
+            request,
+            missing,
+        } => {
+            let cancel = Arc::default();
+            let job = LookJob {
+                turn,
+                request,
+                missing,
+                cancel,
+            };
+            pass(file, book, &job, tell);
+        }
+        Order::Mark(decided) => mark(file, book, &decided, tell),
+    }
 }
 
-fn pass(file: &Path, book: &mut Option<KeyBook>, job: &Job, tell: &mut dyn FnMut(Heard)) {
-    let turn = job.turn;
+/// The key file is opened by the first job that can, and kept for the next ones.
+fn opened<'a>(
+    file: &Path,
+    book: &'a mut Option<KeyBook>,
+    tell: &mut dyn FnMut(Heard),
+) -> Result<&'a mut KeyBook, String> {
     if book.is_none() {
-        match KeyBook::open(file) {
-            Ok((opened, aside)) => {
-                *book = Some(opened);
-                tell_unless_stopped(job, tell, aside.map(Heard::SetAside));
-            }
-            Err(e) => {
-                let reason = format!("{}: {e}", file.display());
-                tell_unless_stopped(job, tell, Some(Heard::Unavailable { turn, reason }));
-                tell_unless_stopped(job, tell, Some(Heard::Settled { turn }));
-                return;
-            }
+        let (opened, aside) =
+            KeyBook::open(file).map_err(|e| format!("{}: {e}", file.display()))?;
+        *book = Some(opened);
+        if let Some(aside) = aside {
+            tell(Heard::SetAside(aside));
         }
     }
-    let Some(book) = book.as_mut() else {
-        return;
+    book.as_mut().ok_or_else(|| "no key file".into())
+}
+
+fn mark(file: &Path, book: &mut Option<KeyBook>, decided: &Mark, tell: &mut dyn FnMut(Heard)) {
+    let marked = opened(file, book, tell).and_then(|book| {
+        match decided {
+            Mark::Decline(members) => book.decline(members),
+            Mark::Choose(members) => book.choose(members),
+        }
+        .map_err(|e| e.to_string())
+    });
+    if let Err(reason) = marked {
+        tell(Heard::Unavailable { turn: 0, reason });
+    }
+}
+
+/// One look, told to `tell` as it goes. A look that was stopped says nothing more.
+fn pass(file: &Path, book: &mut Option<KeyBook>, job: &LookJob, tell: &mut dyn FnMut(Heard)) {
+    let turn = job.turn;
+    let book = match opened(file, book, tell) {
+        Ok(book) => book,
+        Err(reason) => {
+            tell_unless_stopped(job, tell, Heard::Unavailable { turn, reason });
+            tell_unless_stopped(job, tell, Heard::Settled { turn });
+            return;
+        }
     };
-    let Look { report, present } = look(book, &job.request, &job.cancel);
-    let recording = report.recording.clone();
+    let report = look(book, &job.request, &job.cancel);
+    let mut found: BTreeSet<PathBuf> = report.repairs.iter().map(|r| r.to.clone()).collect();
+    if !job.cancel.load(Ordering::Relaxed) {
+        found.extend(job.missing.iter().filter(|path| path.is_file()).cloned());
+    }
+    let (mut arrivals, mut notes) = (Vec::new(), Vec::new());
+    for batch in scan_photos(&found) {
+        let (read, warnings) = disk::arrivals(batch);
+        arrivals.extend(read);
+        notes.extend(warnings);
+    }
     tell_unless_stopped(
         job,
         tell,
-        Some(Heard::Looked {
+        Heard::Looked {
             turn,
             report: Box::new(report),
-        }),
+            arrivals,
+            notes,
+        },
     );
-    let failure = match learn(book, &present, &job.cancel) {
-        Ok(_) => recording,
-        Err(e) => Some(e.to_string()),
-    };
-    if let Some(reason) = failure {
-        let reason = format!("what the photos hold could not be recorded: {reason}");
-        tell_unless_stopped(job, tell, Some(Heard::Unavailable { turn, reason }));
-    }
-    tell_unless_stopped(job, tell, Some(Heard::Settled { turn }));
+    tell_unless_stopped(job, tell, Heard::Settled { turn });
 }
 
-fn tell_unless_stopped(job: &Job, tell: &mut dyn FnMut(Heard), heard: Option<Heard>) {
-    if let Some(heard) = heard
-        && !job.cancel.load(Ordering::Relaxed)
-    {
+fn tell_unless_stopped(job: &LookJob, tell: &mut dyn FnMut(Heard), heard: Heard) {
+    if !job.cancel.load(Ordering::Relaxed) {
         tell(heard);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use crema_library::{AlbumId, Left, Root};
+    use iced::futures::executor::block_on;
+
+    use super::*;
+    use crate::testing::TempDir;
+
+    const ALBUM: AlbumId = AlbumId(1);
+
+    struct World {
+        dir: TempDir,
+        relocator: Relocator,
+        heard: Receiver<Heard>,
+    }
+
+    fn dirs(dir: &TempDir) -> Dirs {
+        let own = |name: &str| dir.path().join("crema").join(name);
+        Dirs {
+            config: own("config"),
+            cache: own("cache"),
+            data: own("data"),
+        }
+    }
+
+    impl World {
+        fn new() -> World {
+            let dir = TempDir::new("relocator");
+            fs::create_dir_all(dir.path().join("photos")).unwrap();
+            World::on(dir)
+        }
+
+        fn on(dir: TempDir) -> World {
+            let (tell, heard) = mpsc::channel();
+            let relocator = Relocator::new(&dirs(&dir), move |word| {
+                let _ = tell.send(word);
+            });
+            World {
+                dir,
+                relocator,
+                heard,
+            }
+        }
+
+        /// Crema closes and starts again.
+        fn restart(self) -> World {
+            let World {
+                dir,
+                relocator,
+                heard,
+            } = self;
+            flushed(&relocator);
+            drop(relocator);
+            while heard.recv_timeout(Duration::from_secs(20)).is_ok() {}
+            World::on(dir)
+        }
+
+        fn photo(&self, name: &str, bytes: &[u8]) -> PathBuf {
+            let path = self.dir.path().join("photos").join(name);
+            fs::write(&path, bytes).unwrap();
+            path
+        }
+
+        fn ask(&mut self, turn: u64, members: &[&PathBuf]) {
+            let request = Request {
+                roots: vec![Root {
+                    path: self.dir.path().join("photos"),
+                    subfolders: true,
+                }],
+                albums: [(ALBUM, members.iter().map(|&path| path.clone()).collect())].into(),
+                ..Request::default()
+            };
+            self.relocator.run(Order::Look {
+                turn,
+                request,
+                missing: BTreeSet::new(),
+            });
+        }
+
+        fn next(&self) -> Heard {
+            self.heard.recv_timeout(Duration::from_secs(60)).unwrap()
+        }
+
+        /// Everything told until look `turn` is over.
+        fn until_settled(&self, turn: u64) -> Vec<Heard> {
+            let mut told = Vec::new();
+            loop {
+                match self.next() {
+                    Heard::Settled { turn: over } if over == turn => return told,
+                    word => told.push(word),
+                }
+            }
+        }
+
+        fn report(&self, turn: u64) -> Report {
+            let told = self.until_settled(turn);
+            match told.as_slice() {
+                [
+                    Heard::Looked {
+                        turn: of, report, ..
+                    },
+                ] if *of == turn => (**report).clone(),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    fn flushed(relocator: &Relocator) {
+        assert_eq!(block_on(relocator.flush()).unwrap(), Ok(()));
+    }
+
+    #[test]
+    fn a_photo_recorded_in_one_session_is_found_in_the_next() {
+        let mut w = World::new();
+        let one = w.photo("one.jpg", &[1; 5000]);
+        w.ask(1, &[&one]);
+        assert_eq!(w.report(1).repairs, []);
+        let mut w = w.restart();
+        let two = w.dir.path().join("photos/two.jpg");
+        fs::rename(&one, &two).unwrap();
+        w.ask(1, &[&one]);
+        let repairs = w.report(1).repairs;
+        assert_eq!((repairs.len(), &repairs[0].to), (1, &two));
+    }
+
+    #[test]
+    fn a_new_look_stops_the_one_under_way_which_then_says_nothing_more() {
+        let mut w = World::new();
+        let photos: Vec<PathBuf> = (0..12_u8)
+            .map(|n| w.photo(&format!("{n}.jpg"), &vec![n; 16 << 20]))
+            .collect();
+        w.ask(1, &photos.iter().collect::<Vec<_>>());
+        let keys = dirs(&w.dir).album_keys();
+        let started = Instant::now();
+        while fs::metadata(&keys).map_or(0, |meta| meta.len()) < 100 {
+            assert!(started.elapsed() < Duration::from_secs(60));
+            thread::sleep(Duration::from_millis(1));
+        }
+        for turn in 2..5 {
+            w.ask(turn, &[&photos[0]]);
+        }
+        let told = w.until_settled(4);
+        let of_the_first = |word: &Heard| {
+            matches!(
+                word,
+                Heard::Settled { turn: 1 } | Heard::Looked { turn: 1, .. }
+            )
+        };
+        assert!(!told.iter().any(of_the_first), "{told:?}");
+        assert!(matches!(
+            w.heard.recv_timeout(Duration::from_millis(200)),
+            Err(RecvTimeoutError::Timeout)
+        ));
+    }
+
+    #[test]
+    fn a_decline_right_before_crema_closes_is_kept_though_a_look_was_under_way() {
+        let mut w = World::new();
+        let one = w.photo("one.jpg", &[1; 5000]);
+        let big: Vec<PathBuf> = (0..12_u8)
+            .map(|n| w.photo(&format!("{n}.jpg"), &vec![n; 16 << 20]))
+            .collect();
+        w.ask(1, &[&one]);
+        w.report(1);
+        w.ask(2, &big.iter().collect::<Vec<_>>());
+        w.relocator
+            .run(Order::Mark(Mark::Decline(vec![Membership::new(
+                ALBUM, &one,
+            )])));
+        w.ask(3, &big.iter().collect::<Vec<_>>());
+        let mut w = w.restart();
+        fs::rename(&one, w.dir.path().join("photos/moved.jpg")).unwrap();
+        w.ask(1, &[&one]);
+        let report = w.report(1);
+        assert_eq!(report.repairs, []);
+        assert_eq!(report.left[&Membership::new(ALBUM, &one)], Left::Declined);
+    }
+
+    #[test]
+    fn a_key_file_that_cannot_be_opened_is_told_and_tried_again_by_the_next_look() {
+        let mut w = World::new();
+        let one = w.photo("one.jpg", &[1; 5000]);
+        let data = dirs(&w.dir).album_keys();
+        let data = data.parent().unwrap().to_path_buf();
+        fs::create_dir_all(data.parent().unwrap()).unwrap();
+        fs::write(&data, b"a file where the folder should be").unwrap();
+        w.ask(1, &[&one]);
+        let told = w.until_settled(1);
+        assert!(matches!(told[..], [Heard::Unavailable { turn: 1, .. }]));
+        w.relocator
+            .run(Order::Mark(Mark::Decline(vec![Membership::new(
+                ALBUM, &one,
+            )])));
+        assert!(matches!(w.next(), Heard::Unavailable { turn: 0, .. }));
+        fs::remove_file(&data).unwrap();
+        w.ask(2, &[&one]);
+        assert_eq!(w.report(2).left, Default::default());
+        assert!(data.join("album-keys.log").is_file());
+    }
+
+    #[test]
+    fn a_key_file_that_was_damaged_is_told_by_its_new_name() {
+        let mut w = World::new();
+        let one = w.photo("one.jpg", &[1; 5000]);
+        let file = dirs(&w.dir).album_keys();
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, b"damaged").unwrap();
+        w.ask(1, &[&one]);
+        let told = w.until_settled(1);
+        let Heard::SetAside(aside) = &told[0] else {
+            panic!("{told:?}");
+        };
+        assert_eq!(fs::read(aside).unwrap(), b"damaged");
+    }
+
+    #[test]
+    fn a_flush_answers_while_nothing_was_asked() {
+        flushed(&World::new().relocator);
     }
 }
