@@ -967,6 +967,7 @@ impl Viewer {
             && (matches!(self.source, Source::Failed(_))
                 || (self.renders.idle()
                     && self.asked.is_none()
+                    && self.lens.asked.is_none()
                     && self.frame.as_ref().is_some_and(|f| {
                         f.generation == self.renders.latest() && f.quality == Quality::Full
                     })))
