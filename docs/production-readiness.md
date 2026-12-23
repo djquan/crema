@@ -68,9 +68,10 @@ requested filename instead of silently choosing a suffix.
 
 ## Limits before broad adoption
 
-- Failed or unavailable-volume writes retain intent only in memory. Normal quit
-  waits or asks, but a crash can lose those unsaved changes. There is no recovery
-  journal. A saved sidecar and unsaved intent are different durability guarantees.
+- Unsaved changes are kept in a recovery journal on this computer, not beside the
+  photos. A crash loses only what was not recorded yet: a slider, crop, or brush
+  stroke still in progress. If the journal cannot be written, Crema says so, and
+  unsaved changes are then only in memory.
 - Albums live in the local configuration file, separately from sidecars. Back up
   that configuration with the library. Membership uses absolute paths. External
   moves and renames require repair, and no automatic relocation workflow exists.
@@ -91,8 +92,7 @@ requested filename instead of silently choosing a suffix.
   Linux runtime behavior were not established by this macOS pass.
 
 These limits do not justify replacing the persistence design during this pass.
-A recovery journal and a supported relocation workflow are the next durability
-investments. Color management needs a separate reference-pixel check before
+A supported relocation workflow is the next durability investment. Color management needs a separate reference-pixel check before
 wide-gamut JPEG or TIFF editing is trusted.
 
 ## Verification and audit

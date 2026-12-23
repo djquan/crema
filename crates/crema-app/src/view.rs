@@ -26,6 +26,7 @@ mod editor;
 mod keywords;
 mod organization;
 mod people;
+mod recovered;
 mod settings;
 mod sheet;
 
@@ -782,9 +783,13 @@ impl App {
                 style::severity(said.severity),
                 Some(Message::DismissNotice),
             ),
-            (None, None) => match self.unavailable_notice() {
-                Some(words) => notice(words, style::REJECT, None),
-                None => Space::new().into(),
+            (None, None) => match (self.recovered_notice(), self.unavailable_notice()) {
+                (Some(words), _) => {
+                    let color = style::severity(crate::app::Severity::Warning);
+                    notice(words, color, Some(Message::ShowRecovered))
+                }
+                (None, Some(words)) => notice(words, style::REJECT, None),
+                (None, None) => Space::new().into(),
             },
         };
         container(
@@ -912,6 +917,7 @@ impl App {
             Dialog::Unsaved => self.unsaved_card(),
             Dialog::SettingsUnsaved => self.settings_unsaved_card(),
             Dialog::ScanWarnings => self.scan_warnings_card(),
+            Dialog::Recovered => self.recovered_card(),
             Dialog::Album(sheet) => return self.organization_overlay(self.album_card(sheet)),
             Dialog::AddToAlbum { query } => {
                 return self.organization_overlay(self.add_to_album_card(query));
@@ -1124,10 +1130,17 @@ impl App {
                 .into(),
             );
         }
-        let explain = if quitting {
-            "Quitting now loses them. Their ratings, flags, keywords, and edits are only in memory."
-        } else {
-            "Crema keeps retrying. Until then they are only in memory."
+        let explain = match (self.recovering().unrecorded(), quitting) {
+            (None, true) => {
+                "Crema has a record of them, and tries again the next time it starts.".to_owned()
+            }
+            (None, false) => "Crema keeps retrying, also after it was closed.".to_owned(),
+            (Some(reason), true) => {
+                format!("Quitting now loses them. Crema could not keep a record of them: {reason}.")
+            }
+            (Some(reason), false) => {
+                format!("Crema keeps retrying. Until then they are only in memory: {reason}.")
+            }
         };
         let mut buttons: Vec<Element<'_, Message>> = vec![Space::new().width(Fill).into()];
         if quitting {

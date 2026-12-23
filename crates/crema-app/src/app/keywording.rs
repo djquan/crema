@@ -175,7 +175,7 @@ impl App {
                 ..SidecarChange::default()
             };
             meta.keywords = keywords;
-            effects.extend(self.write(id, asset, change));
+            effects.extend(self.write(id, asset, SidecarChange::default(), change));
         }
         if !effects.is_empty() {
             effects.extend(self.requery());

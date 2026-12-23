@@ -198,7 +198,7 @@ The workspace has seven crates:
 - **iPhone ProRAW.** Apple tone-maps each frame, so Crema's develop can differ from Apple's preview.
 - **Color.** Output is sRGB only. A P3 export is not available. A JPEG, PNG, or TIFF whose profile is not a matrix and curves is read as sRGB, so its colors can be wrong. So is an Adobe RGB file marked only in EXIF.
 - **Albums.** Membership is stored by absolute path. Moving or renaming photos outside Crema breaks it, and there is no relocation tool yet.
-- **Crashes.** Changes that could not be saved yet, such as to an unavailable drive, live only in memory. A normal quit waits or asks, but a crash loses them.
+- **Crashes.** Changes that could not be saved yet, such as to an unavailable drive, are kept and [recovered at the next start](docs/sidecars.md#recover-changes-after-a-crash). A slider, crop, or brush stroke still in progress is lost.
 - **Lens correction.** Crema reads the correction data a camera wrote into the file: Sony ARW distortion, dark corner, and color fringing tables, and the WarpRectilinear opcode of a DNG. Olympus ORF is left out, and so is a DNG whose warp has tangential terms. It is on for every picture and switches off per picture in the Lens Correction section. The picture is zoomed in by up to about 2.5% so no corner is left empty, which moves content under masks (see [sidecars](docs/sidecars.md)).
 - **Not built.** Selecting a subject or sky for a mask, spot removal, presets, LUTs, a native menu bar, and compare beyond two pictures.
 

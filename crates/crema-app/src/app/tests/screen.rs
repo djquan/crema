@@ -21,14 +21,14 @@ fn software() -> iced::Renderer {
 }
 
 /// Drives `App::view` and `App::update` in turn, keeping the widget tree between them.
-struct Screen {
+pub(super) struct Screen {
     app: App,
     tree: Tree,
     renderer: iced::Renderer,
 }
 
 impl Screen {
-    fn new(app: App) -> Screen {
+    pub(super) fn new(app: App) -> Screen {
         let renderer = software();
         let mut screen = Screen {
             app,
@@ -169,7 +169,7 @@ impl Screen {
     }
 
     /// Every line of text laid out, in order.
-    fn texts(&mut self) -> Vec<String> {
+    pub(super) fn texts(&mut self) -> Vec<String> {
         self.labels().into_iter().map(|(words, _)| words).collect()
     }
 
@@ -204,7 +204,7 @@ impl Screen {
     }
 
     /// Clicks the last label reading `words` and returns what its button said.
-    fn click(&mut self, words: &str) -> Vec<Message> {
+    pub(super) fn click(&mut self, words: &str) -> Vec<Message> {
         let at = self.find(words).center();
         let cursor = mouse::Cursor::Available(at);
         let button = mouse::Button::Left;

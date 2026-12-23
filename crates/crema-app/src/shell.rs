@@ -26,6 +26,7 @@ use crate::app::{App, Effect, Message, Quit, Recognizing, ScanNote, Severity, Th
 use crate::culler;
 use crate::disk;
 use crate::export::failure_text;
+use crate::journaler::Journaler;
 use crate::keymap::{self, KeySpec, Mods};
 use crate::latest_writer::LatestWriter;
 use crate::library::Arrival;
@@ -116,6 +117,7 @@ pub struct Shell {
     decoder: Decoder,
     renderer: Renderer,
     writer: Option<SidecarWriter>,
+    journaler: Journaler,
     config_writer: Option<LatestWriter<Config>>,
     recognizer: Recognizer,
     culler: culler::Cull,
@@ -183,6 +185,12 @@ impl Shell {
                 let _ = tx.unbounded_send(Message::Culled(heard));
             })
         };
+        let journaler = {
+            let tx = heard_tx.clone();
+            Journaler::new(&options.dirs.data, move |heard| {
+                let _ = tx.unbounded_send(Message::Journal(heard));
+            })
+        };
         let recognizer = Recognizer::new(&options.dirs, move |heard| {
             let _ = heard_tx.unbounded_send(Message::Heard(heard));
         });
@@ -205,6 +213,7 @@ impl Shell {
             decoder,
             renderer,
             writer: Some(writer),
+            journaler,
             config_writer,
             recognizer,
             culler,
@@ -408,7 +417,9 @@ impl Shell {
                 self.exits += 1;
                 let exit = self.exits;
                 let waits = self.config_writer.iter().map(LatestWriter::flush);
-                let waits: Vec<_> = waits.chain([self.recognizer.flush_names()]).collect();
+                let waits: Vec<_> = waits
+                    .chain([self.recognizer.flush_names(), self.journaler.flush()])
+                    .collect();
                 Task::perform(
                     async move {
                         for saved in waits {
@@ -437,6 +448,15 @@ impl Shell {
                     },
                 )
             }
+            Effect::Journal(notes) => {
+                self.journaler.note(notes);
+                Task::none()
+            }
+            Effect::CheckKept(kept) => background("checking recovered changes", move || {
+                Some(Event::App(Message::KeptChecked(crema_library::check_kept(
+                    &kept,
+                ))))
+            }),
             Effect::CheckPick { id, asset } => {
                 background("checking the suggested frame", move || {
                     let result = disk::check_pick(&asset);

@@ -645,10 +645,14 @@ impl App {
         if meta.edits == edits {
             return Vec::new();
         }
-        meta.edits = edits.clone();
+        let was = std::mem::replace(&mut meta.edits, edits.clone());
         let mut effects = self.write(
             id,
             asset,
+            SidecarChange {
+                edits: Some(was),
+                ..SidecarChange::default()
+            },
             SidecarChange {
                 edits: Some(edits),
                 ..SidecarChange::default()

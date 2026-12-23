@@ -93,3 +93,23 @@ The `lens` module of `crema:Edits` holds one switch, `enabled`, for the whole le
 Edits saved before the correction existed were made without it, and Crema keeps those pictures looking as they did. So a sidecar with `crema:Edits` and no `lens` entry reads with the correction off when its `crema:Version` is 2 or lower or missing, and on when it is 3. An empty `crema:Edits`, one with every section off, and a sidecar with no edits at all are an unedited picture, which has the correction on.
 
 `crema:Version` rises to 3 only when Crema writes `crema:Edits`, and the lens switch is written out with it. A flag, rating, keyword, or source write leaves the version where it was, with 2 as the least, so that a flag set on an old edit cannot make its lens read as on. The next write of that picture's edits stores the lens as the picture had it, so rewriting an old edit keeps the lens off until the user turns it on.
+
+## Recover changes after a crash
+
+Crema saves a change to the sidecar within a moment. Until then, and for as long as it cannot be saved, the change is also kept on this computer, in `recovery.log` in the data folder. That is `~/Library/Application Support/crema/` on macOS and `$XDG_DATA_HOME/crema/` on Linux, usually `~/.local/share/crema/`.
+
+If Crema or the computer stops before a change is saved, the next start looks at the photo:
+
+| The photo now | What Crema does |
+|---|---|
+| As it was | Saves the change and says so |
+| Changed since, or replaced by another file | Leaves it alone and asks. **Use** puts the recovered change in place, **Discard** drops it |
+| Not there, such as on a drive that is away | Waits, and looks again when you open a folder or return to the window |
+
+Click the message on the status bar to see what waits or needs a choice.
+
+**Quit Anyway** works the same way: what could not be saved is kept for the next start. If Crema cannot keep it, because the disk with the data folder is full, for example, the dialog says that quitting loses the changes.
+
+A slider, crop, or brush stroke still in progress is not kept.
+
+If part of the file cannot be read, Crema recovers what it can, keeps the file as `recovery-unread-1.log`, and tells you where it is. The same happens when an older Crema finds changes a newer one left.

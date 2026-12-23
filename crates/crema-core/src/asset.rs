@@ -11,7 +11,7 @@ use unicode_normalization::UnicodeNormalization;
 pub struct AssetId(u64);
 
 impl AssetId {
-    fn of_path(path: &Path) -> AssetId {
+    pub fn of_path(path: &Path) -> AssetId {
         let hash = blake3::hash(path.as_os_str().as_encoded_bytes());
         let mut first = [0u8; 8];
         first.copy_from_slice(&hash.as_bytes()[..8]);

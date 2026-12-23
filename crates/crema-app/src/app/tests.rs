@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime};
 
 use crema_core::{AssetMeta, Flag, Rating, group_into_assets};
 use crema_io::{LensCorrection, xmp};
-use crema_library::{Config, JobPanicked, Root, Scanned};
+use crema_library::{Config, JobPanicked, Journal, Kept, OpenedJournal, Root, Scanned};
 use iced::keyboard::key::Named;
 
 use super::*;
@@ -62,6 +62,11 @@ struct Harness {
     orders: Vec<Order>,
     /// What the culling pass was asked for.
     culls: Vec<culler::Order>,
+    /// The recovery journal, in a data folder that a restart keeps.
+    data: TempDir,
+    journal: Journal,
+    /// While set, looks at recovered changes wait here for `look`.
+    looks: Option<Vec<Vec<Kept>>>,
 }
 
 impl Harness {
@@ -98,6 +103,39 @@ impl Harness {
     }
 
     fn open(dir: TempDir) -> Harness {
+        Harness::start(dir, TempDir::new("data"), None)
+    }
+
+    /// Ends the app where it stands, as a crash does, and starts it again.
+    fn crash(self) -> Harness {
+        let Harness {
+            dir, data, journal, ..
+        } = self;
+        drop(journal);
+        Harness::start(dir, data, None)
+    }
+
+    /// The same, with every look at a recovered change held back until `look`.
+    fn crash_and_hold(self) -> Harness {
+        let Harness {
+            dir, data, journal, ..
+        } = self;
+        drop(journal);
+        Harness::start(dir, data, Some(Vec::new()))
+    }
+
+    fn look(&mut self) {
+        for kept in self.looks.take().unwrap_or_default() {
+            self.send(Message::KeptChecked(crema_library::check_kept(&kept)));
+        }
+    }
+
+    fn start(dir: TempDir, data: TempDir, looks: Option<Vec<Vec<Kept>>>) -> Harness {
+        let OpenedJournal {
+            journal,
+            found,
+            aside,
+        } = Journal::open(data.path()).unwrap();
         let (app, effects) = App::new(Config::default(), vec![dir.path().to_path_buf()], WINDOW);
         let mut harness = Harness {
             app,
@@ -127,8 +165,17 @@ impl Harness {
             notice_timers: Vec::new(),
             orders: Vec::new(),
             culls: Vec::new(),
+            data,
+            journal,
+            looks,
         };
         harness.perform(effects);
+        if !found.is_empty() || aside.is_some() {
+            harness.send(Message::Journal(journaler::Heard::Found {
+                kept: found,
+                aside,
+            }));
+        }
         harness
     }
 
@@ -231,6 +278,11 @@ impl Harness {
                 Effect::Reveal(paths) => self.reveals.push(paths),
                 Effect::Recognize(order) => self.orders.push(order),
                 Effect::Cull(order) => self.culls.push(order),
+                Effect::Journal(notes) => self.journal.note(notes).unwrap(),
+                Effect::CheckKept(kept) => match &mut self.looks {
+                    Some(looks) => looks.push(kept),
+                    None => self.send(Message::KeptChecked(crema_library::check_kept(&kept))),
+                },
                 Effect::CheckPick { id, asset } => self.send(Message::PickChecked {
                     id,
                     result: disk::check_pick(&asset),
@@ -2698,6 +2750,7 @@ mod masking;
 mod notices;
 mod pasting;
 mod recognition;
+mod recovering;
 mod saving;
 mod screen;
 mod settings;

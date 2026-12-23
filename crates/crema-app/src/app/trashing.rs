@@ -122,6 +122,8 @@ pub(super) fn background(message: &Message) -> bool {
             | Message::NoticeExpired(_)
             | Message::Heard(_)
             | Message::Culled(_)
+            | Message::Journal(_)
+            | Message::KeptChecked(_)
             | Message::Closing
     )
 }

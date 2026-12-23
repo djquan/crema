@@ -61,6 +61,7 @@ Each kind of work has its own policy, because each has a different idea of what 
 | Viewer decode and render | Newest wins, older requests are dropped. The decoder also holds the picture last left and, read while nothing waits, the one likely to come next. It serves either only if the file's size and date still match | `mailbox.rs`, `workers.rs` |
 | Thumbnails | Priority pool, visible cells first, with light and heavy classes | `crema-library/src/pool.rs` |
 | Sidecar writes | Never dropped, batched by folder, retried on failure | `writer.rs` |
+| Recovery journal | One thread appends what is unsaved and syncs it to disk, then notes what was saved | `journaler.rs`, `crema-library/src/journal.rs` |
 | Settings and names | One writer that saves the newest queued snapshot, retains it for retry, and flushes it before normal exit | `latest_writer.rs` |
 | Recognition | One thread owns what was seen. It looks at photos on a third of the cores, saves as it goes, and stops for a newer order | `recognizer.rs`, `crema-library/src/recognition.rs` |
 | Auto adjustment | Background analysis with bounded image statistics and trial renders; results apply only to the matching viewer session and request | `shell.rs`, `disk.rs`, `crema-pipeline/src/auto.rs` |
@@ -71,6 +72,26 @@ Pictures over 64 MP are held at one third size and read at full size by region w
 ## Why sidecars instead of a database
 
 A database would be faster to query, and it would also be one more thing to lose, migrate, and keep in sync. Sidecars move with the photos and other tools can read them. They are harder to write safely, so `crema_io::xmp` patches the existing document without reserializing it and keeps everything it does not understand. A write takes a per-folder lock and merges against the document read at write time. The lock coordinates Crema writers. Other editors may not honor it, so simultaneous saves to the same sidecar are unsupported. [Sidecars](sidecars.md) has the ownership and migration rules.
+
+## Why unsaved changes are kept twice
+
+`Saves` in `app/saving.rs` holds every change until its sidecar has it. The recovery journal mirrors it in the data folder, so that a crash, or a quit while a drive is away, loses nothing. The reducer never waits for the journal. Each `update` hands over what became unsaved and what was saved as one `Effect::Journal`, and a thread writes it down. While nothing is unsaved the journal is empty.
+
+What a new session finds is not an unsaved change yet, because the photo may have moved on without it. `App` keeps these apart in `app/recovering.rs` until `check_kept` has looked at each photo:
+
+```mermaid
+flowchart LR
+    found[Found in the journal] --> look{Photo on disk}
+    look -->|sidecar has the change| done[Forgotten]
+    look -->|only values Crema knew| save[Saved like any change]
+    look -->|changed since| ask[Offered]
+    look -->|away, or edits locked| wait[Waits, looked at again]
+    wait --> look
+```
+
+For that check, each record holds the change, the values its properties had before, and the values Crema gave them on the way. It also holds when the photo's file was last written, because a memory card used again puts another photo under the same name. Keywords are added and removed one by one, so they merge with whatever is there. A change made in this session to the same photo makes the recovered one an offer.
+
+The journal is refused, not repaired. If any of it cannot be read, or its edits hold something this version does not know, the whole file stays under another name and the person is told where.
 
 ## Why albums live in settings
 

@@ -12,7 +12,8 @@ use crema_core::{LinearImage, WhiteBalance};
 use crema_io::LensCorrection;
 use crema_io::xmp::{EditsLock, SidecarChange};
 use crema_library::{
-    ActiveSource, AlbumId, AlbumKind, Config, ExportItem, ExportSettings, Root, WindowPlacement,
+    ActiveSource, AlbumId, AlbumKind, Config, ExportItem, ExportSettings, Kept, Note, Root,
+    Verdict, WindowPlacement,
 };
 use crema_pipeline::crop::Field;
 use crema_pipeline::{AutoAdjustments, Pyramid, Window};
@@ -25,6 +26,7 @@ use crate::culler;
 use crate::disk::TrashFailure;
 use crate::export::{ExportSheet, FormEdit};
 use crate::grid::{self, Layout};
+use crate::journaler;
 use crate::keymap::{self, Action, KeySpec, Mods, Scope, Step};
 use crate::library::{Arrival, Library};
 use crate::mask::Tip;
@@ -51,9 +53,11 @@ mod organization;
 pub use organization::{AlbumEdit, AlbumSheet, RuleFlag, RuleRating};
 mod pasting;
 mod recognition;
+pub mod recovering;
 pub use recognition::{
     Ask, Naming, PeoplePage, Recognizing, Who, cover, faces_shown, species_name, stranger_faces,
 };
+use recovering::Recovering;
 mod saving;
 mod trashing;
 use trashing::Trashing;
@@ -130,6 +134,8 @@ pub enum Dialog {
     Unsaved,
     /// Quitting, albums and settings could not be written: Retry, or Quit Anyway.
     SettingsUnsaved,
+    /// What an earlier session could not save, and has to be chosen about or waits.
+    Recovered,
     /// The files the scan could not read in full.
     ScanWarnings,
     Album(Box<AlbumSheet>),
@@ -450,6 +456,12 @@ pub enum Message {
     Heard(Heard),
     /// Word from the pass that measures photos for culling.
     Culled(culler::Heard),
+    /// Word from the recovery journal.
+    Journal(journaler::Heard),
+    /// What can be done with changes an earlier session left.
+    KeptChecked(Vec<(u64, Verdict)>),
+    ShowRecovered,
+    Recovered(recovering::Choice),
     /// The button of a burst that picks its suggested frame and rejects the rest.
     PickSuggested(AssetId),
     /// Whether the suggested frame in `id` can take the pick just asked for.
@@ -624,6 +636,10 @@ pub enum Effect {
         round: u32,
         after: std::time::Duration,
     },
+    /// Tell the recovery journal what is unsaved and what no longer is.
+    Journal(Vec<Note>),
+    /// Send `Message::KeptChecked` for these changes, all to photos of one folder.
+    CheckKept(Vec<Kept>),
     /// Send `Message::FolderProbed` saying whether this is a folder.
     ProbeFolder(PathBuf),
     PickFolder,
@@ -737,6 +753,7 @@ pub struct App {
     /// A folder to add and open once nothing on screen waits for an answer.
     found_folder: Option<PathBuf>,
     saves: Saves,
+    recovering: Recovering,
     trashing: Option<Trashing>,
     quit: Option<Quit>,
     pub(crate) notice: Option<Notice>,
@@ -829,6 +846,7 @@ impl App {
             folder_input: String::new(),
             found_folder: None,
             saves: Saves::default(),
+            recovering: Recovering::default(),
             trashing: None,
             quit: None,
             notice: None,
@@ -885,6 +903,11 @@ impl App {
         let mut effects = self.handle(message);
         effects.extend(self.sync_lens());
         effects.extend(self.continue_trash());
+        effects.extend(self.continue_recovery());
+        let notes = std::mem::take(&mut self.saves.notes);
+        if !notes.is_empty() {
+            effects.insert(0, Effect::Journal(notes));
+        }
         if self.dialog.is_none()
             && self.trashing.is_none()
             && self.quit.is_none()
@@ -1135,6 +1158,7 @@ impl App {
                 if generation == self.scan_generation {
                     self.scanning = false;
                     self.note_missing_members();
+                    self.recheck_recovery();
                     return self.look_for_new();
                 }
                 Vec::new()
@@ -1187,6 +1211,16 @@ impl App {
                 Vec::new()
             }
             Message::ScrollHelp(y) => vec![Effect::ScrollHelp(y)],
+            Message::Journal(heard) => {
+                self.journal_heard(heard);
+                Vec::new()
+            }
+            Message::KeptChecked(checked) => self.kept_checked(checked),
+            Message::ShowRecovered => {
+                self.show_recovered();
+                Vec::new()
+            }
+            Message::Recovered(choice) => self.choose_recovered(choice),
             Message::ShowUnsaved => {
                 if self.dialog.is_none() && self.saves.failed().next().is_some() {
                     self.dialog = Some(Dialog::Unsaved);
@@ -1241,6 +1275,7 @@ impl App {
                     self.abandoned_thumbs.remove(id);
                 }
                 self.saves.forget(&gone);
+                self.forget_recovered(&gone);
                 self.forget_changes(&gone);
                 self.library.remove(&gone);
                 if let Some(first) = failures.first() {
@@ -1358,6 +1393,7 @@ impl App {
                 for viewer in self.sessions_mut() {
                     viewer.lens.failed = None;
                 }
+                self.recheck_recovery();
                 self.check_roots(RootCheck::Focus)
             }
             Message::RootsChecked {
@@ -1869,6 +1905,7 @@ impl App {
             self.thumbs
                 .retain(|_, thumb| !matches!(thumb, Thumb::Failed { .. }));
             effects.extend(self.refresh_thumbs());
+            self.recheck_recovery();
         }
         if by == RootCheck::Timer {
             self.root_timer = false;
@@ -2298,6 +2335,10 @@ impl App {
                     self.dialog = Some(Dialog::AddToAlbum { query });
                     id.map_or_else(Vec::new, |id| self.add_to_album(id))
                 }
+                Some(Dialog::Recovered) => {
+                    self.dialog = Some(Dialog::Recovered);
+                    Vec::new()
+                }
                 Some(Dialog::Help | Dialog::Settings | Dialog::ScanWarnings) | None => Vec::new(),
             },
             Action::Cancel => match self.dialog.take() {
@@ -2310,6 +2351,7 @@ impl App {
                     | Dialog::Help
                     | Dialog::Settings
                     | Dialog::ScanWarnings
+                    | Dialog::Recovered
                     | Dialog::Album(_)
                     | Dialog::FolderSettings { .. }
                     | Dialog::AddToAlbum { .. }
@@ -2450,7 +2492,12 @@ impl App {
             let flags = (Tag::Flag(before.1), Tag::Flag(meta.flag));
             let changed = [ratings, flags].into_iter().filter(|(was, set)| was != set);
             was.extend(changed.map(|(was, set)| Tagged { id, was, set }));
-            effects.extend(self.write(id, asset, change.clone()));
+            let was = SidecarChange {
+                rating: change.rating.map(|_| before.0),
+                flag: change.flag.map(|_| before.1),
+                ..SidecarChange::default()
+            };
+            effects.extend(self.write(id, asset, was, change.clone()));
         }
         if !effects.is_empty() {
             effects.extend(self.requery());
