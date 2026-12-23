@@ -53,3 +53,38 @@ Culling is a pure ranking over measurements, with the measuring in a background 
 ## Parked for the user
 
 Pushing. A model for "select subject". A model for closed eyes. A lens database for files that carry no lens data.
+
+## Next: safety net
+
+Asked for on 2026-12-22, to start once masks, lens correction, and culling are reviewed and merged.
+
+- Recover unsaved edits after a crash.
+- Repair albums when photos move.
+
+Open details are decided without stopping, and each decision is a row in `masks-culling-lens.tsv` with the phase `safety`. Pushing, new dependencies, and downloads still need a yes.
+
+### Design, from reading the code (nothing built yet)
+
+Recovery journal:
+
+- `Saves` already holds every change not yet seen on disk, and forgets it when its write lands. The journal mirrors that map in the data folder: an entry when a change is made, gone when it lands.
+- It is written off the UI thread, debounced shorter than the sidecar write, through a temp file and a rename. It covers the slow cases too: an ejected drive, a full disk, a lock held elsewhere.
+- On start, entries whose photo is there go through the normal sidecar write, which merges with what is on disk. Entries whose drive is away wait, as failed writes do now. A notice says how many changes came back.
+- An entry records what the sidecar held when the change was made. If the sidecar's edits changed since, the entry is offered, not applied, so an old crash never overwrites newer work.
+- "Quit anyway" means dropping the changes, so it clears the journal.
+- An open slider drag, crop session, or brush stroke is not in it. Only recorded changes are.
+
+Album repair:
+
+- `PhotoKey` in `sightings.rs` already names a photo by content. A photo's key is recorded when it joins an album and, in the background, for members that are already there and present.
+- Keys live in their own file in the data folder. `AlbumKind::Manual` denies unknown fields, so a new field in `config.toml` would lock albums in an older Crema.
+- When members are missing, look in the configured folders for the same content. Compare size first, so only candidates are read. One match repairs the path in every album that holds it. Two matches, or none, change nothing and say so.
+- A repair is announced and can be undone. A RAW and JPEG pair moves together when both match.
+- A member that went missing before its key was recorded can only be matched by file name. That is a guess, so it is offered and never applied alone.
+
+Done when:
+
+- The app is killed with SIGKILL right after an edit, and again with the photo folder away, and the edit is there on the next start in both.
+- A journal that is cut short, corrupt, or from a newer Crema never blocks the start and never replaces a sidecar.
+- A folder is renamed and photos are moved between folders, with Crema closed and open, and the albums hold the same photos afterward.
+- A copy of a photo beside the original never causes a repair.

@@ -6,3 +6,6 @@ ts	phase	decision	why	evidence	result
 2026-12-23T02:19:24Z	masks	Engine done	Three masks cost 1.6 to 1.7 times a draft; limit was 2	crates/crema-pipeline/tests/bench.rs; tests/masks.rs	VERIFIED: six planted faults all caught
 2026-12-23T02:19:24Z	masks	Mask panel replaces the edit panel, as crop does	Handles, brush, and keys need the stage and keyboard to themselves	crates/crema-app/src/app/masking.rs	VERIFIED in the window with real mouse events; 80 renders a second while painting
 2026-12-23T02:19:24Z	masks	Fixed: crop handles ignored a real mouse	The overlay shaped the pointer and iced hid the mouse from the stage; scripts bypassed the mouse	crates/crema-app/src/app/tests/screen.rs	VERIFIED: test failed before, passes after; real mouse run before and after
+2026-12-23T02:44:46Z	safety	Journal mirrors Saves instead of a second list of changes	Saves already owns every change not yet on disk	crates/crema-app/src/app/saving.rs	planned
+2026-12-23T02:44:46Z	safety	A recovered edit is offered, not applied, when the sidecar changed since	Refuse rather than guess; newer work must win	crates/crema-io/src/xmp/mod.rs	planned
+2026-12-23T02:44:46Z	safety	Album members are matched by PhotoKey, kept outside config.toml	A new field in a manual album locks albums in an older Crema	crates/crema-library/src/organization.rs; sightings.rs	planned
