@@ -14,6 +14,12 @@
 //! A member that holds something else than was recorded was edited, or a new photo took the
 //! name of one that moved. It counts as edited only when what it held is nowhere else. If it
 //! is elsewhere, nothing is repaired, since nobody can say which of the two was meant.
+//!
+//! A photo is untouched only while its size, both of its times and its inode are as recorded.
+//! When its size and modified time are but the others are not, it is read at both ends again:
+//! two frames of a burst can share a size and a time, and swap names. The inode and the change
+//! time also differ on a restored backup, a copy, and drives that make inodes up at each mount,
+//! so alone they only ever cause a reading.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
@@ -28,9 +34,9 @@ use crema_core::{Format, fold_name};
 
 use crate::keybook::{Fingerprint, Follow, KeyBook, Known, Membership};
 use crate::organization::AlbumId;
-use crate::readings::Readings;
+use crate::readings::{Readings, State};
 use crate::scan::{Root, walk};
-use crate::sightings::{PhotoKey, Stamp};
+use crate::sightings::PhotoKey;
 use crate::volume::{Mounts, Volume, same_drive};
 
 /// How far one search goes before it stops and repairs nothing.
@@ -101,13 +107,6 @@ pub enum Left {
     Unsure,
 }
 
-/// A member whose place another file took, while what it held is elsewhere.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Replaced {
-    pub path: PathBuf,
-    pub elsewhere: PathBuf,
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Searched {
     pub folders: usize,
@@ -120,8 +119,10 @@ pub struct Searched {
 pub struct Report {
     pub repairs: Vec<Repair>,
     pub left: BTreeMap<Membership, Left>,
-    /// Members that are not followed from now on, though a file is where the album says.
-    pub replaced: Vec<Replaced>,
+    /// Members whose place another file took, with where what they held is now. They are not
+    /// followed from now on, and are in every report until [`KeyBook::told`] says that the
+    /// person knows.
+    pub replaced: BTreeMap<Membership, PathBuf>,
     /// Members whose drive or folder could not be judged, which are left alone.
     pub unjudged: usize,
     pub searched: Searched,
@@ -136,7 +137,7 @@ pub struct Report {
 /// The file that is where an album says, as it was when it was judged.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct There {
-    stamp: Stamp,
+    state: State,
     volume: Option<Volume>,
     online: bool,
 }
@@ -169,10 +170,18 @@ pub fn look(book: &mut KeyBook, request: &Request, cancel: &AtomicBool) -> Repor
     report
 }
 
+/// A member that is to be recorded as it is.
+struct Seen {
+    member: Membership,
+    there: There,
+    /// What it holds, unless that has to be read.
+    fingerprint: Option<Fingerprint>,
+}
+
 /// The members by what is to be done about them.
 #[derive(Default)]
 struct Survey {
-    sound: Vec<(Membership, There)>,
+    sound: Vec<Seen>,
     wanted: Vec<Wanted>,
     unrecorded: Vec<Membership>,
 }
@@ -222,7 +231,11 @@ fn survey(
                         continue;
                     }
                     match judge(book, &member, there, cancel) {
-                        Judged::Sound => survey.sound.push((member, there.clone())),
+                        Judged::Sound(fingerprint) => survey.sound.push(Seen {
+                            member,
+                            there: there.clone(),
+                            fingerprint,
+                        }),
                         Judged::Changed(known) => survey.wanted.push(Wanted {
                             member,
                             known,
@@ -241,7 +254,7 @@ fn survey(
                         Follow::Declined => {
                             report.left.insert(member, Left::Declined);
                         }
-                        Follow::Unsure => {
+                        Follow::Unsure { .. } => {
                             report.left.insert(member, Left::Unsure);
                         }
                         Follow::Yes => survey.wanted.push(Wanted {
@@ -275,9 +288,12 @@ fn respell(book: &mut KeyBook, member: &Membership, to: &Path, report: &mut Repo
     });
 }
 
-/// How the folders spell the files in them.
+/// The names in a folder by their folded form.
+type Names = HashMap<Vec<u8>, Vec<OsString>>;
+
+/// How the folders spell the files in them, and where each folder really is.
 #[derive(Default)]
-struct Spellings(HashMap<PathBuf, Option<(PathBuf, Vec<OsString>)>>);
+struct Spellings(HashMap<PathBuf, Option<(PathBuf, Names)>>);
 
 impl Spellings {
     /// The path of the file at `path` as its folder lists it, if that differs in capitals or
@@ -289,21 +305,18 @@ impl Spellings {
             // A link to another place is not another spelling.
             let same = fold_name(real.as_os_str()) == fold_name(dir.as_os_str());
             let real = if same { real } else { dir.to_path_buf() };
-            let entries = fs::read_dir(&real).ok()?;
-            let names = entries.map(|entry| entry.map(|entry| entry.file_name()));
-            Some((real, names.collect::<io::Result<_>>().ok()?))
+            let mut names = Names::new();
+            for entry in fs::read_dir(&real).ok()? {
+                let name = entry.ok()?.file_name();
+                names.entry(fold_name(&name)).or_default().push(name);
+            }
+            Some((real, names))
         });
         let (real, names) = listed.as_ref()?;
-        let spelled = if names.iter().any(|listed| listed == name) {
-            name
-        } else {
-            let folded = fold_name(name);
-            let mut alike = names.iter().filter(|listed| fold_name(listed) == folded);
-            let one = alike.next()?;
-            if alike.next().is_some() {
-                return None;
-            }
-            one
+        let spelled = match names.get(&fold_name(name))?.as_slice() {
+            alike if alike.iter().any(|listed| listed == name) => name,
+            [one] => one,
+            _ => return None,
         };
         let spelled = real.join(spelled);
         let one_file = |a: fs::Metadata, b: fs::Metadata| (a.dev(), a.ino()) == (b.dev(), b.ino());
@@ -375,9 +388,9 @@ fn standing(path: &Path, places: &[PathBuf], mounts: &mut Mounts) -> Standing {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             let meta = fs::metadata(path).unwrap_or(meta);
-            return match Stamp::of_metadata(&meta) {
-                Ok(stamp) => Standing::There(There {
-                    stamp,
+            return match State::of_metadata(&meta) {
+                Ok(state) => Standing::There(There {
+                    state,
                     volume,
                     online: online_only(&meta),
                 }),
@@ -400,8 +413,8 @@ fn standing(path: &Path, places: &[PathBuf], mounts: &mut Mounts) -> Standing {
 }
 
 enum Judged {
-    /// It is the photo that was recorded, or one nothing was recorded of.
-    Sound,
+    /// It is the photo that was recorded with this, or one nothing was recorded of.
+    Sound(Option<Fingerprint>),
     /// It holds something else than was recorded, on the same drive.
     Changed(Known),
     /// It is another file than the one that is, or was, not to be looked for.
@@ -412,25 +425,21 @@ enum Judged {
 
 fn judge(book: &mut KeyBook, member: &Membership, there: &There, cancel: &AtomicBool) -> Judged {
     let Some(known) = book.get(member).cloned() else {
-        return Judged::Sound;
+        return Judged::Sound(None);
     };
-    let one_stamp = known.stamp == there.stamp;
-    if one_stamp && known.volume == there.volume {
-        // The size and time of an unsure record are those of the file that took the name.
-        return match known.follow {
-            Follow::Yes | Follow::Declined => Judged::Sound,
-            Follow::Unsure => Judged::Replaced,
-        };
+    if known.state == there.state && known.volume == there.volume {
+        return Judged::Sound(Some(known.fingerprint));
     }
     if there.online {
         return Judged::Unknown;
     }
     let one_drive = same_drive(known.volume.as_ref(), there.volume.as_ref());
-    let one_content = known.stamp.len == there.stamp.len
+    let (was, is) = (known.state.stamp, there.state.stamp);
+    let one_content = was.len == is.len
         && match book.readings.key(&member.path) {
             Ok(key) if key != known.fingerprint.key => false,
-            // On another drive, with the size and time agreeing too, the ends are enough.
-            Ok(_) if one_stamp && known.follow == Follow::Yes => true,
+            // With the size and time agreeing too, the ends are enough.
+            Ok(_) if was == is && known.follow == Follow::Yes => true,
             Ok(_) => match book.readings.whole(&member.path, cancel) {
                 Ok(Some(read)) => read == known.fingerprint,
                 Ok(None) | Err(_) => return Judged::Unknown,
@@ -438,10 +447,11 @@ fn judge(book: &mut KeyBook, member: &Membership, there: &There, cancel: &Atomic
             Err(_) => return Judged::Unknown,
         };
     match known.follow {
-        _ if one_content => Judged::Sound,
+        _ if one_content => Judged::Sound(Some(known.fingerprint)),
         _ if !one_drive => Judged::Unknown,
-        Follow::Yes => Judged::Changed(known),
-        Follow::Declined | Follow::Unsure => Judged::Replaced,
+        // Where the photo is now has to be found again to tell the person.
+        Follow::Yes | Follow::Unsure { told: false } => Judged::Changed(known),
+        Follow::Declined | Follow::Unsure { told: true } => Judged::Replaced,
     }
 }
 
@@ -470,7 +480,7 @@ impl Search {
         cancel: &AtomicBool,
         started: Instant,
     ) -> Search {
-        let sizes: BTreeSet<u64> = wanted.iter().map(|w| w.known.stamp.len).collect();
+        let sizes: BTreeSet<u64> = wanted.iter().map(|w| w.known.state.stamp.len).collect();
         let wanted_names: BTreeSet<Vec<u8>> = unrecorded
             .iter()
             .filter_map(|member| member.path.file_name().map(fold_name))
@@ -627,7 +637,7 @@ fn resolve(
             if let Some(why) = &stopped {
                 return Outcome::Left(Left::Unsearched(why.clone()));
             }
-            let size = wanted.known.stamp.len;
+            let size = wanted.known.state.stamp.len;
             if search.unread.contains(&size) {
                 return Outcome::Left(Left::Unsearched(
                     "a photo of the same size is online only".into(),
@@ -657,8 +667,19 @@ fn prove(
         Ok(None) => Err(Outcome::Left(Left::Unsearched("stopped".into()))),
         Err(_) => Err(Outcome::Left(Left::Unsearched(cannot_read(path)))),
     };
+    // Links to one file are not copies of it. The most direct path to it comes first.
+    let mut places: Vec<_> = alike
+        .iter()
+        .map(|path| {
+            let real = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+            (real != *path, path.is_symlink(), path, real)
+        })
+        .collect();
+    places.sort();
+    let mut files = BTreeSet::new();
+    places.retain(|(.., real)| files.insert(real.clone()));
     let mut proven = Vec::new();
-    for path in alike {
+    for (.., path, _) in places {
         match has_content(readings, path) {
             Ok(true) => proven.push(path.clone()),
             Ok(false) => {}
@@ -690,7 +711,7 @@ fn settle(
     outcomes: Vec<Outcome>,
     mounts: &mut Mounts,
     report: &mut Report,
-) -> Vec<(Membership, There)> {
+) -> Vec<Seen> {
     // Two missing photos of an album with one content cannot both be told from one file.
     let mut shares: HashMap<(AlbumId, [u8; 32]), usize> = HashMap::new();
     let share = |member: &Membership, known: &Known| (member.album, known.fingerprint.full);
@@ -711,42 +732,49 @@ fn settle(
         let record = match (there, outcome) {
             // Nothing else holds what it held.
             (Some(there), Outcome::Left(Left::Nowhere)) => {
-                edited.push((member, there));
+                edited.push(Seen {
+                    member,
+                    there,
+                    fingerprint: None,
+                });
                 continue;
             }
-            (Some(there), found) => {
-                let elsewhere = match found {
-                    Outcome::Found(at) | Outcome::Left(Left::Twin(at)) => at,
-                    Outcome::Left(Left::Several(mut at)) => at.remove(0),
-                    // Looked at again next time.
-                    Outcome::Left(_) => continue,
+            (Some(_), found) => {
+                let places = match found {
+                    Outcome::Found(at) | Outcome::Left(Left::Twin(at)) => vec![at],
+                    Outcome::Left(Left::Several(at)) => at,
+                    Outcome::Left(_) => Vec::new(),
                 };
-                let path = member.path.clone();
-                let replaced = Replaced { path, elsewhere };
-                if !report.replaced.contains(&replaced) {
-                    report.replaced.push(replaced);
-                }
+                let still = |at: &PathBuf| book.readings.state(at).is_some();
+                let Some(elsewhere) = places.into_iter().find(still) else {
+                    // Looked at again next time.
+                    continue;
+                };
                 let unsure = Known {
-                    stamp: there.stamp,
-                    follow: Follow::Unsure,
+                    follow: Follow::Unsure { told: false },
                     ..known
                 };
-                book.insert(&member, unsure)
+                let written = book.insert(&member, unsure);
+                report.replaced.insert(member, elsewhere);
+                written
             }
             (None, Outcome::Found(to)) if shares[&share(&member, &known)] > 1 => {
                 report.left.insert(member, Left::Shared(to));
                 continue;
             }
             (None, Outcome::Found(to)) => {
-                let moved = found_at(&to, known.fingerprint, mounts);
+                let Some(moved) = found_at(&book.readings, &to, known.fingerprint, mounts) else {
+                    let why = format!("{} changed in the meantime", to.display());
+                    report.left.insert(member, Left::Unsearched(why));
+                    continue;
+                };
                 let new = Membership::new(member.album, &to);
                 report.repairs.push(Repair {
                     album: member.album,
                     from: member.path,
                     to,
                 });
-                // Where it cannot be told what it is now, the next look records it.
-                moved.map_or(Ok(()), |moved| book.insert(&new, moved))
+                book.insert(&new, moved)
             }
             (None, Outcome::Left(left)) => {
                 report.left.insert(member, left);
@@ -760,9 +788,16 @@ fn settle(
     edited
 }
 
-fn found_at(to: &Path, fingerprint: Fingerprint, mounts: &mut Mounts) -> Option<Known> {
+/// The photo that was read at `to`, unless the file there changed since: reading the others
+/// can take minutes.
+fn found_at(
+    readings: &Readings,
+    to: &Path,
+    fingerprint: Fingerprint,
+    mounts: &mut Mounts,
+) -> Option<Known> {
     Some(Known {
-        stamp: Stamp::of(to).ok()?,
+        state: readings.state(to)?,
         fingerprint,
         volume: mounts.of(to.parent()?).ok()?,
         follow: Follow::Yes,
@@ -772,26 +807,20 @@ fn found_at(to: &Path, fingerprint: Fingerprint, mounts: &mut Mounts) -> Option<
 /// Records what each of `members` holds, unless that is recorded already. Files that are
 /// online only, or larger than `LARGEST_HASHED`, are not read, and neither is one that
 /// changed since it was judged.
-fn learn(
-    book: &mut KeyBook,
-    members: &[(Membership, There)],
-    report: &mut Report,
-    cancel: &AtomicBool,
-) {
+fn learn(book: &mut KeyBook, members: &[Seen], report: &mut Report, cancel: &AtomicBool) {
     if let Err(e) = book.write_down() {
         report.recording = Some(e.to_string());
         return;
     }
-    for (member, there) in members {
-        let (stamp, volume) = (there.stamp, there.volume.clone());
-        let fingerprint = match book.get(member) {
-            Some(known) if known.stamp == stamp => {
-                if known.volume == volume && known.follow == Follow::Yes {
-                    continue;
-                }
-                known.fingerprint
-            }
-            _ => match read_for_record(&mut book.readings, &member.path, there, cancel) {
+    for Seen {
+        member,
+        there,
+        fingerprint,
+    } in members
+    {
+        let fingerprint = match *fingerprint {
+            Some(fingerprint) => fingerprint,
+            None => match read_for_record(&mut book.readings, &member.path, there, cancel) {
                 Ok(Some(fingerprint)) => fingerprint,
                 Ok(None) => break,
                 Err(why) => {
@@ -801,11 +830,14 @@ fn learn(
             },
         };
         let known = Known {
-            stamp,
+            state: there.state,
             fingerprint,
-            volume,
+            volume: there.volume.clone(),
             follow: Follow::Yes,
         };
+        if book.get(member) == Some(&known) {
+            continue;
+        }
         match book.insert(member, known) {
             Ok(()) => report.recorded += 1,
             Err(e) => {
@@ -825,11 +857,11 @@ fn read_for_record(
     if there.online {
         return Err("it is kept online and was not read".into());
     }
-    if there.stamp.len > LARGEST_HASHED {
+    if there.state.stamp.len > LARGEST_HASHED {
         return Err("it is too large to read whole".into());
     }
     let read = readings.whole(path, cancel).map_err(|e| e.to_string())?;
-    if Stamp::of(path).ok() != Some(there.stamp) {
+    if State::of(path).ok() != Some(there.state) {
         return Err("it changed since it was looked at".into());
     }
     Ok(read)
@@ -842,6 +874,7 @@ mod tests {
     use std::time::SystemTime;
 
     use super::*;
+    use crate::keybook::Chosen;
     use crate::sightings::tests::Folder;
 
     /// Bytes that differ with `seed` all through, so no two photos agree at the ends.
@@ -1131,7 +1164,7 @@ mod tests {
         fs::rename(w.at("elsewhere/one-copy.arw"), &one).unwrap();
         let report = w.look(&w.request(&[&one]));
         assert_eq!((report.unjudged, report.left.len()), (0, 0));
-        assert_eq!((report.repairs, report.replaced), (vec![], vec![]));
+        assert_eq!((report.repairs, report.replaced.len()), (vec![], 0));
     }
 
     #[test]
@@ -1192,7 +1225,7 @@ mod tests {
         fs::write(&one, bytes(1, LEN)).unwrap();
         let report = w.look(&request);
         assert_eq!((report.unjudged, report.left.len()), (0, 0));
-        assert_eq!((report.repairs, report.replaced), (vec![], vec![]));
+        assert_eq!((report.repairs, report.replaced.len()), (vec![], 0));
     }
 
     #[test]
@@ -1225,7 +1258,10 @@ mod tests {
             .unwrap();
         let report = w.look(&w.request(&[&one]));
         assert_eq!((report.repairs, report.left.len()), (vec![], 0));
-        assert_eq!(report.replaced, [], "nothing else holds what it held");
+        assert!(
+            report.replaced.is_empty(),
+            "nothing else holds what it held"
+        );
         assert_ne!(w.book.get(&of(&one)).unwrap().fingerprint, before);
         fs::rename(w.at("a"), w.at("b")).unwrap();
         let report = w.look(&w.request(&[&one]));
@@ -1582,7 +1618,7 @@ mod tests {
         for _ in 0..2 {
             let report = w.look(&request);
             assert_eq!(report.unjudged, 2, "neither missing nor edited");
-            assert_eq!((report.repairs, report.replaced), (vec![], vec![]));
+            assert_eq!((report.repairs, report.replaced.len()), (vec![], 0));
             assert_eq!(report.recorded, 0);
         }
         assert_eq!(w.book.get(&of(&two)).cloned(), recorded);
@@ -1656,12 +1692,17 @@ mod tests {
         w.photo("inbox/1.arw", 2);
         let report = w.look(&request);
         let elsewhere = w.at("archive/first.arw");
-        let path = one.clone();
-        assert_eq!(report.replaced, [Replaced { path, elsewhere }]);
+        assert_eq!(report.replaced, [(of(&one), elsewhere)].into());
         assert_eq!((report.repairs, report.left.len()), (vec![], 0));
         w.reopen();
-        let report = w.look(&request);
-        assert_eq!(report, Report::default());
+        let again = w.look(&request).replaced;
+        assert_eq!(again, report.replaced, "that look may not have been told");
+        w.book.told(&[of(&one)]).unwrap();
+        for _ in 0..2 {
+            let report = w.look(&request);
+            assert_eq!((report.replaced.len(), report.recorded), (0, 0));
+            w.reopen();
+        }
         fs::rename(&one, w.at("archive/second.arw")).unwrap();
         let report = w.look(&request);
         assert_eq!(report.repairs, [], "neither photo is guessed to be the one");
@@ -1684,7 +1725,7 @@ mod tests {
         let file = File::options().write(true).open(&one).unwrap();
         file.set_modified(later).unwrap();
         let report = w.look(&request);
-        assert_eq!((report.replaced, report.recorded), (vec![], 1));
+        assert_eq!((report.replaced.len(), report.recorded), (0, 1));
     }
 
     #[test]
@@ -1787,7 +1828,7 @@ mod tests {
         for content in [bytes(2, LEN), bytes(2, LEN + 1)] {
             fs::write(&one, content).unwrap();
             let report = w.look(&request);
-            assert_eq!((report.replaced, report.recorded), (vec![], 0));
+            assert_eq!((report.replaced.len(), report.recorded), (0, 0));
             assert_eq!(w.book.get(&of(&one)).unwrap().follow, Follow::Declined);
         }
         fs::rename(&one, w.at("a/new.arw")).unwrap();
@@ -1809,8 +1850,10 @@ mod tests {
         fs::rename(&one, w.at("a/first.arw")).unwrap();
         w.photo("a/one.arw", 2);
         let report = w.look(&request);
-        assert_eq!(report.replaced.len(), 1, "told once for both albums");
-        w.book.choose(&[Membership::new(second, &one)]).unwrap();
+        let of_both: Vec<AlbumId> = report.replaced.keys().map(|m| m.album).collect();
+        assert_eq!(of_both, [ALBUM, second]);
+        let member = Membership::new(second, &one);
+        w.book.choose(&[Chosen { member, seen: None }]).unwrap();
         w.reopen();
         assert_eq!(w.look(&request).recorded, 1);
         fs::rename(&one, w.at("a/second.arw")).unwrap();
@@ -1894,7 +1937,7 @@ mod tests {
         w.photo("inbox/1.arw", 2);
         let request = w.request(&[&one]);
         let report = w.look(&request);
-        assert_eq!((report.replaced, report.recorded), (vec![], 1));
+        assert_eq!((report.replaced.len(), report.recorded), (0, 1));
         fs::rename(&one, w.at("inbox/second.arw")).unwrap();
         w.photo("drive/first.arw", 1);
         let report = w.look(&request);
@@ -1977,7 +2020,12 @@ mod tests {
         };
         fs::write(&one, bytes(3, LEN + 2)).unwrap();
         let mut report = Report::default();
-        learn(&mut w.book, &[(of(&one), there)], &mut report, &w.no);
+        let seen = Seen {
+            member: of(&one),
+            there,
+            fingerprint: None,
+        };
+        learn(&mut w.book, &[seen], &mut report, &w.no);
         assert_eq!((report.recorded, report.skipped.len()), (0, 1));
         assert_eq!(w.book.get(&of(&one)).cloned(), before);
     }
@@ -2133,9 +2181,151 @@ mod tests {
         let w = World::new("relocate-alike");
         let one = w.photo("a/one.arw", 1);
         w.photo("a/One.arw", 2);
-        let listed = vec![OsString::from("One.arw")];
+        let listed = OsString::from("One.arw");
+        let listed = HashMap::from([(fold_name(&listed), vec![listed])]);
         let folder = w.at("a");
         let mut before = Spellings(HashMap::from([(folder.clone(), Some((folder, listed)))]));
         assert_eq!(before.listed_as(&one), None);
+    }
+
+    #[test]
+    fn a_photo_that_took_a_name_is_not_exchanged_for_the_first_one_after_it_was_in_the_trash() {
+        let mut w = World::new("relocate-unsure-trash");
+        let one = w.photo("a/one.arw", 1);
+        let request = w.request(&[&one]);
+        w.record(&[&one]);
+        fs::rename(&one, w.at("a/first.arw")).unwrap();
+        w.photo("a/one.arw", 2);
+        assert_eq!(w.look(&request).replaced.len(), 1);
+        w.book.decline(&[of(&one)]).unwrap();
+        for _ in 0..2 {
+            w.look(&request);
+            w.reopen();
+        }
+        fs::rename(&one, w.at("a/second.arw")).unwrap();
+        let report = w.look(&request);
+        assert_eq!(report.repairs, [], "the album showed the second one");
+        assert_eq!(left(&report, &one), &Left::Declined);
+    }
+
+    #[test]
+    fn a_photo_that_moves_again_while_others_are_read_is_followed_by_the_next_look() {
+        for (n, (name_taken, new_at_old)) in
+            [(false, false), (true, false), (false, true), (true, true)]
+                .into_iter()
+                .enumerate()
+        {
+            let mut w = World::new(&format!("relocate-again-{n}"));
+            let one = w.photo("a/one.arw", 1);
+            let request = w.request(&[&one]);
+            w.record(&[&one]);
+            let (found, last) = (w.at("a/found.arw"), w.at("a/last.arw"));
+            fs::rename(&one, &found).unwrap();
+            if new_at_old {
+                w.photo("a/one.arw", 2);
+            }
+            let (mut mounts, mut report) = (Mounts::now(), Report::default());
+            let wanted = survey(&mut w.book, &request, &mut mounts, &mut report, &w.no).wanted;
+            let now = Instant::now();
+            let search = Search::run(&request, &request.roots, &wanted, &[], &w.no, now);
+            let readings = &mut w.book.readings;
+            let outcomes = resolve(readings, &request, &search, &wanted, &w.no, now);
+            assert!(matches!(&outcomes[..], [Outcome::Found(at)] if *at == found));
+            fs::rename(&found, &last).unwrap();
+            if name_taken {
+                w.photo("a/found.arw", 3);
+            }
+            let edited = settle(&mut w.book, wanted, outcomes, &mut mounts, &mut report);
+            assert_eq!((edited.len(), &report.repairs[..]), (0, &[][..]));
+            assert_eq!(report.replaced.len(), 0);
+            let next = w.look(&request);
+            if new_at_old {
+                assert_eq!(next.replaced, [(of(&one), last)].into());
+            } else {
+                assert!(matches!(left(&report, &one), Left::Unsearched(_)));
+                assert_eq!(repairs(&next), [(one, last)]);
+            }
+        }
+    }
+
+    fn set_time(path: &Path, seconds: u64) {
+        let file = File::options().write(true).open(path).unwrap();
+        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+        file.set_modified(time).unwrap();
+    }
+
+    #[test]
+    fn two_frames_of_one_size_and_time_that_swap_names_are_not_taken_for_each_other() {
+        let mut w = World::new("relocate-swap");
+        let one = w.photo("a/1.arw", 1);
+        let two = w.photo("a/2.arw", 2);
+        set_time(&one, 1_700_000_000);
+        set_time(&two, 1_700_000_000);
+        w.record(&[&one]);
+        w.reopen();
+        fs::rename(&two, w.at("a/3.arw")).unwrap();
+        fs::rename(&one, &two).unwrap();
+        fs::rename(w.at("a/3.arw"), &one).unwrap();
+        let report = w.look(&w.request(&[&one]));
+        assert_eq!(report.replaced, [(of(&one), two)].into());
+    }
+
+    #[test]
+    fn a_library_restored_from_a_backup_is_read_at_the_ends_once_and_stays_followed() {
+        let mut w = World::new("relocate-restored");
+        let one = w.photo("a/one.arw", 1);
+        set_time(&one, 1_700_000_000);
+        w.record(&[&one]);
+        w.reopen();
+        let request = w.request(&[&one]);
+        fs::copy(&one, w.at("backup")).unwrap();
+        fs::remove_file(&one).unwrap();
+        fs::rename(w.at("backup"), &one).unwrap();
+        set_time(&one, 1_700_000_000);
+        for (keyed, recorded) in [(1, 1), (0, 0)] {
+            let report = w.look(&request);
+            assert_eq!((report.replaced.len(), report.recorded), (0, recorded));
+            let read = &report.searched;
+            assert_eq!((read.keyed, read.hashed), (keyed, 0));
+            w.reopen();
+        }
+        fs::rename(w.at("a"), w.at("b")).unwrap();
+        assert_eq!(repairs(&w.look(&request)), [(one, w.at("b/one.arw"))]);
+    }
+
+    #[test]
+    fn a_link_to_the_moved_photo_is_not_a_second_copy_of_it() {
+        let mut w = World::new("relocate-link");
+        let link = std::os::unix::fs::symlink::<PathBuf, PathBuf>;
+        let one = w.photo("z/one.arw", 1);
+        w.record(&[&one]);
+        let new = w.at("z/new.arw");
+        fs::rename(&one, &new).unwrap();
+        link(new.clone(), w.at("favourite.arw")).unwrap();
+        link(w.at("z"), w.at("another-way")).unwrap();
+        // The library itself can be behind a link, too.
+        link(w.root.clone(), w.root.with_file_name("linked")).unwrap();
+        let mut behind = w.request(&[&one]);
+        behind.roots[0].path = w.root.with_file_name("linked");
+        behind.roots.push(Root {
+            path: w.at("another-way"),
+            subfolders: true,
+        });
+        for request in [w.request(&[&one]), behind] {
+            assert_eq!(repairs(&w.look(&request)), [(one.clone(), new.clone())]);
+        }
+        fs::hard_link(&new, w.at("z/hard.arw")).unwrap();
+        let report = w.look(&w.request(&[&one]));
+        assert!(matches!(left(&report, &one), Left::Several(both) if both.len() == 2));
+    }
+
+    #[test]
+    fn a_pipe_with_the_name_of_a_photo_is_not_opened() {
+        let mut w = World::new("relocate-pipe");
+        fs::create_dir_all(w.at("a")).unwrap();
+        let pipe = w.at("a/pipe.arw");
+        run("mkfifo", &[&pipe]);
+        let report = w.look(&w.request(&[&pipe]));
+        assert_eq!((report.unjudged, report.recorded), (1, 0));
     }
 }

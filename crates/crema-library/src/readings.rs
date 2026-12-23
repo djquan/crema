@@ -14,19 +14,29 @@ use crate::sightings::{PhotoKey, Stamp};
 const READ_BLOCK: usize = 1 << 20;
 
 /// A file as it was when it was read. The time of the last change to the file or its name is
-/// in it because, unlike the modified time, no tool can put it back after a rewrite.
+/// in it because, unlike the modified time, no tool can put it back after a rewrite. Two frames
+/// of a burst can share their size and modified time, and then only this and the inode tell
+/// that one took the name of the other.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct State {
-    stamp: Stamp,
-    changed: (i64, i64),
-    inode: u64,
+pub(crate) struct State {
+    pub(crate) stamp: Stamp,
+    /// Seconds and nanoseconds since 1970.
+    pub(crate) changed: (i64, i64),
+    pub(crate) inode: u64,
 }
 
 impl State {
-    fn of(path: &Path) -> io::Result<State> {
-        let meta = fs::metadata(path)?;
+    pub(crate) fn of(path: &Path) -> io::Result<State> {
+        State::of_metadata(&fs::metadata(path)?)
+    }
+
+    /// An error for anything but a file, because opening a pipe could wait forever.
+    pub(crate) fn of_metadata(meta: &fs::Metadata) -> io::Result<State> {
+        if !meta.is_file() {
+            return Err(io::Error::other("it is not a file"));
+        }
         Ok(State {
-            stamp: Stamp::of_metadata(&meta)?,
+            stamp: Stamp::new(meta.len(), meta.modified().ok()),
             changed: (meta.ctime(), meta.ctime_nsec()),
             inode: meta.ino(),
         })
@@ -60,6 +70,11 @@ impl Readings {
     /// Whether [`Readings::key`] would have to read the file.
     pub(crate) fn unread(&self, path: &Path) -> bool {
         self.known(path).is_none()
+    }
+
+    /// The state in which the file was read, unless it changed since.
+    pub(crate) fn state(&self, path: &Path) -> Option<State> {
+        self.known(path).map(|reading| reading.state)
     }
 
     fn known(&self, path: &Path) -> Option<&Reading> {

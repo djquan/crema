@@ -11,7 +11,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crema_vision::{Embedding, Kind, Rect, Sighting, Species};
 use serde::{Deserialize, Serialize};
@@ -157,18 +157,16 @@ pub(crate) struct Stamp {
 
 impl Stamp {
     pub(crate) fn of(path: &Path) -> io::Result<Stamp> {
-        Stamp::of_metadata(&fs::metadata(path)?)
+        let meta = fs::metadata(path)?;
+        Ok(Stamp::new(meta.len(), meta.modified().ok()))
     }
 
-    pub(crate) fn of_metadata(meta: &fs::Metadata) -> io::Result<Stamp> {
-        let modified = meta
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok());
-        Ok(Stamp {
-            len: meta.len(),
+    pub(crate) fn new(len: u64, modified: Option<SystemTime>) -> Stamp {
+        let modified = modified.and_then(|time| time.duration_since(UNIX_EPOCH).ok());
+        Stamp {
+            len,
             modified: modified.map_or(0, |d| d.as_nanos() as u64),
-        })
+        }
     }
 }
 

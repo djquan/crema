@@ -1,20 +1,19 @@
 use super::*;
 use crate::relocator::{self, Order};
-use crema_library::{ActiveSource, AlbumId, AlbumKind, KeyBook, Repair};
+use crema_library::{ActiveSource, AlbumId, AlbumKind, Repair};
 
 /// The file that records what album photos hold, in a folder of its own, as it is between
 /// two runs of Crema.
 pub(super) struct Keys {
     dir: TempDir,
-    book: Option<KeyBook>,
+    file: relocator::Keys,
 }
 
 impl Keys {
     pub(super) fn new() -> Keys {
-        Keys {
-            dir: TempDir::new("relocating-keys"),
-            book: None,
-        }
+        let dir = TempDir::new("relocating-keys");
+        let file = relocator::Keys::new(dir.path().join("album-keys.log"));
+        Keys { dir, file }
     }
 
     fn file(&self) -> PathBuf {
@@ -23,7 +22,7 @@ impl Keys {
 
     /// Crema starts again: the file is opened afresh by the next look.
     fn restart(&mut self) {
-        self.book = None;
+        self.file = relocator::Keys::new(self.file());
     }
 }
 
@@ -45,7 +44,7 @@ impl Harness {
 
     fn carry_out(&mut self, keys: &mut Keys, order: Order) {
         let mut heard = Vec::new();
-        relocator::carry_out(&keys.file(), &mut keys.book, order, &mut |h| heard.push(h));
+        keys.file.carry_out(order, &mut |h| heard.push(h));
         for word in heard {
             self.send(Message::Relocated(word));
         }
@@ -59,7 +58,7 @@ impl Harness {
                 self.carry_out(keys, order);
             }
         }
-        keys.book = None;
+        keys.restart();
     }
 
     /// Crema is closed and started again on the settings it saved.
@@ -607,7 +606,7 @@ fn a_damaged_truncated_or_newer_key_file_does_not_stop_the_start_and_is_not_dest
             }),
         ),
         ("truncated", Box::new(|b| b.truncate(b.len() - 20))),
-        ("newer", Box::new(|b| b[15] = b'2')),
+        ("newer", Box::new(|b| b[15] = b'3')),
     ];
     for (what, spoil) in cases {
         let mut keys = Keys::new();
@@ -717,6 +716,18 @@ fn opened(keys: &mut Keys) -> (Harness, AlbumId) {
     h.send(Message::SelectSource(ActiveSource::Album(id)));
     h.relocate(keys);
     assert_eq!(h.app.library.shown().len(), 5);
+    (h, id)
+}
+
+/// The same with `home/a.jpg` beside its RAW, of which the album holds the RAW.
+fn opened_with_a_pair(keys: &mut Keys) -> (Harness, AlbumId) {
+    let mut h = world();
+    fs::write(h.dir.path().join("home/a.arw"), [7; 5000]).unwrap();
+    h.send(Message::Refresh);
+    let id = start_with_albums(&mut h, keys);
+    assert!(members(&h, id).contains(&h.dir.path().join("home/a.arw")));
+    h.send(Message::SelectSource(ActiveSource::Album(id)));
+    h.relocate(keys);
     (h, id)
 }
 
@@ -905,7 +916,7 @@ fn a_look_from_before_the_trash_does_not_end_the_decline() {
     h.send(Message::WindowFocused);
     let early = h.relocations.pop().unwrap();
     let mut heard = Vec::new();
-    relocator::carry_out(&keys.file(), &mut keys.book, early, &mut |w| heard.push(w));
+    keys.file.carry_out(early, &mut |w| heard.push(w));
     fs::remove_file(&photo).unwrap();
     h.send(Message::Trashed(
         sent.into_iter().map(|id| (id, Ok(()))).collect(),
@@ -920,14 +931,14 @@ fn a_look_from_before_the_trash_does_not_end_the_decline() {
 #[test]
 fn the_half_of_a_pair_that_was_trashed_is_not_replaced_by_a_copy() {
     let mut keys = Keys::new();
-    let (mut h, id) = opened(&mut keys);
+    let (mut h, id) = opened_with_a_pair(&mut keys);
     let before = members(&h, id);
-    let photo = h.dir.path().join("home/b.jpg");
-    fs::copy(&photo, h.dir.path().join("trip/backup of b.jpg")).unwrap();
-    let sent = ask_to_trash(&mut h, "home/b.jpg");
-    fs::remove_file(&photo).unwrap();
+    let raw = h.dir.path().join("home/a.arw");
+    fs::copy(&raw, h.dir.path().join("trip/backup of a.arw")).unwrap();
+    let sent = ask_to_trash(&mut h, "home/a.arw");
+    fs::remove_file(&raw).unwrap();
     let half = TrashFailure {
-        reason: "the other file stayed".into(),
+        reason: "the JPEG stayed".into(),
         partial: true,
     };
     h.send(Message::Trashed(vec![(sent[0], Err(half))]));
@@ -1298,8 +1309,7 @@ fn photos_that_were_renumbered_are_never_mistaken_for_one_another() {
     let mut keys = Keys::new();
     let (mut h, id) = opened(&mut keys);
     let before = members(&h, id);
-    let of_folder = |n: u8| fs::read(h.dir.path().join(format!("trip/IMG_{n}.jpg"))).unwrap();
-    let (first, third) = (of_folder(1), of_folder(3));
+    let first = fs::read(h.dir.path().join("trip/IMG_1.jpg")).unwrap();
     rename(&h, "trip/IMG_3.jpg", "trip/IMG_4.jpg");
     rename(&h, "trip/IMG_2.jpg", "trip/IMG_3.jpg");
     rename(&h, "trip/IMG_1.jpg", "trip/IMG_2.jpg");
@@ -1314,11 +1324,11 @@ fn photos_that_were_renumbered_are_never_mistaken_for_one_another() {
     let trip = |path: &&PathBuf| path.to_string_lossy().contains("trip-2024");
     let after = members(&h, id);
     let followed: BTreeSet<PathBuf> = after.iter().filter(trip).cloned().collect();
-    let mut sure = [first, third];
-    sure.sort();
-    assert_eq!(contents(&followed), sure);
-    let unsure = h.dir.path().join("trip/IMG_2.jpg");
-    assert!(after.contains(&unsure), "its name was taken: {after:?}");
+    assert_eq!(contents(&followed), [first]);
+    for unsure in ["trip/IMG_2.jpg", "trip/IMG_3.jpg"] {
+        let unsure = h.dir.path().join(unsure);
+        assert!(after.contains(&unsure), "its name was taken: {after:?}");
+    }
 }
 
 #[test]
@@ -1534,11 +1544,12 @@ fn a_name_that_two_albums_meant_two_photos_by_leads_to_neither() {
         repair(2, "/a", "/y"),
         repair(1, "/b", "/z"),
         repair(2, "/b", "/z"),
+        repair(3, "/c", "/z"),
     ];
-    let (from, to) = (Path::new("/b"), Path::new("/z"));
+    let [b, c, z] = ["/b", "/c", "/z"].map(Path::new);
     assert_eq!(
         super::super::relocating::origins(&moves),
-        [(to, from)].into()
+        [(z, [b, c].into())].into()
     );
 }
 
@@ -1604,14 +1615,8 @@ fn a_photo_of_another_album_that_moved_does_not_come_into_the_open_one() {
 #[test]
 fn the_jpeg_of_a_pair_stays_when_its_raw_alone_moved() {
     let mut keys = Keys::new();
-    let mut h = world();
+    let (mut h, _) = opened_with_a_pair(&mut keys);
     let at = |h: &Harness, file: &str| h.dir.path().join(file);
-    fs::write(at(&h, "home/a.arw"), [7; 5000]).unwrap();
-    h.send(Message::Refresh);
-    let id = album_of_everything(&mut h, "Pairs");
-    h.send(Message::SelectSource(ActiveSource::Album(id)));
-    h.relocate(&mut keys);
-    assert_eq!(h.app.library.shown().len(), 5);
     rename(&h, "home/a.arw", "archive/a.arw");
     come_back(&mut h, &mut keys);
     let files = |h: &Harness| -> BTreeSet<PathBuf> {
@@ -1803,4 +1808,455 @@ fn a_trash_that_is_called_off_is_followed_by_the_look_it_held_up() {
     h.relocate(&mut keys);
     let moved = h.dir.path().join("archive/a.jpg");
     assert!(members(&h, id).contains(&moved));
+}
+
+/// An album of the one photo `file`, which is open after.
+fn album_of(h: &mut Harness, keys: &mut Keys, file: &str, name: &str) -> AlbumId {
+    h.send(Message::SelectSource(ActiveSource::AllPhotos));
+    h.click(shown(h, file), Mods::NONE);
+    h.send(Message::NewAlbum {
+        smart: false,
+        from_selection: true,
+    });
+    h.send(Message::AlbumEdit(AlbumEdit::Name(name.into())));
+    h.send(Message::Action(Action::Confirm));
+    h.relocate(keys);
+    h.app.config.organization.albums.last().unwrap().id
+}
+
+#[test]
+fn a_new_album_gets_the_photos_where_they_are_when_it_is_saved() {
+    let mut keys = Keys::new();
+    let (mut h, _) = opened(&mut keys);
+    rename(&h, "trip/IMG_1.jpg", "archive/IMG_1.jpg");
+    h.send(Message::WindowFocused);
+    h.click(shown(&h, "trip/IMG_1.jpg"), Mods::NONE);
+    h.send(Message::NewAlbum {
+        smart: false,
+        from_selection: true,
+    });
+    h.relocate(&mut keys);
+    h.send(Message::AlbumEdit(AlbumEdit::Name("Best".into())));
+    h.send(Message::Action(Action::Confirm));
+    let best = h.app.config.organization.albums.last().unwrap().id;
+    let now = h.dir.path().join("archive/IMG_1.jpg");
+    assert_eq!(members(&h, best), [now].into());
+}
+
+#[test]
+fn a_photo_that_is_found_again_while_it_is_dragged_lands_where_it_is_now() {
+    use crate::widget::AlbumPointer;
+    let mut keys = Keys::new();
+    let (mut h, id) = opened(&mut keys);
+    let other = album_named(&mut h, "Other");
+    h.send(Message::SelectSource(ActiveSource::Album(id)));
+    h.relocate(&mut keys);
+    rename(&h, "trip/IMG_1.jpg", "archive/IMG_1.jpg");
+    h.send(Message::WindowFocused);
+    let cell = h.app.library.shown()[shown(&h, "trip/IMG_1.jpg")];
+    let at = |x| Some(Point::new(x, x));
+    h.app.album_pointer_event(AlbumPointer::Press(at(10.0)));
+    h.app.press_album_cell(cell);
+    h.app
+        .album_pointer_event(AlbumPointer::Move(at(60.0), None));
+    assert!(h.app.album_drag.is_some());
+    h.relocate(&mut keys);
+    let release = AlbumPointer::Release(at(80.0), Some(other));
+    let effects = h.app.album_pointer_event(release);
+    h.perform(effects);
+    let now = h.dir.path().join("archive/IMG_1.jpg");
+    assert_eq!(members(&h, other), [now].into());
+}
+
+#[test]
+fn a_photo_that_moved_unnoticed_is_followed_by_every_album_it_is_added_to() {
+    let mut keys = Keys::new();
+    let (mut h, id) = opened(&mut keys);
+    let other = album_named(&mut h, "Other");
+    h.send(Message::SelectSource(ActiveSource::Album(id)));
+    h.relocate(&mut keys);
+    let before = contents(&members(&h, id));
+    rename(&h, "trip/IMG_1.jpg", "archive/IMG_1.jpg");
+    h.click(shown(&h, "trip/IMG_1.jpg"), Mods::NONE);
+    h.send(Message::AddToAlbum(id));
+    h.send(Message::AddToAlbum(other));
+    h.relocate(&mut keys);
+    assert_eq!(contents(&members(&h, id)), before);
+    let now = h.dir.path().join("archive/IMG_1.jpg");
+    assert_eq!(members(&h, other), [now].into());
+}
+
+#[test]
+fn a_photo_that_moved_after_it_was_removed_comes_back_with_the_undo() {
+    let mut keys = Keys::new();
+    let (mut h, id) = opened(&mut keys);
+    let before = contents(&members(&h, id));
+    h.click(shown(&h, "trip/IMG_1.jpg"), Mods::NONE);
+    h.send(Message::RemoveFromAlbum);
+    rename(&h, "trip/IMG_1.jpg", "archive/IMG_1.jpg");
+    come_back(&mut h, &mut keys);
+    h.send(Message::UndoAlbumChange);
+    h.relocate(&mut keys);
+    assert_eq!(contents(&members(&h, id)), before);
+}
+
+#[test]
+fn a_pair_stays_selected_open_and_rated_when_it_moves() {
+    for raw_first in [true, false] {
+        let mut keys = Keys::new();
+        let (mut h, _) = opened_with_a_pair(&mut keys);
+        let photo = h.app.library.shown()[shown(&h, "home/a.arw")];
+        h.send(Message::CellOpened(photo));
+        if !raw_first {
+            h.key("r");
+        }
+        let half = if raw_first { "arw" } else { "jpg" };
+        let open = |h: &Harness| h.app.viewer().map(|viewer| viewer.path.clone());
+        assert_eq!(
+            open(&h),
+            Some(h.dir.path().join("home/a").with_extension(half))
+        );
+        // The names it gets put it elsewhere in the grid, so no other photo stands in for it.
+        rename(&h, "home/a.arw", "z/zz.arw");
+        rename(&h, "home/a.jpg", "z/zz.jpg");
+        h.key("4");
+        h.flush_writes();
+        assert_eq!(h.app.saves.len(), 1, "there is nothing to save it beside");
+        come_back(&mut h, &mut keys);
+        h.flush_writes();
+        let now = h.dir.path().join("z/zz.arw");
+        assert_eq!(open(&h), Some(now.with_extension(half)));
+        assert_eq!(h.app.viewer().unwrap().asset, photo);
+        assert_eq!(selected_files(&h), [now]);
+        assert_eq!(h.app.saves.len(), 0);
+        h.send(Message::Refresh);
+        h.relocate(&mut keys);
+        assert_eq!(rating_of(&h, "z/zz.arw"), 4);
+    }
+}
+
+#[test]
+fn a_pair_of_which_an_album_holds_the_jpeg_too_is_one_photo_only_while_both_came_along() {
+    for jpeg_came in [true, false] {
+        let mut keys = Keys::new();
+        let (mut h, _) = opened_with_a_pair(&mut keys);
+        let jpeg = h.dir.path().join("home/a.jpg");
+        let other = album_named(&mut h, "JPEGs");
+        let albums = &mut h.app.config.organization.albums;
+        let album = albums.iter_mut().find(|album| album.id == other).unwrap();
+        album.kind = AlbumKind::Manual {
+            members: [jpeg].into(),
+        };
+        h.send(Message::SelectSource(ActiveSource::AllPhotos));
+        h.relocate(&mut keys);
+        let photo = h.app.library.shown()[shown(&h, "home/a.arw")];
+        rename(&h, "home/a.arw", "archive/a.arw");
+        if jpeg_came {
+            rename(&h, "home/a.jpg", "archive/a.jpg");
+        } else {
+            new_picture(&h, "archive/a.jpg");
+        }
+        come_back(&mut h, &mut keys);
+        h.send(Message::Refresh);
+        h.relocate(&mut keys);
+        let now = h.app.library.shown()[shown(&h, "archive/a.arw")];
+        assert_eq!(now == photo, jpeg_came);
+    }
+}
+
+#[test]
+fn a_rating_of_a_pair_goes_with_the_raw_when_that_moved_alone() {
+    let mut keys = Keys::new();
+    let (mut h, _) = opened_with_a_pair(&mut keys);
+    h.click(shown(&h, "home/a.arw"), Mods::NONE);
+    rename(&h, "home/a.arw", "archive/a.arw");
+    h.key("4");
+    h.flush_writes();
+    come_back(&mut h, &mut keys);
+    h.flush_writes();
+    h.send(Message::Refresh);
+    h.relocate(&mut keys);
+    assert_eq!((rating_of(&h, "archive/a.arw"), h.app.saves.len()), (4, 0));
+}
+
+#[test]
+fn a_photo_moved_over_one_on_screen_does_not_keep_the_thumbnail_of_that_one() {
+    let mut keys = Keys::new();
+    let mut h = world();
+    album_of(&mut h, &mut keys, "trip/IMG_1.jpg", "One");
+    album_of(&mut h, &mut keys, "home/a.jpg", "Two");
+    let [photo] = *h.app.library.shown() else {
+        panic!()
+    };
+    let ticket = h.ticket(photo);
+    h.send(Message::Thumb {
+        ticket,
+        id: photo,
+        result: Ok(picture(0)),
+    });
+    assert!(matches!(h.app.thumbs.get(&photo), Some(Thumb::Ready(_))));
+    rename(&h, "trip/IMG_1.jpg", "home/a.jpg");
+    come_back(&mut h, &mut keys);
+    assert_eq!(h.app.library.shown(), [photo]);
+    assert!(
+        !matches!(h.app.thumbs.get(&photo), Some(Thumb::Ready(_))),
+        "the picture of the photo that is gone"
+    );
+}
+
+#[test]
+fn a_name_that_was_taken_is_told_again_when_the_look_that_found_it_was_not_heard() {
+    let mut keys = Keys::new();
+    let mut h = world();
+    let first = album_of(&mut h, &mut keys, "trip/IMG_1.jpg", "One");
+    album_of(&mut h, &mut keys, "trip/IMG_1.jpg", "Two");
+    rename(&h, "trip/IMG_1.jpg", "archive/IMG_1.jpg");
+    new_picture(&h, "trip/IMG_1.jpg");
+    h.send(Message::WindowFocused);
+    let unheard = h.relocations.pop().unwrap();
+    keys.file.carry_out(unheard, &mut |_| {});
+    let warning = format!(
+        "Another file took the name of {}, which is now {}. Check your albums.",
+        h.dir.path().join("trip/IMG_1.jpg").display(),
+        h.dir.path().join("archive/IMG_1.jpg").display(),
+    );
+    for told in [Some(warning.as_str()), None, None] {
+        keys.restart();
+        h.send(Message::DismissNotice);
+        come_back(&mut h, &mut keys);
+        assert_eq!(h.app.notice_words(), told);
+    }
+    assert!(members(&h, first).contains(&h.dir.path().join("trip/IMG_1.jpg")));
+}
+
+#[test]
+fn a_photo_that_took_a_name_and_could_not_go_to_the_trash_is_not_exchanged_for_the_first() {
+    let mut keys = Keys::new();
+    let mut h = world();
+    let id = album_of(&mut h, &mut keys, "trip/IMG_1.jpg", "One");
+    rename(&h, "trip/IMG_1.jpg", "archive/first.jpg");
+    new_picture(&h, "trip/IMG_1.jpg");
+    come_back(&mut h, &mut keys);
+    let sent = ask_to_trash(&mut h, "trip/IMG_1.jpg");
+    let stayed = TrashFailure {
+        reason: "there is no Trash".into(),
+        partial: false,
+    };
+    h.send(Message::Trashed(vec![(sent[0], Err(stayed))]));
+    h.relocate(&mut keys);
+    rename(&h, "trip/IMG_1.jpg", "trip/second.jpg");
+    come_back(&mut h, &mut keys);
+    let as_it_was = h.dir.path().join("trip/IMG_1.jpg");
+    assert_eq!(members(&h, id), [as_it_was].into());
+}
+
+#[test]
+fn of_two_copies_that_became_one_file_each_brings_the_rating_it_waited_with() {
+    // The one that is rated, and the one that is open.
+    for (rated, open) in [
+        ("trip/IMG_1.jpg", None),
+        ("home/copy.jpg", None),
+        ("trip/IMG_1.jpg", Some("home/copy.jpg")),
+        ("home/copy.jpg", Some("trip/IMG_1.jpg")),
+        ("home/copy.jpg", Some("home/copy.jpg")),
+    ] {
+        let mut keys = Keys::new();
+        let mut h = world();
+        let at = |file: &str| h.dir.path().join(file);
+        let (one, copy) = (at("trip/IMG_1.jpg"), at("home/copy.jpg"));
+        fs::copy(&one, &copy).unwrap();
+        h.send(Message::Refresh);
+        album_of(&mut h, &mut keys, "trip/IMG_1.jpg", "A");
+        album_of(&mut h, &mut keys, "home/copy.jpg", "B");
+        h.send(Message::SelectSource(ActiveSource::AllPhotos));
+        h.relocate(&mut keys);
+        rename(&h, "trip/IMG_1.jpg", "archive/one.jpg");
+        fs::remove_file(copy).unwrap();
+        h.click(shown(&h, rated), Mods::NONE);
+        h.key("5");
+        h.flush_writes();
+        assert_eq!(h.app.saves.len(), 1);
+        let open = open.map(|file| h.app.library.shown()[shown(&h, file)]);
+        if let Some(photo) = open {
+            h.send(Message::CellOpened(photo));
+        }
+        come_back(&mut h, &mut keys);
+        h.flush_writes();
+        assert_eq!(h.app.saves.len(), 0, "{rated} rated, {open:?} open");
+        assert_eq!(h.app.viewer().map(|viewer| viewer.asset), open);
+        h.send(Message::Refresh);
+        h.relocate(&mut keys);
+        assert_eq!(rating_of(&h, "archive/one.jpg"), 5);
+        assert_eq!(h.app.library.shown().len(), 5, "it is shown once");
+    }
+}
+
+#[test]
+fn a_photo_that_is_compared_with_its_copy_may_go() {
+    let mut keys = Keys::new();
+    let (mut h, _) = opened(&mut keys);
+    let at = |file: &str| h.dir.path().join(file);
+    let (photo, copy) = (at("trip/IMG_1.jpg"), at("trip/copy.jpg"));
+    fs::copy(&photo, &copy).unwrap();
+    h.send(Message::SelectSource(ActiveSource::AllPhotos));
+    h.relocate(&mut keys);
+    h.click(shown(&h, "trip/IMG_1.jpg"), Mods::NONE);
+    h.click(shown(&h, "trip/copy.jpg"), Mods::COMMAND);
+    h.key("k");
+    assert!(h.app.compare().is_some());
+    fs::remove_file(photo).unwrap();
+    come_back(&mut h, &mut keys);
+    let open = h.app.sessions();
+    assert!(open.iter().any(|viewer| viewer.path == copy));
+    for viewer in open {
+        assert!(h.app.library.asset(viewer.asset).is_some());
+    }
+}
+
+/// Numbers that look random and are the same in every run.
+struct Dice(u64);
+
+impl Dice {
+    fn pick(&mut self, sides: usize) -> usize {
+        self.0 = (self.0)
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (self.0 >> 33) as usize % sides
+    }
+}
+
+/// Moves up to three of the photos in `places`, or swaps the names of two, each with its
+/// sidecar.
+fn shuffle(places: &[PathBuf], dice: &mut Dice) {
+    let sidecar = |photo: &Path| photo.with_extension("jpg.xmp");
+    let rename = |from: &Path, to: &Path| {
+        fs::rename(from, to).unwrap();
+        if sidecar(from).exists() {
+            fs::rename(sidecar(from), sidecar(to)).unwrap();
+        }
+    };
+    for _ in 0..=dice.pick(3) {
+        let from = &places[dice.pick(places.len())];
+        let to = &places[dice.pick(places.len())];
+        match (from.exists(), to.exists()) {
+            (true, false) => rename(from, to),
+            (true, true) if from != to => {
+                let aside = from.with_file_name("aside.jpg");
+                rename(from, &aside);
+                rename(to, from);
+                rename(&aside, to);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn however_photos_move_no_album_loses_one_or_gets_a_wrong_one_and_ratings_stay_theirs() {
+    for seed in 0..8 {
+        let mut dice = Dice(seed * 7919 + 13);
+        let mut keys = Keys::new();
+        let mut h = world();
+        let mut stars = HashMap::new();
+        for (n, (folder, name)) in (1_u8..).zip(
+            FOLDERS
+                .iter()
+                .flat_map(|(folder, names)| names.iter().map(move |name| (folder, name))),
+        ) {
+            let file = format!("{folder}/{name}");
+            h.click(shown(&h, &file), Mods::NONE);
+            h.key(&n.to_string());
+            stars.insert(fs::read(h.dir.path().join(file)).unwrap(), n);
+        }
+        h.flush_writes();
+        let albums = [
+            start_with_albums(&mut h, &mut keys),
+            album_of(&mut h, &mut keys, "trip/IMG_2.jpg", "One"),
+        ];
+        let meant = albums.map(|id| contents(&members(&h, id)));
+        fs::create_dir_all(h.dir.path().join("archive")).unwrap();
+        let places: Vec<PathBuf> = ["trip", "home", "archive"]
+            .iter()
+            .flat_map(|folder| {
+                ["IMG_1.jpg", "IMG_2.jpg", "IMG_3.jpg", "a.jpg", "b.jpg"]
+                    .map(|name| h.dir.path().join(folder).join(name))
+            })
+            .collect();
+        for step in 0..40 {
+            let now = format!("seed {seed}, step {step}");
+            shuffle(&places, &mut dice);
+            let was = albums.map(|id| members(&h, id));
+            h.send(match dice.pick(4) {
+                0 => Message::Refresh,
+                1 => Message::SelectSource(ActiveSource::Album(albums[dice.pick(2)])),
+                2 => Message::SelectSource(ActiveSource::AllPhotos),
+                _ => Message::WindowFocused,
+            });
+            h.relocate(&mut keys);
+            for ((id, was), meant) in albums.iter().zip(was).zip(&meant) {
+                let is = members(&h, *id);
+                assert_eq!(is.len(), was.len(), "{now}");
+                for path in is.difference(&was) {
+                    let content = fs::read(path).unwrap();
+                    assert!(meant.contains(&content), "{now}: {}", path.display());
+                }
+            }
+            h.send(Message::Refresh);
+            h.relocate(&mut keys);
+            let mut seen = BTreeSet::new();
+            for asset in h.app.library.assets() {
+                let path = asset.primary().path();
+                assert!(seen.insert(path), "{now}: {} twice", path.display());
+                let meta = h.app.library.meta(asset.id()).unwrap();
+                let stars = stars[&fs::read(path).unwrap()];
+                assert_eq!(meta.rating.stars(), stars, "{now}: {}", path.display());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_rating_that_waits_for_a_deleted_photo_does_not_go_to_an_album_photo_that_took_its_name() {
+    let mut keys = Keys::new();
+    let mut h = world();
+    h.click(shown(&h, "trip/IMG_1.jpg"), Mods::NONE);
+    h.send(Message::NewAlbum {
+        smart: false,
+        from_selection: true,
+    });
+    h.send(Message::AlbumEdit(AlbumEdit::Name("One".into())));
+    h.send(Message::Action(Action::Confirm));
+    h.relocate(&mut keys);
+    h.send(Message::SelectSource(ActiveSource::AllPhotos));
+    h.relocate(&mut keys);
+    h.click(shown(&h, "trip/IMG_1.jpg"), Mods::NONE);
+    h.key("5");
+    h.flush_writes();
+    fs::remove_file(h.dir.path().join("trip/IMG_2.jpg")).unwrap();
+    h.click(shown(&h, "trip/IMG_2.jpg"), Mods::NONE);
+    h.key("1");
+    h.flush_writes();
+    assert_eq!(h.app.saves.failed().count(), 1);
+    rename(&h, "trip/IMG_1.jpg", "trip/IMG_2.jpg");
+    rename(&h, "trip/IMG_1.jpg.xmp", "trip/IMG_2.jpg.xmp");
+    come_back(&mut h, &mut keys);
+    h.flush_writes();
+    assert_eq!(rating_of(&h, "trip/IMG_2.jpg"), 5);
+}
+
+#[test]
+fn a_rating_that_waits_for_a_deleted_photo_does_not_go_to_a_new_one_of_its_name() {
+    let mut h = world();
+    h.click(shown(&h, "trip/IMG_1.jpg"), Mods::NONE);
+    fs::remove_file(h.dir.path().join("trip/IMG_1.jpg")).unwrap();
+    h.key("1");
+    h.flush_writes();
+    assert_eq!(h.app.saves.failed().count(), 1);
+    new_picture(&h, "trip/IMG_1.jpg");
+    h.send(Message::WindowFocused);
+    h.send(Message::Refresh);
+    let &(round, _) = h.retries.last().unwrap();
+    h.send(Message::RetryWrites(round));
+    h.flush_writes();
+    assert!(!h.dir.path().join("trip/IMG_1.jpg.xmp").exists());
 }

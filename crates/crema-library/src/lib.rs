@@ -37,7 +37,7 @@ pub use export::{
 pub use journal::{
     Current, FileStamp, Journal, Kept, Note, OpenedJournal, Past, Unsaved, Verdict, check_kept,
 };
-pub use keybook::{KeyBook, Membership};
+pub use keybook::{Chosen, KeyBook, Membership};
 pub use models::{ModelError, ModelFile, ModelStore, PET_FILES, PeopleModel, Recognition};
 pub use people::{Being, People, PeopleError, Person, PersonId, Spot};
 pub use pool::{
@@ -47,9 +47,7 @@ pub use recognition::{
     Cast, EyesError, Index, Known, Progress, Stranger, cut_out, look_through, open_eyes, photos,
     unseen,
 };
-pub use relocate::{
-    Bounds, LARGEST_HASHED, Left, Repair, Replaced, Report, Request, Searched, look,
-};
+pub use relocate::{Bounds, LARGEST_HASHED, Left, Repair, Report, Request, Searched, look};
 pub use scan::{
     BATCH_ASSETS, DirBatch, Listing, Problem, Root, ScanWarning, Scanned, Walk, asset_of, scan,
     scan_photos, walk,

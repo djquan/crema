@@ -1189,6 +1189,33 @@ mod tests {
     }
 
     #[test]
+    fn a_quit_asks_when_a_decision_about_an_album_photo_is_not_on_disk() {
+        let dir = TempDir::new("shell-decline-lost");
+        let options = Options {
+            open: Vec::new(),
+            config_lease: None,
+            dirs: dirs(&dir),
+            window: Size::new(800.0, 600.0),
+            script: None,
+            notice: None,
+        };
+        let (mut shell, _) = Shell::new(options, Config::default());
+        let keys = dirs(&dir).album_keys();
+        fs::create_dir_all(&keys).unwrap();
+        fs::write(keys.join("in the way"), b"").unwrap();
+        let photo = crema_library::Membership::new(crema_library::AlbumId(1), Path::new("/a.arw"));
+        let decline = crate::relocator::Mark::Decline(vec![photo]);
+        shell.relocator.run(Order::Mark(decline));
+        let _ = shell.update(Event::App(Message::Closing));
+        let mut answers = shell.exit_waits().into_iter();
+        let failed =
+            answers.find_map(|wait| iced::futures::executor::block_on(wait).unwrap().err());
+        let _ = shell.update(Event::ExitReady(shell.exits, Err(failed.unwrap())));
+        assert_eq!(shell.app.quit(), Some(Quit::AskingSettings));
+        assert!(shell.writer.is_some(), "still open");
+    }
+
+    #[test]
     fn a_batch_that_panics_still_ends() {
         let ended = export_end(7, panic::catch_unwind(|| panic!("boom")));
         let [

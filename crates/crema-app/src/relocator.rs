@@ -2,13 +2,15 @@
 //! own.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
-use crema_library::{Dirs, KeyBook, Membership, Report, Request, caught, look, scan_photos};
+use crema_library::{
+    Chosen, Dirs, KeyBook, Membership, Report, Request, caught, look, scan_photos,
+};
 use iced::futures::channel::oneshot;
 
 use crate::app::ScanNote;
@@ -30,14 +32,16 @@ pub enum Order {
     Mark(Mark),
 }
 
-/// What the person decided about members of albums. Unlike a look, it is never left out, and
-/// it is written down before Crema closes.
+/// What the person decided about members of albums, or knows of them. Unlike a look, it is
+/// never left out, and it is written down before Crema closes.
 #[derive(Clone, Debug)]
 pub enum Mark {
     /// These are not to be followed: their repair was undone, or they went to the Trash.
     Decline(Vec<Membership>),
-    /// The photos at these paths now are the ones the album means.
-    Choose(Vec<Membership>),
+    /// These photos were put in albums.
+    Choose(Vec<Chosen>),
+    /// The person was told that another file has the names of these.
+    Told(Vec<Membership>),
 }
 
 /// What comes back.
@@ -83,9 +87,9 @@ struct LookJob {
 impl Relocator {
     pub fn new(dirs: &Dirs, tell: impl Fn(Heard) + Send + Sync + 'static) -> Relocator {
         let (jobs, orders) = mpsc::channel();
-        let file = dirs.album_keys();
+        let keys = Keys::new(dirs.album_keys());
         let tell: Tell = Arc::new(tell);
-        thread::spawn(move || run(&file, &orders, &tell));
+        thread::spawn(move || run(keys, &orders, &tell));
         Relocator {
             jobs,
             cancel: Arc::default(),
@@ -110,7 +114,8 @@ impl Relocator {
         });
     }
 
-    /// Stops the look under way, and answers when everything else asked for is on disk.
+    /// Stops the look under way, and answers when everything else asked for is on disk, or why
+    /// it is not.
     pub fn flush(&self) -> oneshot::Receiver<Result<(), String>> {
         self.cancel.store(true, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
@@ -121,24 +126,23 @@ impl Relocator {
     }
 }
 
-fn run(file: &Path, orders: &Receiver<Job>, tell: &Tell) {
-    let mut book = None;
+fn run(mut keys: Keys, orders: &Receiver<Job>, tell: &Tell) {
     while let Ok(job) = orders.recv() {
         // Only the newest look waiting is wanted.
         let mut newest = None;
         for job in std::iter::once(job).chain(orders.try_iter()) {
             match job {
                 Job::Look(look) => newest = Some(look),
-                Job::Mark(decided) => mark(file, &mut book, &decided, &mut |heard| tell(heard)),
+                Job::Mark(mark) => keys.mark(mark, &mut |heard| tell(heard)),
                 Job::Flush(done) => {
-                    let _ = done.send(Ok(()));
+                    let _ = done.send(keys.write_down(&mut |heard| tell(heard)));
                 }
             }
         }
         let Some(job) = newest.filter(|look| !look.cancel.load(Ordering::Relaxed)) else {
             continue;
         };
-        let ended = caught(|| pass(file, &mut book, &job, &mut |heard| tell(heard)));
+        let ended = caught(|| keys.pass(&job, &mut |heard| tell(heard)));
         if let Err(reason) = ended
             && !job.cancel.load(Ordering::Relaxed)
         {
@@ -151,96 +155,116 @@ fn run(file: &Path, orders: &Receiver<Job>, tell: &Tell) {
     }
 }
 
-/// Carries out `order` at once, as the thread does.
-#[cfg(test)]
-pub(crate) fn carry_out(
-    file: &Path,
-    book: &mut Option<KeyBook>,
-    order: Order,
-    tell: &mut dyn FnMut(Heard),
-) {
-    match order {
-        Order::Look {
-            turn,
-            request,
-            missing,
-        } => {
-            let cancel = Arc::default();
-            let job = LookJob {
+/// The key file, which the first job that can opens and which is kept for the next ones.
+pub(crate) struct Keys {
+    file: PathBuf,
+    book: Option<KeyBook>,
+    /// What the person decided while the file could not be opened.
+    decided: Vec<Mark>,
+}
+
+impl Keys {
+    pub(crate) fn new(file: PathBuf) -> Keys {
+        Keys {
+            file,
+            book: None,
+            decided: Vec::new(),
+        }
+    }
+
+    fn opened(&mut self, tell: &mut dyn FnMut(Heard)) -> Result<&mut KeyBook, String> {
+        if self.book.is_none() {
+            let (opened, aside) =
+                KeyBook::open(&self.file).map_err(|e| format!("{}: {e}", self.file.display()))?;
+            self.book = Some(opened);
+            if let Some(aside) = aside {
+                tell(Heard::SetAside(aside));
+            }
+        }
+        let book = self.book.as_mut().ok_or("no key file")?;
+        for mark in self.decided.drain(..) {
+            // The book keeps what it cannot write and tries again whenever it writes.
+            let _ = match mark {
+                Mark::Decline(members) => book.decline(&members),
+                Mark::Choose(chosen) => book.choose(&chosen),
+                Mark::Told(members) => book.told(&members),
+            };
+        }
+        Ok(book)
+    }
+
+    /// Writes down all that was decided and recorded so far.
+    fn write_down(&mut self, tell: &mut dyn FnMut(Heard)) -> Result<(), String> {
+        if self.book.is_none() && self.decided.is_empty() {
+            return Ok(());
+        }
+        let written = self.opened(tell)?.write_down();
+        written.map_err(|e| format!("{}: {e}", self.file.display()))
+    }
+
+    fn mark(&mut self, mark: Mark, tell: &mut dyn FnMut(Heard)) {
+        self.decided.push(mark);
+        if let Err(reason) = self.write_down(tell) {
+            tell(Heard::Unavailable { turn: 0, reason });
+        }
+    }
+
+    /// One look, told to `tell` as it goes. A look that was stopped says nothing more.
+    fn pass(&mut self, job: &LookJob, tell: &mut dyn FnMut(Heard)) {
+        let turn = job.turn;
+        let book = match self.opened(tell) {
+            Ok(book) => book,
+            Err(reason) => {
+                tell_unless_stopped(job, tell, Heard::Unavailable { turn, reason });
+                tell_unless_stopped(job, tell, Heard::Settled { turn });
+                return;
+            }
+        };
+        let report = look(book, &job.request, &job.cancel);
+        let mut found: BTreeSet<PathBuf> = report.repairs.iter().map(|r| r.to.clone()).collect();
+        if !job.cancel.load(Ordering::Relaxed) {
+            found.extend(job.missing.iter().filter(|path| path.is_file()).cloned());
+        }
+        let (mut arrivals, mut notes) = (Vec::new(), Vec::new());
+        for batch in scan_photos(&found) {
+            let (read, warnings) = disk::arrivals(batch);
+            arrivals.extend(read);
+            notes.extend(warnings);
+        }
+        tell_unless_stopped(
+            job,
+            tell,
+            Heard::Looked {
+                turn,
+                report: Box::new(report),
+                arrivals,
+                notes,
+            },
+        );
+        tell_unless_stopped(job, tell, Heard::Settled { turn });
+    }
+
+    /// Carries out `order` at once, as the thread does.
+    #[cfg(test)]
+    pub(crate) fn carry_out(&mut self, order: Order, tell: &mut dyn FnMut(Heard)) {
+        match order {
+            Order::Look {
                 turn,
                 request,
                 missing,
-                cancel,
-            };
-            pass(file, book, &job, tell);
-        }
-        Order::Mark(decided) => mark(file, book, &decided, tell),
-    }
-}
-
-/// The key file is opened by the first job that can, and kept for the next ones.
-fn opened<'a>(
-    file: &Path,
-    book: &'a mut Option<KeyBook>,
-    tell: &mut dyn FnMut(Heard),
-) -> Result<&'a mut KeyBook, String> {
-    if book.is_none() {
-        let (opened, aside) =
-            KeyBook::open(file).map_err(|e| format!("{}: {e}", file.display()))?;
-        *book = Some(opened);
-        if let Some(aside) = aside {
-            tell(Heard::SetAside(aside));
+            } => {
+                let cancel = Arc::default();
+                let job = LookJob {
+                    turn,
+                    request,
+                    missing,
+                    cancel,
+                };
+                self.pass(&job, tell);
+            }
+            Order::Mark(mark) => self.mark(mark, tell),
         }
     }
-    book.as_mut().ok_or_else(|| "no key file".into())
-}
-
-fn mark(file: &Path, book: &mut Option<KeyBook>, decided: &Mark, tell: &mut dyn FnMut(Heard)) {
-    let marked = opened(file, book, tell).and_then(|book| {
-        match decided {
-            Mark::Decline(members) => book.decline(members),
-            Mark::Choose(members) => book.choose(members),
-        }
-        .map_err(|e| e.to_string())
-    });
-    if let Err(reason) = marked {
-        tell(Heard::Unavailable { turn: 0, reason });
-    }
-}
-
-/// One look, told to `tell` as it goes. A look that was stopped says nothing more.
-fn pass(file: &Path, book: &mut Option<KeyBook>, job: &LookJob, tell: &mut dyn FnMut(Heard)) {
-    let turn = job.turn;
-    let book = match opened(file, book, tell) {
-        Ok(book) => book,
-        Err(reason) => {
-            tell_unless_stopped(job, tell, Heard::Unavailable { turn, reason });
-            tell_unless_stopped(job, tell, Heard::Settled { turn });
-            return;
-        }
-    };
-    let report = look(book, &job.request, &job.cancel);
-    let mut found: BTreeSet<PathBuf> = report.repairs.iter().map(|r| r.to.clone()).collect();
-    if !job.cancel.load(Ordering::Relaxed) {
-        found.extend(job.missing.iter().filter(|path| path.is_file()).cloned());
-    }
-    let (mut arrivals, mut notes) = (Vec::new(), Vec::new());
-    for batch in scan_photos(&found) {
-        let (read, warnings) = disk::arrivals(batch);
-        arrivals.extend(read);
-        notes.extend(warnings);
-    }
-    tell_unless_stopped(
-        job,
-        tell,
-        Heard::Looked {
-            turn,
-            report: Box::new(report),
-            arrivals,
-            notes,
-        },
-    );
-    tell_unless_stopped(job, tell, Heard::Settled { turn });
 }
 
 fn tell_unless_stopped(job: &LookJob, tell: &mut dyn FnMut(Heard), heard: Heard) {
@@ -472,5 +496,93 @@ mod tests {
     #[test]
     fn a_flush_answers_while_nothing_was_asked() {
         flushed(&World::new().relocator);
+    }
+
+    #[test]
+    fn an_exit_hears_that_a_decision_is_not_on_disk_until_it_is() {
+        let mut w = World::new();
+        let one = w.photo("one.jpg", &[1; 5000]);
+        w.ask(1, &[&one]);
+        w.report(1);
+        let data = dirs(&w.dir).data;
+        let aside = data.with_file_name("aside");
+        let World {
+            dir,
+            relocator,
+            heard,
+        } = w;
+        flushed(&relocator);
+        drop(relocator);
+        while heard.recv().is_ok() {}
+        fs::rename(&data, &aside).unwrap();
+        fs::write(&data, b"a file where the folder should be").unwrap();
+        let mut w = World::on(dir);
+        flushed(&w.relocator);
+        let decline = Mark::Decline(vec![Membership::new(ALBUM, &one)]);
+        w.relocator.run(Order::Mark(decline));
+        for _ in 0..2 {
+            assert!(block_on(w.relocator.flush()).unwrap().is_err());
+        }
+        fs::remove_file(&data).unwrap();
+        fs::rename(&aside, &data).unwrap();
+        let mut w = w.restart();
+        fs::rename(&one, w.dir.path().join("photos/moved.jpg")).unwrap();
+        w.ask(2, &[&one]);
+        let left = w.report(2).left;
+        assert_eq!(left[&Membership::new(ALBUM, &one)], Left::Declined);
+    }
+
+    /// Runs `test` alone in a process that may write no file larger than half a kilobyte, as
+    /// if the drive were full. Says whether this is that process.
+    fn on_a_full_drive(test: &str) -> bool {
+        const FULL: &str = "CREMA_TEST_DRIVE_IS_FULL";
+        if std::env::var_os(FULL).is_some() {
+            return true;
+        }
+        let out = std::process::Command::new("sh")
+            .args(["-c", "trap '' XFSZ; ulimit -f 1; exec \"$@\"", "sh"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env(FULL, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(
+            out.status.success() && said.contains("1 passed"),
+            "{said}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        false
+    }
+
+    #[test]
+    fn an_exit_hears_that_the_drive_is_too_full_for_a_decision() {
+        if !on_a_full_drive(
+            "relocator::tests::an_exit_hears_that_the_drive_is_too_full_for_a_decision",
+        ) {
+            return;
+        }
+        let mut w = World::new();
+        let photos = [1, 2, 3, 4, 5, 6, 7, 8].map(|n| w.photo(&format!("{n}.jpg"), &[n; 100]));
+        w.ask(1, &photos.each_ref());
+        assert!(w.report(1).recording.is_some(), "not all could be recorded");
+        let members = photos.map(|photo| Membership::new(ALBUM, &photo));
+        w.relocator
+            .run(Order::Mark(Mark::Decline(members.to_vec())));
+        assert!(matches!(w.next(), Heard::Unavailable { turn: 0, .. }));
+        for _ in 0..2 {
+            assert!(block_on(w.relocator.flush()).unwrap().is_err());
+        }
+    }
+
+    #[test]
+    fn an_exit_does_not_wait_for_a_pipe_with_the_name_of_a_photo() {
+        let mut w = World::new();
+        let pipe = w.dir.path().join("photos/slow.jpg");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        w.ask(1, &[&pipe]);
+        w.until_settled(1);
+        flushed(&w.relocator);
     }
 }

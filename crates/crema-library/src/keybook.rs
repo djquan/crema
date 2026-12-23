@@ -10,13 +10,14 @@ use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
+use crate::journal::FileStamp;
 use crate::log::{Log, Record, read_all};
 use crate::organization::AlbumId;
-use crate::readings::Readings;
+use crate::readings::{Readings, State};
 use crate::sightings::{PhotoKey, Stamp};
 use crate::volume::Volume;
 
-const MAGIC: &[u8; 16] = b"crema albumkeys1";
+const MAGIC: &[u8; 16] = b"crema albumkeys2";
 
 /// A photo's content, twice over. The key (length, first and last 64 KB) finds candidates
 /// cheaply. The full hash is what proves one: two different photos that agree at both ends
@@ -45,10 +46,20 @@ impl Membership {
     }
 }
 
-/// What was known of one member: the file's size and time when its content was read.
+/// A photo the person put in an album.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Chosen {
+    pub member: Membership,
+    /// The size and time of the photo the person saw at that path, if that is known. Another
+    /// one may be there by now, or none.
+    pub seen: Option<FileStamp>,
+}
+
+/// What was known of one member: what the file held, and the state it was in then. Both are
+/// always of the photo the album means, also while another one has its name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Known {
-    pub(crate) stamp: Stamp,
+    pub(crate) state: State,
     pub(crate) fingerprint: Fingerprint,
     /// The drive the file was on, or `None` for the system's own. While that is not mounted,
     /// the file is away, not moved.
@@ -65,21 +76,33 @@ pub(crate) enum Follow {
     Declined,
     /// Another file has its name, while the content that was recorded is elsewhere. That is
     /// a photo that moved and a new one in its place, or a photo that was edited after a
-    /// copy was made, and nothing says which.
-    Unsure,
+    /// copy was made, and nothing says which. The person is told once.
+    Unsure {
+        told: bool,
+    },
 }
 
-const FOLLOWS: [Follow; 3] = [Follow::Yes, Follow::Declined, Follow::Unsure];
-
-/// The first byte of a record that takes back what was known of a member.
-const FORGOTTEN: u8 = 255;
+/// What stands in the first byte of a record.
+const FOLLOWS: [Option<Follow>; 5] = [
+    Some(Follow::Yes),
+    Some(Follow::Declined),
+    Some(Follow::Unsure { told: false }),
+    Some(Follow::Unsure { told: true }),
+    // Nothing is known of the member any more.
+    None,
+];
 
 fn encode(member: &Membership, known: Option<&Known>) -> Vec<u8> {
-    let mut record = vec![known.map_or(FORGOTTEN, |known| known.follow as u8)];
+    let follow = known.map(|known| known.follow);
+    let follow = FOLLOWS.iter().position(|&one| one == follow);
+    let mut record = vec![follow.expect("every one is listed") as u8];
     record.extend(member.album.0.to_le_bytes());
     if let Some(known) = known {
-        record.extend(known.stamp.len.to_le_bytes());
-        record.extend(known.stamp.modified.to_le_bytes());
+        record.extend(known.state.stamp.len.to_le_bytes());
+        record.extend(known.state.stamp.modified.to_le_bytes());
+        record.extend(known.state.changed.0.to_le_bytes());
+        record.extend(known.state.changed.1.to_le_bytes());
+        record.extend(known.state.inode.to_le_bytes());
         record.extend(known.fingerprint.key.bytes());
         record.extend(known.fingerprint.full);
         let (mount, id) = match &known.volume {
@@ -99,22 +122,25 @@ fn decode(record: &[u8]) -> Option<(Membership, Option<Known>)> {
     let mut record = Record(record);
     let [follow] = record.take()?;
     let album = AlbumId(u64::from_le_bytes(record.take()?));
-    let known = if follow == FORGOTTEN {
-        None
-    } else {
-        Some(decode_known(
-            *FOLLOWS.get(usize::from(follow))?,
-            &mut record,
-        )?)
+    let known = match FOLLOWS.get(usize::from(follow))? {
+        Some(follow) => Some(decode_known(*follow, &mut record)?),
+        None => None,
     };
     let path = OsString::from_vec(record.0.to_vec()).into();
     Some((Membership { album, path }, known))
 }
 
 fn decode_known(follow: Follow, record: &mut Record) -> Option<Known> {
-    let stamp = Stamp {
-        len: u64::from_le_bytes(record.take()?),
-        modified: u64::from_le_bytes(record.take()?),
+    let state = State {
+        stamp: Stamp {
+            len: u64::from_le_bytes(record.take()?),
+            modified: u64::from_le_bytes(record.take()?),
+        },
+        changed: (
+            i64::from_le_bytes(record.take()?),
+            i64::from_le_bytes(record.take()?),
+        ),
+        inode: u64::from_le_bytes(record.take()?),
     };
     let key = PhotoKey::from_bytes(record.take()?);
     let full = record.take()?;
@@ -132,7 +158,7 @@ fn decode_known(follow: Follow, record: &mut Record) -> Option<Known> {
         id,
     });
     Some(Known {
-        stamp,
+        state,
         fingerprint: Fingerprint { key, full },
         volume,
         follow,
@@ -198,7 +224,7 @@ impl KeyBook {
     }
 
     /// Writes down all that a disk without room did not take before.
-    pub(crate) fn write_down(&mut self) -> io::Result<()> {
+    pub fn write_down(&mut self) -> io::Result<()> {
         while let Some(member) = self.unwritten.first() {
             let record = encode(member, self.known.get(member));
             self.log.append(&record)?;
@@ -220,17 +246,53 @@ impl KeyBook {
         self.write_down()
     }
 
-    /// The person put the photos that are at the paths of `members` now in the album, so what
-    /// was known of other ones by those paths no longer counts.
-    pub fn choose(&mut self, members: &[Membership]) -> io::Result<()> {
+    /// The person was told that another file has the name of each of `members`.
+    pub fn told(&mut self, members: &[Membership]) -> io::Result<()> {
         for member in members {
-            let one = |known: &Known| {
-                known.follow == Follow::Yes && Stamp::of(&member.path).ok() == Some(known.stamp)
-            };
-            if !self.known.get(member).is_none_or(one) {
-                self.known.remove(member);
+            if let Some(known) = self.known.get_mut(member)
+                && known.follow == (Follow::Unsure { told: false })
+            {
+                known.follow = Follow::Unsure { told: true };
                 self.unwritten.insert(member.clone());
             }
+        }
+        self.write_down()
+    }
+
+    /// The person put these photos in albums. What was known of other ones by those paths no
+    /// longer counts. A photo that is not where it was seen any more is known by what any album
+    /// recorded of it there, so that it can still be found.
+    pub fn choose(&mut self, chosen: &[Chosen]) -> io::Result<()> {
+        let albums: BTreeSet<AlbumId> = self.known.keys().map(|member| member.album).collect();
+        for Chosen { member, seen } in chosen {
+            let seen = seen.map(|seen| Stamp::new(seen.size, Some(seen.modified)));
+            let there = State::of(&member.path).ok();
+            let is_there = there.is_some_and(|there| seen.is_none_or(|seen| seen == there.stamp));
+            let meant = if is_there {
+                let own = self.known.get(member);
+                own.filter(|own| own.follow == Follow::Yes && Some(own.state) == there)
+                    .cloned()
+            } else {
+                let mut recorded = albums
+                    .iter()
+                    .filter_map(|&album| self.known.get(&Membership::new(album, &member.path)))
+                    .filter(|known| Some(known.state.stamp) == seen);
+                let first = recorded.next();
+                first
+                    .filter(|first| recorded.all(|other| other.fingerprint == first.fingerprint))
+                    .map(|first| Known {
+                        follow: Follow::Yes,
+                        ..first.clone()
+                    })
+            };
+            if self.known.get(member) == meant.as_ref() {
+                continue;
+            }
+            match meant {
+                Some(meant) => self.known.insert(member.clone(), meant),
+                None => self.known.remove(member),
+            };
+            self.unwritten.insert(member.clone());
         }
         self.write_down()
     }
@@ -245,9 +307,13 @@ mod tests {
 
     fn known(n: u8) -> Known {
         Known {
-            stamp: Stamp {
-                len: 100 + u64::from(n),
-                modified: 5,
+            state: State {
+                stamp: Stamp {
+                    len: 100 + u64::from(n),
+                    modified: 5,
+                },
+                changed: (-7, i64::from(n)),
+                inode: 1 << n,
             },
             fingerprint: Fingerprint {
                 key: PhotoKey::from_bytes([n; 16]),
@@ -257,7 +323,7 @@ mod tests {
                 mount: format!("/mnt/drive{n}").into(),
                 id: n.is_multiple_of(4).then_some([n; 16]),
             }),
-            follow: FOLLOWS[usize::from(n % 3)],
+            follow: FOLLOWS[usize::from(n % 4)].unwrap(),
         }
     }
 
@@ -303,31 +369,96 @@ mod tests {
         assert_eq!(book.get(&at(&folder, "1.arw")), Some(&known(1)));
     }
 
+    /// `path` as it is now, in an album that means it.
+    fn recorded(path: &Path) -> Known {
+        Known {
+            state: State::of(path).unwrap(),
+            follow: Follow::Yes,
+            ..known(3)
+        }
+    }
+
+    fn seen(path: &Path) -> Option<FileStamp> {
+        let meta = fs::metadata(path).unwrap();
+        Some(FileStamp {
+            modified: meta.modified().unwrap(),
+            size: meta.len(),
+        })
+    }
+
     #[test]
     fn a_path_in_two_albums_is_known_apart_and_forgotten_for_one_of_them() {
         let folder = Folder::new("keybook-two-albums");
         let file = folder.0.join("keys.log");
         let path = folder.photo("1.arw", b"another photo by now");
         let of = |album| Membership::new(AlbumId(album), &path);
+        let chosen = [Chosen {
+            member: of(2),
+            seen: seen(&path),
+        }];
         let (mut book, _) = KeyBook::open(&file).unwrap();
         book.insert(&of(1), known(3)).unwrap();
         book.insert(&of(2), known(3)).unwrap();
-        book.choose(&[of(2)]).unwrap();
+        book.choose(&chosen).unwrap();
         let (mut book, _) = KeyBook::open(&file).unwrap();
         assert_eq!(
             (book.get(&of(1)), book.get(&of(2))),
             (Some(&known(3)), None)
         );
-        let same = Known {
-            stamp: Stamp::of(&path).unwrap(),
-            ..known(3)
-        };
+        let same = recorded(&path);
         book.insert(&of(2), same.clone()).unwrap();
-        book.choose(&[of(2)]).unwrap();
+        book.choose(&chosen).unwrap();
         assert_eq!(book.get(&of(2)), Some(&same), "nothing to read again");
         book.decline(&[of(2)]).unwrap();
-        book.choose(&[of(2)]).unwrap();
+        book.choose(&chosen).unwrap();
         assert_eq!(book.get(&of(2)), None, "it is wanted after all");
+    }
+
+    #[test]
+    fn a_photo_that_left_before_it_was_put_in_an_album_is_known_by_what_albums_recorded_of_it() {
+        let folder = Folder::new("keybook-chosen-late");
+        let file = folder.0.join("keys.log");
+        let path = folder.photo("1.arw", b"the photo that was seen");
+        let of = |album| Membership::new(AlbumId(album), &path);
+        let choose = |book: &mut KeyBook, album, seen| {
+            let member = of(album);
+            book.choose(&[Chosen { member, seen }]).unwrap();
+        };
+        let (seen, was) = (seen(&path), recorded(&path));
+        let (mut book, _) = KeyBook::open(&file).unwrap();
+        book.insert(&of(1), was.clone()).unwrap();
+        for another_took_the_name in [false, true] {
+            if another_took_the_name {
+                fs::write(&path, b"another one").unwrap();
+            } else {
+                fs::remove_file(&path).unwrap();
+            }
+            choose(&mut book, 1, seen);
+            assert_eq!(book.get(&of(1)), Some(&was), "it was in that album already");
+            choose(&mut book, 2, seen);
+            let (again, _) = KeyBook::open(&file).unwrap();
+            assert_eq!(again.get(&of(2)), Some(&was));
+            if !another_took_the_name {
+                choose(&mut book, 2, None);
+                assert_eq!(book.get(&of(2)), None, "nobody knows what was seen");
+            }
+        }
+        book.decline(&[of(1), of(2)]).unwrap();
+        choose(&mut book, 3, seen);
+        assert_eq!(book.get(&of(3)), Some(&was), "this album does follow it");
+        let twin = Known {
+            fingerprint: known(4).fingerprint,
+            ..was
+        };
+        book.insert(&of(2), twin).unwrap();
+        choose(&mut book, 3, seen);
+        assert_eq!(book.get(&of(3)), None, "it could be either");
+        let other = Some(FileStamp {
+            size: 1,
+            ..seen.unwrap()
+        });
+        choose(&mut book, 1, other);
+        assert_eq!(book.get(&of(1)), None, "that was another photo");
     }
 
     #[test]
@@ -432,7 +563,7 @@ mod tests {
         let folder = Folder::new("keybook-newer");
         let file = folder.0.join("keys.log");
         for (n, content) in [
-            b"crema albumkeys2 and what the next version keeps".to_vec(),
+            b"crema albumkeys3 and what the next version keeps".to_vec(),
             b"this is not a key file at all".to_vec(),
         ]
         .into_iter()
