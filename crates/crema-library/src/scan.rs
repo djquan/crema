@@ -257,8 +257,9 @@ fn scan_dir(
 fn read_asset(asset: Asset) -> (Option<Scanned>, Vec<ScanWarning>) {
     let mut warnings = Vec::new();
     let primary = asset.primary().path();
-    let modified = match fs::metadata(primary).and_then(|m| m.modified()) {
-        Ok(modified) => modified,
+    let read = fs::metadata(primary).and_then(|m| Ok((m.modified()?, m.len())));
+    let (modified, size) = match read {
+        Ok(read) => read,
         Err(e) => {
             let warning = ScanWarning {
                 path: primary.to_path_buf(),
@@ -310,6 +311,7 @@ fn read_asset(asset: Asset) -> (Option<Scanned>, Vec<ScanWarning>) {
         edits,
         captured: exif.captured,
         modified,
+        size,
         camera: exif.camera,
         exposure: exif.exposure,
     };

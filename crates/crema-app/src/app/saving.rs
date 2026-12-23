@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use crema_core::{Asset, AssetId};
-use crema_io::xmp::{EditsLock, SidecarChange};
-use crema_library::{Kept, Note};
+use crema_io::xmp::{EditsLock, Sidecar, SidecarChange};
+use crema_library::{FileStamp, Kept, Note, Past, Unsaved as Noted};
 
+use super::recovering::Recorded;
 use super::{App, Dialog, Effect, Reread, RootCheck, Severity};
 use crate::writer::{Cause, Written};
 
@@ -21,8 +22,8 @@ pub struct Unsaved {
     pub asset: Asset,
     /// Every property changed since the sidecar last saved, newest value of each.
     change: SidecarChange,
-    /// When the photo's file was last written, by which the journal knows it again.
-    modified: SystemTime,
+    /// The photo's file, by which the journal knows it again.
+    file: FileStamp,
     /// The newest request sent for it.
     seq: u64,
     /// Why the last write failed. `None` while a write is on its way.
@@ -40,6 +41,8 @@ pub enum Quit {
     Saving,
     /// A write failed; the Unsaved dialog asks whether to retry or quit anyway.
     Asking,
+    /// Quitting without them: the window closes when the recovery journal has them.
+    Recording,
     /// Nothing else is left: the window closes when albums and settings are on disk.
     Settings,
     /// They could not be written; the SettingsUnsaved dialog asks the same.
@@ -60,7 +63,7 @@ pub struct Saves {
     pub missing_folders: BTreeSet<PathBuf>,
     /// Assets whose sidecar edits this version must not replace, with why.
     locked: HashMap<AssetId, String>,
-    saved: HashMap<AssetId, (crema_io::xmp::Sidecar, Option<SystemTime>)>,
+    saved: HashMap<AssetId, (Sidecar, Option<SystemTime>)>,
     /// What the recovery journal has not been told yet.
     pub(super) notes: Vec<Note>,
 }
@@ -97,6 +100,10 @@ impl Saves {
         self.unsaved.get(&id)?.failure.as_deref()
     }
 
+    pub fn iter(&self) -> impl Iterator<Item = &Unsaved> {
+        self.unsaved.values()
+    }
+
     /// Unsaved assets whose last write failed.
     pub fn failed(&self) -> impl Iterator<Item = &Unsaved> {
         self.unsaved.values().filter(|u| u.failure.is_some())
@@ -119,13 +126,15 @@ impl Saves {
     /// Records `change` as unsaved and returns the write for it, or `None` while the
     /// folder is missing and the change waits. The write carries every property still
     /// unsaved, so a newer write that lands saves what an older failed one held.
-    /// `was` is what the properties it sets held before.
+    /// `was` is what the properties it sets held before, and `past` what an earlier session
+    /// knew of that.
     fn change(
         &mut self,
         id: AssetId,
         asset: Asset,
-        modified: SystemTime,
-        was: Vec<SidecarChange>,
+        file: FileStamp,
+        past: Past,
+        was: SidecarChange,
         change: SidecarChange,
     ) -> Option<Effect> {
         self.next_seq += 1;
@@ -133,20 +142,21 @@ impl Saves {
         let unsaved = self.unsaved.entry(id).or_insert_with(|| Unsaved {
             asset: asset.clone(),
             change: SidecarChange::default(),
-            modified,
+            file,
             seq,
             failure: None,
         });
         unsaved.asset = asset.clone();
         unsaved.change = std::mem::take(&mut unsaved.change).then(change.clone());
-        unsaved.modified = modified;
+        unsaved.file = file;
         unsaved.seq = seq;
-        self.notes.push(Note::Keep(Box::new(Kept::new(
-            asset.primary().path().to_path_buf(),
-            modified,
+        self.notes.push(Note::Keep(Box::new(Noted {
+            photo: asset.primary().path().to_path_buf(),
+            file,
+            past,
             was,
-            unsaved.change.clone(),
-        ))));
+            change: unsaved.change.clone(),
+        })));
         if self
             .missing_folders
             .iter()
@@ -273,13 +283,15 @@ impl Saves {
                 unsaved.change.edits = None;
                 let rest = unsaved.change.clone();
                 let asset = unsaved.asset.clone();
-                let modified = unsaved.modified;
+                let file = unsaved.file;
                 if rest == SidecarChange::default() {
                     self.remove(id);
                     return (false, None);
                 }
                 self.unsaved.remove(&id);
-                (false, self.change(id, asset, modified, Vec::new(), rest))
+                let was = SidecarChange::default();
+                let resend = self.change(id, asset, file, Past::default(), was, rest);
+                (false, resend)
             }
             Cause::FolderMissing | Cause::Failed => {
                 if written.seq >= unsaved.seq {
@@ -309,16 +321,34 @@ impl Saves {
         }
     }
 
-    /// Takes on a change an earlier session left.
-    pub(super) fn recover(&mut self, id: AssetId, asset: Asset, kept: Kept) -> Option<Effect> {
-        let modified = kept.modified();
-        self.change(id, asset, modified, kept.was, kept.change)
+    /// Takes on a change an earlier session left. `was` is what it replaces now.
+    pub(super) fn recover(
+        &mut self,
+        id: AssetId,
+        asset: Asset,
+        was: SidecarChange,
+        kept: Kept,
+    ) -> Option<Effect> {
+        let file = kept.file();
+        self.change(id, asset, file, kept.past, was, kept.change)
     }
 
-    /// Whether this session changed `photo`, or is about to.
-    pub(super) fn touched(&self, photo: &Path) -> bool {
-        let id = AssetId::of_path(photo);
-        self.unsaved.contains_key(&id) || self.saved.contains_key(&id)
+    /// What `id` holds, given its sidecar as it was read at some moment: with what was saved
+    /// after that, and with what is not saved yet.
+    pub(super) fn newest(
+        &self,
+        id: AssetId,
+        read: Sidecar,
+        mtime: Option<SystemTime>,
+    ) -> (Sidecar, Option<SystemTime>) {
+        let (sidecar, mtime) = match self.saved.get(&id) {
+            Some((saved, at)) if *at > mtime => (saved.clone(), *at),
+            _ => (read, mtime),
+        };
+        match self.unsaved.get(&id) {
+            Some(unsaved) => (sidecar.with(&unsaved.change), mtime),
+            None => (sidecar, mtime),
+        }
     }
 
     /// The timer for the next retry round, unless one is already set.
@@ -357,7 +387,7 @@ impl App {
         self.dialog.is_none()
             && matches!(
                 self.quit,
-                Some(Quit::Saving | Quit::StoppingExport | Quit::Settings)
+                Some(Quit::Saving | Quit::StoppingExport | Quit::Recording | Quit::Settings)
             )
     }
 
@@ -370,22 +400,40 @@ impl App {
         was: SidecarChange,
         change: SidecarChange,
     ) -> Vec<Effect> {
-        let modified = self
-            .library
-            .meta(id)
-            .map_or(SystemTime::UNIX_EPOCH, |meta| meta.modified);
-        self.recovering.overtake(asset.primary().path());
-        self.saves
-            .change(id, asset, modified, vec![was], change)
-            .into_iter()
-            .collect()
+        let file = match self.library.meta(id) {
+            Some(meta) => FileStamp {
+                modified: meta.modified,
+                size: meta.size,
+            },
+            None => FileStamp {
+                modified: SystemTime::UNIX_EPOCH,
+                size: 0,
+            },
+        };
+        let overtaken = self.recovering.overtake(&asset, &change);
+        let write = self
+            .saves
+            .change(id, asset, file, Past::default(), was, change);
+        self.saves.notes.extend(overtaken);
+        write.into_iter().collect()
     }
 
     /// A write's outcome. Once an asset has nothing left unsaved, the grid shows what its
     /// sidecar holds after the write, which merged in whatever another app changed.
     pub(super) fn written(&mut self, written: Written) -> Vec<Effect> {
+        if let Err(failure) = &written.result
+            && failure.cause == Cause::EditsLocked
+            && let Some(asset) = self.library.asset(written.id)
+        {
+            let name = asset.primary().name().display();
+            let words = format!("Edits of {name} were not saved: {}", failure.reason);
+            self.tell(Severity::Error, words);
+        }
         let (saved, resend) = self.saves.landed(&written);
         let mut effects: Vec<Effect> = resend.into_iter().collect();
+        if saved && !self.saves.contains(written.id) {
+            self.recovering.landed(written.id);
+        }
         if saved && let Ok((sidecar, mtime)) = written.result {
             let sidecar = *sidecar;
             effects.extend(self.adopt(vec![Reread {
@@ -401,7 +449,9 @@ impl App {
         effects.extend(self.check_roots(RootCheck::Timer));
         let settled = self.saves.unsaved.values().all(|u| u.failure.is_some());
         match self.quit {
-            Some(Quit::Saving) if self.all_saved() => effects.extend(self.exit()),
+            Some(Quit::Saving | Quit::Recording) if self.all_saved() => {
+                effects.extend(self.exit());
+            }
             Some(Quit::Saving) if settled && !self.saves.is_empty() => {
                 self.quit = Some(Quit::Asking);
                 self.dialog = Some(Dialog::Unsaved);
@@ -474,10 +524,17 @@ impl App {
     }
 
     /// Quit Anyway: goes on to the next step without what the quit is waiting for. Unsaved
-    /// changes stay in the recovery journal.
+    /// changes stay in the recovery journal, once it has them.
     pub(super) fn quit_anyway(&mut self) -> Vec<Effect> {
         match self.quit {
-            Some(Quit::Saving | Quit::Asking) => self.exit(),
+            Some(Quit::Saving | Quit::Asking)
+                if self.recovering.recorded() == Recorded::Pending =>
+            {
+                self.dialog = None;
+                self.quit = Some(Quit::Recording);
+                Vec::new()
+            }
+            Some(Quit::Saving | Quit::Asking | Quit::Recording) => self.exit(),
             Some(Quit::Settings | Quit::AskingSettings) => vec![Effect::ExitNow],
             Some(Quit::Export | Quit::StoppingExport) | None => Vec::new(),
         }
@@ -514,6 +571,14 @@ impl App {
         if failed == 0 {
             return None;
         }
+        let words = self.unsaved_words(failed);
+        Some(match self.recovering.recorded() {
+            Recorded::No(why) => format!("A crash would lose unsaved changes ({why}); {words}"),
+            Recorded::Yes | Recorded::Pending => words,
+        })
+    }
+
+    fn unsaved_words(&self, failed: usize) -> String {
         let noun = if failed == 1 { "change" } else { "changes" };
         let count = super::thousands(failed);
         if let Some(folder) = self
@@ -523,10 +588,10 @@ impl App {
             .find(|folder| self.saves.waits_for(folder))
         {
             let wait = if failed == 1 { "waits" } else { "wait" };
-            return Some(format!(
+            return format!(
                 "{} is unavailable; {count} {noun} {wait} to be saved",
                 folder.display()
-            ));
+            );
         }
         let reasons = self.saves.reasons();
         let (reason, _) = &reasons[0];
@@ -535,7 +600,7 @@ impl App {
             2 => " (and 1 other error)".to_owned(),
             n => format!(" (and {} other errors)", n - 1),
         };
-        Some(format!("{count} {noun} not saved: {reason}{more}"))
+        format!("{count} {noun} not saved: {reason}{more}")
     }
 
     /// Names a folder that is gone while nothing waits for it.

@@ -403,6 +403,7 @@ mod tests {
             edits: Default::default(),
             captured: None,
             modified: std::time::SystemTime::UNIX_EPOCH,
+            size: 0,
             camera: None,
             exposure: None,
         };

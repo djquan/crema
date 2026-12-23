@@ -368,6 +368,14 @@ impl App {
     }
 
     /// The viewer, or both sides of compare.
+    pub(super) fn sessions(&self) -> Vec<&Viewer> {
+        match &self.route {
+            Route::Viewer(viewer) => vec![viewer.as_ref()],
+            Route::Compare(compare) => vec![&compare.left, &compare.right],
+            Route::Grid | Route::People(_) | Route::Cull => Vec::new(),
+        }
+    }
+
     pub(super) fn sessions_mut(&mut self) -> Vec<&mut Viewer> {
         match &mut self.route {
             Route::Viewer(viewer) => vec![viewer.as_mut()],

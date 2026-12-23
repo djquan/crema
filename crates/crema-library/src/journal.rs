@@ -2,17 +2,17 @@
 //! them. The app notes each one when it is made and again when its sidecar has it. What is
 //! left the next time the journal is opened never reached its sidecar.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crema_core::Asset;
+use crema_core::{Asset, EditParams, Flag, KeywordPath, Rating};
 use crema_io::xmp::{self, Sidecar, SidecarChange};
 use serde::{Deserialize, Serialize};
 
-use crate::log::{Log, read_all, set_aside};
+use crate::log::{Log, MOST_RECORD, read_all};
 use crate::scan::assets_in;
 use crate::{caught, private_dir, stored_path};
 
@@ -21,11 +21,24 @@ const MAGIC: &[u8; 16] = b"crema recovery 1";
 const MOST_BYTES: u64 = 512 << 20;
 /// The journal is not rewritten to save space before it takes this much.
 const ROOMY: u64 = 4 << 20;
-/// The values one property may have had on the way. Past it, the first and the newest count.
-const MOST_WAS: usize = 32;
+/// The values one property may have had on the way. Past it, the newest count.
+const MOST_PASSED: usize = 32;
+/// How long after a change was noted a write of it may still land, in microseconds.
+const LANDING: u64 = 10_000_000;
 
 const KEEP: u8 = b'K';
 const DONE: u8 = b'D';
+/// A record that was struck out where it stood.
+const VOID: u8 = b'V';
+
+/// By what a photo's file is known again after a restart. Another photo may take its name, as
+/// on a memory card used again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    /// When it was last written.
+    pub modified: SystemTime,
+    pub size: u64,
+}
 
 /// A change to one photo that its sidecar is not known to hold.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -34,62 +47,139 @@ pub struct Kept {
     pub id: u64,
     #[serde(with = "stored_path")]
     pub photo: PathBuf,
-    /// When the photo's file was last written, in microseconds. Another photo may take its
-    /// name, as on a memory card used again.
+    /// The [`FileStamp`] of the photo's file, with the time in microseconds.
     modified: u64,
-    /// What the properties held before, and each value Crema gave them on the way to
-    /// `change`. Any other value on disk is someone else's.
-    pub was: Vec<SidecarChange>,
+    size: u64,
+    /// When the change was last noted, in microseconds.
+    noted: u64,
+    /// The photo's edits were changed again after the session that made this one, so these
+    /// are only offered.
+    pub overtaken: bool,
+    pub past: Past,
     pub change: SidecarChange,
 }
 
-impl Kept {
-    pub fn new(
-        photo: PathBuf,
-        modified: SystemTime,
-        was: Vec<SidecarChange>,
-        change: SidecarChange,
-    ) -> Kept {
-        Kept {
-            id: 0,
-            photo,
-            modified: micros(modified),
-            was,
-            change,
-        }
-    }
+/// What the properties of a change held before it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Past {
+    /// Each property as it was before Crema changed it.
+    first: Values,
+    /// What Crema gave them on the way, the newest last. A write of one of these may have been
+    /// under way when Crema stopped.
+    passed: Vec<Values>,
+}
 
-    pub fn modified(&self) -> SystemTime {
-        UNIX_EPOCH + Duration::from_micros(self.modified)
-    }
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Values {
+    rating: Option<Rating>,
+    flag: Option<Flag>,
+    /// The hash of the edits, which can be large, and are only ever compared.
+    edits: Option<String>,
+}
 
-    /// Takes a newer note about the same change.
-    fn update(&mut self, newer: Kept) {
-        for was in newer.was {
-            if !self.was.contains(&was) {
-                self.was.push(was);
+impl Values {
+    fn of(change: &SidecarChange) -> io::Result<Values> {
+        Ok(Values {
+            rating: change.rating,
+            flag: change.flag,
+            edits: change.edits.as_ref().map(hash).transpose()?,
+        })
+    }
+}
+
+fn hash(edits: &EditParams) -> io::Result<String> {
+    let text = toml::to_string(edits).map_err(io::Error::other)?;
+    Ok(blake3::hash(text.as_bytes()).to_hex().to_string())
+}
+
+impl Past {
+    fn take(&mut self, values: Values) {
+        fn split<T: PartialEq>(first: &mut Option<T>, value: Option<T>) -> Option<T> {
+            if first.is_none() {
+                *first = value;
+                return None;
             }
+            value
         }
-        if self.was.len() > MOST_WAS {
-            self.was.drain(1..=self.was.len() - MOST_WAS);
+        let passed = Values {
+            rating: split(&mut self.first.rating, values.rating),
+            flag: split(&mut self.first.flag, values.flag),
+            edits: split(&mut self.first.edits, values.edits),
+        };
+        if passed != Values::default() && !self.passed.contains(&passed) {
+            self.passed.push(passed);
         }
-        self.modified = newer.modified;
-        self.change = newer.change;
+        let over = self.passed.len().saturating_sub(MOST_PASSED);
+        self.passed.drain(..over);
     }
 
-    /// Whether every property `change` sets still holds a value from before it.
-    fn untouched(&self, now: &Sidecar) -> bool {
-        let was = |holds: &dyn Fn(&SidecarChange) -> bool| self.was.iter().any(holds);
-        let edits = now.edits.as_ref().ok();
-        (self.change.rating.is_none()
-            || self.change.rating == Some(now.rating)
-            || was(&|w| w.rating == Some(now.rating)))
+    fn join(&mut self, later: Past) {
+        self.take(later.first);
+        for values in later.passed {
+            self.take(values);
+        }
+    }
+
+    /// Whether a property that is now `now` holds a value from before the change. One it had
+    /// on the way counts only while `passing` says that Crema can have written it.
+    fn holds<T: PartialEq>(
+        &self,
+        now: &Option<T>,
+        passing: bool,
+        of: impl Fn(&Values) -> &Option<T>,
+    ) -> bool {
+        now.is_some()
+            && (of(&self.first) == now || passing && self.passed.iter().any(|v| of(v) == now))
+    }
+}
+
+impl Kept {
+    pub fn file(&self) -> FileStamp {
+        FileStamp {
+            modified: UNIX_EPOCH + Duration::from_micros(self.modified),
+            size: self.size,
+        }
+    }
+
+    /// Takes out what `newer`, made since to the same photo, decides anew. Returns whether
+    /// that changed anything. Edits stay, as nobody has seen these, but are marked.
+    pub fn overtake(&mut self, newer: &SidecarChange) -> bool {
+        let before = (self.change.clone(), self.overtaken);
+        if newer.rating.is_some() {
+            self.change.rating = None;
+        }
+        if newer.flag.is_some() {
+            self.change.flag = None;
+        }
+        let decided =
+            |k: &KeywordPath| newer.keywords.add.contains(k) || newer.keywords.remove.contains(k);
+        self.change.keywords.add.retain(|k| !decided(k));
+        self.change.keywords.remove.retain(|k| !decided(k));
+        self.overtaken |= newer.edits.is_some() && self.change.edits.is_some();
+        before != (self.change.clone(), self.overtaken)
+    }
+
+    /// Whether every property `change` sets still holds a value from before it, in a sidecar
+    /// written at `written`.
+    fn untouched(&self, now: &Sidecar, written: Option<SystemTime>) -> io::Result<bool> {
+        let passing = written.is_none_or(|at| micros(at) <= self.noted.saturating_add(LANDING));
+        let edits = match &now.edits {
+            Ok(edits) if self.change.edits.is_some() => Some(hash(edits)?),
+            _ => None,
+        };
+        let rating = Some(now.rating);
+        let flag = Some(now.flag);
+        Ok((self.change.rating.is_none()
+            || self.change.rating == rating
+            || self.past.holds(&rating, passing, |v| &v.rating))
             && (self.change.flag.is_none()
-                || self.change.flag == Some(now.flag)
-                || was(&|w| w.flag == Some(now.flag)))
+                || self.change.flag == flag
+                || self.past.holds(&flag, passing, |v| &v.flag))
             && (self.change.edits.is_none()
-                || self.change.edits.as_ref() == edits
-                || was(&|w| w.edits.is_some() && w.edits.as_ref() == edits))
+                || self.change.edits.as_ref() == now.edits.as_ref().ok()
+                || self.past.holds(&edits, passing, |v| &v.edits)))
     }
 }
 
@@ -98,26 +188,52 @@ fn micros(time: SystemTime) -> u64 {
         .map_or(0, |since| since.as_micros() as u64)
 }
 
+/// Unsaved work, as the app knows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unsaved {
+    pub photo: PathBuf,
+    pub file: FileStamp,
+    /// What was known of its past already, for a change taken over from an earlier session.
+    pub past: Past,
+    /// What the properties just changed held before.
+    pub was: SidecarChange,
+    /// Everything about the photo that is not saved.
+    pub change: SidecarChange,
+}
+
 /// What the app tells the journal.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Note {
     /// A photo has this unsaved. A later note about the photo takes its place.
-    Keep(Box<Kept>),
+    Keep(Box<Unsaved>),
     /// Nothing noted for this photo since the journal was opened is unsaved any more.
     Saved(PathBuf),
+    /// A change found on opening is now this.
+    Amend(Box<Kept>),
     /// A change found on opening is settled.
     Settled(u64),
 }
 
 pub struct Journal {
     path: PathBuf,
-    log: Log,
+    /// `None` while the file holds something unreadable that has no other name yet.
+    log: Option<Log>,
     live: BTreeMap<u64, Kept>,
+    /// Where the file has each change, the newest record last.
+    places: Places,
+    /// The changes of which the file has an older state, because a write failed. All of it is
+    /// written anew once that works.
+    behind: BTreeSet<u64>,
+    /// The file may lack something else that was written.
+    distrusted: bool,
     /// The entry of each photo changed since the journal was opened.
     ours: HashMap<PathBuf, u64>,
     next_id: u64,
-    /// The file lacks something a failed write should have added.
-    behind: bool,
+    aside: Option<PathBuf>,
+    /// Photos whose newest change is larger than a record can be.
+    refused: BTreeSet<PathBuf>,
+    /// Something was added since the file was last synced.
+    unsynced: bool,
     /// The size at which the file is next looked at for waste.
     roomy: u64,
     /// Held while the journal is open: two instances would each cut off what the other noted.
@@ -128,13 +244,12 @@ pub struct Journal {
 pub struct OpenedJournal {
     pub journal: Journal,
     pub found: Vec<Kept>,
-    /// Where the file was put, when part of it could not be read.
-    pub aside: Option<PathBuf>,
+    /// Why nothing can be written yet. What was found is still on disk as it was.
+    pub trouble: Option<io::Error>,
 }
 
 impl Journal {
-    /// Opens the journal in `dir`, starting one if there is none. A file this version cannot
-    /// read in full is kept under another name.
+    /// Opens the journal in `dir`, starting one if there is none.
     pub fn open(dir: &Path) -> io::Result<OpenedJournal> {
         private_dir::create(dir)?;
         let lock = OpenOptions::new()
@@ -154,125 +269,278 @@ impl Journal {
             Err(TryLockError::Error(e)) => return Err(e),
         }
         let path = dir.join("recovery.log");
-        let (live, whole) = read(&path)?;
-        let aside = if whole { None } else { Some(set_aside(&path)?) };
+        let (live, places, log) = read(&path)?;
         let mut journal = Journal {
-            log: start(&path, &live)?,
-            next_id: live.last_key_value().map_or(1, |(id, _)| id + 1),
             path,
+            log,
+            next_id: live.last_key_value().map_or(1, |(id, _)| id + 1),
             live,
+            places,
+            behind: BTreeSet::new(),
+            distrusted: false,
             ours: HashMap::new(),
-            behind: false,
+            aside: None,
+            refused: BTreeSet::new(),
+            unsynced: false,
             roomy: ROOMY,
             _lock: lock,
         };
-        journal.tidy()?;
         Ok(OpenedJournal {
             found: journal.live.values().cloned().collect(),
+            trouble: journal.write(Vec::new()).err(),
             journal,
-            aside,
         })
     }
 
-    /// Takes `notes` down. On an error nothing is forgotten, and the next call that works
-    /// writes what this one could not.
+    /// Where the file was put because part of it could not be read, once.
+    pub fn take_aside(&mut self) -> Option<PathBuf> {
+        self.aside.take()
+    }
+
+    /// Takes `notes` down. They outlive Crema from here on, and the computer once
+    /// [`Journal::unsynced`] is synced. On an error nothing is forgotten, and the next call
+    /// that works writes what this one could not, also one without notes.
     pub fn note(&mut self, notes: Vec<Note>) -> io::Result<()> {
         let mut records = Vec::new();
-        let mut keeps = false;
+        let mut trouble = None;
         for note in notes {
-            match note {
-                Note::Keep(mut kept) => {
-                    let id = *self.ours.entry(kept.photo.clone()).or_insert_with(|| {
-                        self.next_id += 1;
-                        self.next_id - 1
-                    });
-                    kept.id = id;
-                    records.push(keep_record(&kept)?);
-                    keeps = true;
-                    match self.live.get_mut(&id) {
-                        Some(live) => live.update(*kept),
-                        None => {
-                            self.live.insert(id, *kept);
-                        }
-                    }
-                }
-                Note::Saved(photo) => {
-                    if let Some(id) = self.ours.remove(&photo) {
-                        self.live.remove(&id);
-                        records.push(done_record(id));
-                    }
-                }
-                Note::Settled(id) => {
-                    if self.live.remove(&id).is_some() {
-                        records.push(done_record(id));
-                    }
-                }
+            match self.take(note) {
+                Ok(record) => records.extend(record),
+                Err(e) => trouble = Some(e),
             }
         }
-        let done = self.write(&records, keeps);
-        self.behind = done.is_err();
-        done
+        self.write(records)?;
+        if let Some(photo) = self.refused.first() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} has more edits than fit", photo.display()),
+            ));
+        }
+        trouble.map_or(Ok(()), Err)
     }
 
-    fn write(&mut self, records: &[Vec<u8>], keeps: bool) -> io::Result<()> {
-        if self.live.is_empty() {
-            return self.log.empty();
-        }
-        if self.behind {
-            self.log = start(&self.path, &self.live)?;
-            return Ok(());
-        }
-        for record in records {
-            self.log.append(record)?;
-        }
-        if keeps {
-            self.log.sync()?;
-        }
-        self.tidy()
+    /// Changes what is live by `note`, and returns the record that says so.
+    fn take(&mut self, note: Note) -> io::Result<Option<(u64, Vec<u8>)>> {
+        Ok(match note {
+            Note::Keep(unsaved) => {
+                let photo = unsaved.photo.clone();
+                let kept = self.keep(*unsaved)?;
+                let record = keep_record(&kept)?;
+                if record.len() > MOST_RECORD {
+                    self.refused.insert(photo);
+                    return Ok(None);
+                }
+                self.refused.remove(&photo);
+                let id = kept.id;
+                self.live.insert(id, kept);
+                Some((id, record))
+            }
+            Note::Saved(photo) => {
+                self.refused.remove(&photo);
+                self.ours.remove(&photo).map(|id| {
+                    self.live.remove(&id);
+                    (id, done_record(id))
+                })
+            }
+            Note::Amend(kept) => match self.live.get_mut(&kept.id) {
+                Some(live) => {
+                    let record = keep_record(&kept)?;
+                    *live = *kept;
+                    Some((live.id, record))
+                }
+                None => None,
+            },
+            Note::Settled(id) => self.live.remove(&id).map(|_| (id, done_record(id))),
+        })
     }
 
-    /// Rewrites the file when most of it is about changes that are settled or replaced.
-    fn tidy(&mut self) -> io::Result<()> {
-        if self.log.len() < self.roomy {
+    fn keep(&mut self, unsaved: Unsaved) -> io::Result<Kept> {
+        let was = Values::of(&unsaved.was)?;
+        let id = *self.ours.entry(unsaved.photo.clone()).or_insert_with(|| {
+            self.next_id += 1;
+            self.next_id - 1
+        });
+        let mut past = self
+            .live
+            .get(&id)
+            .map(|kept| kept.past.clone())
+            .unwrap_or_default();
+        past.join(unsaved.past);
+        past.take(was);
+        Ok(Kept {
+            id,
+            photo: unsaved.photo,
+            modified: micros(unsaved.file.modified),
+            size: unsaved.file.size,
+            noted: micros(SystemTime::now()),
+            overtaken: false,
+            past,
+            change: unsaved.change,
+        })
+    }
+
+    fn write(&mut self, records: Vec<(u64, Vec<u8>)>) -> io::Result<()> {
+        if let Some(log) = &mut self.log
+            && self.live.is_empty()
+        {
+            if !self.places.is_empty() {
+                log.empty()?;
+                self.unsynced = true;
+            }
+            self.places.clear();
+            self.behind.clear();
+            self.distrusted = false;
             return Ok(());
         }
-        let mut needed = 0;
-        for kept in self.live.values() {
-            needed += keep_record(kept)?.len() as u64;
+        if self.log.is_none() || self.distrusted || !self.behind.is_empty() {
+            self.behind.extend(records.iter().map(|(id, _)| *id));
+            return self.renew().inspect_err(|_| self.strike_out());
         }
-        if needed < self.log.len() / 4 {
-            self.log = start(&self.path, &self.live)?;
+        let mut records = records.into_iter();
+        while let Some((id, record)) = records.next() {
+            if let Err(e) = self.append(id, &record) {
+                self.behind.insert(id);
+                self.behind.extend(records.map(|(id, _)| id));
+                self.strike_out();
+                return Err(e);
+            }
         }
-        self.roomy = ROOMY.max(self.log.len() * 2);
+        let size = self.log.as_ref().map_or(0, Log::len);
+        if size >= self.roomy && self.renew().is_err() {
+            // Everything is in the old file, which stays.
+            self.roomy = size * 2;
+        }
         Ok(())
+    }
+
+    fn append(&mut self, id: u64, record: &[u8]) -> io::Result<()> {
+        let log = self.log.as_mut().ok_or(io::ErrorKind::NotFound)?;
+        let at = log.append(record)?;
+        let len = record.len();
+        self.places.entry(id).or_default().push(Place { at, len });
+        self.unsynced = true;
+        Ok(())
+    }
+
+    /// Writes the file anew with what is live, giving another name to one that could not be
+    /// read.
+    fn renew(&mut self) -> io::Result<()> {
+        let mut places = Places::new();
+        let mut at = Log::START;
+        let records = self.live.iter().map(|(&id, kept)| {
+            let record = keep_record(kept)?;
+            let len = record.len();
+            places.insert(id, vec![Place { at, len }]);
+            at += Log::taken(len);
+            Ok(record)
+        });
+        self.log = Some(if self.log.is_some() {
+            Log::replace(&self.path, MAGIC, records)?
+        } else {
+            let (log, aside) = Log::start_over(&self.path, MAGIC, records)?;
+            self.aside = Some(aside);
+            log
+        });
+        self.places = places;
+        self.behind.clear();
+        self.distrusted = false;
+        self.unsynced = false;
+        self.roomy = ROOMY.max(at * 2);
+        Ok(())
+    }
+
+    /// Makes the file say nothing untrue while there is no room to write more. What is
+    /// settled is struck out where it stands, or the next start would bring it back over
+    /// something newer. What changed takes the place of its older record if it fits.
+    fn strike_out(&mut self) {
+        let Some(log) = &mut self.log else {
+            return;
+        };
+        self.behind.retain(|id| {
+            let Some(places) = self.places.get_mut(id) else {
+                return true;
+            };
+            let Some(kept) = self.live.get(id) else {
+                places.retain(|place| {
+                    let mut void = vec![b' '; place.len];
+                    void[0] = VOID;
+                    log.overwrite(place.at, &void).is_err()
+                });
+                return true;
+            };
+            if let (Some(newest), Ok(mut record)) = (places.last(), keep_record(kept))
+                && record.len() <= newest.len
+            {
+                // Spaces at the end of a line mean nothing in TOML.
+                record.resize(newest.len, b' ');
+                let _ = log.overwrite(newest.at, &record);
+            }
+            true
+        });
+        self.unsynced = true;
+    }
+
+    /// The file to sync before what was noted so far outlives the computer, if any of it does
+    /// not yet. Syncing can take long and nothing here waits for it.
+    pub fn unsynced(&mut self) -> io::Result<Option<File>> {
+        match &self.log {
+            Some(log) if self.unsynced => {
+                let file = log.handle()?;
+                self.unsynced = false;
+                Ok(Some(file))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The last sync failed, so nothing written since the one before it can be trusted. The
+    /// next note writes all of it again.
+    pub fn distrust(&mut self) {
+        self.distrusted = true;
     }
 }
 
-/// What the journal at `path` holds, and whether all of it could be read.
-fn read(path: &Path) -> io::Result<(BTreeMap<u64, Kept>, bool)> {
-    let mut live = BTreeMap::new();
+/// Where a record starts in the file, and its length.
+#[derive(Clone, Copy, Debug)]
+struct Place {
+    at: u64,
+    len: usize,
+}
+
+type Places = HashMap<u64, Vec<Place>>;
+
+/// What the journal at `path` holds and where, and the file to go on with unless part of it
+/// could not be read.
+fn read(path: &Path) -> io::Result<(BTreeMap<u64, Kept>, Places, Option<Log>)> {
+    let (mut live, mut places) = (BTreeMap::new(), Places::new());
     if fs::metadata(path).is_ok_and(|meta| meta.len() > MOST_BYTES) {
-        return Ok((live, false));
+        return Ok((live, places, None));
     }
+    let mut at = Log::START;
     let whole = read_all(path, MAGIC, |record| {
+        let len = record.len();
+        let place = Place { at, len };
+        at += Log::taken(len);
         match record.split_first()? {
             (&KEEP, text) => {
                 let kept = read_kept(text)?;
-                match live.get_mut(&kept.id) {
-                    None => {
-                        live.insert(kept.id, kept);
-                    }
-                    Some(known) => known.update(kept),
-                }
+                places.entry(kept.id).or_default().push(place);
+                live.insert(kept.id, kept);
             }
             (&DONE, id) => {
                 live.remove(&u64::from_le_bytes(id.try_into().ok()?));
             }
+            (&VOID, _) => {}
             _ => return None,
         }
         Some(())
     })?;
-    Ok((live, whole))
+    let log = if whole {
+        Some(Log::open(path, MAGIC, |_| Some(()))?)
+    } else {
+        None
+    };
+    Ok((live, places, log))
 }
 
 /// Edits that hold something this version does not know are refused: a write would leave it
@@ -311,10 +579,6 @@ fn done_record(id: u64) -> Vec<u8> {
     record
 }
 
-fn start(path: &Path, live: &BTreeMap<u64, Kept>) -> io::Result<Log> {
-    Log::replace(path, MAGIC, live.values().map(keep_record))
-}
-
 /// A photo as it is on disk now.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Current {
@@ -330,7 +594,7 @@ pub enum Verdict {
     Saved,
     /// Nothing else changed these properties since, so it can be saved.
     Ready(Box<Current>),
-    /// Something else did, or the photo's file was written since.
+    /// Something else did, the photo's file was written since, or a RAW joined it.
     Changed(Box<Current>),
     /// The photo is not there, or its sidecar must not be written, for this reason.
     Waiting(String),
@@ -363,14 +627,20 @@ fn look(kept: &Kept, assets: &[Asset]) -> Result<Verdict, String> {
         .iter()
         .find(|asset| asset.files().any(|file| file.path() == kept.photo))
         .ok_or("it is not in its folder")?;
-    let modified = fs::metadata(&kept.photo)
-        .and_then(|meta| meta.modified())
-        .map_err(|e| e.to_string())?;
+    let joined = asset.primary().path() != kept.photo;
+    if joined && kept.change.edits.is_some() {
+        return Err(
+            "a RAW with its name joined it, and edits of the one do not fit the other".into(),
+        );
+    }
+    let file = fs::metadata(&kept.photo).map_err(|e| e.to_string())?;
+    let modified = file.modified().map_err(|e| e.to_string())?;
+    let one_file = micros(modified) == kept.modified && file.len() == kept.size;
     // Taken before the sidecar is read, so a write in between makes the next reread see it.
     let sidecar_mtime = fs::metadata(asset.sidecar_path())
         .and_then(|meta| meta.modified())
         .ok();
-    let sidecar = xmp::read(asset).map_err(|e| e.to_string())?;
+    let sidecar = xmp::read(asset).map_err(|e| format!("its sidecar cannot be read: {e}"))?;
     if kept.change.edits.is_some()
         && let Some(lock) = sidecar.edits_lock()
     {
@@ -379,7 +649,10 @@ fn look(kept: &Kept, assets: &[Asset]) -> Result<Verdict, String> {
     if sidecar.clone().with(&kept.change) == sidecar {
         return Ok(Verdict::Saved);
     }
-    let ready = micros(modified) == kept.modified && kept.untouched(&sidecar);
+    let untouched = kept
+        .untouched(&sidecar, sidecar_mtime)
+        .map_err(|e| e.to_string())?;
+    let ready = !joined && !kept.overtaken && untouched && one_file;
     let current = Box::new(Current {
         asset: asset.clone(),
         sidecar,

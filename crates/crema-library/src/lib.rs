@@ -32,7 +32,9 @@ pub use export::{
     ExportItem, ExportSettings, NameFields, NamePattern, PatternError, contained, develop,
     export_batch, extension, write_new,
 };
-pub use journal::{Current, Journal, Kept, Note, OpenedJournal, Verdict, check_kept};
+pub use journal::{
+    Current, FileStamp, Journal, Kept, Note, OpenedJournal, Past, Unsaved, Verdict, check_kept,
+};
 pub use keybook::{Fingerprint, KeyBook};
 pub use models::{ModelError, ModelFile, ModelStore, PET_FILES, PeopleModel, Recognition};
 pub use people::{Being, People, PeopleError, Person, PersonId, Spot};

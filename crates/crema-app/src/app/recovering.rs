@@ -2,48 +2,114 @@
 //! nothing else touched the photo since, offered where something did, and kept while the
 //! photo is away.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use crema_core::AssetId;
+use crema_core::{Asset, AssetId};
+use crema_io::xmp::SidecarChange;
 use crema_library::{Current, Kept, Note, Verdict};
 
-use super::{App, Dialog, Effect, Reread, Route, Severity, thousands};
+use super::{App, Dialog, Effect, Notice, Quit, Reread, Route, Severity, thousands};
 use crate::journaler::Heard;
 
-/// Folders looked at once. One on a dead network share may never answer.
+/// Folders looked at once.
 const AT_ONCE: usize = 8;
+/// A folder that takes longer, as one on a dead network share, no longer holds up the others.
+const SLOW: Duration = Duration::from_secs(5);
 
-/// The changes of earlier sessions that are not settled yet.
+/// The changes of earlier sessions that are not settled yet, and how far the journal is with
+/// those of this one.
 #[derive(Debug, Default)]
 pub struct Recovering {
     entries: BTreeMap<u64, Entry>,
-    /// Changes that went on to be saved, not yet told.
+    by_photo: HashMap<PathBuf, Vec<u64>>,
+    /// The journal was read.
+    read: bool,
+    /// What was changed before that, by file.
+    early: HashMap<PathBuf, SidecarChange>,
+    /// The number of the newest look.
+    looks: u64,
+    /// While a timer runs for the looks up to this one.
+    timed: Option<u64>,
+    /// Photos whose recovered change is on its way to the sidecar.
+    landing: BTreeSet<AssetId>,
+    /// Those that got there, not yet told.
     recovered: usize,
-    /// Where the journal was put because part of it could not be read, not yet told.
-    aside: Option<PathBuf>,
-    /// Why unsaved changes are not on disk either, if they are not.
-    unrecorded: Option<String>,
+    unread: Option<Unread>,
+    /// How often the journal was told something, and how much of that a crash cannot undo.
+    sent: u64,
+    recorded: u64,
+    /// Why the newest is not on disk, if it cannot be written.
+    trouble: Option<String>,
+}
+
+/// The journal of an earlier session that could not be read in full.
+#[derive(Debug)]
+struct Unread {
+    path: PathBuf,
+    /// The dialog has named it.
+    shown: bool,
 }
 
 #[derive(Debug)]
 struct Entry {
     kept: Kept,
-    state: State,
-    /// The photo was changed in this session before the entry was settled.
-    overtaken: bool,
-    /// The dialog has shown it.
+    look: Look,
+    stand: Stand,
+    /// The user asked for it. It is looked at again first, as the photo may have newer work.
+    wanted: bool,
+    /// The dialog opened by itself for it.
     shown: bool,
 }
 
-#[derive(Debug)]
-enum State {
-    /// To be looked at.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Look {
+    Idle,
     Due,
-    Looking,
+    Under {
+        number: u64,
+        slow: bool,
+        /// The entry was changed meanwhile, so the answer is about something else.
+        stale: bool,
+    },
+}
+
+/// What the last look said.
+#[derive(Debug)]
+enum Stand {
+    New,
     Waiting(String),
     /// Something else changed the photo since, so the user chooses.
-    Offered(Box<Current>),
+    Offered,
+}
+
+impl Entry {
+    /// Why it is not saved, and whether the user can have it now. Nothing while a first look
+    /// or a use is under way.
+    fn line(&self) -> Option<(&str, bool)> {
+        match &self.stand {
+            Stand::New | Stand::Offered
+                if matches!(self.look, Look::Under { slow: true, .. })
+                    && (self.wanted || matches!(self.stand, Stand::New)) =>
+            {
+                Some(("its folder does not answer", false))
+            }
+            Stand::New => None,
+            Stand::Waiting(why) => Some((why, false)),
+            Stand::Offered if self.wanted => None,
+            Stand::Offered => Some(("The photo was changed since", true)),
+        }
+    }
+}
+
+/// Whether unsaved changes would outlive a crash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Recorded<'a> {
+    Yes,
+    /// The journal has not answered yet.
+    Pending,
+    No(&'a str),
 }
 
 /// One line of the dialog.
@@ -72,8 +138,22 @@ impl Recovering {
         self.entries.is_empty()
     }
 
-    pub fn unrecorded(&self) -> Option<&str> {
-        self.unrecorded.as_deref()
+    pub fn recorded(&self) -> Recorded<'_> {
+        match &self.trouble {
+            Some(reason) => Recorded::No(reason),
+            None if self.recorded < self.sent => Recorded::Pending,
+            None => Recorded::Yes,
+        }
+    }
+
+    /// The journal is told something more.
+    pub(super) fn noted(&mut self) {
+        self.sent += 1;
+    }
+
+    /// Where the part of the last journal is that could not be read.
+    pub fn unread(&self) -> Option<&Path> {
+        self.unread.as_ref().map(|unread| unread.path.as_path())
     }
 
     /// Those to choose about first, then those that wait.
@@ -82,16 +162,16 @@ impl Recovering {
             .entries
             .iter()
             .filter_map(|(&id, entry)| {
-                let (why, usable) = match &entry.state {
-                    State::Due | State::Looking => return None,
-                    State::Waiting(why) => (format!("Waiting: {why}"), false),
-                    State::Offered(_) => ("The photo was changed since".to_owned(), true),
-                };
+                let (why, usable) = entry.line()?;
                 Some(Row {
                     id,
                     photo: entry.kept.photo.clone(),
                     what: what(&entry.kept),
-                    why,
+                    why: if usable {
+                        why.to_owned()
+                    } else {
+                        format!("Waiting: {why}")
+                    },
                     usable,
                 })
             })
@@ -100,52 +180,156 @@ impl Recovering {
         rows
     }
 
-    fn settled(&self) -> bool {
-        self.entries
-            .values()
-            .all(|entry| !matches!(entry.state, State::Due | State::Looking))
-    }
-
-    /// A change made now to `photo`, which an older one must not undo.
-    pub(super) fn overtake(&mut self, photo: &Path) {
-        for entry in self.entries.values_mut() {
-            entry.overtaken |= entry.kept.photo == photo;
+    /// How many can be used now, and how many wait.
+    fn counts(&self) -> (usize, usize) {
+        let mut counts = (0, 0);
+        for (_, usable) in self.entries.values().filter_map(Entry::line) {
+            if usable {
+                counts.0 += 1;
+            } else {
+                counts.1 += 1;
+            }
         }
+        counts
     }
 
-    /// The next folders to look at.
-    fn next_checks(&mut self) -> Vec<Effect> {
-        let looking: BTreeSet<&Path> = self
-            .entries
-            .values()
-            .filter(|entry| matches!(entry.state, State::Looking))
-            .filter_map(|entry| entry.kept.photo.parent())
-            .collect();
+    fn nothing_to_show(&self) -> bool {
+        self.counts() == (0, 0) && self.unread.is_none()
+    }
+
+    fn found(&mut self, kept: Vec<Kept>) -> Vec<Note> {
+        self.read = true;
+        let early = std::mem::take(&mut self.early);
+        let mut notes = Vec::new();
+        for kept in kept {
+            let id = kept.id;
+            let photo = kept.photo.clone();
+            self.by_photo.entry(photo.clone()).or_default().push(id);
+            self.entries.insert(
+                id,
+                Entry {
+                    kept,
+                    look: Look::Due,
+                    stand: Stand::New,
+                    wanted: false,
+                    shown: false,
+                },
+            );
+            if let Some(change) = early.get(&photo) {
+                notes.extend(self.overtake_one(id, change));
+            }
+        }
+        notes
+    }
+
+    /// Takes in that `change` was made to `asset` now, which an older one must not undo, at
+    /// this start or any later one.
+    pub(super) fn overtake(&mut self, asset: &Asset, change: &SidecarChange) -> Vec<Note> {
+        let mut notes = Vec::new();
+        for file in asset.files() {
+            if !self.read {
+                let early = self.early.entry(file.path().to_path_buf()).or_default();
+                *early = std::mem::take(early).then(change.clone());
+                continue;
+            }
+            for id in self.by_photo.get(file.path()).cloned().unwrap_or_default() {
+                notes.extend(self.overtake_one(id, change));
+            }
+        }
+        notes
+    }
+
+    fn overtake_one(&mut self, id: u64, change: &SidecarChange) -> Option<Note> {
+        let entry = self.entries.get_mut(&id)?;
+        if !entry.kept.overtake(change) {
+            return None;
+        }
+        entry.wanted = false;
+        if let Look::Under { stale, .. } = &mut entry.look {
+            *stale = true;
+        }
+        if entry.kept.change == SidecarChange::default() {
+            self.entries.remove(&id);
+            return Some(Note::Settled(id));
+        }
+        Some(Note::Amend(Box::new(entry.kept.clone())))
+    }
+
+    /// The next folders to look at. Photos in `held` are being edited this moment.
+    fn next_checks(&mut self, held: &BTreeSet<PathBuf>) -> Vec<Effect> {
+        let due = |entry: &Entry| {
+            entry.look == Look::Due
+                && !(entry.kept.change.edits.is_some() && held.contains(&entry.kept.photo))
+        };
         let folders: BTreeSet<PathBuf> = self
             .entries
             .values()
-            .filter(|entry| matches!(entry.state, State::Due))
+            .filter(|entry| due(entry))
             .filter_map(|entry| entry.kept.photo.parent())
-            .filter(|folder| !looking.contains(folder))
             .map(Path::to_path_buf)
             .collect();
-        let room = AT_ONCE.saturating_sub(looking.len());
-        folders
-            .into_iter()
-            .take(room)
-            .map(|folder| {
-                let mut kept = Vec::new();
-                for entry in self.entries.values_mut() {
-                    if matches!(entry.state, State::Due)
-                        && entry.kept.photo.parent() == Some(&folder)
-                    {
-                        entry.state = State::Looking;
-                        kept.push(entry.kept.clone());
-                    }
+        if folders.is_empty() {
+            return Vec::new();
+        }
+        let (mut under, mut quick) = (BTreeSet::new(), BTreeSet::new());
+        for entry in self.entries.values() {
+            if let Look::Under { slow, .. } = entry.look {
+                under.extend(entry.kept.photo.parent().map(Path::to_path_buf));
+                if !slow {
+                    quick.extend(entry.kept.photo.parent());
                 }
-                Effect::CheckKept(kept)
-            })
-            .collect()
+            }
+        }
+        let room = AT_ONCE.saturating_sub(quick.len());
+        let mut effects = Vec::new();
+        for folder in folders.difference(&under).take(room) {
+            self.looks += 1;
+            let mut kept = Vec::new();
+            for entry in self.entries.values_mut() {
+                if due(entry) && entry.kept.photo.parent() == Some(folder) {
+                    entry.look = Look::Under {
+                        number: self.looks,
+                        slow: false,
+                        stale: false,
+                    };
+                    kept.push(entry.kept.clone());
+                }
+            }
+            effects.push(Effect::CheckKept(kept));
+        }
+        effects
+    }
+
+    /// The timer after which the looks under way now are slow, unless one runs.
+    fn time_looks(&mut self) -> Option<Effect> {
+        let quick = |entry: &Entry| matches!(entry.look, Look::Under { slow: false, .. });
+        if self.timed.is_some() || !self.entries.values().any(quick) {
+            return None;
+        }
+        self.timed = Some(self.looks);
+        Some(Effect::TimeLooks(SLOW))
+    }
+
+    pub(super) fn looks_timed(&mut self) {
+        let timed = self.timed.take().unwrap_or_default();
+        for entry in self.entries.values_mut() {
+            if let Look::Under { number, slow, .. } = &mut entry.look {
+                *slow |= *number <= timed;
+            }
+        }
+    }
+
+    /// A first look is still to come, from a folder that may answer.
+    fn unsure(&self) -> bool {
+        self.entries.values().any(|entry| {
+            matches!(entry.stand, Stand::New)
+                && !matches!(entry.look, Look::Under { slow: true, .. })
+        })
+    }
+
+    /// The photo has nothing unsaved any more.
+    pub(super) fn landed(&mut self, id: AssetId) {
+        self.recovered += usize::from(self.landing.remove(&id));
     }
 }
 
@@ -172,42 +356,44 @@ impl App {
         &self.recovering
     }
 
-    pub(super) fn journal_heard(&mut self, heard: Heard) {
+    pub(super) fn journal_heard(&mut self, heard: Heard) -> Vec<Effect> {
         match heard {
-            Heard::Found { kept, aside } => {
-                self.recovering.aside = aside;
-                for kept in kept {
-                    // The reducer hears of them after it started, so a photo may already have
-                    // been changed again.
-                    let overtaken = self.saves.touched(&kept.photo);
-                    self.recovering.entries.insert(
-                        kept.id,
-                        Entry {
-                            kept,
-                            state: State::Due,
-                            overtaken,
-                            shown: false,
-                        },
-                    );
+            Heard::Found(kept) => {
+                let notes = self.recovering.found(kept);
+                self.saves.notes.extend(notes);
+            }
+            Heard::Unread(path) => {
+                self.recovering.unread = Some(Unread { path, shown: false });
+            }
+            Heard::Recording(Ok(recorded)) => {
+                self.recovering.trouble = None;
+                self.recovering.recorded = recorded;
+                if self.quit == Some(Quit::Recording) && recorded >= self.recovering.sent {
+                    return self.exit();
                 }
             }
-            Heard::Recording(result) => {
-                if let Err(reason) = &result {
+            Heard::Recording(Err(reason)) => {
+                if self.recovering.trouble.as_ref() != Some(&reason) {
                     self.tell(
                         Severity::Warning,
                         format!("A crash could lose changes not saved yet: {reason}"),
                     );
                 }
-                self.recovering.unrecorded = result.err();
+                self.recovering.trouble = Some(reason);
+                if self.quit == Some(Quit::Recording) {
+                    self.quit = Some(Quit::Asking);
+                    self.dialog = Some(Dialog::Unsaved);
+                }
             }
         }
+        Vec::new()
     }
 
-    /// Looks again for the photos that were away.
+    /// Looks again at the photos that were away or were changed by something else.
     pub(super) fn recheck_recovery(&mut self) {
         for entry in self.recovering.entries.values_mut() {
-            if matches!(entry.state, State::Waiting(_)) {
-                entry.state = State::Due;
+            if entry.look == Look::Idle {
+                entry.look = Look::Due;
             }
         }
     }
@@ -216,168 +402,213 @@ impl App {
     /// Saving more while a quit waits for the rest, or while photos go to the Trash, would get
     /// in the way of both.
     pub(super) fn continue_recovery(&mut self) -> Vec<Effect> {
-        if self.quit.is_some() || self.trashing.is_some() {
+        if self.recovering.is_empty()
+            && self.recovering.unread.is_none()
+            && self.recovering.landing.is_empty()
+            && self.recovering.recovered == 0
+            || self.quit.is_some()
+            || self.trashing.is_some()
+        {
             return Vec::new();
         }
-        let effects = self.recovering.next_checks();
-        if !self.recovering.settled() {
-            return effects;
-        }
-        let recovered = match std::mem::take(&mut self.recovering.recovered) {
-            0 => None,
-            1 => Some("Recovered 1 change not saved last time".to_owned()),
-            n => Some(format!(
-                "Recovered {} changes not saved last time",
-                thousands(n)
-            )),
-        };
-        if let Some(aside) = self.recovering.aside.take() {
-            let lost = format!(
-                "Part of what was not saved last time cannot be read. It is kept in {}",
-                aside.display()
-            );
-            let words = recovered.into_iter().chain([lost]).collect::<Vec<_>>();
-            self.tell(Severity::Error, words.join(". "));
-        } else if let Some(words) = recovered {
-            self.tell(Severity::Info, words);
-        }
-        let new = |entry: &Entry| matches!(entry.state, State::Offered(_)) && !entry.shown;
-        if self.dialog.is_none()
-            && matches!(self.route, Route::Grid)
-            && self.recovering.entries.values().any(new)
+        let held = self.held_photos();
+        let mut effects = self.recovering.next_checks(&held);
+        effects.extend(self.recovering.time_looks());
+
+        self.recovering
+            .landing
+            .retain(|id| self.saves.contains(*id));
+        let on_the_way = |id: &AssetId| self.saves.failure(*id).is_none();
+        let unsure = self.recovering.unsure();
+        let error = |notice: &Notice| notice.severity == Severity::Error;
+        if !unsure
+            && !self.recovering.landing.iter().any(on_the_way)
+            && !self.notice.as_ref().is_some_and(error)
         {
-            self.show_recovered();
+            match std::mem::take(&mut self.recovering.recovered) {
+                0 => {}
+                1 => self.tell(Severity::Info, "Recovered 1 change not saved last time"),
+                n => {
+                    let words = format!("Recovered {} changes not saved last time", thousands(n));
+                    self.tell(Severity::Info, words);
+                }
+            }
+        }
+
+        if self.dialog == Some(Dialog::Recovered) {
+            if self.recovering.nothing_to_show() {
+                self.dialog = None;
+            }
+        } else {
+            self.recovering.unread.take_if(|unread| unread.shown);
+            let new =
+                |entry: &Entry| entry.line().is_some_and(|(_, usable)| usable) && !entry.shown;
+            if !unsure
+                && matches!(self.route, Route::Grid)
+                && self.recovering.entries.values().any(new)
+            {
+                self.show_recovered();
+            }
         }
         effects
     }
 
+    /// The photos with a slider or a stroke in the hand, or in the crop tool. Recovered edits
+    /// would be lost to it.
+    fn held_photos(&self) -> BTreeSet<PathBuf> {
+        self.sessions()
+            .into_iter()
+            .filter(|viewer| viewer.drag().is_some() || viewer.crop.is_some())
+            .filter_map(|viewer| self.library.asset(viewer.asset))
+            .map(|asset| asset.primary().path().to_path_buf())
+            .collect()
+    }
+
     pub(super) fn show_recovered(&mut self) {
-        if self.dialog.is_some() || self.recovering.rows().is_empty() {
+        if self.dialog.is_some() || self.recovering.nothing_to_show() {
             return;
         }
         for entry in self.recovering.entries.values_mut() {
-            entry.shown |= matches!(entry.state, State::Offered(_));
+            entry.shown |= matches!(entry.stand, Stand::Offered);
+        }
+        if let Some(unread) = &mut self.recovering.unread {
+            unread.shown = true;
         }
         self.dialog = Some(Dialog::Recovered);
     }
 
     pub(super) fn kept_checked(&mut self, checked: Vec<(u64, Verdict)>) -> Vec<Effect> {
-        let mut effects = Vec::new();
         let hold = self.quit.is_some() || self.trashing.is_some();
+        let held = self.held_photos();
+        let mut usable = Vec::new();
         for (id, verdict) in checked {
             let Some(entry) = self.recovering.entries.get_mut(&id) else {
                 continue;
             };
-            match verdict {
+            let look = std::mem::replace(&mut entry.look, Look::Idle);
+            if matches!(look, Look::Under { stale: true, .. }) {
+                entry.look = Look::Due;
+                continue;
+            }
+            let (current, ready) = match verdict {
                 Verdict::Saved => {
                     self.recovering.entries.remove(&id);
                     self.saves.settle(id);
+                    continue;
                 }
-                Verdict::Ready(_) if hold => entry.state = State::Due,
-                Verdict::Ready(current) if !entry.overtaken => {
-                    self.recovering.recovered += 1;
-                    effects.extend(self.recover(id, *current));
+                Verdict::Waiting(why) => {
+                    entry.stand = Stand::Waiting(why);
+                    entry.wanted = false;
+                    continue;
                 }
-                Verdict::Ready(current) | Verdict::Changed(current) => {
-                    entry.state = State::Offered(current);
-                }
-                Verdict::Waiting(why) => entry.state = State::Waiting(why),
+                Verdict::Ready(current) => (current, true),
+                Verdict::Changed(current) => (current, false),
+            };
+            if !entry.wanted && (!ready || matches!(entry.stand, Stand::Offered)) {
+                entry.stand = Stand::Offered;
+            } else if hold
+                || entry.kept.change.edits.is_some()
+                    && held.contains(current.asset.primary().path())
+            {
+                entry.look = Look::Due;
+            } else {
+                usable.push((id, *current));
             }
         }
+        self.recover(usable)
+    }
+
+    /// Makes recovered changes ordinary unsaved ones, shown at once and written.
+    fn recover(&mut self, usable: Vec<(u64, Current)>) -> Vec<Effect> {
+        let mut shown: BTreeMap<AssetId, Reread> = BTreeMap::new();
+        let mut writes = Vec::new();
+        for (id, current) in usable {
+            let Some(entry) = self.recovering.entries.remove(&id) else {
+                continue;
+            };
+            let photo = current.asset;
+            let asset = photo.id();
+            let (sidecar, sidecar_mtime) =
+                self.saves
+                    .newest(asset, current.sidecar, current.sidecar_mtime);
+            let was = entry.kept.change.held_by(&sidecar);
+            writes.extend(self.saves.recover(asset, photo, was, entry.kept));
+            self.saves.settle(id);
+            self.recovering.landing.insert(asset);
+            let (sidecar, _) = self.saves.newest(asset, sidecar, sidecar_mtime);
+            shown.insert(
+                asset,
+                Reread {
+                    id: asset,
+                    sidecar_mtime,
+                    edits_lock: sidecar.edits_lock(),
+                    rating: sidecar.rating,
+                    flag: sidecar.flag,
+                    keywords: sidecar.keywords,
+                    edits: sidecar.edits.ok(),
+                },
+            );
+        }
+        let mut effects = self.show(shown.into_values().collect());
+        effects.extend(writes);
         effects
     }
 
-    /// Makes a recovered change an ordinary unsaved one, shown at once and written.
-    fn recover(&mut self, id: u64, current: Current) -> Vec<Effect> {
-        let Some(entry) = self.recovering.entries.remove(&id) else {
-            return Vec::new();
+    pub(super) fn choose_recovered(&mut self, choice: Choice) {
+        let use_it = |entry: &mut Entry| {
+            if matches!(entry.stand, Stand::Offered) {
+                entry.wanted = true;
+                match &mut entry.look {
+                    Look::Under { stale, .. } => *stale = true,
+                    look => *look = Look::Due,
+                }
+            }
         };
-        let asset = current.asset.id();
-        let sidecar = current.sidecar.with(&entry.kept.change);
-        let mut effects = self.adopt(vec![Reread {
-            id: asset,
-            sidecar_mtime: current.sidecar_mtime,
-            edits_lock: sidecar.edits_lock(),
-            rating: sidecar.rating,
-            flag: sidecar.flag,
-            keywords: sidecar.keywords,
-            edits: sidecar.edits.ok(),
-        }]);
-        effects.extend(self.saves.recover(asset, current.asset, entry.kept));
-        self.saves.settle(id);
-        effects
-    }
-
-    pub(super) fn choose_recovered(&mut self, choice: Choice) -> Vec<Effect> {
-        let mut effects = Vec::new();
+        let entries = &mut self.recovering.entries;
         match choice {
             Choice::Discard(id) => {
+                if entries.remove(&id).is_some() {
+                    self.saves.settle(id);
+                }
+            }
+            Choice::Use(id) => entries.get_mut(&id).into_iter().for_each(use_it),
+            Choice::UseAll => entries.values_mut().for_each(use_it),
+        }
+    }
+
+    /// Forgets what waits for files that went to the Trash.
+    pub(super) fn forget_recovered(&mut self, files: &[PathBuf]) {
+        for file in files {
+            for id in self.recovering.by_photo.remove(file).unwrap_or_default() {
                 if self.recovering.entries.remove(&id).is_some() {
                     self.saves.settle(id);
                 }
             }
-            Choice::Use(id) => effects.extend(self.use_recovered(id)),
-            Choice::UseAll => {
-                let ids: Vec<u64> = self.recovering.entries.keys().copied().collect();
-                for id in ids {
-                    effects.extend(self.use_recovered(id));
-                }
-            }
-        }
-        if self.recovering.rows().is_empty() && self.dialog == Some(Dialog::Recovered) {
-            self.dialog = None;
-        }
-        effects
-    }
-
-    fn use_recovered(&mut self, id: u64) -> Vec<Effect> {
-        let Some(entry) = self.recovering.entries.get(&id) else {
-            return Vec::new();
-        };
-        let State::Offered(current) = &entry.state else {
-            return Vec::new();
-        };
-        let current = (**current).clone();
-        self.recover(id, current)
-    }
-
-    /// Forgets what waits for photos that went to the Trash.
-    pub(super) fn forget_recovered(&mut self, ids: &[AssetId]) {
-        let gone: Vec<u64> = self
-            .recovering
-            .entries
-            .iter()
-            .filter(|(_, entry)| ids.contains(&AssetId::of_path(&entry.kept.photo)))
-            .map(|(&id, _)| id)
-            .collect();
-        for id in gone {
-            self.recovering.entries.remove(&id);
-            self.saves.settle(id);
         }
     }
 
-    /// `2 recovered changes need a choice` or `3 unsaved changes wait for their photos`.
+    /// `2 recovered changes need a choice` or `3 recovered changes cannot be saved yet`.
     pub fn recovered_notice(&self) -> Option<String> {
-        let rows = self.recovering.rows();
-        let usable = rows.iter().filter(|row| row.usable).count();
-        let (count, one, many) = if usable > 0 {
-            (
+        let (count, one, many) = match self.recovering.counts() {
+            (0, 0) => {
+                let lost = "Part of what was not saved last time cannot be read";
+                return self.recovering.unread().map(|_| lost.to_owned());
+            }
+            (0, waiting) => (
+                waiting,
+                "recovered change cannot be saved yet",
+                "recovered changes cannot be saved yet",
+            ),
+            (usable, _) => (
                 usable,
                 "recovered change needs a choice",
                 "recovered changes need a choice",
-            )
-        } else {
-            (
-                rows.len(),
-                "recovered change waits for its photo",
-                "recovered changes wait for their photos",
-            )
+            ),
         };
-        match count {
-            0 => None,
-            1 => Some(format!("1 {one}")),
-            n => Some(format!("{} {many}", thousands(n))),
-        }
+        Some(match count {
+            1 => format!("1 {one}"),
+            n => format!("{} {many}", thousands(n)),
+        })
     }
 }
 

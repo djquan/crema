@@ -103,12 +103,18 @@ If Crema or the computer stops before a change is saved, the next start looks at
 | The photo now | What Crema does |
 |---|---|
 | As it was | Saves the change and says so |
-| Changed since, or replaced by another file | Leaves it alone and asks. **Use** puts the recovered change in place, **Discard** drops it |
-| Not there, such as on a drive that is away | Waits, and looks again when you open a folder or return to the window |
+| Changed since, in Crema or elsewhere, or replaced by another file | Leaves it alone and asks. **Use** puts the recovered change in place, **Discard** drops it |
+| Not there, such as on a drive that is away, or with a sidecar that cannot be read | Waits, and looks again when you open a folder or return to the window |
 
-Click the message on the status bar to see what waits or needs a choice.
+Crema says that a change is recovered only once the sidecar has it. Click the message on the status bar to see what waits or needs a choice.
 
-**Quit Anyway** works the same way: what could not be saved is kept for the next start. If Crema cannot keep it, because the disk with the data folder is full, for example, the dialog says that quitting loses the changes.
+A rating or flag you set after the crash is the last word, and the older one is dropped. Edits you made after the crash also stay, but the older edits are offered, because you may not have seen them. Keywords merge, as they do in any save: Crema adds the ones you had added and removes the ones you had removed, also when another app added one again in the meantime.
+
+If a RAW now has the name of a JPEG you had changed, a rating, flag, or keywords are offered. If the change has edits too, all of it waits, because edits of the one do not fit the other.
+
+**Quit Anyway** works the same way: what could not be saved is kept for the next start, and Crema closes when that is written down. If it cannot be, because the disk with the data folder is full, for example, the dialog comes back and says that quitting loses the changes.
+
+While the record cannot be written, Crema says so, keeps trying, and catches up by itself when it can. Until then, the message about unsaved changes says that a crash would lose them.
 
 A slider, crop, or brush stroke still in progress is not kept.
 

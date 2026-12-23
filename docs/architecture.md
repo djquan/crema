@@ -76,7 +76,7 @@ A database would be faster to query, and it would also be one more thing to lose
 
 ## Why unsaved changes are kept twice
 
-`Saves` in `app/saving.rs` holds every change until its sidecar has it. The recovery journal mirrors it in the data folder, so that a crash, or a quit while a drive is away, loses nothing. The reducer never waits for the journal. Each `update` hands over what became unsaved and what was saved as one `Effect::Journal`, and a thread writes it down. While nothing is unsaved the journal is empty.
+`Saves` in `app/saving.rs` holds every change until its sidecar has it. The recovery journal mirrors it in the data folder, so that a crash, or a quit while a drive is away, loses nothing. The reducer never waits for the journal. Each `update` hands over what became unsaved and what was saved as one `Effect::Journal`, and a thread writes it down. The thread answers with how many of these it has written, which is how **Quit Anyway** knows when the window may close. A second thread syncs the file, because a sync can take seconds on a busy disk and notes must not wait for it. While nothing is unsaved the journal is empty.
 
 What a new session finds is not an unsaved change yet, because the photo may have moved on without it. `App` keeps these apart in `app/recovering.rs` until `check_kept` has looked at each photo:
 
@@ -90,7 +90,11 @@ flowchart LR
     wait --> look
 ```
 
-For that check, each record holds the change, the values its properties had before, and the values Crema gave them on the way. It also holds when the photo's file was last written, because a memory card used again puts another photo under the same name. Keywords are added and removed one by one, so they merge with whatever is there. A change made in this session to the same photo makes the recovered one an offer.
+For that check, each record holds the change, the values its properties had before, and the values Crema gave them on the way. A value from the way counts as Crema's own only while the sidecar is no newer than the record. It also holds the size of the photo's file and when it was last written, because a memory card used again puts another photo under the same name. Two uncompressed RAWs of one size, written in the same moment under the same name, are not told apart. Keywords are added and removed one by one, so they merge with whatever is there. A rating or flag decided anew in this session drops the recovered one, and new edits make the recovered ones an offer. Looks run a few folders at a time, and a folder that does not answer within five seconds gives up its place, so a dead share holds up nothing else.
+
+A write that fails is made up for: the journal keeps in memory what is live and writes all of it anew at the next try, every 30 seconds or with the next change. Until then the file must not say anything untrue, or the next start would put a value back over a newer one that was saved while the disk was full. So the journal overwrites, in place, the records of changes that are settled, which takes no room. A copy-on-write file system may need some even for that.
+
+The file grows with every change and is written anew when it has doubled, and at least 4 MB. It is cut to nothing once nothing is unsaved.
 
 The journal is refused, not repaired. If any of it cannot be read, or its edits hold something this version does not know, the whole file stays under another name and the person is told where.
 

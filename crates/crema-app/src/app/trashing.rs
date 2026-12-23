@@ -124,6 +124,7 @@ pub(super) fn background(message: &Message) -> bool {
             | Message::Culled(_)
             | Message::Journal(_)
             | Message::KeptChecked(_)
+            | Message::LooksTimed
             | Message::Relocated(_)
             | Message::Closing
     )

@@ -16,12 +16,24 @@ impl App {
     pub(super) fn recovered_card(&self) -> Element<'_, Message> {
         let lines = self.recovering().rows();
         let usable = lines.iter().filter(|line| line.usable).count();
-        let explain = if usable > 0 {
-            "Crema did not get to save these, and the photos were changed since. Use puts the \
-             recovered change in place of what the photo has now. Discard keeps the photo as it is."
-        } else {
-            "Crema did not get to save these. It does so on its own when the photos are there."
-        };
+        let mut card = Column::new()
+            .spacing(12)
+            .push(text("Recovered changes").size(15));
+        if !lines.is_empty() {
+            card = card.push(quiet(if usable > 0 {
+                "Crema did not get to save these, and the photos were changed since. Use puts \
+                 the recovered change in place of what the photo has now. Discard keeps the \
+                 photo as it is."
+            } else {
+                "Crema did not get to save these. It does so on its own once it can."
+            }));
+        }
+        if let Some(path) = self.recovering().unread() {
+            card = card.push(quiet(format!(
+                "Part of what was not saved last time cannot be read. It is kept in {}",
+                path.display()
+            )));
+        }
         let more = lines.len().saturating_sub(LISTED);
         let mut listed: Vec<Element<'_, Message>> =
             lines.into_iter().take(LISTED).map(line).collect();
@@ -34,21 +46,21 @@ impl App {
             buttons.push(plain_button("Use All", Message::Recovered(Choice::UseAll)));
         }
         buttons.push(plain_button("Later", Message::Action(Action::Cancel)));
-        container(
-            column![
-                text("Recovered changes").size(15),
-                text(explain).size(12).color(style::MUTED),
-                scrollable(Column::with_children(listed).spacing(10)).height(iced::Shrink),
-                Row::with_children(buttons).spacing(8),
-            ]
-            .spacing(12),
-        )
-        .padding(20)
-        .width(560)
-        .max_height(520)
-        .style(style::dialog)
-        .into()
+        if !listed.is_empty() {
+            card = card
+                .push(scrollable(Column::with_children(listed).spacing(10)).height(iced::Shrink));
+        }
+        container(card.push(Row::with_children(buttons).spacing(8)))
+            .padding(20)
+            .width(560)
+            .max_height(520)
+            .style(style::dialog)
+            .into()
     }
+}
+
+fn quiet<'a>(words: impl text::IntoFragment<'a>) -> Element<'a, Message> {
+    text(words).size(12).color(style::MUTED).into()
 }
 
 fn line<'a>(line: Line) -> Element<'a, Message> {

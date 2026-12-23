@@ -9,6 +9,7 @@ use iced::widget::{
 };
 use iced::{Alignment, Color, ContentFit, Element, Fill, Point, Rectangle, Size, Theme};
 
+use crate::app::recovering::Recorded;
 use crate::app::{
     AlbumUndo, App, Ask, Dialog, EmptyGrid, FILTER_BAR_H, FilterItem, Message, PasteSheet, Quit,
     Route, SIDEBAR_W, STATUS_H, SortChoice, TOOLBAR_H, Thumb,
@@ -1012,6 +1013,10 @@ impl App {
                 "Stopping the export…".to_owned(),
                 "Crema closes once the files in progress are cleaned up.",
             ),
+            Some(Quit::Recording) => (
+                format!("Keeping a record of {}…", changes(self.saves().len())),
+                "Crema closes once it has one, and saves them the next time it starts.",
+            ),
             Some(Quit::Settings) => (
                 "Saving albums and settings…".to_owned(),
                 "Crema closes once they are saved.",
@@ -1114,19 +1119,20 @@ impl App {
     /// The changes that could not be saved, each file with its reason.
     fn unsaved_card(&self) -> Element<'_, Message> {
         const LISTED: usize = 8;
+        let quitting = self.quit().is_some();
         let mut failed: Vec<_> = self
             .saves()
-            .failed()
+            .iter()
+            .filter(|u| quitting || u.failure.is_some())
             .map(|u| {
                 (
                     u.asset.primary().name().to_string_lossy().into_owned(),
-                    u.failure.clone().unwrap_or_default(),
+                    u.failure.clone().unwrap_or("still being saved".to_owned()),
                 )
             })
             .collect();
         failed.sort();
-        let quitting = self.quit().is_some();
-        let headline = format!("{} could not be saved", changes(failed.len()));
+        let headline = format!("{} not saved", changes(failed.len()));
         let mut rows: Vec<Element<'_, Message>> = failed
             .iter()
             .take(LISTED)
@@ -1149,15 +1155,16 @@ impl App {
                 .into(),
             );
         }
-        let explain = match (self.recovering().unrecorded(), quitting) {
-            (None, true) => {
+        let explain = match (self.recovering().recorded(), quitting) {
+            (Recorded::Yes, true) => {
                 "Crema has a record of them, and tries again the next time it starts.".to_owned()
             }
-            (None, false) => "Crema keeps retrying, also after it was closed.".to_owned(),
-            (Some(reason), true) => {
+            (Recorded::Yes, false) => "Crema keeps retrying, also after it was closed.".to_owned(),
+            (Recorded::Pending, _) => "Crema is still writing down a record of them.".to_owned(),
+            (Recorded::No(reason), true) => {
                 format!("Quitting now loses them. Crema could not keep a record of them: {reason}.")
             }
-            (Some(reason), false) => {
+            (Recorded::No(reason), false) => {
                 format!("Crema keeps retrying. Until then they are only in memory: {reason}.")
             }
         };

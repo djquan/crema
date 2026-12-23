@@ -16,6 +16,8 @@ pub struct AssetMeta {
     pub edits: EditParams,
     pub captured: Option<CaptureTime>,
     pub modified: SystemTime,
+    /// The size of the file in bytes.
+    pub size: u64,
     pub camera: Option<CameraInfo>,
     pub exposure: Option<ExposureInfo>,
 }

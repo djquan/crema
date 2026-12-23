@@ -66,6 +66,10 @@ struct Harness {
     /// The recovery journal, in a data folder that a restart keeps.
     data: TempDir,
     journal: Journal,
+    /// How often it was told something.
+    noted: u64,
+    /// Whether the app hears that it was written.
+    answers: bool,
     /// While set, looks at recovered changes wait here for `look`.
     looks: Option<Vec<Vec<Kept>>>,
     /// What the look for moved album photos was asked for.
@@ -133,12 +137,23 @@ impl Harness {
         }
     }
 
+    /// Opens the folder with a journal that is not read yet.
+    fn unread(dir: TempDir) -> Harness {
+        Harness::begin(dir, TempDir::new("data"), None).0
+    }
+
     fn start(dir: TempDir, data: TempDir, looks: Option<Vec<Vec<Kept>>>) -> Harness {
-        let OpenedJournal {
-            journal,
-            found,
-            aside,
-        } = Journal::open(data.path()).unwrap();
+        let (mut harness, found) = Harness::begin(dir, data, looks);
+        let aside = harness.journal.take_aside();
+        harness.send(Message::Journal(journaler::Heard::Found(found)));
+        if let Some(path) = aside {
+            harness.send(Message::Journal(journaler::Heard::Unread(path)));
+        }
+        harness
+    }
+
+    fn begin(dir: TempDir, data: TempDir, looks: Option<Vec<Vec<Kept>>>) -> (Harness, Vec<Kept>) {
+        let OpenedJournal { journal, found, .. } = Journal::open(data.path()).unwrap();
         let (app, effects) = App::new(Config::default(), vec![dir.path().to_path_buf()], WINDOW);
         let mut harness = Harness {
             app,
@@ -170,17 +185,13 @@ impl Harness {
             culls: Vec::new(),
             data,
             journal,
+            noted: 0,
+            answers: true,
             looks,
             relocations: Vec::new(),
         };
         harness.perform(effects);
-        if !found.is_empty() || aside.is_some() {
-            harness.send(Message::Journal(journaler::Heard::Found {
-                kept: found,
-                aside,
-            }));
-        }
-        harness
+        (harness, found)
     }
 
     fn send(&mut self, message: Message) {
@@ -282,7 +293,16 @@ impl Harness {
                 Effect::Reveal(paths) => self.reveals.push(paths),
                 Effect::Recognize(order) => self.orders.push(order),
                 Effect::Cull(order) => self.culls.push(order),
-                Effect::Journal(notes) => self.journal.note(notes).unwrap(),
+                Effect::Journal(notes) => {
+                    self.journal.note(notes).unwrap();
+                    self.noted += 1;
+                    if self.answers {
+                        self.send(Message::Journal(journaler::Heard::Recording(
+                            Ok(self.noted),
+                        )));
+                    }
+                }
+                Effect::TimeLooks(_) => {}
                 Effect::CheckKept(kept) => match &mut self.looks {
                     Some(looks) => looks.push(kept),
                     None => self.send(Message::KeptChecked(crema_library::check_kept(&kept))),
@@ -1563,6 +1583,7 @@ fn big_library(count: usize) -> App {
                     edits: EditParams::default(),
                     captured: None,
                     modified: SystemTime::UNIX_EPOCH,
+                    size: 0,
                     camera: None,
                     exposure: None,
                 },

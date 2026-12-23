@@ -125,6 +125,20 @@ pub struct SidecarChange {
 }
 
 impl SidecarChange {
+    /// What `sidecar` holds of the rating, flag and edits this sets.
+    pub fn held_by(&self, sidecar: &Sidecar) -> SidecarChange {
+        SidecarChange {
+            rating: self.rating.map(|_| sidecar.rating),
+            flag: self.flag.map(|_| sidecar.flag),
+            edits: self
+                .edits
+                .as_ref()
+                .and(sidecar.edits.as_ref().ok())
+                .cloned(),
+            keywords: KeywordChange::default(),
+        }
+    }
+
     /// This change followed by `later`, as one change: the later value of a property wins,
     /// and keyword additions and removals fold together.
     pub fn then(self, later: SidecarChange) -> SidecarChange {

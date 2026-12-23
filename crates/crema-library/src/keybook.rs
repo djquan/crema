@@ -147,7 +147,7 @@ impl KeyBook {
 
     /// Remembers `entry` for `path`. The newest entry for a path wins.
     pub(crate) fn insert(&mut self, path: &Path, entry: Known) -> io::Result<()> {
-        let written = self.log.append(&entry.encode(path));
+        let written = self.log.append(&entry.encode(path)).map(drop);
         // Kept for this run even when the disk would not take it.
         self.known.insert(path.to_path_buf(), entry);
         written

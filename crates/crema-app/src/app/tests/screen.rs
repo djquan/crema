@@ -39,6 +39,10 @@ impl Screen {
         screen
     }
 
+    pub(super) fn into_app(self) -> App {
+        self.app
+    }
+
     /// Lays the view out and runs `work` on it.
     fn with<T>(
         &mut self,

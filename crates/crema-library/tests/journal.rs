@@ -4,9 +4,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use crema_core::{EditParams, Flag, KeywordPath, Rating};
+use crema_core::{Brush, EditParams, Flag, KeywordPath, Mask, MaskShape, Rating, Stroke};
 use crema_io::xmp::{self, KeywordChange, SidecarChange};
-use crema_library::{Journal, Kept, Note, OpenedJournal, Verdict, check_kept};
+use crema_library::{
+    FileStamp, Journal, Kept, Note, OpenedJournal, Past, Unsaved, Verdict, check_kept,
+};
 
 mod common;
 use common::TempDir;
@@ -68,19 +70,49 @@ fn modified(photo: &Path) -> SystemTime {
     fs::metadata(photo).unwrap().modified().unwrap()
 }
 
-fn kept(photo: &Path, was: SidecarChange, change: SidecarChange) -> Kept {
-    let time = fs::metadata(photo).map_or(SystemTime::UNIX_EPOCH, |m| m.modified().unwrap());
-    Kept::new(photo.to_path_buf(), time, vec![was], change)
+fn keep(photo: &Path, was: SidecarChange, change: SidecarChange) -> Note {
+    let nowhere = FileStamp {
+        modified: SystemTime::UNIX_EPOCH,
+        size: 0,
+    };
+    let file = fs::metadata(photo).map_or(nowhere, |meta| FileStamp {
+        modified: meta.modified().unwrap(),
+        size: meta.len(),
+    });
+    Note::Keep(Box::new(Unsaved {
+        photo: photo.to_path_buf(),
+        file,
+        past: Past::default(),
+        was,
+        change,
+    }))
 }
 
-fn keep(photo: &Path, was: SidecarChange, change: SidecarChange) -> Note {
-    Note::Keep(Box::new(kept(photo, was, change)))
+/// What the next session finds of a change made step by step.
+fn found(notes: Vec<Note>) -> Kept {
+    let dir = TempDir::new("journal-of-one");
+    let mut journal = Journal::open(dir.path()).unwrap().journal;
+    for note in notes {
+        journal.note(vec![note]).unwrap();
+    }
+    drop(journal);
+    let mut found = Journal::open(dir.path()).unwrap().found;
+    assert_eq!(found.len(), 1);
+    found.remove(0)
+}
+
+fn kept(photo: &Path, was: SidecarChange, change: SidecarChange) -> Kept {
+    found(vec![keep(photo, was, change)])
+}
+
+fn aside(opened: &mut OpenedJournal) -> Option<PathBuf> {
+    opened.journal.take_aside()
 }
 
 /// The photos and changes a new session finds.
 fn left(dir: &TempDir) -> Vec<(PathBuf, SidecarChange)> {
-    let opened = Journal::open(dir.path()).unwrap();
-    assert_eq!(opened.aside, None);
+    let mut opened = Journal::open(dir.path()).unwrap();
+    assert_eq!(aside(&mut opened), None);
     opened
         .found
         .into_iter()
@@ -219,12 +251,13 @@ fn a_journal_cut_anywhere_gives_back_its_whole_records_and_is_kept_when_it_had_m
     for cut in 0..=whole.len() {
         let dir = TempDir::new("journal-cut-one");
         fs::write(log(&dir), &whole[..cut]).unwrap();
-        let opened = Journal::open(dir.path()).unwrap();
+        let mut opened = Journal::open(dir.path()).unwrap();
+        let aside = aside(&mut opened);
         let held = ends.iter().filter(|&&end| end <= cut).count();
         assert_eq!(opened.found.len(), held.saturating_sub(1), "cut at {cut}");
         let clean = cut == 0 || ends.contains(&cut);
-        assert_eq!(opened.aside.is_none(), clean, "cut at {cut}");
-        if let Some(aside) = opened.aside {
+        assert_eq!(aside.is_none(), clean, "cut at {cut}");
+        if let Some(aside) = aside {
             assert_eq!(fs::read(aside).unwrap(), &whole[..cut]);
         }
     }
@@ -247,13 +280,13 @@ fn a_damaged_byte_never_changes_what_is_recovered_and_the_file_is_kept() {
         bytes[at] ^= 0x41;
         let dir = TempDir::new("journal-damage-one");
         fs::write(log(&dir), &bytes).unwrap();
-        let opened = Journal::open(dir.path()).unwrap();
+        let mut opened = Journal::open(dir.path()).unwrap();
         assert!(opened.found.len() < 3, "byte {at}");
         for (kept, name) in opened.found.iter().zip(names) {
             assert_eq!(kept.photo, Path::new(name));
             assert_eq!(kept.change, rate(3));
         }
-        assert_eq!(fs::read(opened.aside.unwrap()).unwrap(), bytes);
+        assert_eq!(fs::read(aside(&mut opened).unwrap()).unwrap(), bytes);
     }
 }
 
@@ -265,9 +298,12 @@ fn the_journal_of_another_version_is_kept_under_a_name_of_its_own_each_time() {
         .enumerate()
     {
         fs::write(log(&dir), text).unwrap();
-        let opened = Journal::open(dir.path()).unwrap();
+        let mut opened = Journal::open(dir.path()).unwrap();
         assert!(opened.found.is_empty());
-        assert_eq!(fs::read_to_string(opened.aside.unwrap()).unwrap(), *text);
+        assert_eq!(
+            fs::read_to_string(aside(&mut opened).unwrap()).unwrap(),
+            *text
+        );
         assert_eq!(asides(&dir).len(), n + 1, "none replaced another");
     }
     assert_eq!(left(&dir), []);
@@ -286,7 +322,7 @@ fn framed(text: &str) -> Vec<u8> {
 
 #[test]
 fn edits_with_a_part_this_version_does_not_know_are_not_written_without_it() {
-    let known = "id = 1\nphoto = \"/p/a.jpg\"\nmodified = 5\nwas = []\n[change.edits.tone]\nenabled = true\n";
+    let known = "id = 1\nphoto = \"/p/a.jpg\"\nmodified = 5\nsize = 7\nnoted = 6\novertaken = false\n[past]\n[change.edits.tone]\nenabled = true\n";
     let dir = TempDir::new("journal-known");
     fs::write(log(&dir), framed(known)).unwrap();
     assert_eq!(left(&dir).len(), 1);
@@ -297,9 +333,9 @@ fn edits_with_a_part_this_version_does_not_know_are_not_written_without_it() {
     ] {
         let dir = TempDir::new("journal-unknown");
         fs::write(log(&dir), framed(&format!("{known}{more}"))).unwrap();
-        let opened = Journal::open(dir.path()).unwrap();
+        let mut opened = Journal::open(dir.path()).unwrap();
         assert!(opened.found.is_empty(), "{more}");
-        assert!(opened.aside.is_some(), "{more}");
+        assert!(aside(&mut opened).is_some(), "{more}");
     }
 }
 
@@ -328,23 +364,239 @@ fn what_a_full_or_lost_disk_refused_is_written_once_it_can_be() {
     let dir = TempDir::new("journal-behind");
     let mut journal = Journal::open(dir.path()).unwrap().journal;
     let (a, b) = (Path::new("/p/a.jpg"), Path::new("/p/b.jpg"));
-    let big = PathBuf::from(format!("/p/{}", "x".repeat(17 << 20)));
-    assert!(
-        journal
-            .note(vec![
-                keep(a, rate(0), rate(3)),
-                keep(&big, rate(0), rate(1))
-            ])
-            .is_err(),
-        "one record is more than the journal takes"
-    );
+    journal.note(vec![keep(a, rate(0), rate(3))]).unwrap();
+    // The new file cannot be made while a folder has its name.
+    let blocked = dir.path().join("recovery.new");
+    fs::create_dir(&blocked).unwrap();
+    journal.distrust();
     assert!(journal.note(vec![keep(b, rate(0), rate(4))]).is_err());
-    journal.note(vec![Note::Saved(big)]).unwrap();
+    assert!(journal.note(vec![Note::Saved(a.to_path_buf())]).is_err());
+    fs::remove_dir(&blocked).unwrap();
+    journal.note(Vec::new()).unwrap();
+    drop(journal);
+    assert_eq!(left(&dir), [(b.to_path_buf(), rate(4))]);
+}
+
+#[test]
+fn a_journal_too_large_to_read_is_kept_under_another_name() {
+    let dir = TempDir::new("journal-huge");
+    let huge = 513 << 20;
+    fs::File::create(log(&dir)).unwrap().set_len(huge).unwrap();
+    let mut opened = Journal::open(dir.path()).unwrap();
+    assert!(opened.found.is_empty());
+    let aside = aside(&mut opened).expect("it was not read");
+    assert_eq!(fs::metadata(aside).unwrap().len(), huge);
+}
+
+#[test]
+fn a_photo_written_again_between_two_changes_is_known_by_its_newer_time() {
+    let dir = TempDir::new("check-rewritten");
+    let a = photo(&dir, "a.png");
+    let first = keep(&a, rate(0), rate(2));
+    let later = SystemTime::now() + Duration::from_secs(60);
+    let file = fs::File::options().write(true).open(&a).unwrap();
+    file.set_modified(later).unwrap();
+    let found = found(vec![first, keep(&a, rate(2), rate(3))]);
+    assert!(matches!(verdict(found), Verdict::Ready(_)));
+}
+
+#[test]
+fn what_the_last_session_left_is_found_when_nothing_can_be_written() {
+    let dir = TempDir::new("journal-full");
+    let a = Path::new("/p/a.jpg");
+    let mut journal = Journal::open(dir.path()).unwrap().journal;
+    journal.note(vec![keep(a, rate(0), rate(3))]).unwrap();
+    drop(journal);
+    let damaged = [fs::read(log(&dir)).unwrap(), b"damage".to_vec()].concat();
+    fs::write(log(&dir), &damaged).unwrap();
+    let blocked = dir.path().join("recovery.new");
+    fs::create_dir(&blocked).unwrap();
+    for _ in 0..3 {
+        let mut opened = Journal::open(dir.path()).unwrap();
+        assert!(opened.trouble.is_some());
+        assert_eq!(opened.found.len(), 1);
+        assert!(opened.journal.note(Vec::new()).is_err());
+        assert_eq!(aside(&mut opened), None);
+    }
+    assert_eq!(asides(&dir), [] as [PathBuf; 0], "no copy for every try");
+    assert_eq!(fs::read(log(&dir)).unwrap(), damaged);
+    fs::remove_dir(&blocked).unwrap();
+    let mut opened = Journal::open(dir.path()).unwrap();
+    assert_eq!(fs::read(aside(&mut opened).unwrap()).unwrap(), damaged);
+    drop(opened);
+    assert_eq!(left(&dir), [(a.to_path_buf(), rate(3))]);
+}
+
+#[test]
+fn a_new_file_that_a_crash_left_half_written_is_no_hindrance() {
+    let dir = TempDir::new("journal-stale");
+    let a = Path::new("/p/a.jpg");
+    let mut journal = Journal::open(dir.path()).unwrap().journal;
+    journal.note(vec![keep(a, rate(0), rate(3))]).unwrap();
+    fs::write(dir.path().join("recovery.new"), "crema recovery 1half").unwrap();
+    journal.distrust();
+    journal.note(Vec::new()).unwrap();
+    drop(journal);
+    assert_eq!(left(&dir), [(a.to_path_buf(), rate(3))]);
+    assert!(!dir.path().join("recovery.new").exists());
+}
+
+#[test]
+fn many_photos_changed_over_and_over_take_no_more_than_twice_their_room() {
+    let dir = TempDir::new("journal-many");
+    let mut journal = Journal::open(dir.path()).unwrap().journal;
+    let live = 40 * keep_size(&painted(2, 5000, 0.0));
+    for round in 0..8 {
+        for n in 0..40 {
+            let photo = PathBuf::from(format!("/p/{n}.arw"));
+            let step = |ev: usize| painted(2, 5000, ev as f32);
+            journal
+                .note(vec![keep(&photo, step(round), step(round + 1))])
+                .unwrap();
+            let size = fs::metadata(log(&dir)).unwrap().len();
+            assert!(size < live * 5 / 2, "{size} bytes for {live}");
+        }
+    }
+    drop(journal);
+    assert_eq!(left(&dir).len(), 40);
+}
+
+fn keep_size(change: &SidecarChange) -> u64 {
+    let dir = TempDir::new("journal-size");
+    let mut journal = Journal::open(dir.path()).unwrap().journal;
+    let photo = Path::new("/p/a.arw");
+    journal
+        .note(vec![keep(photo, unedited(), change.clone())])
+        .unwrap();
+    fs::metadata(log(&dir)).unwrap().len()
+}
+
+/// Edits with `masks` brush masks of `points` points each.
+fn painted(masks: usize, points: usize, ev: f32) -> SidecarChange {
+    let mask = |m: usize| {
+        let at = |n: usize| ((n * 7919 + m * 31) % 10_000) as f32 / 1e4;
+        Mask::new(MaskShape::Brush(Brush {
+            strokes: vec![Stroke {
+                erase: false,
+                radius: 0.01,
+                feather: 0.5,
+                strength: 1.0,
+                points: (0..points).map(|n| [at(n), at(n * 3 + 1)]).collect(),
+            }],
+        }))
+    };
+    let mut change = expose(ev);
+    if let Some(edits) = &mut change.edits {
+        edits.masks.enabled = true;
+        edits.masks.params.list = (0..masks).map(mask).collect();
+    }
+    change
+}
+
+#[test]
+fn a_photo_painted_all_over_is_kept_through_many_steps_beside_the_others() {
+    let dir = TempDir::new("journal-painted");
+    let (a, b) = (Path::new("/p/painted.arw"), Path::new("/p/b.jpg"));
+    let mut journal = Journal::open(dir.path()).unwrap().journal;
+    journal.note(vec![keep(b, rate(0), rate(4))]).unwrap();
+    for step in 0..40 {
+        let ev = step as f32 / 10.0;
+        let note = keep(a, painted(2, 5000, ev), painted(2, 5000, ev + 0.1));
+        journal.note(vec![note]).unwrap();
+    }
+    let full = keep(a, painted(2, 5000, 4.0), painted(16, 20_000, 0.0));
+    journal.note(vec![full]).unwrap();
     drop(journal);
     assert_eq!(
         left(&dir),
-        [(a.to_path_buf(), rate(3)), (b.to_path_buf(), rate(4))]
+        [
+            (b.to_path_buf(), rate(4)),
+            (a.to_path_buf(), painted(16, 20_000, 0.0))
+        ]
     );
+}
+
+#[test]
+fn a_change_larger_than_a_record_is_told_and_does_not_stop_the_others() {
+    let dir = TempDir::new("journal-huge");
+    let mut journal = Journal::open(dir.path()).unwrap().journal;
+    let b = Path::new("/p/b.jpg");
+    let huge = PathBuf::from(format!("/p/{}", "x".repeat(65 << 20)));
+    let refused = journal
+        .note(vec![
+            keep(&huge, rate(0), rate(1)),
+            keep(b, rate(0), rate(4)),
+        ])
+        .unwrap_err();
+    assert!(refused.to_string().contains("more edits than fit"));
+    assert!(
+        journal.note(Vec::new()).is_err(),
+        "still not on disk, and still said"
+    );
+    journal.note(vec![Note::Saved(huge)]).unwrap();
+    drop(journal);
+    assert_eq!(left(&dir), [(b.to_path_buf(), rate(4))]);
+}
+
+#[test]
+fn what_is_added_is_to_be_synced_once_and_what_is_rewritten_is_already() {
+    let dir = TempDir::new("journal-sync");
+    let mut journal = Journal::open(dir.path()).unwrap().journal;
+    assert!(journal.unsynced().unwrap().is_none());
+    let a = Path::new("/p/a.jpg");
+    journal.note(vec![keep(a, rate(0), rate(3))]).unwrap();
+    let file = journal.unsynced().unwrap().unwrap();
+    let size = fs::metadata(log(&dir)).unwrap().len();
+    assert_eq!(file.metadata().unwrap().len(), size);
+    assert!(journal.unsynced().unwrap().is_none());
+    journal.note(vec![keep(a, rate(3), rate(4))]).unwrap();
+    journal.distrust();
+    journal.note(Vec::new()).unwrap();
+    assert!(journal.unsynced().unwrap().is_none());
+}
+
+#[test]
+fn what_is_decided_anew_leaves_the_older_change_for_good() {
+    let dir = TempDir::new("journal-amend");
+    let a = Path::new("/p/a.jpg");
+    let mut both = expose(1.0);
+    both.rating = Rating::new(4);
+    both.keywords = keyword("Dog", "Cat").keywords;
+    let mut journal = Journal::open(dir.path()).unwrap().journal;
+    journal.note(vec![keep(a, unedited(), both)]).unwrap();
+    drop(journal);
+
+    let OpenedJournal {
+        mut journal, found, ..
+    } = Journal::open(dir.path()).unwrap();
+    let mut old = found.into_iter().next().unwrap();
+    assert!(!old.overtake(&flag(Flag::Picked)), "it set no flag");
+    assert!(old.overtake(&rate(1)));
+    assert!(old.overtake(&keyword("Cat", "")));
+    assert!(!old.overtaken);
+    assert!(old.overtake(&expose(2.0)));
+    assert!(!old.overtake(&expose(3.0)), "it is marked already");
+    journal.note(vec![Note::Amend(Box::new(old))]).unwrap();
+    // All of it is written again.
+    journal.distrust();
+    journal.note(Vec::new()).unwrap();
+    drop(journal);
+
+    let found = Journal::open(dir.path()).unwrap().found.remove(0);
+    let mut rest = expose(1.0);
+    rest.keywords = keyword("Dog", "").keywords;
+    assert_eq!(found.change, rest);
+    assert!(found.overtaken);
+}
+
+#[test]
+fn an_overtaken_change_is_offered_even_where_nothing_else_stands_in_the_way() {
+    let dir = TempDir::new("check-overtaken");
+    let a = photo(&dir, "a.png");
+    let mut old = kept(&a, unedited(), expose(1.0));
+    assert!(matches!(verdict(old.clone()), Verdict::Ready(_)));
+    old.overtake(&expose(0.5));
+    assert!(matches!(verdict(old), Verdict::Changed(_)));
 }
 
 #[test]
@@ -372,19 +624,24 @@ fn a_change_is_ready_while_its_sidecar_holds_what_crema_last_knew() {
     );
 }
 
+fn written_at(photo: &Path, time: SystemTime) {
+    let asset = crema_library::asset_of(photo).unwrap().unwrap();
+    fs::File::options()
+        .write(true)
+        .open(asset.sidecar_path())
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+}
+
 #[test]
 fn a_value_crema_was_writing_when_it_stopped_does_not_stand_in_the_way() {
     let dir = TempDir::new("check-between");
     let a = photo(&dir, "a.png");
-    let mut journal = Journal::open(dir.path()).unwrap().journal;
-    journal
-        .note(vec![keep(&a, unedited(), expose(1.0))])
-        .unwrap();
-    journal
-        .note(vec![keep(&a, expose(1.0), expose(2.0))])
-        .unwrap();
-    drop(journal);
-    let found = Journal::open(dir.path()).unwrap().found.remove(0);
+    let found = found(vec![
+        keep(&a, unedited(), expose(1.0)),
+        keep(&a, expose(1.0), expose(2.0)),
+    ]);
     for on_disk in [unedited(), expose(1.0)] {
         write(&a, &on_disk);
         assert!(matches!(verdict(found.clone()), Verdict::Ready(_)));
@@ -393,6 +650,85 @@ fn a_value_crema_was_writing_when_it_stopped_does_not_stand_in_the_way() {
     assert_eq!(verdict(found.clone()), Verdict::Saved);
     write(&a, &expose(3.0));
     assert!(matches!(verdict(found), Verdict::Changed(_)));
+}
+
+#[test]
+fn a_value_crema_only_passed_through_is_someone_elses_when_written_later() {
+    let dir = TempDir::new("check-passed");
+    let a = photo(&dir, "a.png");
+    let later = SystemTime::now() + Duration::from_secs(60);
+    let flagged = found(vec![
+        keep(&a, flag(Flag::None), flag(Flag::Picked)),
+        keep(&a, flag(Flag::Picked), flag(Flag::Rejected)),
+    ]);
+    write(&a, &flag(Flag::Picked));
+    assert!(matches!(verdict(flagged.clone()), Verdict::Ready(_)));
+    written_at(&a, later);
+    assert!(matches!(verdict(flagged.clone()), Verdict::Changed(_)));
+    write(&a, &flag(Flag::None));
+    written_at(&a, later);
+    assert!(
+        matches!(verdict(flagged), Verdict::Ready(_)),
+        "nothing was decided about it since"
+    );
+}
+
+#[test]
+fn the_first_value_counts_however_many_came_after_it() {
+    let dir = TempDir::new("check-first");
+    let a = photo(&dir, "a.png");
+    let steps = |n: usize| {
+        let ev = |step: usize| {
+            if step == 0 {
+                unedited()
+            } else {
+                expose(step as f32 / 100.0)
+            }
+        };
+        (0..n)
+            .map(|step| keep(&a, ev(step), ev(step + 1)))
+            .collect()
+    };
+    let found = found(steps(100));
+    write(&a, &unedited());
+    assert!(matches!(verdict(found.clone()), Verdict::Ready(_)));
+    write(&a, &expose(0.99));
+    assert!(
+        matches!(verdict(found), Verdict::Ready(_)),
+        "nor the newest"
+    );
+}
+
+#[test]
+fn a_change_recovered_twice_still_knows_what_the_photo_held_at_first() {
+    let dir = TempDir::new("check-twice");
+    let a = photo(&dir, "a.png");
+    let first = kept(&a, unedited(), expose(1.0));
+    let again = found(vec![Note::Keep(Box::new(Unsaved {
+        photo: a.clone(),
+        file: first.file(),
+        past: first.past,
+        was: unedited(),
+        change: first.change,
+    }))]);
+    write(&a, &unedited());
+    assert!(matches!(verdict(again), Verdict::Ready(_)));
+}
+
+#[test]
+fn a_recovered_change_made_anew_still_knows_the_value_before_the_first_crash() {
+    let dir = TempDir::new("check-first-crash");
+    let a = photo(&dir, "a.png");
+    let first = kept(&a, rate(2), rate(4));
+    let again = found(vec![Note::Keep(Box::new(Unsaved {
+        photo: a.clone(),
+        file: first.file(),
+        past: first.past,
+        was: rate(4),
+        change: rate(5),
+    }))]);
+    write(&a, &rate(2));
+    assert!(matches!(verdict(again), Verdict::Ready(_)));
 }
 
 #[test]
@@ -437,6 +773,19 @@ fn another_photo_under_the_same_name_is_not_given_the_change() {
         .unwrap()
         .set_modified(modified(&a) + Duration::from_secs(60))
         .unwrap();
+    assert!(matches!(verdict(kept), Verdict::Changed(_)));
+}
+
+#[test]
+fn another_photo_of_the_same_time_is_known_by_its_size() {
+    let dir = TempDir::new("check-shifted");
+    let a = photo(&dir, "IMG_0001.png");
+    let at = modified(&a);
+    let kept = kept(&a, unedited(), expose(1.0));
+    let longer = [fs::read(&a).unwrap(), b"more".to_vec()].concat();
+    fs::write(&a, longer).unwrap();
+    let file = fs::File::options().write(true).open(&a).unwrap();
+    file.set_modified(at).unwrap();
     assert!(matches!(verdict(kept), Verdict::Changed(_)));
 }
 
@@ -503,4 +852,29 @@ fn a_pair_is_found_by_its_raw_and_shares_its_sidecar() {
     };
     assert_eq!(now.asset.files().count(), 2);
     assert_eq!(now.asset.sidecar_path(), dir.path().join("a.xmp"));
+}
+
+#[test]
+fn a_raw_that_joined_a_jpeg_is_not_given_its_change_unasked() {
+    let dir = TempDir::new("check-joined");
+    let jpeg = photo(&dir, "a.jpg");
+    let edits = kept(&jpeg, unedited(), expose(1.0));
+    let rating = kept(&jpeg, rate(0), rate(4));
+    assert!(matches!(verdict(edits.clone()), Verdict::Ready(_)));
+    fs::write(dir.path().join("a.arw"), b"not a real raw").unwrap();
+    let Verdict::Waiting(why) = verdict(edits) else {
+        panic!("edits of a JPEG are for the JPEG");
+    };
+    assert!(why.contains("RAW"), "{why}");
+    assert!(matches!(verdict(rating), Verdict::Changed(_)));
+}
+
+#[test]
+fn one_photo_that_cannot_be_looked_at_does_not_keep_the_others_waiting() {
+    let dir = TempDir::new("check-bad");
+    let (a, b) = (photo(&dir, "a.png"), photo(&dir, "b.png"));
+    fs::create_dir(dir.path().join("a.png.xmp")).unwrap();
+    let checked = check_kept(&[kept(&a, rate(0), rate(4)), kept(&b, rate(0), rate(4))]);
+    assert!(matches!(checked[0].1, Verdict::Waiting(_)));
+    assert!(matches!(checked[1].1, Verdict::Ready(_)));
 }

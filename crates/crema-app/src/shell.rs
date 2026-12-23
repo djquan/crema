@@ -259,6 +259,15 @@ impl Shell {
         element
     }
 
+    /// What has to answer before the window may close.
+    fn exit_waits(&self) -> Vec<oneshot::Receiver<Result<(), String>>> {
+        self.config_writer
+            .iter()
+            .map(LatestWriter::flush)
+            .chain([self.recognizer.flush_names(), self.journaler.flush()])
+            .collect()
+    }
+
     /// Ends the program, dropping the sidecar writes that have not started.
     fn close(&mut self) -> Task<Event> {
         if let Some(writer) = self.writer.take() {
@@ -425,10 +434,7 @@ impl Shell {
             Effect::Exit => {
                 self.exits += 1;
                 let exit = self.exits;
-                let waits = self.config_writer.iter().map(LatestWriter::flush);
-                let waits: Vec<_> = waits
-                    .chain([self.recognizer.flush_names(), self.journaler.flush()])
-                    .collect();
+                let waits = self.exit_waits();
                 Task::perform(
                     async move {
                         for saved in waits {
@@ -465,6 +471,10 @@ impl Shell {
                 Some(Event::App(Message::KeptChecked(crema_library::check_kept(
                     &kept,
                 ))))
+            }),
+            Effect::TimeLooks(after) => background("the timer for recovered changes", move || {
+                thread::sleep(after);
+                Some(Event::App(Message::LooksTimed))
             }),
             Effect::CheckPick { id, asset } => {
                 background("checking the suggested frame", move || {
@@ -645,7 +655,9 @@ impl Shell {
                 }
                 Op::Exit => match self.app.quit() {
                     None => tasks.push(self.close_requested()),
-                    Some(Quit::Saving | Quit::StoppingExport | Quit::Settings) => {}
+                    Some(
+                        Quit::Saving | Quit::StoppingExport | Quit::Recording | Quit::Settings,
+                    ) => {}
                     Some(Quit::Export) => {
                         eprintln!("crema: quit blocked: an export is running");
                         std::process::exit(1);
@@ -1047,6 +1059,62 @@ mod tests {
         );
         let _ = shell.update(Event::ExitReady(shell.exits, Ok(())));
         assert!(shell.writer.is_none(), "closed");
+    }
+
+    #[test]
+    fn an_exit_waits_until_the_journal_has_what_is_unsaved() {
+        let dir = TempDir::new("shell-journal");
+        let photos = dir.path().join("photos");
+        fs::create_dir(&photos).unwrap();
+        image::RgbImage::new(4, 4)
+            .save(photos.join("a.png"))
+            .unwrap();
+        // Its sidecar cannot be written, so the change stays unsaved.
+        fs::create_dir(photos.join("a.png.xmp")).unwrap();
+        let options = Options {
+            open: vec![photos.clone()],
+            config_lease: None,
+            dirs: dirs(&dir),
+            window: Size::new(800.0, 600.0),
+            script: None,
+            notice: None,
+        };
+        let (mut shell, _) = Shell::new(options, Config::default());
+        let roots = shell.app.config.roots.clone();
+        let mut arrivals = Vec::new();
+        crema_library::scan(&roots, |batch| {
+            arrivals.extend(disk::arrivals(batch).0);
+            ControlFlow::Continue(())
+        });
+        let id = arrivals[0].scanned.asset.id();
+        let generation = shell.app.scan_generation;
+        for message in [
+            Message::Scanned {
+                generation,
+                arrivals,
+                warnings: Vec::new(),
+            },
+            Message::CellPressed(id),
+        ] {
+            let _ = shell.update(Event::App(message));
+        }
+        // The journal is fast, so a wait that is left out shows only now and then.
+        for round in 0..100 {
+            let stars = round % 5 + 1;
+            let rate = Message::Action(keymap::Action::Rate(stars));
+            let _ = shell.update(Event::App(rate));
+            for wait in shell.exit_waits() {
+                iced::futures::executor::block_on(wait).unwrap().unwrap();
+            }
+            let journal = fs::read(dir.path().join("data/recovery.log")).unwrap();
+            let journal = String::from_utf8_lossy(&journal);
+            let newest = journal.rfind("[change]").map(|at| &journal[at..]);
+            let newest = newest.unwrap_or_else(|| panic!("{journal}"));
+            assert!(
+                newest.contains(&format!("rating = {stars}")),
+                "{round}: {newest}"
+            );
+        }
     }
 
     #[test]

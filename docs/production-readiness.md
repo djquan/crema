@@ -70,8 +70,8 @@ requested filename instead of silently choosing a suffix.
 
 - Unsaved changes are kept in a recovery journal on this computer, not beside the
   photos. A crash loses only what was not recorded yet: a slider, crop, or brush
-  stroke still in progress. If the journal cannot be written, Crema says so, and
-  unsaved changes are then only in memory.
+  stroke still in progress. If the journal cannot be written, Crema says so, keeps
+  trying, and until then has unsaved changes only in memory.
 - Albums live in the local configuration file, separately from sidecars. Back up
   that configuration, and `album-keys.log` beside it, with the library. Membership
   uses absolute paths. Crema repairs them after a move or rename outside Crema

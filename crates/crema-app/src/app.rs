@@ -465,6 +465,8 @@ pub enum Message {
     Journal(journaler::Heard),
     /// What can be done with changes an earlier session left.
     KeptChecked(Vec<(u64, Verdict)>),
+    /// The time of `Effect::TimeLooks` is up.
+    LooksTimed,
     ShowRecovered,
     Recovered(recovering::Choice),
     /// Word from the look for album photos that moved.
@@ -647,6 +649,8 @@ pub enum Effect {
     Journal(Vec<Note>),
     /// Send `Message::KeptChecked` for these changes, all to photos of one folder.
     CheckKept(Vec<Kept>),
+    /// Send `Message::LooksTimed` after this long.
+    TimeLooks(std::time::Duration),
     /// Send `Message::FolderProbed` saying whether this is a folder.
     ProbeFolder(PathBuf),
     PickFolder,
@@ -916,6 +920,7 @@ impl App {
         effects.extend(self.continue_recovery());
         let notes = std::mem::take(&mut self.saves.notes);
         if !notes.is_empty() {
+            self.recovering.noted();
             effects.insert(0, Effect::Journal(notes));
         }
         if self.dialog.is_none()
@@ -1128,7 +1133,7 @@ impl App {
             Message::RetrySettings => vec![self.save()],
             Message::Scanned {
                 generation,
-                mut arrivals,
+                arrivals,
                 warnings,
             } => {
                 if generation != self.scan_generation {
@@ -1140,26 +1145,7 @@ impl App {
                 {
                     self.tell(Severity::Error, first.text.clone());
                 }
-                for arrival in &mut arrivals {
-                    self.saves.overlay(arrival);
-                    let asset = &arrival.scanned.asset;
-                    if !arrival.scanned.metadata_readable {
-                        self.unknown_metadata.insert(asset.id());
-                    } else {
-                        self.unknown_metadata.remove(&asset.id());
-                    }
-                }
-                for arrival in &arrivals {
-                    let asset = &arrival.scanned.asset;
-                    let id = asset.id();
-                    if let Some(note) = warnings.iter().find(|w| warned_about(asset, &w.path)) {
-                        self.warned.insert(id, note.text.clone());
-                    }
-                    self.saves
-                        .set_edits_lock(id, arrival.scanned.edits_lock.as_ref());
-                }
-                self.library.add(arrivals);
-                self.scan_warnings.extend(warnings);
+                self.arrive(arrivals, warnings);
                 self.requery()
             }
             Message::ScanFinished { generation } => {
@@ -1219,16 +1205,20 @@ impl App {
                 Vec::new()
             }
             Message::ScrollHelp(y) => vec![Effect::ScrollHelp(y)],
-            Message::Journal(heard) => {
-                self.journal_heard(heard);
+            Message::Journal(heard) => self.journal_heard(heard),
+            Message::KeptChecked(checked) => self.kept_checked(checked),
+            Message::LooksTimed => {
+                self.recovering.looks_timed();
                 Vec::new()
             }
-            Message::KeptChecked(checked) => self.kept_checked(checked),
             Message::ShowRecovered => {
                 self.show_recovered();
                 Vec::new()
             }
-            Message::Recovered(choice) => self.choose_recovered(choice),
+            Message::Recovered(choice) => {
+                self.choose_recovered(choice);
+                Vec::new()
+            }
             Message::ShowUnsaved => {
                 if self.dialog.is_none() && self.saves.failed().next().is_some() {
                     self.dialog = Some(Dialog::Unsaved);
@@ -1283,14 +1273,14 @@ impl App {
                     self.abandoned_thumbs.remove(id);
                 }
                 self.saves.forget(&gone);
-                self.forget_recovered(&gone);
                 self.forget_changes(&gone);
-                let paths = gone
+                let paths: Vec<PathBuf> = gone
                     .iter()
                     .filter_map(|&id| self.library.asset(id))
                     .flat_map(|asset| asset.files())
                     .map(|file| file.path().to_path_buf())
                     .collect();
+                self.forget_recovered(&paths);
                 self.library.remove(&gone);
                 if let Some(first) = failures.first() {
                     let words = match failures.len() {
@@ -1573,6 +1563,50 @@ impl App {
     /// Shows what sidecars hold now, as read after another app may have changed them or
     /// as a write left them, except for assets with changes still unsaved.
     pub(crate) fn adopt(&mut self, rereads: Vec<Reread>) -> Vec<Effect> {
+        let (mut effects, changed) = self.take_in(rereads, false);
+        if changed {
+            effects.extend(self.requery());
+        }
+        effects
+    }
+
+    /// The same for what already holds the unsaved changes.
+    pub(crate) fn show(&mut self, rereads: Vec<Reread>) -> Vec<Effect> {
+        let (mut effects, changed) = self.take_in(rereads, true);
+        if changed {
+            effects.extend(self.requery());
+        }
+        effects
+    }
+
+    /// Adds what was read of photos to the library, with what is known of them besides.
+    fn arrive(&mut self, mut arrivals: Vec<Arrival>, mut warnings: Vec<ScanNote>) {
+        for arrival in &mut arrivals {
+            self.saves.overlay(arrival);
+            let asset = &arrival.scanned.asset;
+            if !arrival.scanned.metadata_readable {
+                self.unknown_metadata.insert(asset.id());
+            } else {
+                self.unknown_metadata.remove(&asset.id());
+            }
+        }
+        for arrival in &arrivals {
+            let asset = &arrival.scanned.asset;
+            let id = asset.id();
+            if let Some(note) = warnings.iter().find(|w| warned_about(asset, &w.path)) {
+                self.warned.insert(id, note.text.clone());
+            }
+            self.saves
+                .set_edits_lock(id, arrival.scanned.edits_lock.as_ref());
+        }
+        self.library.add(arrivals);
+        let noted: BTreeSet<&PathBuf> = self.scan_warnings.iter().map(|w| &w.path).collect();
+        warnings.retain(|warning| !noted.contains(&warning.path));
+        self.scan_warnings.extend(warnings);
+    }
+
+    /// Returns whether the shown list may be stale, too.
+    fn take_in(&mut self, rereads: Vec<Reread>, merged: bool) -> (Vec<Effect>, bool) {
         let mut changed = false;
         let mut redo = Vec::new();
         let mut effects = Vec::new();
@@ -1586,7 +1620,7 @@ impl App {
                 self.scan_warnings.retain(|note| note.path != sidecar);
             }
             changed |= self.unknown_metadata.remove(&reread.id);
-            if self.saves.contains(reread.id) {
+            if !merged && self.saves.contains(reread.id) {
                 continue;
             }
             if let Some(meta) = self.library.meta_mut(reread.id) {
@@ -1607,10 +1641,7 @@ impl App {
                 .set_sidecar_mtime(reread.id, reread.sidecar_mtime);
         }
         effects.extend(self.forget_thumbs(&redo));
-        if changed {
-            effects.extend(self.requery());
-        }
-        effects
+        (effects, changed)
     }
 
     pub fn scope(&self) -> Scope {
@@ -1985,9 +2016,14 @@ impl App {
     /// to the asset that takes its place.
     fn requery(&mut self) -> Vec<Effect> {
         self.dismiss_photo_context();
-        self.drop_gone_frames();
         self.album_drag = None;
         self.album_pointer = None;
+        self.arrange()
+    }
+
+    /// The same, leaving a menu and a drag as they are.
+    fn arrange(&mut self) -> Vec<Effect> {
+        self.drop_gone_frames();
         let old = self
             .selection
             .focus()
@@ -2504,6 +2540,9 @@ impl App {
             meta.rating = change.rating.unwrap_or(meta.rating);
             meta.flag = change.flag.unwrap_or(meta.flag);
             if (meta.rating, meta.flag) == before {
+                // It is a decision all the same, which nothing recovered may undo.
+                let overtaken = self.recovering.overtake(&asset, &change);
+                self.saves.notes.extend(overtaken);
                 continue;
             }
             let ratings = (Tag::Rating(before.0), Tag::Rating(meta.rating));

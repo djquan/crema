@@ -176,3 +176,30 @@ pub mod shoot {
         out
     }
 }
+
+/// Runs the calling test again where it may mount drives, and says whether this is that run.
+/// Where the system does not allow it, the test does nothing.
+pub fn may_mount(test: &str) -> bool {
+    if std::env::var_os("CREMA_TEST_MAY_MOUNT").is_some() {
+        return true;
+    }
+    let apart = |args: &[&str]| {
+        std::process::Command::new("unshare")
+            .arg("-Urm")
+            .args(args)
+            .env("CREMA_TEST_MAY_MOUNT", "1")
+            .output()
+    };
+    if !apart(&["true"]).is_ok_and(|out| out.status.success()) {
+        return false;
+    }
+    let me = std::env::current_exe().unwrap();
+    let out = apart(&[me.to_str().unwrap(), "--exact", test, "--nocapture"]).unwrap();
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        out.status.success() && said.contains("1 passed"),
+        "{said}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    false
+}

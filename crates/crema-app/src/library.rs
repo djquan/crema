@@ -226,6 +226,7 @@ mod tests {
                     edits: EditParams::default(),
                     captured: None,
                     modified: SystemTime::UNIX_EPOCH,
+                    size: 0,
                     camera: None,
                     exposure: None,
                 },
