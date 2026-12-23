@@ -27,7 +27,9 @@ const ORDER: [Species; 10] = [
     Species::Zebra,
     Species::Giraffe,
 ];
-const LEAST_SCORE: f32 = 0.5;
+/// Finds something in 97.6% of 1672 pictures of dogs and in none of 1527 pictures of people. A
+/// pine tree is still a bear at 0.67, but 0.7 would lose another 4% of the dogs.
+const LEAST_SCORE: f32 = 0.6;
 const MOST_OVERLAP: f32 = 0.7;
 
 /// An animal, in pixels of the picture it was found in.
