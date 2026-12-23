@@ -725,6 +725,33 @@ mod tests {
     }
 
     #[test]
+    fn each_channel_of_a_corrected_picture_comes_from_where_its_own_curve_reads() {
+        let radial = |k1: f64| Curve::Even([1.0, k1, 0.0, 0.0]);
+        let fringed = Profile {
+            scale: [radial(0.04), radial(0.0), radial(-0.04)],
+            gain: None,
+            centre: (0.5, 0.5),
+            frame: Frame::Picture,
+        };
+        let correction = Correction::new(fringed, picture()).unwrap();
+        let ramp: Vec<[f32; 3]> = (0..W * H)
+            .map(|i| [((i % W) as f32 + 0.5) / W as f32; 3])
+            .collect();
+        let out = correction.apply(&ramp, whole(), whole()).unwrap();
+        let (x, y) = (W - 60, H / 2);
+        let pixel = out[y * W + x];
+        for (c, got) in pixel.into_iter().enumerate() {
+            let (sx, _) = correction.source(correction.zoom, c, x as f64 + 0.5, y as f64 + 0.5);
+            let want = sx as f32 / W as f32;
+            assert!(
+                (got - want).abs() < 1e-3,
+                "channel {c}: {got} against {want}"
+            );
+        }
+        assert!(pixel[0] > pixel[1] && pixel[1] > pixel[2], "{pixel:?}");
+    }
+
+    #[test]
     fn the_region_a_correction_needs_holds_everything_its_pixels_read() {
         let radial = [1.0, 0.04, 0.02, 0.0];
         let correction = Correction::new(profile(radial), picture()).unwrap();

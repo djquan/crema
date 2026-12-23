@@ -3,8 +3,8 @@
 
 use super::*;
 use crate::viewer::Source;
+use crate::viewer::ZoomTo;
 use crema_core::LinearImage;
-use crema_pipeline::Window;
 
 const RAW: &str = "DSC00294.ARW";
 const JPEG: &str = "IMG_4002.JPG";
@@ -154,23 +154,43 @@ fn a_detail_decoded_before_the_switch_never_lands_on_the_picture_after_it() {
     let mut h = Harness::fixtures();
     small(&mut h);
     h.view(RAW);
+    h.send(Message::Zoom(ZoomTo::Scale(1.0)));
+    h.render_all();
     let session = h.viewer().session;
-    let rect = Window {
-        x: 10,
-        y: 10,
-        width: 40,
-        height: 40,
-    };
+    assert_eq!(h.viewer().lens.applied, Some(LensCorrection::On));
+    assert!(
+        h.viewer().detail.is_some(),
+        "1:1 shows a full-resolution part"
+    );
+
     h.send(Message::ToggleSection(Section::Lens));
     h.load();
+    h.render_all();
     assert_eq!(shown_lens(&h), Some(LensCorrection::Off));
+    let detail = h
+        .viewer()
+        .detail
+        .clone()
+        .expect("the part is decoded again");
+    let (rect, shown) = (detail.rect, detail.image.pixels[0]);
+    assert_ne!(shown, [7.0; 3]);
+
     h.send(Message::Detailed {
         session,
         rect,
         lens: LensCorrection::On,
-        result: Ok(LinearImage::new(40, 40, vec![[1.0; 3]; 1600]).unwrap()),
+        result: Ok(LinearImage::new(
+            rect.width,
+            rect.height,
+            vec![[7.0; 3]; rect.width as usize * rect.height as usize],
+        )
+        .unwrap()),
     });
-    assert!(h.viewer().detail.is_none());
+    assert_eq!(
+        h.viewer().detail.as_ref().unwrap().image.pixels[0],
+        shown,
+        "the part made for the old setting is dropped"
+    );
 }
 
 #[test]
@@ -242,4 +262,19 @@ fn a_decode_that_fails_for_the_switch_keeps_the_picture_says_why_and_does_not_tr
             .notice_words()
             .is_some_and(|words| words.contains("the file went away"))
     );
+}
+
+#[test]
+fn pasting_edits_from_a_picture_with_the_lens_off_switches_it_off_on_the_target() {
+    let mut h = Harness::fixtures();
+    small(&mut h);
+    h.view(RAW);
+    h.send(Message::ToggleSection(Section::Lens));
+    h.load();
+    h.key("Escape");
+    h.key("shift+cmd+c");
+    assert!(h.meta(JPEG).edits.lens.enabled);
+    h.send(Message::CellPressed(h.id(JPEG)));
+    h.key("shift+cmd+v");
+    assert!(!h.meta(JPEG).edits.lens.enabled);
 }
