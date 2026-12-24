@@ -146,7 +146,7 @@ impl App {
                 }
             }
             Pointer::Released => self.release_crop_press(),
-            Pointer::Wheel(..) => Vec::new(),
+            Pointer::Grabbed(..) | Pointer::Wheel(..) => Vec::new(),
         }
     }
 

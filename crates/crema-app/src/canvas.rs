@@ -290,7 +290,7 @@ impl SpotOverlay {
     /// Every circle a press grabs: its middle and how far from it.
     pub fn grips(&self) -> Vec<(Point, f32)> {
         let held = self.circles.iter().flat_map(|(c, selected)| {
-            let source = selected.then_some(c.source);
+            let source = c.source.filter(|_| *selected);
             let reach = c.reach();
             [Some(c.place), source]
                 .into_iter()
@@ -309,17 +309,15 @@ impl SpotOverlay {
                 continue;
             }
             draw_line(frame, &place, 1.0, &[]);
-            draw_line(
-                frame,
-                &Path::circle(point(c.source), c.radius),
-                1.0,
-                &[4.0, 3.0],
-            );
-            let across = point(c.source) - point(c.place);
+            let Some(source) = c.source.map(point) else {
+                continue;
+            };
+            draw_line(frame, &Path::circle(source, c.radius), 1.0, &[4.0, 3.0]);
+            let across = source - point(c.place);
             let length = across.x.hypot(across.y);
             if length > 2.0 * c.radius {
                 let rim = across * (c.radius / length);
-                let link = Path::line(point(c.place) + rim, point(c.source) - rim);
+                let link = Path::line(point(c.place) + rim, source - rim);
                 draw_line(frame, &link, 0.6, &[]);
             }
         }
@@ -354,30 +352,35 @@ impl Program<Message> for SpotOverlay {
 }
 
 impl Program<Message> for Stage<'_> {
-    /// Whether the left button went down over the stage and is still down.
-    type State = bool;
+    /// The button that went down over the stage and is still down.
+    type State = Option<Button>;
 
     fn update(
         &self,
-        pressed: &mut bool,
+        pressed: &mut Option<Button>,
         event: &Event,
         bounds: Rectangle,
         cursor: Cursor,
     ) -> Option<Action<Message>> {
         let relative = |p: Point| (p.x - bounds.x, p.y - bounds.y);
         let pointer = match event {
-            Event::Mouse(mouse::Event::ButtonPressed(Button::Left)) => {
+            Event::Mouse(mouse::Event::ButtonPressed(button @ (Button::Left | Button::Middle)))
+                if pressed.is_none_or(|held| held == *button) =>
+            {
                 let p = cursor.position_over(bounds)?;
-                *pressed = true;
+                *pressed = Some(*button);
                 let (x, y) = relative(p);
-                Pointer::Pressed(x, y)
+                match button {
+                    Button::Middle => Pointer::Grabbed(x, y),
+                    _ => Pointer::Pressed(x, y),
+                }
             }
-            Event::Mouse(mouse::Event::CursorMoved { position }) if *pressed => {
+            Event::Mouse(mouse::Event::CursorMoved { position }) if pressed.is_some() => {
                 let (x, y) = relative(*position);
                 Pointer::Moved(x, y)
             }
-            Event::Mouse(mouse::Event::ButtonReleased(Button::Left)) if *pressed => {
-                *pressed = false;
+            Event::Mouse(mouse::Event::ButtonReleased(button)) if *pressed == Some(*button) => {
+                *pressed = None;
                 Pointer::Released
             }
             Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
@@ -405,7 +408,7 @@ impl Program<Message> for Stage<'_> {
 
     fn draw(
         &self,
-        _pressed: &bool,
+        _pressed: &Option<Button>,
         renderer: &Renderer,
         _theme: &Theme,
         bounds: Rectangle,
@@ -418,10 +421,18 @@ impl Program<Message> for Stage<'_> {
         vec![frame.into_geometry()]
     }
 
-    fn mouse_interaction(&self, pressed: &bool, bounds: Rectangle, cursor: Cursor) -> Interaction {
+    fn mouse_interaction(
+        &self,
+        pressed: &Option<Button>,
+        bounds: Rectangle,
+        cursor: Cursor,
+    ) -> Interaction {
+        if *pressed == Some(Button::Middle) {
+            return Interaction::Grabbing;
+        }
         cursor
             .position_in(bounds)
-            .map(|at| self.tool.shape(at, *pressed))
+            .map(|at| self.tool.shape(at, pressed.is_some()))
             .unwrap_or_default()
     }
 }

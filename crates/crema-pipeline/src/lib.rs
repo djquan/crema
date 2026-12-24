@@ -429,7 +429,7 @@ fn bounded<'e>((width, height): (u32, u32), edits: &'e EditParams) -> Cow<'e, Ed
 }
 
 fn whole<'a>(src: &'a LinearImage, edits: &EditParams, spec: OutputSpec) -> Cow<'a, LinearImage> {
-    let edits = bounded((src.width, src.height), edits);
+    let edits = spot::sourced(src, bounded((src.width, src.height), edits));
     let (w, h) = frame_size(src.width, src.height, &edits, spec);
     let all = Window::whole(w, h);
     match prepared(Cow::Borrowed(src), &edits) {
@@ -469,7 +469,8 @@ pub fn render(src: &LinearImage, edits: &EditParams, spec: OutputSpec) -> Render
 /// picture `part` belongs to, where `frame` is `(width, height)`: the same pixels, computed
 /// only where asked. It reads only `part`, which must hold
 /// `source_window(part.size, edits, frame, window)`, and reduces the noise only if `part`
-/// brings its cleaned pixels. The histogram and clip mask cover the window. With
+/// brings its cleaned pixels. A spot that leaves its source open does nothing here, as a part
+/// cannot tell what suits it: see `Pyramid::sourced`. The histogram and clip mask cover the window. With
 /// `mark_clipping`, clipped highlights are painted red and crushed shadows blue in the
 /// pixels, over what the histogram counted.
 pub fn render_part(
@@ -515,7 +516,7 @@ pub fn render16(src: &LinearImage, edits: &EditParams, spec: OutputSpec) -> Rend
 /// resizing has replaced them, before detail needs planes of its own.
 pub fn export16(src: LinearImage, edits: &EditParams, spec: OutputSpec) -> Render16Output {
     let size = (src.width, src.height);
-    let edits = bounded(size, edits);
+    let edits = spot::sourced(&src, bounded(size, edits));
     let src = prepared(Cow::Owned(src), &edits).into_owned();
     let frame = frame_size(size.0, size.1, &edits, spec);
     let all = Window::whole(frame.0, frame.1);

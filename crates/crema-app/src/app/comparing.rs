@@ -260,7 +260,7 @@ impl App {
         };
         let viewer = compare.pane_mut(pane);
         match pointer {
-            Pointer::Pressed(x, y) => {
+            Pointer::Pressed(x, y) | Pointer::Grabbed(x, y) => {
                 viewer.panning = Some((x * k, y * k));
                 compare.focus = pane;
                 Vec::new()

@@ -1057,6 +1057,34 @@ mod tests {
     }
 
     #[test]
+    fn the_noise_of_one_picture_is_not_used_for_another_or_after_the_lens_switch() {
+        let rect = Window {
+            x: 900,
+            y: 700,
+            width: 200,
+            height: 160,
+        };
+        let noise = Some(rect);
+        let ask = DetailAsk { rect, noise };
+        let read = |reader: &mut DetailReader, name: &str, lens| {
+            let part = reader.read(&fixture(name), ask, lens).unwrap();
+            part.cleaned.unwrap().pixels
+        };
+        let mut reader = DetailReader::default();
+        let of = [
+            (ARW, LensCorrection::On),
+            (ARW, LensCorrection::Off),
+            (JPEG, LensCorrection::Off),
+            (ARW, LensCorrection::Off),
+        ];
+        for (name, lens) in of {
+            let kept = read(&mut reader, name, lens);
+            let fresh = read(&mut DetailReader::default(), name, lens);
+            assert!(kept == fresh, "{name} {lens:?}");
+        }
+    }
+
+    #[test]
     fn the_cleaner_hands_back_the_picture_it_was_given_without_its_noise() {
         let (mut held, send) = Held::new();
         let cleaner = Cleaner::new(send);

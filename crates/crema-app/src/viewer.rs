@@ -68,7 +68,9 @@ pub enum ZoomTo {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Pointer {
     Pressed(f32, f32),
-    /// Only sent while the button is down.
+    /// A press of the middle button, which pans whatever tool is open.
+    Grabbed(f32, f32),
+    /// Only sent while a button is down.
     Moved(f32, f32),
     Released,
     /// Lines scrolled, positive away from the user (zoom in), and where.
@@ -566,9 +568,16 @@ fn holds(outer: Window, inner: Window) -> bool {
         && inner.y + inner.height <= outer.y + outer.height
 }
 
+/// The most pixels of a detail read ahead of a pan. A spot covered from far away can make
+/// what a view needs far larger than the view.
+const MOST_AHEAD: u64 = 48 << 20;
+
 /// `rect` grown by half its size on each side, inside a `size` picture, so a pan within
 /// the view's own width or height needs no new detail.
 fn widen(rect: Window, size: (u32, u32)) -> Window {
+    if 4 * u64::from(rect.width) * u64::from(rect.height) > MOST_AHEAD {
+        return rect;
+    }
     grow(rect, (rect.width / 2, rect.height / 2), size)
 }
 
@@ -979,11 +988,21 @@ impl Viewer {
         Some(view(self.zoom, self.full()?, viewport))
     }
 
+    /// Gives the spots that leave their source open one from this picture, as pasted ones do.
+    /// An export chooses for itself in the same way, so this is no change to save.
+    fn choose_sources(&mut self) {
+        let picture = self.pyramid().filter(|_| self.side != Side::Jpeg);
+        if let Some(edits) = picture.and_then(|p| p.sourced(self.history.current())) {
+            self.history.fill_in(edits);
+        }
+    }
+
     /// Asks for a render of what the viewer shows now, or `None` when nothing is decoded.
     /// A view the shrunk pyramid of a large picture falls short of renders from the
     /// detail decoded for it; until that is decoded, from the pyramid, asking for it.
     pub fn render(&mut self, quality: Quality, viewport: (f32, f32)) -> Option<Asked> {
         let source = Arc::clone(self.pyramid()?);
+        self.choose_sources();
         let view = self.view(viewport)?;
         let edits = self.shown_edits();
         let levels: Vec<(u32, u32)> = source

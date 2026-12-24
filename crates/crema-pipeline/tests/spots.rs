@@ -4,7 +4,10 @@ mod common;
 
 use common::Rng;
 use crema_core::{CropRect, EditParams, Geometry, LinearImage, Module, Rotation, Spot, Spots};
-use crema_pipeline::{OutputSpec, Pyramid, render_linear};
+use crema_pipeline::{
+    OutputSpec, Part, Pyramid, Window, export16, render, render_linear, render_part, render16,
+    source_window,
+};
 
 type Pixel = [f32; 3];
 
@@ -38,7 +41,7 @@ fn spot(image: &LinearImage, at: (f32, f32), from: (f32, f32), radius: f32) -> S
     let (w, h) = (image.width as f32, image.height as f32);
     Spot {
         at: [at.0 / w, at.1 / h],
-        from: [from.0 / w, from.1 / h],
+        from: Some([from.0 / w, from.1 / h]),
         radius: radius / w.max(h),
     }
 }
@@ -225,7 +228,7 @@ fn a_spot_no_tool_makes_does_nothing() {
     let image = picture(120, 80, sky);
     let good = Spot {
         at: [0.5, 0.5],
-        from: [0.7, 0.5],
+        from: Some([0.7, 0.5]),
         radius: 0.05,
     };
     for bad in [
@@ -258,11 +261,11 @@ fn a_spot_no_tool_makes_does_nothing() {
             ..good
         },
         Spot {
-            from: [0.5, -0.1],
+            from: Some([0.5, -0.1]),
             ..good
         },
         Spot {
-            from: [f32::INFINITY, 0.5],
+            from: Some([f32::INFINITY, 0.5]),
             ..good
         },
     ] {
@@ -278,7 +281,14 @@ fn a_picture_a_few_pixels_big_survives_spots() {
         for radius in [0.0005, 0.03, 0.1] {
             let at = [0.4, 0.6];
             let from = image_source(&image, at, radius);
-            let after = healed(&image, vec![Spot { at, from, radius }]);
+            let after = healed(
+                &image,
+                vec![Spot {
+                    at,
+                    from: Some(from),
+                    radius,
+                }],
+            );
             assert!(
                 after
                     .pixels
@@ -339,21 +349,119 @@ fn the_source_crema_chooses_is_clean_inside_the_picture_and_apart_from_the_spot(
 }
 
 #[test]
-fn a_spot_on_a_horizon_is_covered_from_along_the_horizon() {
-    // The line rises to the right.
-    let line = |x: f32| 300.0 - 0.2 * x;
-    let clean = picture(900, 600, |x, y| {
-        if y < line(x) {
-            [0.6, 0.7, 0.9]
-        } else {
-            [0.1, 0.15, 0.05]
+fn something_smaller_than_the_spot_is_not_copied_over_it() {
+    let clean = picture(900, 600, sky);
+    let mut rng = Rng::new(10);
+    let at = (450.0, 300.0);
+    // Dots so close together that few clean places are left.
+    let dots: Vec<(f32, f32)> = (0..70)
+        .map(|_| (rng.range(330.0, 570.0), rng.range(180.0, 420.0)))
+        .filter(|p| (p.0 - at.0).hypot(p.1 - at.1) > 30.0)
+        .collect();
+    let from = chosen(&dusty(&clean, 3.0, &dots), at, 13.0);
+    for dot in &dots {
+        let near = (from.0 - dot.0).hypot(from.1 - dot.1);
+        assert!(near > 14.0, "{from:?} takes in the dot at {dot:?}");
+    }
+}
+
+#[test]
+fn a_spot_on_an_edge_at_any_angle_leaves_no_step_in_it() {
+    for (radius, size) in [(13.0, 1.0), (40.0, 2.0)] {
+        let (w, h) = ((450.0 * size) as u32, (400.0 * size) as u32);
+        let at = (w as f32 / 2.0, h as f32 / 2.0);
+        for tenths in (0..1800).step_by(75) {
+            let (sin, cos) = (tenths as f32 / 10.0).to_radians().sin_cos();
+            let clean = picture(w, h, |x, y| {
+                // An edge about two pixels wide, as a lens draws it.
+                let side = (x - at.0) * sin - (y - at.1) * cos;
+                let light = (0.5 + side / 2.0).clamp(0.0, 1.0);
+                [0.1 + 0.5 * light, 0.15 + 0.55 * light, 0.05 + 0.85 * light]
+            });
+            let dust = dusty(&clean, radius - 3.0, &[at]);
+            let from = chosen(&dust, at, radius);
+            let healed = healed(&dust, vec![spot(&dust, at, from, radius)]);
+            let step = clean
+                .pixels
+                .iter()
+                .zip(&healed.pixels)
+                .map(|(a, b)| f64::from(a[1] - b[1]).powi(2))
+                .sum::<f64>();
+            // The root mean square over the length of the edge that was covered.
+            let off = (step / f64::from(2.0 * radius)).sqrt();
+            assert!(
+                off < 0.4,
+                "{off} at {} degrees, radius {radius}",
+                tenths / 10
+            );
         }
-    });
-    let at = (450.0, line(450.0));
-    let dust = dusty(&clean, 10.0, &[at]);
-    let from = chosen(&dust, at, 13.0);
-    let off = (from.1 - line(from.0)).abs();
-    assert!(off < 5.0, "{from:?} is {off} pixels off the horizon");
+    }
+}
+
+#[test]
+fn a_spot_whose_source_is_left_open_gets_the_one_crema_chooses() {
+    let clean = picture(900, 600, sky);
+    let places = [(200.0, 300.0), (640.0, 210.0)];
+    let dust = dusty(&clean, 7.0, &places);
+    let open = without(
+        places
+            .map(|at| Spot {
+                from: None,
+                ..spot(&dust, at, at, 10.0)
+            })
+            .to_vec(),
+    );
+    let chosen = Pyramid::build(dust.clone())
+        .sourced(&open)
+        .expect("two are open");
+    assert!(chosen.spots.params.list.iter().all(|s| s.from.is_some()));
+    assert_eq!(Pyramid::build(dust.clone()).sourced(&chosen), None);
+
+    let full = OutputSpec::Full;
+    let left = render_linear(&dust, &open, full);
+    assert_eq!(left.pixels, render_linear(&dust, &chosen, full).pixels);
+    assert!(worst(&clean, &left) < 0.02);
+    let exported = export16(dust.clone(), &open, full);
+    assert_eq!(exported.rgb16, render16(&dust, &chosen, full).rgb16);
+}
+
+#[test]
+fn a_window_sees_a_spot_whose_source_an_earlier_one_far_outside_it_covers() {
+    let clean = picture(900, 600, sky);
+    let (first, second) = ((700.0, 100.0), (150.0, 450.0));
+    let dust = dusty(&clean, 8.0, &[first, second]);
+    let edits = without(vec![
+        spot(&dust, first, (760.0, 160.0), 11.0),
+        spot(&dust, second, first, 11.0),
+    ]);
+    let whole = render(&dust, &edits, OutputSpec::Full);
+    let window = Window {
+        x: 100,
+        y: 400,
+        width: 100,
+        height: 100,
+    };
+    let needed = source_window((900, 600), &edits, (900, 600), window);
+    let read = LinearImage::new(
+        needed.width,
+        needed.height,
+        (needed.y..needed.y + needed.height)
+            .flat_map(|y| (needed.x..needed.x + needed.width).map(move |x| (x, y)))
+            .map(|(x, y)| dust.pixels[(y * 900 + x) as usize])
+            .collect(),
+    )
+    .unwrap();
+    let part = Part {
+        image: &read,
+        cleaned: None,
+        rect: needed,
+        size: (900, 600),
+    };
+    let part = render_part(part, &edits, (900, 600), window, false);
+    for (y, row) in part.rgba8.chunks(400).enumerate() {
+        let start = ((400 + y) * 900 + 100) * 4;
+        assert_eq!(row, &whole.rgba8[start..start + 400], "row {y}");
+    }
 }
 
 #[test]

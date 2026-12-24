@@ -6,10 +6,13 @@
 //! around the ring that fade toward the middle, so a few numbers describe it and every zoom
 //! gives the same one.
 
-use crema_core::{LinearImage, Spot};
+use std::borrow::{Borrow, Cow};
+
+use crema_core::{EditParams, LinearImage, Spot, Spots};
 use rayon::prelude::*;
 
 use crate::color::smoothstep;
+use crate::resample::resize;
 use crate::{Pyramid, Window};
 
 /// The radius where a spot has faded into the picture, next to its own.
@@ -43,7 +46,7 @@ impl Disc {
         let sides = [f64::from(width), f64::from(height)];
         let long = sides[0].max(sides[1]);
         let on = |p: [f32; 2]| -> [f64; 2] { std::array::from_fn(|i| f64::from(p[i]) * sides[i]) };
-        let (center, from) = (on(spot.at), on(spot.from));
+        let (center, from) = (on(spot.at), on(spot.from?));
         let radius = f64::from(spot.radius) * long;
         let outer = (radius * EDGE).max(radius + LEAST_EDGE);
         let low: [u32; 2] = std::array::from_fn(|i| (center[i] - outer).max(0.0) as u32);
@@ -135,7 +138,7 @@ pub fn needed(spots: &[Spot], size: (u32, u32), window: Window) -> Needed {
     discs.reverse();
     Needed {
         discs,
-        rect: reads.into_iter().reduce(around).expect("holds the window"),
+        rect: reads.into_iter().reduce(both).expect("holds the window"),
     }
 }
 
@@ -143,7 +146,7 @@ fn overlap(a: Window, b: Window) -> bool {
     a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
 }
 
-fn around(a: Window, b: Window) -> Window {
+fn both(a: Window, b: Window) -> Window {
     let (x, y) = (a.x.min(b.x), a.y.min(b.y));
     Window {
         x,
@@ -307,102 +310,221 @@ const JUDGED_RADIUS: f64 = 12.0;
 /// How far away the places tried lie, in radii.
 const DISTANCES: [f64; 5] = [2.6, 3.2, 4.0, 5.2, 7.0];
 const DIRECTIONS: usize = 24;
+/// How many of the best places tried are then moved to where they fit exactly.
+const REFINED: usize = 6;
 
 impl Pyramid {
     /// The middle of the disc best suited to cover the one of `radius` at `at`.
     pub fn source_for(&self, at: [f32; 2], radius: f32) -> [f32; 2] {
-        let fine_enough = |level: &&LinearImage| {
-            f64::from(radius) * f64::from(level.width.max(level.height)) >= JUDGED_RADIUS
-        };
-        let level = self.levels().iter().rev().find(fine_enough);
-        source_for(level.unwrap_or(self.top()), at, radius)
+        best_source(self.levels(), at, radius)
+    }
+
+    /// `edits` with a source for every spot that leaves it open, or `None` when none does.
+    pub fn sourced(&self, edits: &EditParams) -> Option<EditParams> {
+        has_open(edits).then(|| with_sources(edits, self.levels()))
     }
 }
 
-/// The middle of the disc near `at` best suited to cover one of `radius` there: it lies
-/// inside `image`, continues what is around the spot, and holds nothing that stands out.
-fn source_for(image: &LinearImage, at: [f32; 2], radius: f32) -> [f32; 2] {
-    let size = (image.width, image.height);
-    let sides = [f64::from(size.0), f64::from(size.1)];
-    let long = sides[0].max(sides[1]);
-    let r = f64::from(radius) * long;
-    let center: [f64; 2] = std::array::from_fn(|i| f64::from(at[i]) * sides[i]);
-    let pixel = |p: [f64; 2]| -> [f64; 3] {
-        let i = |v: f64, side: u32| (v.max(0.0) as u32).min(side - 1) as usize;
-        image.pixels[i(p[1], size.1) * size.0 as usize + i(p[0], size.0)].map(root)
-    };
-    let around = |scale: f64, count: usize| {
-        (0..count).map(move |i| {
-            let turn = i as f64 / count as f64 * std::f64::consts::TAU;
-            [turn.cos() * r * scale, turn.sin() * r * scale]
-        })
-    };
-    let ring: Vec<[f64; 2]> = [1.1, 1.3, 1.5]
-        .into_iter()
-        .flat_map(|scale| around(scale, 48))
-        .collect();
-    let inner: Vec<[f64; 2]> = [0.15, 0.4, 0.65, 0.9]
-        .into_iter()
-        .flat_map(|scale| around(scale, 6 + (scale * 40.0) as usize))
-        .collect();
-    let read = |places: &[[f64; 2]], from: [f64; 2]| -> Vec<[f64; 3]> {
-        places
-            .iter()
-            .map(|p| pixel([from[0] + p[0], from[1] + p[1]]))
-            .collect()
-    };
-    let mean = |v: &[[f64; 3]]| -> [f64; 3] {
-        std::array::from_fn(|c| v.iter().map(|p| p[c]).sum::<f64>() / v.len() as f64)
-    };
-    let spread = |v: &[[f64; 3]], middle: [f64; 3]| -> f64 {
-        let squares = v
-            .iter()
-            .flat_map(|p| (0..3).map(move |c| (p[c] - middle[c]).powi(2)));
-        (squares.sum::<f64>() / v.len() as f64).sqrt()
-    };
-    let here = read(&ring, center);
-    let here_mean = mean(&here);
-    let here_spread = spread(&here, here_mean);
+/// `edits` with the sources `Pyramid::sourced` gives them, for a picture held whole.
+pub(crate) fn sourced<'e>(image: &LinearImage, edits: Cow<'e, EditParams>) -> Cow<'e, EditParams> {
+    if !edits.spots.enabled || !has_open(&edits) {
+        return edits;
+    }
+    let mut smaller: Vec<LinearImage> = Vec::new();
+    for _ in 1..Pyramid::LEVELS {
+        let last = smaller.last().unwrap_or(image);
+        smaller.push(resize(
+            last,
+            last.width.div_ceil(2),
+            last.height.div_ceil(2),
+        ));
+    }
+    let levels: Vec<&LinearImage> = std::iter::once(image).chain(&smaller).collect();
+    Cow::Owned(with_sources(&edits, &levels))
+}
 
-    let reach = r * EDGE;
-    let fits = |p: &[f64; 2]| (0..2).all(|i| p[i] >= reach && p[i] <= sides[i] - reach);
-    let mut best: Option<(f64, [f64; 2])> = None;
-    for (ring_no, distance) in DISTANCES.into_iter().enumerate() {
-        for [dx, dy] in around(distance, DIRECTIONS) {
-            let from = [center[0] + dx, center[1] + dy];
-            if !fits(&from) {
-                continue;
-            }
-            let there = read(&ring, from);
-            let off: Vec<[f64; 3]> = here
-                .iter()
-                .zip(&there)
-                .map(|(a, b)| std::array::from_fn(|c| a[c] - b[c]))
-                .collect();
-            let shift = mean(&off);
-            let bias = shift.iter().map(|v| v * v).sum::<f64>().sqrt();
-            let there_mean = mean(&there);
-            let texture = here_spread.min(spread(&there, there_mean));
-            let stands_out = (spread(&read(&inner, from), there_mean) - texture).max(0.0);
-            let score = spread(&off, shift)
-                + 0.4 * bias
-                + stands_out
-                + 0.03 * (here_spread + 0.01) * ring_no as f64;
-            if best.is_none_or(|(least, _)| score < least) {
-                best = Some((score, from));
-            }
+fn has_open(edits: &EditParams) -> bool {
+    let list = &edits.spots.params.list;
+    let used = &list[..list.len().min(Spots::MOST)];
+    used.iter()
+        .any(|spot| spot.from.is_none() && spot.is_sound())
+}
+
+fn with_sources<L: Borrow<LinearImage>>(edits: &EditParams, levels: &[L]) -> EditParams {
+    let mut edits = edits.clone();
+    for spot in edits.spots.params.list.iter_mut().take(Spots::MOST) {
+        if spot.from.is_none() && spot.is_sound() {
+            spot.from = Some(best_source(levels, spot.at, spot.radius));
         }
     }
-    let from = best.map_or_else(
-        || {
-            // Nothing beside it fits: take what lies toward the middle of the picture.
-            let to_middle: [f64; 2] = std::array::from_fn(|i| sides[i] / 2.0 - center[i]);
-            let length = to_middle[0].hypot(to_middle[1]).max(1.0);
-            std::array::from_fn(|i| {
-                (center[i] + to_middle[i] / length * 2.6 * r).clamp(0.0, sides[i] - 1.0)
+    edits
+}
+
+/// The source for a spot: looked for on the smallest of `levels` that shows the spot well
+/// enough, then moved into its exact place on the larger ones.
+fn best_source<L: Borrow<LinearImage>>(levels: &[L], at: [f32; 2], radius: f32) -> [f32; 2] {
+    let fine_enough = |level: &L| {
+        let level = level.borrow();
+        f64::from(radius) * f64::from(level.width.max(level.height)) >= JUDGED_RADIUS
+    };
+    let coarsest = levels.iter().rposition(fine_enough).unwrap_or(0);
+    let first = Judge::new(levels[coarsest].borrow(), at, radius);
+    let Some(found) = first.search() else {
+        return first.fraction(first.toward_the_middle());
+    };
+    let mut from = first.fraction(found);
+    for level in levels[..coarsest].iter().rev() {
+        let judge = Judge::new(level.borrow(), at, radius);
+        let start = judge.pixels(from);
+        if let Some(score) = judge.score(start) {
+            // Half a pixel of the level before is one here.
+            from = judge.fraction(judge.refined((score, start), 1.0).1);
+        }
+    }
+    from
+}
+
+/// Says how well a disc suits to cover another one of the same picture: it lies inside the
+/// picture, continues what is around the spot, and holds nothing that stands out.
+struct Judge<'a> {
+    image: &'a LinearImage,
+    sides: [f64; 2],
+    center: [f64; 2],
+    r: f64,
+    /// Places around a disc and inside it, from its middle.
+    ring: Vec<[f64; 2]>,
+    inner: Vec<[f64; 2]>,
+    here: Vec<[f64; 3]>,
+    here_spread: f64,
+}
+
+fn around(r: f64, count: usize) -> impl Iterator<Item = [f64; 2]> {
+    (0..count).map(move |i| {
+        let turn = i as f64 / count as f64 * std::f64::consts::TAU;
+        [turn.cos() * r, turn.sin() * r]
+    })
+}
+
+fn mean(v: &[[f64; 3]]) -> [f64; 3] {
+    std::array::from_fn(|c| v.iter().map(|p| p[c]).sum::<f64>() / v.len() as f64)
+}
+
+fn spread(v: &[[f64; 3]], middle: [f64; 3]) -> f64 {
+    let squares = v
+        .iter()
+        .flat_map(|p| (0..3).map(move |c| (p[c] - middle[c]).powi(2)));
+    (squares.sum::<f64>() / v.len() as f64).sqrt()
+}
+
+impl<'a> Judge<'a> {
+    fn new(image: &'a LinearImage, at: [f32; 2], radius: f32) -> Judge<'a> {
+        let sides = [f64::from(image.width), f64::from(image.height)];
+        let r = f64::from(radius) * sides[0].max(sides[1]);
+        let mut judge = Judge {
+            image,
+            sides,
+            center: std::array::from_fn(|i| f64::from(at[i]) * sides[i]),
+            r,
+            ring: [1.1, 1.3, 1.5]
+                .into_iter()
+                .flat_map(|scale| around(r * scale, 48))
+                .collect(),
+            inner: [0.15, 0.4, 0.65, 0.9]
+                .into_iter()
+                .flat_map(|scale| around(r * scale, 6 + (scale * 40.0) as usize))
+                .collect(),
+            here: Vec::new(),
+            here_spread: 0.0,
+        };
+        judge.here = judge.read(&judge.ring, judge.center);
+        judge.here_spread = spread(&judge.here, mean(&judge.here));
+        judge
+    }
+
+    fn pixels(&self, at: [f32; 2]) -> [f64; 2] {
+        std::array::from_fn(|i| f64::from(at[i]) * self.sides[i])
+    }
+
+    fn fraction(&self, at: [f64; 2]) -> [f32; 2] {
+        std::array::from_fn(|i| (at[i] / self.sides[i]) as f32)
+    }
+
+    fn read(&self, places: &[[f64; 2]], from: [f64; 2]) -> Vec<[f64; 3]> {
+        let (w, h) = (self.image.width, self.image.height);
+        let on = |v: f64, side: u32| (v.max(0.0) as u32).min(side - 1) as usize;
+        places
+            .iter()
+            .map(|p| {
+                let (x, y) = (on(from[0] + p[0], w), on(from[1] + p[1], h));
+                self.image.pixels[y * w as usize + x].map(root)
             })
-        },
-        |(_, from)| from,
-    );
-    std::array::from_fn(|i| (from[i] / sides[i]) as f32)
+            .collect()
+    }
+
+    /// The less, the better. `None` where the disc would leave the picture or come too close.
+    fn score(&self, from: [f64; 2]) -> Option<f64> {
+        let reach = self.r * EDGE;
+        let away = (from[0] - self.center[0]).hypot(from[1] - self.center[1]) / self.r;
+        let fits = (0..2).all(|i| from[i] >= reach && from[i] <= self.sides[i] - reach);
+        if !fits || away < DISTANCES[0] - 1e-6 {
+            return None;
+        }
+        let there = self.read(&self.ring, from);
+        let off: Vec<[f64; 3]> = self
+            .here
+            .iter()
+            .zip(&there)
+            .map(|(a, b)| std::array::from_fn(|c| a[c] - b[c]))
+            .collect();
+        let shift = mean(&off);
+        let bias = shift.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let there_mean = mean(&there);
+        let texture = self.here_spread.min(spread(&there, there_mean));
+        let stands_out = (spread(&self.read(&self.inner, from), there_mean) - texture).max(0.0);
+        let far = (away / DISTANCES[0]).ln().max(0.0);
+        Some(spread(&off, shift) + 0.4 * bias + stands_out + 0.12 * (self.here_spread + 0.01) * far)
+    }
+
+    /// The middle of the best disc nearby, or `None` when none fits in the picture.
+    fn search(&self) -> Option<[f64; 2]> {
+        let mut tried: Vec<(f64, [f64; 2])> = DISTANCES
+            .into_iter()
+            .flat_map(|distance| around(self.r * distance, DIRECTIONS))
+            .map(|[dx, dy]| [self.center[0] + dx, self.center[1] + dy])
+            .filter_map(|from| Some((self.score(from)?, from)))
+            .collect();
+        tried.sort_by(|a, b| a.0.total_cmp(&b.0));
+        tried
+            .into_iter()
+            .take(REFINED)
+            .map(|start| self.refined(start, self.r / 4.0))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, from)| from)
+    }
+
+    /// Walks from `best`, a score and its place, to a better place nearby, in steps of `step`
+    /// pixels and then ever smaller ones.
+    fn refined(&self, mut best: (f64, [f64; 2]), mut step: f64) -> (f64, [f64; 2]) {
+        while step >= 0.5 {
+            let next = around(step, 8)
+                .map(|[dx, dy]| [best.1[0] + dx, best.1[1] + dy])
+                .filter_map(|from| Some((self.score(from)?, from)))
+                .min_by(|a, b| a.0.total_cmp(&b.0));
+            match next {
+                Some(next) if next.0 < best.0 => best = next,
+                _ => step /= 2.0,
+            }
+        }
+        best
+    }
+
+    /// Where to take texture from when nothing beside the spot fits.
+    fn toward_the_middle(&self) -> [f64; 2] {
+        let to_middle: [f64; 2] = std::array::from_fn(|i| self.sides[i] / 2.0 - self.center[i]);
+        let length = to_middle[0].hypot(to_middle[1]).max(1.0);
+        std::array::from_fn(|i| {
+            (self.center[i] + to_middle[i] / length * DISTANCES[0] * self.r)
+                .clamp(0.0, self.sides[i] - 1.0)
+        })
+    }
 }

@@ -54,7 +54,10 @@ impl App {
                 Vec::new()
             }
             SpotEdit::Size(radius) => {
-                let Some(edits) = self.sized_spot(radius) else {
+                // The whole drag of the slider starts from the spot as recorded, so going
+                // back brings back where it was covered from.
+                let Some(edits) = self.sized_spot(radius, |viewer| viewer.history().recorded())
+                else {
                     return Vec::new();
                 };
                 if let Some(viewer) = self.viewer_mut() {
@@ -67,27 +70,34 @@ impl App {
 
     /// A key's step in size.
     pub(super) fn step_spot_size(&mut self, larger: bool) -> Vec<Effect> {
-        let Some(viewer) = self.viewer() else {
+        let Some(viewer) = self.viewer().filter(|v| v.drag().is_none()) else {
             return Vec::new();
         };
         let held = viewer
             .selected_spot()
             .map_or(viewer.spot_tip.radius, |(_, spot)| spot.radius);
-        match self.sized_spot(spot::stepped(held, larger)) {
+        match self.sized_spot(spot::stepped(held, larger), |viewer| {
+            viewer.history().current()
+        }) {
             Some(edits) => self.change(|e| *e = edits),
             None => Vec::new(),
         }
     }
 
-    /// Sets the next spot's radius, and gives the edits with the selected spot's changed to
-    /// it, if there is one.
-    fn sized_spot(&mut self, radius: f32) -> Option<EditParams> {
+    /// Sets the next spot's radius, and gives the edits of `base` with the selected spot's
+    /// changed to it, if there is one.
+    fn sized_spot(
+        &mut self,
+        radius: f32,
+        base: impl Fn(&Viewer) -> &EditParams,
+    ) -> Option<EditParams> {
         let viewer = self.editor()?;
         let radius = radius.clamp(Spot::RADII.0, Spot::RADII.1);
         viewer.spot_tip.radius = radius;
-        let (index, held) = viewer.selected_spot()?;
+        let (index, _) = viewer.selected_spot()?;
+        let held = base(viewer).spots.params.list.get(index)?;
         let sized = spot::resized(held, radius, viewer.pyramid()?);
-        Some(with_spot(viewer.history().current(), index, sized))
+        Some(with_spot(base(viewer), index, sized))
     }
 
     fn open_spots(&mut self) -> Vec<Effect> {
@@ -132,12 +142,7 @@ impl App {
                 viewer.preview(Drag::Spot { grip, from, fresh }, edits);
                 Some(self.render(Quality::Draft))
             }
-            (Pointer::Released, Some((_, _, fresh))) => {
-                if fresh {
-                    self.settle_spot();
-                }
-                Some(self.release())
-            }
+            (Pointer::Released, Some(_)) => Some(self.end_drag()),
             _ => None,
         }
     }
@@ -187,9 +192,10 @@ impl App {
         Some(self.render(Quality::Draft))
     }
 
-    /// Chooses the source of a new spot again, for the place it was let go at.
-    fn settle_spot(&mut self) {
-        let Some(viewer) = self.viewer_mut() else {
+    /// Chooses the source of a new spot again, for the place its first drag ends at.
+    pub(super) fn settle_spot(&mut self) {
+        let fresh = |v: &&mut Viewer| matches!(v.drag(), Some(Drag::Spot { fresh: true, .. }));
+        let Some(viewer) = self.viewer_mut().filter(fresh) else {
             return;
         };
         let Some((index, held)) = viewer.selected_spot() else {
@@ -199,7 +205,7 @@ impl App {
             return;
         };
         let settled = Spot {
-            from: picture.source_for(held.at, held.radius),
+            from: Some(picture.source_for(held.at, held.radius)),
             ..*held
         };
         let edits = with_spot(viewer.history().current(), index, settled);

@@ -8,9 +8,9 @@ use crema_core::{
     Stroke, Tone, Vignette, WhiteBalance,
 };
 use crema_pipeline::{
-    CLEAN_REACH, Kernel, NoiseProfile, OutputSpec, Part, RenderOutput, Window, auto_white_balance,
-    base_look, clean, clean_part, curve_values, export16, frame_size, neutral_white_balance,
-    render, render_linear, render_part, render16, source_window,
+    CLEAN_REACH, Kernel, NoiseProfile, OutputSpec, Part, Pyramid, RenderOutput, Window,
+    auto_white_balance, base_look, clean, clean_part, curve_values, export16, frame_size,
+    neutral_white_balance, render, render_linear, render_part, render16, source_window,
 };
 
 fn on<T>(params: T) -> Module<T> {
@@ -73,6 +73,12 @@ fn random_curve(rng: &mut Rng) -> Curve {
 }
 
 /// Every module enabled with arbitrary in-range or wildly out-of-range values.
+/// `edits` as the viewer gives them to a render of a part.
+fn sourced(src: &LinearImage, edits: EditParams) -> EditParams {
+    let filled = Pyramid::build(src.clone()).sourced(&edits);
+    filled.unwrap_or(edits)
+}
+
 fn random_edits(rng: &mut Rng) -> EditParams {
     let wild = |rng: &mut Rng, lo: f32, hi: f32| {
         if rng.chance(0.05) {
@@ -131,7 +137,8 @@ fn random_edits(rng: &mut Rng) -> EditParams {
             list: (0..rng.below(5))
                 .map(|_| Spot {
                     at: [wild(rng, -0.05, 1.05), wild(rng, -0.05, 1.05)],
-                    from: [wild(rng, -0.05, 1.05), wild(rng, -0.05, 1.05)],
+                    from: (rng.unit() < 0.8)
+                        .then(|| [wild(rng, -0.05, 1.05), wild(rng, -0.05, 1.05)]),
                     radius: wild(rng, 0.0, 0.11),
                 })
                 .collect(),
@@ -1312,7 +1319,7 @@ fn a_window_renders_the_same_pixels_as_the_whole_frame() {
     for case in 0..60 {
         let (w, h) = (40 + rng.below(160), 40 + rng.below(160));
         let src = noise_image(&mut rng, w, h);
-        let mut edits = random_edits(&mut rng);
+        let mut edits = sourced(&src, random_edits(&mut rng));
         edits.detail.params.clarity = rng.range(-1.0, 1.0);
         edits.detail.params.sharpen = rng.range(0.0, 1.0);
         edits.vignette.params.amount = rng.range(-1.0, 1.0);
@@ -1383,7 +1390,7 @@ fn a_window_under_every_geometry_is_exact_at_every_size() {
         ] {
             for straighten_deg in [0.0, 3.0, -12.5] {
                 for crop in crops {
-                    let mut edits = random_edits(&mut rng);
+                    let mut edits = sourced(&src, random_edits(&mut rng));
                     edits.geometry = on(Geometry {
                         rotation,
                         straighten_deg,

@@ -75,6 +75,8 @@ The `noise` module holds two shares from 0 to 1 of the noise found in the pictur
 
 The `spots` module lists what spot removal covers, in order, because each spot sees what those before it left. `at` is the middle of the covered disc and `from` the middle of the disc its texture comes from, both as fractions of the upright picture, as for masks. `radius` is a fraction of the long side, from 0.0005 to 0.1.
 
+A spot without `from` leaves the choice to Crema, which makes it from the pixels when it shows or exports the picture, and writes it down with the next edit. Paste Special pastes spots this way.
+
 ```toml
 [spots]
 enabled = true

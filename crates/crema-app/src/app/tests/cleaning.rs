@@ -2,8 +2,8 @@
 //! what an export holds.
 
 use super::*;
-use crate::viewer::{Cleaned, ZoomTo};
-use crema_pipeline::{NoiseProfile, OutputSpec, clean, render};
+use crate::viewer::{Cleaned, Pointer, ZoomTo};
+use crema_pipeline::{CLEAN_REACH, NoiseProfile, OutputSpec, clean, render};
 
 const RAW: &str = "DSC00294.ARW";
 const JPEG: &str = "IMG_4002.JPG";
@@ -241,4 +241,77 @@ fn a_photo_with_noise_reduction_is_cleaned_as_soon_as_it_opens() {
     assert!(h.cleans.is_empty(), "nothing is decoded yet");
     h.load();
     assert_eq!(h.cleans.len(), 1);
+}
+
+#[test]
+fn the_jpeg_of_a_pair_is_not_cleaned_for_the_edits_of_its_raw() {
+    let mut h = Harness::fixtures();
+    h.view("P8050110.ORF");
+    h.send(Message::ToggleSection(Section::Noise));
+    assert_eq!(h.cleans.len(), 1);
+    h.clean();
+    h.send(Message::ToggleSide);
+    h.load();
+    h.render_all();
+    assert!(h.cleans.is_empty());
+    assert!(h.viewer().settled());
+    h.send(Message::ToggleSide);
+    h.load();
+    assert_eq!(h.cleans.len(), 1);
+}
+
+#[test]
+fn compare_cleans_both_of_its_sides() {
+    let mut h = Harness::fixtures();
+    for name in [JPEG, "IMG_4095.DNG"] {
+        let mut edits = EditParams::default();
+        Knob::Grain.set(&mut edits, 0.5);
+        edits.noise.enabled = true;
+        let id = h.id(name);
+        h.app.library.meta_mut(id).unwrap().edits = edits;
+    }
+    let positions = [JPEG, "IMG_4095.DNG"].map(|n| h.app.library.position(h.id(n)).unwrap());
+    h.click(positions[0], Mods::NONE);
+    h.click(positions[1], Mods::COMMAND);
+    h.key("k");
+    h.load();
+    assert_eq!(h.cleans.len(), 2);
+    h.clean();
+    let compare = h.app.compare().unwrap();
+    for side in [&compare.left, &compare.right] {
+        assert!(matches!(side.cleaned, Cleaned::Ready(_)));
+    }
+}
+
+#[test]
+fn a_pan_to_the_rim_of_a_part_read_still_shows_what_the_whole_picture_does() {
+    let panned = |hold: u64| {
+        let mut h = Harness::fixtures();
+        h.hold = hold;
+        h.view(JPEG);
+        h.send(Message::SetKnob(Knob::Grain, 1.0));
+        h.send(Message::SetKnob(Knob::Exposure, 3.0));
+        h.clean();
+        h.send(Message::Zoom(ZoomTo::Scale(1.0)));
+        h.render_all();
+        let window = h.viewer().view(h.app.viewport()).unwrap().window;
+        // Almost as far as a part read without a margin would reach.
+        let far = (window.width as f32 / 2.0 - 4.0) / h.app.scale_factor;
+        h.send(Message::Pointer(Pointer::Grabbed(far, 10.0)));
+        h.send(Message::Pointer(Pointer::Moved(0.0, 10.0)));
+        h.send(Message::Pointer(Pointer::Released));
+        h.render_all();
+        assert!(h.viewer().settled());
+        h
+    };
+    let (whole, parts) = (panned(disk::HELD_PIXELS), panned(3_100_000));
+    assert!(!parts.details.is_empty());
+    let off = worst(&pixels(&whole), &pixels(&parts));
+    assert!(off <= 1, "off by {off}");
+    let shown = parts.viewer().view(parts.app.viewport()).unwrap().window;
+    let read = parts.viewer().detail.as_ref().unwrap().rect;
+    assert!(
+        read.x + read.width >= shown.x + shown.width + CLEAN_REACH,
+        "{read:?} has too little around {shown:?} to clean it as an export does"
+    );
 }

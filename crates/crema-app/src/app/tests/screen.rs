@@ -795,10 +795,11 @@ fn a_mouse_places_a_spot_and_drags_its_source() {
     let placed = circles(&screen.app);
     let point = |(x, y): (f32, f32)| Point::new(x, y);
     assert!(point(placed.place).distance(at) < 0.1);
-    let to = point(placed.source) + Vector::new(24.0, 18.0);
-    screen.drag(point(placed.source) + corner, to + corner);
+    let source = point(placed.source.expect("Crema has chosen one"));
+    let to = source + Vector::new(24.0, 18.0);
+    screen.drag(source + corner, to + corner);
     let moved = circles(&screen.app);
-    assert!(point(moved.source).distance(to) < 0.1);
+    assert!(point(moved.source.unwrap()).distance(to) < 0.1);
     assert!(point(moved.place).distance(at) < 0.1);
     screen.paint();
     screen.click("Delete Spot");

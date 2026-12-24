@@ -156,6 +156,10 @@ impl App {
                     section.copy(copied, &mut edits);
                 }
             }
+            // Dust sits at the same place in every photo, but what covers it does not.
+            if sections[Section::Spots as usize] {
+                edits.spots.params = copied.spots.params.unsourced();
+            }
             edits
         };
         let words = Words {

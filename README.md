@@ -157,9 +157,9 @@ Crema measures how strong the noise is in the photo itself, so the same setting 
 
 Press `S`, or click **Spots…** in the Spot Removal section, then click dust, a blemish, or anything small. Crema covers it with a place nearby that continues what is around the spot, and matches the color to the edge, so no seam shows on skin or sky. Choose a size a little larger than the thing.
 
-Drag a circle to move a spot. When Crema chose a poor source, drag the dashed circle to a better one. Each spot is one step to undo. Spots stay on their place when you crop, turn, or straighten.
+Drag a circle to move a spot. To move the picture instead while you are zoomed in, drag with the middle mouse button, which works in the mask tools too. When Crema chose a poor source, drag the dashed circle to a better one. Each spot is one step to undo. Spots stay on their place when you crop, turn, or straighten.
 
-A picture holds up to 200 spots. **Paste** leaves them out; Paste Special can include them, for dust on the sensor that sits in the same place in every photo. Spot removal copies from the same picture and invents nothing, so it does not suit a large object in front of a detailed background.
+A picture holds up to 200 spots. **Paste** leaves them out; Paste Special can include them, for dust on the sensor that sits in the same place in every photo. Each photo then covers them from places of its own. This works between photos taken with the camera held the same way, because the spots of an upright photo lie elsewhere on one taken sideways. Spot removal copies from the same picture and invents nothing, so it does not suit a large object in front of a detailed background.
 
 ## Masks
 

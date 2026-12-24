@@ -38,6 +38,14 @@ impl History {
         self.pending = Some(edits);
     }
 
+    /// Fills in what `current` leaves open, as no change of the user's: nothing is recorded.
+    pub fn fill_in(&mut self, edits: EditParams) {
+        *self
+            .pending
+            .as_mut()
+            .unwrap_or(&mut self.states[self.cursor]) = edits;
+    }
+
     /// Records the pending preview as one entry.
     pub fn commit(&mut self) {
         if let Some(edits) = self.pending.take() {

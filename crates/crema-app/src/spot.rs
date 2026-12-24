@@ -6,8 +6,10 @@ use crema_pipeline::Pyramid;
 
 use crate::mask::Screen;
 
-/// How close to the middle of a small circle, in logical pixels, a press grabs it.
-const REACH: f32 = 9.0;
+/// How far past a circle, in logical pixels, a press still grabs it, and the least reach of a
+/// tiny one. More would keep two specks beside each other from both being clicked.
+const SLACK: f32 = 2.0;
+const LEAST_REACH: f32 = 5.0;
 /// A spot and its source closer than this, in radii, share what is to be covered.
 const APART: f64 = 2.2;
 /// The last fraction still inside a picture.
@@ -67,7 +69,8 @@ pub enum Grip {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Circles {
     pub place: (f32, f32),
-    pub source: (f32, f32),
+    /// `None` until Crema has chosen it.
+    pub source: Option<(f32, f32)>,
     pub radius: f32,
 }
 
@@ -75,7 +78,7 @@ pub struct Circles {
 pub fn circles(spot: &Spot, screen: &Screen) -> Option<Circles> {
     spot.is_sound().then(|| Circles {
         place: screen.on_screen(spot.at.map(f64::from)),
-        source: screen.on_screen(spot.from.map(f64::from)),
+        source: spot.from.map(|from| screen.on_screen(from.map(f64::from))),
         radius: spot.radius * screen.long_side(),
     })
 }
@@ -83,37 +86,34 @@ pub fn circles(spot: &Spot, screen: &Screen) -> Option<Circles> {
 impl Circles {
     /// How far from the middle of either circle a press grabs it.
     pub fn reach(&self) -> f32 {
-        self.radius.max(REACH)
+        (self.radius + SLACK).max(LEAST_REACH)
     }
 
-    fn holds(&self, center: (f32, f32), at: (f32, f32)) -> bool {
-        (center.0 - at.0).hypot(center.1 - at.1) <= self.reach()
+    /// How far `at` is from `middle`, one of the circles' middles, if a press there grabs it.
+    fn far(&self, middle: (f32, f32), at: (f32, f32)) -> Option<f32> {
+        let far = (middle.0 - at.0).hypot(middle.1 - at.1);
+        (far <= self.reach()).then_some(far)
     }
 }
 
-/// What a press at `at` takes hold of: a circle of the selected spot, or else the spot
-/// whose middle is nearest among those it lies in.
+/// What a press at `at` takes hold of: the circle whose middle is nearest among those it
+/// lies in. Only the selected spot shows its source, and it goes first where two are as near.
 pub fn grip_at(
     spots: &[Spot],
     selected: Option<usize>,
     screen: &Screen,
     at: (f32, f32),
 ) -> Option<(usize, Grip)> {
-    let of = |index: usize| circles(spots.get(index)?, screen);
-    if let Some((index, c)) = selected.and_then(|i| Some((i, of(i)?))) {
-        if c.holds(c.place, at) {
-            return Some((index, Grip::Place));
-        }
-        if c.holds(c.source, at) {
-            return Some((index, Grip::Source));
-        }
-    }
-    let far = |c: &Circles| (c.place.0 - at.0).hypot(c.place.1 - at.1);
-    (0..spots.len())
-        .filter_map(|index| Some((index, of(index)?)))
-        .filter(|(_, c)| c.holds(c.place, at))
-        .min_by(|(_, a), (_, b)| far(a).total_cmp(&far(b)))
-        .map(|(index, _)| (index, Grip::Place))
+    let of = |index: usize| Some((index, circles(spots.get(index)?, screen)?));
+    let place = |(index, c): (usize, Circles)| Some((c.far(c.place, at)?, index, Grip::Place));
+    let source = |(index, c): (usize, Circles)| Some((c.far(c.source?, at)?, index, Grip::Source));
+    let own = selected.and_then(of);
+    own.and_then(place)
+        .into_iter()
+        .chain(own.and_then(source))
+        .chain((0..spots.len()).filter_map(of).filter_map(place))
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, index, grip)| (index, grip))
 }
 
 /// A spot at `at`, covered from where Crema finds best, or `None` beside the picture.
@@ -121,7 +121,7 @@ pub fn fresh(at: [f64; 2], radius: f32, picture: &Pyramid) -> Option<Spot> {
     let at = at.map(|v| v as f32);
     at.iter().all(|v| (0.0..1.0).contains(v)).then(|| Spot {
         at,
-        from: picture.source_for(at, radius),
+        from: Some(picture.source_for(at, radius)),
         radius,
     })
 }
@@ -137,23 +137,33 @@ pub fn dragged(spot: &Spot, grip: Grip, from: [f64; 2], to: [f64; 2]) -> Spot {
             Grip::Place => moved(spot.at),
             Grip::Source => spot.at,
         },
-        from: moved(spot.from),
+        from: spot.from.map(moved),
         ..*spot
     }
 }
 
-/// `spot` with another radius, covered from elsewhere if the two circles now touch.
+/// `spot` with another radius. If the two circles now touch, its source moves straight away
+/// from it, or is chosen again where that leaves the picture.
 pub fn resized(spot: &Spot, radius: f32, picture: &Pyramid) -> Spot {
     let (width, height) = picture.size();
     let sides = [f64::from(width), f64::from(height)];
-    let away = |i: usize| f64::from(spot.from[i] - spot.at[i]) * sides[i];
-    let apart = away(0).hypot(away(1)) >= APART * f64::from(radius) * sides[0].max(sides[1]);
+    let least = APART * f64::from(radius) * sides[0].max(sides[1]);
+    let apart = |from: [f32; 2]| -> Option<[f32; 2]> {
+        let away: [f64; 2] = std::array::from_fn(|i| f64::from(from[i] - spot.at[i]) * sides[i]);
+        let distance = away[0].hypot(away[1]);
+        if distance >= least {
+            return Some(from);
+        }
+        let moved: [f32; 2] =
+            std::array::from_fn(|i| spot.at[i] + (away[i] * least / distance / sides[i]) as f32);
+        moved
+            .iter()
+            .all(|v| (0.0..1.0).contains(v))
+            .then_some(moved)
+    };
+    let from = spot.from.and_then(apart);
     Spot {
-        from: if apart {
-            spot.from
-        } else {
-            picture.source_for(spot.at, radius)
-        },
+        from: from.or_else(|| Some(picture.source_for(spot.at, radius))),
         radius,
         ..*spot
     }

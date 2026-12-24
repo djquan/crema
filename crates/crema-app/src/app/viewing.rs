@@ -39,7 +39,13 @@ impl Histories {
         match self.0.iter().find(|(kept, _)| *kept == id) {
             Some((_, history)) => {
                 let mut history = history.clone();
-                history.push(edits.clone());
+                // Sources chosen while it was open are no change made since.
+                let chosen = &history.current().spots.params;
+                let mut edits = edits.clone();
+                if edits.spots.params.is_open_form_of(chosen) {
+                    edits.spots.params = chosen.clone();
+                }
+                history.push(edits);
                 history
             }
             None => History::new(edits.clone()),
@@ -557,7 +563,9 @@ impl App {
     pub(super) fn sync_cleaning(&mut self) -> Vec<Effect> {
         let mut effects = Vec::new();
         for viewer in self.sessions_mut() {
-            let wanted = wanted_noise(viewer.history().current()).is_some();
+            // The JPEG of a pair shows none of the edits.
+            let wanted =
+                viewer.side != Side::Jpeg && wanted_noise(viewer.history().current()).is_some();
             match (&viewer.cleaned, viewer.pyramid().cloned()) {
                 (Cleaned::Missing, Some(source)) if wanted => {
                     viewer.cleaned = Cleaned::Asked;
@@ -622,6 +630,7 @@ impl App {
     /// crop press lets go; the crop tool stays open.
     pub(super) fn end_drag(&mut self) -> Vec<Effect> {
         if self.viewer().is_some_and(|v| v.drag().is_some()) {
+            self.settle_spot();
             self.release()
         } else {
             self.release_crop_press()
@@ -853,6 +862,10 @@ impl App {
                         Vec::new()
                     }
                 }
+            }
+            Pointer::Grabbed(x, y) => {
+                viewer.panning = Some((x * k, y * k));
+                Vec::new()
             }
             Pointer::Moved(x, y) => {
                 let at = (x * k, y * k);
