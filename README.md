@@ -14,7 +14,7 @@ Use Crema on a library whose originals, sidecars, and settings are backed up. Cr
 - **Organize.** Add folders through the native folder picker. Collect photos across folders in manual albums, or create smart albums with saved rules. Albums survive restarts without copying photos.
 - **Cull.** Rate 0 to 5 stars, flag, reject, and move to Trash. Every action applies to the whole selection. In compare, ratings, flags, keywords, copying edits, and Trash apply to the focused side.
 - **Find the best of a burst.** The Bursts page shows photos shot in a run as one group each, suggests the sharpest frame, and marks the soft ones. Crema only suggests; you pick. See [Pick the best of a burst](docs/culling.md).
-- **Edit.** One-click Auto adjusts tone, contrast, and vibrancy. Crop and rotate, white balance, tone, enhance, [noise reduction](#noise-reduction), detail, levels, curves, HSL, black and white, split toning, and vignette remain available. [Spot removal](#spot-removal) takes out dust and blemishes, and [masks](#masks) adjust one part of a picture. Undo works per picture, and you can copy and paste edits across a selection. Undo in the grid takes back the last paste.
+- **Edit.** One-click Auto adjusts tone, contrast, and vibrancy. Crop and rotate, white balance, tone, enhance, [noise reduction](#noise-reduction), detail, levels, curves, HSL, black and white, split toning, and vignette remain available. [Spot removal](#spot-removal) takes out dust and blemishes, and [masks](#masks) adjust one part of a picture. Undo works per picture, and you can copy and paste edits across a selection, or save them as a [preset](#presets). Undo in the grid takes back the last paste.
 - **Compare.** Shows two pictures side by side with synchronized zoom and pan.
 - **Find people and pets.** Optional, and off by default. Models you choose to download run on your computer and group photos by who is in them. Photos never leave it. See [Find people and pets](docs/recognition.md).
 - **Keyword.** Hierarchical keywords, written the way Lightroom reads them.
@@ -68,7 +68,7 @@ Crema keeps its files here, using your platform's standard directories:
 
 | File | macOS | Linux |
 | --- | --- | --- |
-| Settings and albums | `~/Library/Application Support/crema/config.toml` | `$XDG_CONFIG_HOME/crema/config.toml`, usually `~/.config/crema/` |
+| Settings, albums, and presets | `~/Library/Application Support/crema/config.toml` | `$XDG_CONFIG_HOME/crema/config.toml`, usually `~/.config/crema/` |
 | Thumbnail cache | `~/Library/Caches/crema/thumbs/` | `$XDG_CACHE_HOME/crema/thumbs/`, usually `~/.cache/crema/` |
 | Names of people and pets, and recognition models | `~/Library/Application Support/crema/` | `$XDG_DATA_HOME/crema/`, usually `~/.local/share/crema/` |
 | What the Bursts page measured of each photo | `~/Library/Caches/crema/cull/` | `$XDG_CACHE_HOME/crema/cull/`, usually `~/.cache/crema/cull/` |
@@ -91,6 +91,7 @@ Press `?` in the app for the full list. `Cmd` means Ctrl outside macOS.
 | Anywhere | `Backspace` | Move to Trash |
 | Anywhere | `Shift+Cmd+C`, `Shift+Cmd+V` | Copy edits, paste edits |
 | Anywhere | `Alt+Shift+Cmd+V` | Paste Special |
+| Anywhere | `Shift+Cmd+P` | Presets |
 | Anywhere | `Shift+Cmd+R` | Paste the most recent edit |
 | Anywhere | `Shift+Cmd+K` | Edit keywords on the selection |
 | Anywhere | `Alt+Cmd+C`, `Alt+Cmd+V` | Copy keywords, paste keywords |
@@ -172,6 +173,16 @@ Each mask has its own exposure, highlights, shadows, midtones, contrast, saturat
 
 A picture holds up to 16 masks. Auto ignores them. **Paste** leaves them out, because they belong to what is in each picture; Paste Special can include them. It leaves the lens correction out too, because switching it moves what lies under a crop or a mask.
 
+## Presets
+
+A preset is a look saved under a name. Edit a photo, press `Shift+Cmd+P` or click **Presets…** beside Auto, and choose **Save Current Edits…**. Tick the sections the preset should set. It leaves the others as they are in each photo.
+
+To use one, select photos, open Presets, and click its name. One Undo takes it off all of them. White Balance means something else in a RAW than in a JPEG, so a preset puts it only on the kind of file it came from and says when it left photos alone.
+
+The Export sheet can put a preset over the photos it writes. Their own edits do not change.
+
+Presets are in `config.toml`. One that is damaged or that a newer Crema wrote is not listed, but the Presets sheet says it is there and Crema keeps it.
+
 ## Command line
 
 The `crema` binary shares the app's decoder and pipeline.
@@ -222,7 +233,7 @@ The workspace has seven crates:
 - **Albums.** Membership is stored by absolute path. Crema [follows photos that move](docs/organization.md#albums-follow-photos-that-move) when the content proves which photo it is. It cannot follow a photo that another program rewrote on the way, one that is only kept online, or one over 2 GiB.
 - **Crashes.** Changes that could not be saved yet, such as to an unavailable drive, are kept and [recovered at the next start](docs/sidecars.md#recover-changes-after-a-crash). A slider, crop, or brush stroke still in progress is lost.
 - **Lens correction.** Crema reads the correction data a camera wrote into the file: Sony ARW distortion, dark corner, and color fringing tables, and the WarpRectilinear opcode of a DNG. Olympus ORF is left out, and so is a DNG whose warp has tangential terms. It is on for every picture and switches off per picture in the Lens Correction section. The picture is zoomed in by up to about 2.5% so no corner is left empty, which moves content under masks (see [sidecars](docs/sidecars.md)).
-- **Not built.** Selecting a subject or sky for a mask, presets, LUTs, a native menu bar, and compare beyond two pictures.
+- **Not built.** Selecting a subject or sky for a mask, LUTs, a native menu bar, and compare beyond two pictures.
 
 ## Documentation
 

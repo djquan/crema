@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::Organization;
 use crate::border::Border;
 use crate::export::NamePattern;
+use crate::presets::Presets;
 use crate::scan::Root;
 use crate::{Recognition, private_dir, stored_path};
 
@@ -158,6 +159,8 @@ pub struct Config {
     pub window: Option<WindowPlacement>,
     pub export: ExportDefaults,
     pub recognition: Recognition,
+    #[serde(skip_serializing_if = "Presets::is_empty")]
+    pub presets: Presets,
     #[serde(flatten)]
     pub unknown: UnknownSettings,
 }
@@ -179,6 +182,7 @@ impl Default for Config {
             window: None,
             export: ExportDefaults::default(),
             recognition: Recognition::default(),
+            presets: Presets::default(),
             unknown: UnknownSettings::default(),
         }
     }

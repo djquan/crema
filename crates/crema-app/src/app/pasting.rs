@@ -32,7 +32,7 @@ pub(super) struct Pasted {
 
 /// What plain Paste carries: everything but crop, rotation, spots, and masks, which belong
 /// to what is in each picture, and the lens correction, which moves what lies under them.
-const PASTE: [bool; Section::ALL.len()] = {
+pub(super) const PASTE: [bool; Section::ALL.len()] = {
     let mut sections = [true; Section::ALL.len()];
     sections[Section::Crop as usize] = false;
     sections[Section::Spots as usize] = false;
@@ -40,6 +40,14 @@ const PASTE: [bool; Section::ALL.len()] = {
     sections[Section::Lens as usize] = false;
     sections
 };
+
+/// How the status bar tells of edits put onto pictures: `done` and `refused` go before their
+/// number, and `note` stands by itself.
+pub(super) struct Words {
+    pub(super) done: String,
+    pub(super) refused: String,
+    pub(super) note: Option<String>,
+}
 
 impl App {
     pub fn paste_sheet(&self) -> Option<&PasteSheet> {
@@ -50,20 +58,20 @@ impl App {
     }
 
     /// The current picture's edits, as the viewer shows them if it is open.
-    pub(super) fn copy_edits(&mut self) {
-        let id = self.current_asset();
-        let Some((id, asset)) = id.and_then(|id| Some((id, self.library.asset(id)?))) else {
-            return;
-        };
-        let raw = asset.primary().format().is_raw();
+    pub(super) fn current_edits(&self) -> Option<Copied> {
+        let id = self.current_asset()?;
+        let raw = self.library.asset(id)?.primary().format().is_raw();
         let edits = match self.viewer() {
             Some(viewer) => viewer.history().current().clone(),
-            None => match self.library.meta(id) {
-                Some(meta) => meta.edits.clone(),
-                None => return,
-            },
+            None => self.library.meta(id)?.edits.clone(),
         };
-        self.clipboard = Some(Copied { edits, raw });
+        Some(Copied { edits, raw })
+    }
+
+    pub(super) fn copy_edits(&mut self) {
+        if let Some(copied) = self.current_edits() {
+            self.clipboard = Some(copied);
+        }
     }
 
     pub(super) fn paste_edits(&mut self) -> Vec<Effect> {
@@ -134,13 +142,37 @@ impl App {
         self.paste(&edits, &PASTE, Some(source))
     }
 
-    /// Puts the chosen sections of `copied` onto every selected asset except `source`,
-    /// skipping what is locked and saying so.
+    /// Puts the chosen sections of `copied` onto every selected asset except `source`.
     fn paste(
         &mut self,
         copied: &EditParams,
         sections: &[bool; Section::ALL.len()],
         source: Option<AssetId>,
+    ) -> Vec<Effect> {
+        let onto = |before: &EditParams, _raw| {
+            let mut edits = before.clone();
+            for section in Section::ALL {
+                if sections[section as usize] {
+                    section.copy(copied, &mut edits);
+                }
+            }
+            edits
+        };
+        let words = Words {
+            done: "Edits pasted onto".into(),
+            refused: "Edits not pasted onto".into(),
+            note: None,
+        };
+        self.put(onto, source, words)
+    }
+
+    /// Gives every selected asset except `source` the edits that `change` makes of its own
+    /// and of whether it is a RAW, skipping what is locked and saying so.
+    pub(super) fn put(
+        &mut self,
+        change: impl Fn(&EditParams, bool) -> EditParams,
+        source: Option<AssetId>,
+        words: Words,
     ) -> Vec<Effect> {
         let mut effects = Vec::new();
         let mut locked: Vec<String> = Vec::new();
@@ -153,16 +185,11 @@ impl App {
                 locked.push(reason.to_owned());
                 continue;
             }
-            let Some(meta) = self.library.meta(id) else {
+            let Some((asset, meta)) = self.library.asset(id).zip(self.library.meta(id)) else {
                 continue;
             };
             let before = meta.edits.clone();
-            let mut edits = before.clone();
-            for section in Section::ALL {
-                if sections[section as usize] {
-                    section.copy(copied, &mut edits);
-                }
-            }
+            let edits = change(&before, asset.primary().format().is_raw());
             if edits != before {
                 pasted.push(Pasted {
                     id,
@@ -183,14 +210,14 @@ impl App {
         }
         let refused = locked.first().map(|reason| {
             let count = pictures(locked.len());
-            format!("Edits not pasted onto {count}: {reason}")
+            format!("{} {count}: {reason}", words.refused)
         });
-        let done = self.remember_paste(pasted);
+        let done = self.remember_paste(pasted, &words.done);
         let severity = match refused {
             Some(_) => Severity::Warning,
             None => Severity::Info,
         };
-        let words: Vec<String> = refused.into_iter().chain(done).collect();
+        let words: Vec<String> = refused.into_iter().chain(words.note).chain(done).collect();
         if !words.is_empty() {
             self.tell(severity, words.join(". "));
         }
@@ -199,7 +226,7 @@ impl App {
 
     /// Keeps `pasted` for Undo in the grid and says so. The viewer's own Undo covers a
     /// paste that changed only the picture it shows.
-    fn remember_paste(&mut self, pasted: Vec<Pasted>) -> Option<String> {
+    fn remember_paste(&mut self, pasted: Vec<Pasted>, done: &str) -> Option<String> {
         let viewing = self.viewer().map(|v| v.asset);
         if pasted.iter().all(|p| Some(p.id) == viewing) {
             return None;
@@ -209,7 +236,7 @@ impl App {
             _ => " in the grid",
         };
         let words = format!(
-            "Edits pasted onto {}. Press {}{place} to undo",
+            "{done} {}. Press {}{place} to undo",
             pictures(pasted.len()),
             keymap::chord(KeySpec::Char('z'), Mods::COMMAND),
         );

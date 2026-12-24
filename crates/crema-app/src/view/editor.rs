@@ -305,20 +305,27 @@ impl App {
             self.exposure_header(viewer),
             why,
             self.histogram(viewer),
-            button(
-                text(if viewer.auto_request.is_some() {
-                    "Auto…"
-                } else {
-                    "Auto"
-                })
-                .size(13)
+            row![
+                button(
+                    text(if viewer.auto_request.is_some() {
+                        "Auto…"
+                    } else {
+                        "Auto"
+                    })
+                    .size(13)
+                    .width(Fill)
+                    .center()
+                )
+                .on_press_maybe(self.can_auto(viewer).then_some(Message::Auto))
                 .width(Fill)
-                .center()
-            )
-            .on_press_maybe(self.can_auto(viewer).then_some(Message::Auto))
-            .width(Fill)
-            .padding([7, 12])
-            .style(style::primary),
+                .padding([7, 12])
+                .style(style::primary),
+                button(text("Presets…").size(13))
+                    .on_press(Message::Action(Action::Presets))
+                    .padding([7, 12])
+                    .style(style::secondary),
+            ]
+            .spacing(6),
         ]
         .spacing(8);
         let sections = Column::with_children(sections).spacing(3);

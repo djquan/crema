@@ -157,6 +157,8 @@ Run `crema-app --help` for the general steps. Organization steps are listed belo
 | `mask-drag:X:Y=X:Y/FRAMES` | Drag from one fraction of the picture on screen to another: a handle, or a brush stroke |
 | `spot:open`, `spot:close`, `spot:size=PERCENT`, `spot:circles=on\|off`, `spot:remove=N` | Open or close spot removal, set the size in percent of the long side, show the circles, or remove the Nth spot from zero |
 | `spot-drag:X:Y=X:Y/FRAMES` | Press and drag as `mask-drag` does: on a circle to move it, elsewhere to add a spot |
+| `preset:new`, `preset:name=NAME`, `preset:confirm`, `preset:apply=NAME`, `preset:rename=NAME`, `preset:delete=NAME` | Use the Presets sheet, which `key:shift+cmd+P` opens. Underscores stand for spaces |
+| `export:preset=NAME`, `export:preset=none` | Choose the preset for an export |
 | `edit:masks.N.exposure=VALUE` | Set a slider of the Nth mask |
 
 Script steps send the picture's messages themselves, so they cannot tell whether a mouse reaches it. The tests in `app/tests/screen.rs` press and move a mouse over the laid-out window. Add one there for any tool that takes the mouse on the picture.

@@ -27,6 +27,7 @@ mod editor;
 mod keywords;
 mod organization;
 mod people;
+mod presets;
 mod recovered;
 mod settings;
 mod sheet;
@@ -37,6 +38,7 @@ pub const HELP: &str = "help";
 pub const SEARCH: &str = "search";
 pub const ALBUM_SEARCH: &str = "album-search";
 pub const ALBUM_NAME: &str = "album-name";
+pub const PRESET_NAME: &str = "preset-name";
 
 /// Average advance of an 11 px label character, for shortening names that would not fit.
 const LABEL_CHAR_W: f32 = 6.3;
@@ -855,6 +857,7 @@ impl App {
                 ("Copy Edits", Action::CopyEdits, true),
                 ("Paste Edits", Action::PasteEdits, copied),
                 ("Paste Special…", Action::PasteSpecial, copied),
+                ("Presets…", Action::Presets, true),
             ],
             vec![
                 ("Add to Album…", Action::ChooseAlbum, albums),
@@ -932,6 +935,7 @@ impl App {
             Dialog::Export(sheet) => self.export_card(sheet),
             Dialog::Keywords(sheet) => self.keyword_card(sheet),
             Dialog::PasteSpecial(sheet) => self.paste_card(sheet),
+            Dialog::Presets(sheet) => self.preset_card(sheet),
             Dialog::Help => self.help_card(),
             Dialog::Settings => self.settings_card(),
             Dialog::Unsaved => self.unsaved_card(),

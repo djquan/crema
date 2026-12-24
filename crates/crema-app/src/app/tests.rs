@@ -2859,6 +2859,7 @@ mod lensing;
 mod masking;
 mod notices;
 mod pasting;
+mod presets;
 mod recognition;
 mod recovering;
 mod relocating;

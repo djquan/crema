@@ -8,9 +8,11 @@ use crema_core::{Asset, AssetId, AssetMeta};
 use crema_io::{Copyright, CopyrightError, Dpi, JpegQuality, KeptMetadata};
 use crema_library::{
     AfterExport, Border, BorderWidth, ExportDefaults, ExportItem, ExportKind, ExportSettings,
-    MetadataPolicy, NameFields, NamePattern, PatternError, Srgb8, UnknownSettings,
+    MetadataPolicy, NameFields, NamePattern, PatternError, Preset, Srgb8, UnknownSettings,
     default_export_folder, extension,
 };
+
+use crate::app::with_preset;
 
 /// A change to one field of the form.
 #[derive(Clone, Debug, PartialEq)]
@@ -51,6 +53,16 @@ pub struct ExportForm {
     pub after: AfterExport,
     /// Settings of a newer Crema the form knows nothing about, handed back as they came.
     pub unknown: UnknownSettings,
+}
+
+/// The name of a preset in the sheet's list, or none.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PresetChoice(pub Option<String>);
+
+impl fmt::Display for PresetChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0.as_deref().unwrap_or("None"))
+    }
 }
 
 /// Why the form cannot start an export.
@@ -235,6 +247,9 @@ pub struct ExportSheet {
     /// What the sheet exports: the selection when it opened, in grid order.
     pub ids: Vec<AssetId>,
     pub form: ExportForm,
+    /// The name of the preset put over each picture's edits in the files written, and only
+    /// there. Every sheet starts without one, so that none is applied by surprise.
+    pub preset: Option<String>,
     pub phase: Phase,
 }
 
@@ -243,23 +258,28 @@ impl ExportSheet {
         ExportSheet {
             ids,
             form: ExportForm::new(defaults),
+            preset: None,
             phase: Phase::Editing,
         }
     }
 }
 
 /// Each asset as the batch writes it: its primary file (the RAW of a pair) rendered with
-/// its edits, named by the pattern.
+/// its edits and `preset` over them, named by the pattern.
 pub fn items<'a>(
     assets: impl ExactSizeIterator<Item = (&'a Asset, &'a AssetMeta)>,
     defaults: &ExportDefaults,
+    preset: Option<&Preset>,
 ) -> Vec<ExportItem> {
     let count = assets.len();
     assets
         .enumerate()
         .map(|(i, (asset, meta))| ExportItem {
             source: asset.primary().path().to_path_buf(),
-            edits: meta.edits.clone(),
+            edits: match preset {
+                Some(preset) => with_preset(preset, &meta.edits, asset.primary().format().is_raw()),
+                None => meta.edits.clone(),
+            },
             stem: stem(asset, meta, i + 1, count, defaults),
             metadata: (defaults.metadata == MetadataPolicy::Keep).then(|| KeptMetadata {
                 camera: meta.camera.clone(),
@@ -412,7 +432,7 @@ mod tests {
             folder: Some(PathBuf::from("/exports")),
             ..ExportDefaults::default()
         };
-        let items = items(vec![(&asset, &meta); 12].into_iter(), &defaults);
+        let items = items(vec![(&asset, &meta); 12].into_iter(), &defaults, None);
         let first = format!("{}.jpg", items[0].stem);
         assert_eq!(first, "IMG_4002-01.jpg");
         assert_eq!(preview_name(&asset, &meta, 12, &defaults), first);

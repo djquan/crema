@@ -224,6 +224,8 @@ pub enum Action {
     PasteEdits,
     /// Opens Paste Special to pick which sections of the copied edits to paste.
     PasteSpecial,
+    /// Open the looks saved under a name.
+    Presets,
     /// Pastes the edits of the picture edited last, without copying first.
     PasteRecent,
     /// Shows the unedited picture while the key is held.
@@ -337,6 +339,7 @@ impl Action {
             Action::CopyEdits => "Copy edits".into(),
             Action::PasteEdits => "Paste edits".into(),
             Action::PasteSpecial => "Paste some sections of the edits".into(),
+            Action::Presets => "Presets".into(),
             Action::PasteRecent => "Paste the most recent edit".into(),
             Action::ShowOriginal => "Show original while held".into(),
             Action::Zoom(ZoomTo::Fit) => "Zoom to fit".into(),
@@ -509,6 +512,7 @@ pub const KEYMAP: &[Binding] = {
         bind(ch('c'), M::SHIFT_COMMAND, Browse, CopyEdits),
         bind(ch('v'), M::SHIFT_COMMAND, Browse, PasteEdits),
         bind(ch('v'), M::ALT_SHIFT_COMMAND, Browse, PasteSpecial),
+        bind(ch('p'), M::SHIFT_COMMAND, Browse, Presets),
         bind(ch('r'), M::SHIFT_COMMAND, Browse, PasteRecent),
         bind(ch('\\'), M::NONE, Viewer, ShowOriginal),
         bind(ch('0'), M::COMMAND, Viewer, Zoom(ZoomTo::Fit)),

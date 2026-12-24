@@ -27,6 +27,7 @@ fn dirs(base: &TempDir) -> Dirs {
 fn customized() -> Config {
     Config {
         organization: Default::default(),
+        presets: Default::default(),
         roots: vec![
             Root {
                 path: PathBuf::from("/photos/2026"),

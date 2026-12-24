@@ -17,8 +17,8 @@ use crema_core::cull::Verdict;
 use crema_core::{Flag, KeywordPath};
 
 use crate::app::{
-    AlbumEdit, App, Ask, CropEdit, KeywordEdit, MaskEdit, Message, Naming, Route, RuleFlag,
-    RuleRating, SpotEdit, Thumb, Who,
+    AlbumEdit, App, Ask, CropEdit, KeywordEdit, MaskEdit, Message, Naming, PresetEdit, Route,
+    RuleFlag, RuleRating, SpotEdit, Thumb, Who,
 };
 use crate::compare::Pane;
 use crate::crop::{Grip, Guides, Mapping, Preset};
@@ -105,6 +105,9 @@ pub enum Step {
     },
     Mask(MaskEdit),
     Spot(SpotEdit),
+    /// Something done in the Presets sheet, which `key:shift+cmd+P` opens, or its Save,
+    /// Rename, or Delete button.
+    Preset(Option<PresetEdit>),
     /// Presses at one fraction of the picture on screen, moves to the other over this many
     /// frames, lets go, waits for the full render, and logs the frame rate.
     /// `word` is the step's name.
@@ -178,6 +181,8 @@ pub enum ExportStep {
     /// Opens the sheet over the selection, as cmd+E does.
     Open,
     Edit(Vec<FormEdit>),
+    /// The preset by name, or none.
+    Preset(Option<String>),
     /// Starts the batch; fails the run if the form is invalid.
     Start,
     /// Answers the question a quit during an export asks.
@@ -392,6 +397,7 @@ fn parse_step(word: &str) -> Result<Step, String> {
         }
         "mask" => Step::Mask(mask_edit(word, arg)?),
         "spot" => Step::Spot(spot_edit(word, arg)?),
+        "preset" => Step::Preset(preset_edit(word, arg)?),
         "mask-drag" | "spot-drag" => {
             let bad = || format!("{word}: expected X:Y=X:Y/FRAMES");
             let (from, rest) = arg.split_once('=').ok_or_else(bad)?;
@@ -469,7 +475,38 @@ fn spot_edit(word: &str, arg: &str) -> Result<SpotEdit, String> {
     })
 }
 
-/// `open`, `start`, or `FIELD=VALUE` for `format` (jpeg, png, tiff), `quality`, `size`
+/// `new`, `confirm`, or `name`, `apply`, `rename`, or `delete` with a name whose spaces are
+/// underscores.
+fn preset_edit(word: &str, arg: &str) -> Result<Option<PresetEdit>, String> {
+    let (step, name) = arg.split_once('=').unwrap_or((arg, ""));
+    let name = name.replace('_', " ");
+    Ok(Some(match step {
+        "confirm" if name.is_empty() => return Ok(None),
+        "new" if name.is_empty() => PresetEdit::New,
+        "name" => PresetEdit::Name(name),
+        "apply" => PresetEdit::Apply(name),
+        "rename" => PresetEdit::Rename(name),
+        "delete" => PresetEdit::Delete(name),
+        _ => return Err(format!("{word}: unknown preset step")),
+    }))
+}
+
+fn preset(app: &App, edit: Option<PresetEdit>) -> Vec<Op> {
+    if app.preset_sheet().is_none() {
+        return vec![Op::Fail("preset: the sheet is not open".into())];
+    }
+    let Some(edit) = edit else {
+        return vec![Op::Dispatch(Message::Action(Action::Confirm))];
+    };
+    if let PresetEdit::Apply(name) | PresetEdit::Rename(name) | PresetEdit::Delete(name) = &edit
+        && app.config.presets.get(name).is_none()
+    {
+        return vec![Op::Fail(format!("preset: there is no preset {name}"))];
+    }
+    vec![Op::Dispatch(Message::Preset(edit))]
+}
+
+/// `open`, `start`, `preset=NAME` (or none), or `FIELD=VALUE` for `format` (jpeg, png, tiff), `quality`, `size`
 /// (none or pixels), `border` (none or a percent), `border-color` (black, white, gray, or
 /// `#rrggbb`), `dpi`, `metadata` (keep, strip), `copyright` (one word; empty for none),
 /// `folder`, `name`, and `after` (none, reveal).
@@ -490,6 +527,8 @@ fn export_step(word: &str, arg: &str) -> Result<ExportStep, String> {
     };
     let one = |edit| Ok(ExportStep::Edit(vec![edit]));
     match (field, value) {
+        ("preset", "none") => Ok(ExportStep::Preset(None)),
+        ("preset", _) => Ok(ExportStep::Preset(Some(value.replace('_', " ")))),
         ("format", "jpeg") => one(FormEdit::Kind(ExportKind::Jpeg)),
         ("format", "png") => one(FormEdit::Kind(ExportKind::Png)),
         ("format", "tiff") => one(FormEdit::Kind(ExportKind::Tiff16)),
@@ -831,6 +870,7 @@ impl Script {
             Step::CropDrag { grip, frames } => return self.crop_drag(app, now, grip, frames),
             Step::Mask(edit) => vec![Op::Dispatch(Message::Mask(edit))],
             Step::Spot(edit) => vec![Op::Dispatch(Message::Spot(edit))],
+            Step::Preset(edit) => preset(app, edit),
             Step::ToolDrag {
                 word,
                 from,
@@ -1241,13 +1281,17 @@ fn export(app: &App, step: ExportStep) -> Vec<Op> {
         }
         ExportStep::Keep => vec![Op::Dispatch(Message::KeepExporting)],
         ExportStep::StopAndQuit => vec![Op::Dispatch(Message::StopExportAndQuit)],
-        ExportStep::Edit(_) | ExportStep::Start if sheet.is_none() => {
+        ExportStep::Edit(_) | ExportStep::Preset(_) | ExportStep::Start if sheet.is_none() => {
             vec![Op::Fail("export: the sheet is not open".into())]
         }
         ExportStep::Edit(edits) => edits
             .into_iter()
             .map(|edit| Op::Dispatch(Message::ExportForm(edit)))
             .collect(),
+        ExportStep::Preset(name) => match name.as_deref().map(|n| app.config.presets.get(n)) {
+            Some(None) => vec![Op::Fail("export:preset: there is no such preset".into())],
+            _ => vec![Op::Dispatch(Message::ExportPreset(name))],
+        },
         ExportStep::Start => match sheet.map(|s| s.form.validate()) {
             Some(Err(e)) => vec![Op::Fail(format!("export:start: {e}"))],
             _ => vec![Op::Dispatch(Message::Action(Action::Confirm))],
@@ -1841,6 +1885,22 @@ mod tests {
     }
 
     #[test]
+    fn parses_preset_steps() {
+        assert_eq!(
+            parse("preset:new preset:name=Warm_film preset:confirm preset:apply=Warm_film export:preset=A_b export:preset=none")
+                .unwrap(),
+            [
+                Step::Preset(Some(PresetEdit::New)),
+                Step::Preset(Some(PresetEdit::Name("Warm film".into()))),
+                Step::Preset(None),
+                Step::Preset(Some(PresetEdit::Apply("Warm film".into()))),
+                Step::Export(ExportStep::Preset(Some("A b".into()))),
+                Step::Export(ExportStep::Preset(None)),
+            ]
+        );
+    }
+
+    #[test]
     fn parses_spot_steps() {
         assert_eq!(
             parse("spot:open spot:size=2.5 spot:circles=off spot:remove=1 spot:close spot-drag:0.1:0.2=0.3:0.4/9")
@@ -1883,6 +1943,7 @@ mod tests {
         );
         for bad in [
             "spot:add",
+            "preset:open",
             "spot:size=big",
             "spot-drag:0.1:0.2/3",
             "mask:add=lasso",

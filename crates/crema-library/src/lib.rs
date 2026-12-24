@@ -12,6 +12,7 @@ mod models;
 mod organization;
 mod people;
 mod pool;
+mod presets;
 mod private_dir;
 mod readings;
 mod recognition;
@@ -41,6 +42,7 @@ pub use people::{Being, People, PeopleError, Person, PersonId, Spot};
 pub use pool::{
     JobPanicked, PoolResults, PriorityPool, Work, caught, panic_message, thumb_workers,
 };
+pub use presets::{Preset, PresetError, PresetSections, Presets};
 pub use recognition::{
     Cast, EyesError, Index, Known, Progress, Stranger, cut_out, look_through, open_eyes, photos,
     unseen,

@@ -819,3 +819,29 @@ fn spots_no_render_uses_are_counted_and_drawn_around() {
     assert!(words.contains("Spots are switched off here"), "{words}");
     screen.paint();
 }
+
+#[test]
+fn a_look_is_saved_and_applied_with_the_mouse() {
+    let mut h = Harness::fixtures();
+    h.view("P8020007.ORF");
+    h.send(Message::SetKnob(Knob::Exposure, 0.5));
+    h.send(Message::SlideReleased);
+    let mut screen = Screen::new(h.app);
+    screen.click("Presets…");
+    screen.click("Save Current Edits…");
+    screen.send(Message::Preset(PresetEdit::Name("Mine".into())));
+    screen.click("Save");
+    assert!(screen.texts().iter().any(|t| t == "Mine"));
+    screen.send(Message::Action(Action::Cancel));
+    screen.send(Message::ResetAll);
+    screen.click("Presets…");
+    screen.click("Mine");
+    assert_eq!(screen.app.dialog, None);
+    let viewer = screen.app.viewer().unwrap();
+    assert_eq!(viewer.history().current().tone.params.exposure_ev, 0.5);
+    screen.click("Presets…");
+    screen.click("Delete");
+    screen.paint();
+    screen.click("Delete");
+    assert!(screen.app.config.presets.is_empty());
+}

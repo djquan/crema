@@ -58,6 +58,7 @@ mod organization;
 pub(crate) use organization::AlbumUndo;
 pub use organization::{AlbumEdit, AlbumSheet, RuleFlag, RuleRating};
 mod pasting;
+mod presets;
 mod recognition;
 pub mod recovering;
 pub use recognition::{
@@ -76,6 +77,7 @@ mod viewing;
 
 pub use keywording::{KEYWORD_FIELD, KeywordEdit, KeywordSheet};
 pub use pasting::{Copied, PasteSheet};
+pub use presets::{PresetEdit, PresetSheet, with_preset};
 pub use saving::{Quit, Saves};
 
 pub const SIDEBAR_W: f32 = 200.0;
@@ -136,6 +138,7 @@ pub enum Dialog {
     Keywords(Box<KeywordSheet>),
     /// Paste Special: pick the sections to paste.
     PasteSpecial(Box<PasteSheet>),
+    Presets(Box<PresetSheet>),
     /// The keyboard help overlay.
     Help,
     Settings,
@@ -453,6 +456,7 @@ pub enum Message {
     Keyword(KeywordEdit),
     /// Checks or unchecks a section in Paste Special.
     PasteSection(Section),
+    Preset(PresetEdit),
     ThumbSize(u32),
     SelectFolder(usize),
     ToggleSubfolders(usize),
@@ -578,6 +582,8 @@ pub enum Message {
     PanePointer(Pane, Pointer),
     Before(bool),
     ExportForm(FormEdit),
+    /// The preset the Export sheet puts over the edits, by name.
+    ExportPreset(Option<String>),
     /// One file of an export batch finished.
     Exported {
         batch: u64,
@@ -1475,6 +1481,7 @@ impl App {
             }
             Message::ClearFilter => self.clear_filter(),
             Message::Keyword(edit) => self.update_keywords(edit),
+            Message::Preset(edit) => self.update_presets(edit),
             Message::PasteSection(section) => {
                 self.toggle_paste_section(section);
                 Vec::new()
@@ -1561,6 +1568,7 @@ impl App {
                 effects
             }
             message @ (Message::ExportForm(_)
+            | Message::ExportPreset(_)
             | Message::Exported { .. }
             | Message::ExportDone { .. }) => self.update_export(message),
             message @ (Message::ScaleFactor(_)
@@ -2476,7 +2484,7 @@ impl App {
             Some(Dialog::Trash(ids)) => ids.clone(),
             Some(Dialog::Keywords(sheet)) => sheet.ids.clone(),
             Some(Dialog::Export(sheet)) if sheet.phase == Phase::Editing => sheet.ids.clone(),
-            Some(Dialog::PasteSpecial(_)) => self.targets(),
+            Some(Dialog::PasteSpecial(_) | Dialog::Presets(_)) => self.targets(),
             _ => Vec::new(),
         };
         for &(old, new) in &heirs {
@@ -2573,6 +2581,7 @@ impl App {
                 Some(Dialog::Export(sheet)) => self.confirm_export(sheet),
                 Some(Dialog::Keywords(sheet)) => self.close_keyword_sheet(*sheet, true),
                 Some(Dialog::PasteSpecial(sheet)) => self.confirm_paste_special(*sheet),
+                Some(Dialog::Presets(sheet)) => self.confirm_presets(*sheet),
                 Some(Dialog::Unsaved) => self.retry_now(),
                 Some(Dialog::SettingsUnsaved) => self.exit(),
                 Some(Dialog::Album(sheet)) => self.confirm_album(*sheet),
@@ -2599,6 +2608,7 @@ impl App {
             Action::Cancel => match self.dialog.take() {
                 Some(Dialog::Export(sheet)) => self.cancel_export(sheet),
                 Some(Dialog::Keywords(sheet)) => self.close_keyword_sheet(*sheet, false),
+                Some(Dialog::Presets(sheet)) => self.cancel_presets(*sheet),
                 Some(Dialog::Unsaved | Dialog::SettingsUnsaved) => self.stay(),
                 Some(
                     Dialog::Trash(_)
@@ -2650,6 +2660,7 @@ impl App {
             }
             Action::PasteEdits => self.paste_edits(),
             Action::PasteSpecial => self.open_paste_special(),
+            Action::Presets => self.open_presets(),
             Action::PasteRecent => self.paste_recent(),
             Action::ShowOriginal => self.update_viewer(Message::Before(true)),
             Action::Zoom(to) if self.compare().is_some() => self.compare_zoom(to),

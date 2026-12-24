@@ -21,9 +21,9 @@ Spot removal
 
 Presets
 
-- [ ] Save the edits of a picture under a name, choosing the sections. Apply to one picture or a selection, in one Undo step. Rename and delete.
-- [ ] A preset file from a newer Crema, or a damaged one, is kept and named, never overwritten.
-- [ ] Export can apply one without changing the sidecars.
+- [x] Save the edits of a picture under a name, choosing the sections. Apply to one picture or a selection, in one Undo step. Rename and delete.
+- [x] A preset file from a newer Crema, or a damaged one, is kept and named, never overwritten.
+- [x] Export can apply one without changing the sidecars.
 
 Subject and sky
 

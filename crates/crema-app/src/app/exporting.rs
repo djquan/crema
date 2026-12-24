@@ -48,7 +48,9 @@ impl App {
                     .iter()
                     .filter_map(|&id| library.asset(id).zip(library.meta(id)))
                     .collect();
-                let items = export::items(assets.into_iter(), &defaults);
+                let preset = sheet.preset.as_deref();
+                let preset = preset.and_then(|name| self.config.presets.get(name));
+                let items = export::items(assets.into_iter(), &defaults, preset);
                 self.next_batch += 1;
                 let batch = self.next_batch;
                 self.exporting.insert(batch);
@@ -163,6 +165,12 @@ impl App {
             Message::ExportForm(edit) => {
                 if sheet.phase == Phase::Editing {
                     sheet.form.edit(edit);
+                }
+                Vec::new()
+            }
+            Message::ExportPreset(name) => {
+                if sheet.phase == Phase::Editing {
+                    sheet.preset = name;
                 }
                 Vec::new()
             }

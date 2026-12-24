@@ -10,7 +10,7 @@ use iced::widget::{
 use iced::{Alignment, Element, Fill};
 
 use crate::app::{App, Message, Quit};
-use crate::export::{self, BorderColor, ExportSheet, FormEdit, Phase, Progress};
+use crate::export::{self, BorderColor, ExportSheet, FormEdit, Phase, PresetChoice, Progress};
 use crate::keymap::{self, Action, HelpSection};
 use crate::style;
 
@@ -215,8 +215,24 @@ impl App {
             .on_press_maybe(valid.is_ok().then_some(Message::Action(Action::Confirm)))
             .padding([5, 14])
             .style(style::primary);
+        let names = self.config.presets.iter().map(|p| Some(p.name.clone()));
+        let presets: Vec<_> = std::iter::once(None)
+            .chain(names)
+            .map(PresetChoice)
+            .collect();
+        let chosen = PresetChoice(sheet.preset.clone());
+        let preset = column![
+            pick_list(presets, Some(chosen), |choice| Message::ExportPreset(
+                choice.0
+            ))
+            .text_size(12)
+            .padding([3, 8]),
+            muted("Put over each photo's edits in the exported files only"),
+        ]
+        .spacing(4);
         column![
             text(format!("Export {count} {noun}")).size(15),
+            field("Preset", preset.into()),
             field("Format", format),
             field("Quality", quality),
             field("Size", size.into()),
