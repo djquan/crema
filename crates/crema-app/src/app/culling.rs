@@ -45,6 +45,7 @@ pub struct Group {
 /// not in it, so none is rejected that the person had not seen there.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Asked {
+    ticket: u64,
     pub(super) id: AssetId,
     others: Vec<(AssetId, bool)>,
 }
@@ -593,8 +594,10 @@ impl App {
             return Vec::new();
         };
         let group = &self.culling.groups[group];
+        self.next_ticket += 1;
+        let ticket = self.next_ticket;
         let check = Effect::CheckPick {
-            id,
+            ticket,
             asset: asset.clone(),
             file,
             sources: group.sources.clone(),
@@ -604,7 +607,8 @@ impl App {
             .filter(|&(&frame, _)| frame != id)
             .map(|(&frame, mark)| (frame, !matches!(mark, Mark::Left(_))))
             .collect();
-        self.changes.push(Change::Asked(Asked { id, others }));
+        self.changes
+            .push(Change::Asked(Asked { ticket, id, others }));
         vec![check]
     }
 
@@ -632,8 +636,12 @@ impl App {
     }
 
     /// The disk's word on a suggestion taken, unless it was taken back meanwhile.
-    pub(super) fn pick_checked(&mut self, id: AssetId, result: Result<(), String>) -> Vec<Effect> {
-        let Some(at) = self.asked(id) else {
+    pub(super) fn pick_checked(&mut self, ticket: u64, result: Result<(), String>) -> Vec<Effect> {
+        let Some(at) = self
+            .changes
+            .iter()
+            .position(|change| matches!(change, Change::Asked(asked) if asked.ticket == ticket))
+        else {
             return Vec::new();
         };
         let Change::Asked(asked) = self.changes.remove(at) else {
@@ -650,7 +658,7 @@ impl App {
     /// Picks the suggested frame and rejects the others that are free to be, as the one change
     /// at `at` in the history. Frames with a flag or a rating stay as the person marked them,
     /// and frames that could not be judged are left to be looked at.
-    fn pick_asked(&mut self, at: usize, Asked { id, others }: Asked) -> Vec<Effect> {
+    fn pick_asked(&mut self, at: usize, Asked { id, others, .. }: Asked) -> Vec<Effect> {
         match self.library.meta(id).map(|meta| meta.flag) {
             None => {
                 return self.refuse_suggestion(

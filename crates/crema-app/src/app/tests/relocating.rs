@@ -2899,7 +2899,12 @@ fn moving_story(seed: u64) -> (usize, usize) {
             saved += 1;
             continue;
         }
-        let its = |k: &&Kept| whose.iter().any(|(f, b)| *b == bytes && k.is_of(*f));
+        let key = crema_library::PhotoKey::of(place).unwrap();
+        let its = |k: &&Kept| {
+            whose
+                .iter()
+                .any(|(f, b)| *b == bytes && k.matches_photo(*f, Some(key)))
+        };
         let is_kept = found
             .iter()
             .filter(its)

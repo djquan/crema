@@ -9,7 +9,7 @@ use std::time::Duration;
 use crema_core::{Asset, AssetId};
 use crema_io::FileStamp;
 use crema_io::xmp::SidecarChange;
-use crema_library::{Current, Kept, Note, Verdict};
+use crema_library::{Current, Kept, Note, PhotoKey, Verdict};
 
 use super::{App, Dialog, Effect, Notice, Quit, Reread, Route, Severity, thousands};
 use crate::journaler::Heard;
@@ -28,7 +28,7 @@ pub struct Recovering {
     /// The journal was read.
     read: bool,
     /// What was changed before that, by path, and to which file if that is known.
-    early: HashMap<PathBuf, Vec<(FileStamp, SidecarChange)>>,
+    early: HashMap<PathBuf, Vec<(FileStamp, Option<PhotoKey>, SidecarChange)>>,
     /// The number of the newest look.
     looks: u64,
     /// While a timer runs for the looks up to this one.
@@ -216,8 +216,8 @@ impl Recovering {
         for kept in kept {
             let id = kept.id;
             let changes: Vec<&SidecarChange> = (early.get(&kept.photo).into_iter().flatten())
-                .filter(|(file, _)| kept.is_of(*file))
-                .map(|(_, change)| change)
+                .filter(|(file, key, _)| kept.matches_photo(*file, *key))
+                .map(|(_, _, change)| change)
                 .collect();
             self.add(kept, false);
             for change in changes {
@@ -264,20 +264,21 @@ impl Recovering {
         &mut self,
         asset: &Asset,
         file: FileStamp,
+        key: Option<PhotoKey>,
         change: &SidecarChange,
     ) -> Vec<Note> {
         if !self.read {
             let at = asset.primary().path().to_path_buf();
             let early = self.early.entry(at).or_default();
             match early.last_mut() {
-                Some((last, all)) if *last == file => {
+                Some((last, _, all)) if *last == file => {
                     *all = std::mem::take(all).then(change.clone());
                 }
-                _ => early.push((file, change.clone())),
+                _ => early.push((file, key, change.clone())),
             }
         }
         let mut notes = Vec::new();
-        for id in self.waiting_for(asset, file) {
+        for id in self.waiting_for(asset, file, key) {
             notes.extend(self.overtake_one(id, change));
         }
         notes
@@ -286,10 +287,10 @@ impl Recovering {
     /// The changes that wait for `asset`, which is `file`, and not for another photo of its
     /// name. Of a pair only the main file is known, so what waits for the other one stays, and
     /// is never used without asking.
-    fn waiting_for(&self, asset: &Asset, file: FileStamp) -> Vec<u64> {
+    fn waiting_for(&self, asset: &Asset, file: FileStamp, key: Option<PhotoKey>) -> Vec<u64> {
         let is_its = |id: &&u64| {
             let entry = self.entries.get(id);
-            entry.is_some_and(|entry| entry.kept.is_of(file))
+            entry.is_some_and(|entry| entry.kept.matches_photo(file, key))
         };
         (self.by_photo.get(asset.primary().path()).into_iter())
             .flatten()
@@ -300,14 +301,24 @@ impl Recovering {
 
     /// What waits for the photo at `from` waits for it at `to` now. `known` is what its file
     /// was. What waits for another photo of that name stays.
-    pub(super) fn follow(&mut self, from: &Path, to: &Path, known: &[FileStamp]) -> Vec<Note> {
+    pub(super) fn follow(
+        &mut self,
+        from: &Path,
+        to: &Path,
+        known: &[FileStamp],
+        key: Option<PhotoKey>,
+    ) -> Vec<Note> {
         let mut notes = Vec::new();
         let (its, others): (Vec<u64>, Vec<u64>) = (self.by_photo.remove(from))
             .unwrap_or_default()
             .into_iter()
             .partition(|id| {
                 let entry = self.entries.get(id);
-                entry.is_some_and(|entry| known.iter().any(|&file| entry.kept.is_of(file)))
+                entry.is_some_and(|entry| {
+                    known
+                        .iter()
+                        .any(|&file| entry.kept.matches_photo(file, key))
+                })
             });
         if !others.is_empty() {
             self.by_photo.insert(from.to_path_buf(), others);
@@ -659,7 +670,7 @@ impl App {
                 asset,
                 Reread {
                     id: asset,
-                    sidecar_mtime,
+                    sidecar: Some(crema_io::xmp::SidecarStamp::Unverified(sidecar_mtime)),
                     edits_lock: sidecar.edits_lock(),
                     rating: sidecar.rating,
                     flag: sidecar.flag,
@@ -701,7 +712,10 @@ impl App {
             let (Some(asset), Some(file)) = (self.library.asset(id), self.library.file(id)) else {
                 continue;
             };
-            for id in self.recovering.waiting_for(asset, file) {
+            for id in self
+                .recovering
+                .waiting_for(asset, file, self.library.photo_key(id))
+            {
                 self.recovering.entries.remove(&id);
                 self.saves.settle(id);
             }

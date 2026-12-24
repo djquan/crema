@@ -388,7 +388,7 @@ pub fn export(
     };
     let dir = dest.parent().unwrap_or(Path::new("."));
     let mut temp = ExportTemp::new(dir).map_err(error)?;
-    encode_to(temp.file(), img, format, tags)?;
+    encode_to(&mut temp, img, format, tags)?;
     temp.publish(dest).map_err(error)
 }
 

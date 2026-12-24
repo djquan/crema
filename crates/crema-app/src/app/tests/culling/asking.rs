@@ -3,7 +3,7 @@
 
 use super::*;
 
-type Check = (AssetId, Asset, FileStamp, Vec<crema_library::BurstSource>);
+type Check = (u64, Asset, FileStamp, Vec<crema_library::BurstSource>);
 
 /// Presses `chord`, and gives the questions to the disk back instead of answering them.
 fn held(h: &mut Harness, chord: &str) -> Vec<Check> {
@@ -13,11 +13,11 @@ fn held(h: &mut Harness, chord: &str) -> Vec<Check> {
     for effect in h.app.update(Message::Key(key, mods)) {
         match effect {
             Effect::CheckPick {
-                id,
+                ticket,
                 asset,
                 file,
                 sources,
-            } => asked.push((id, asset, file, sources)),
+            } => asked.push((ticket, asset, file, sources)),
             effect => rest.push(effect),
         }
     }
@@ -26,9 +26,9 @@ fn held(h: &mut Harness, chord: &str) -> Vec<Check> {
 }
 
 fn answer(h: &mut Harness, asked: &[Check]) {
-    for (id, asset, file, sources) in asked {
+    for (ticket, asset, file, sources) in asked {
         h.send(Message::PickChecked {
-            id: *id,
+            ticket: *ticket,
             result: disk::check_pick(asset, *file, sources),
         });
     }
@@ -266,4 +266,34 @@ fn no_order_of_keys_and_answers_changes_a_mark_given_by_hand() {
         }
     }
     assert!(answered > 200, "{answered} answers");
+}
+
+#[test]
+fn undo_then_accept_again_needs_the_second_disk_reply() {
+    let mut s = paired_shoot();
+    let first = held(&mut s.h, "a");
+    assert_eq!(first.len(), 1);
+    let (ticket, asset, file, sources) = &first[0];
+    let result = disk::check_pick(asset, *file, sources);
+    assert!(result.is_ok());
+    s.h.key("cmd+z");
+    assert_eq!(s.h.app.picks_asked(), 0);
+    let jpeg = s.h.path("2.jpg");
+    shoot::scene(12).save(&jpeg).unwrap();
+    let second = held(&mut s.h, "a");
+    assert_eq!(second.len(), 1);
+    let (_, asset, file, sources) = &second[0];
+    assert!(disk::check_pick(asset, *file, sources).is_err());
+    s.h.send(Message::PickChecked {
+        ticket: *ticket,
+        result,
+    });
+    answer(&mut s.h, &second);
+    let flags = flags_in(&s.h);
+    s.h.flush_writes();
+    for name in ["1.dng", "2.dng"] {
+        let asset = crema_library::asset_of(&s.h.path(name)).unwrap().unwrap();
+        assert_eq!(xmp::read(&asset).unwrap().flag, Flag::None);
+    }
+    assert_eq!(flags, [Flag::None; 2]);
 }

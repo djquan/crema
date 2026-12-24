@@ -2028,6 +2028,7 @@ struct Turns {
     here: usize,
     /// Every file each photo has been.
     files: Vec<(FileStamp, usize)>,
+    keys: [crema_library::PhotoKey; 3],
     /// Answers of rereads arrive later, in any order.
     late: bool,
     touched: u64,
@@ -2061,6 +2062,9 @@ impl Turns {
             file.set_modified(time).unwrap();
             FileStamp::read(&path).unwrap()
         });
+        let keys = std::array::from_fn(|n| {
+            crema_library::PhotoKey::of(&away.path().join(format!("{n}.jpg"))).unwrap()
+        });
         fs::rename(away.path().join("0.jpg"), dir.path().join("a.jpg")).unwrap();
         let mut h = Harness::open(dir);
         h.looks = Some(Vec::new());
@@ -2069,6 +2073,7 @@ impl Turns {
             h,
             away,
             here: 0,
+            keys,
             files: files.into_iter().enumerate().map(|(n, f)| (f, n)).collect(),
             late,
             touched: 0,
@@ -2477,7 +2482,11 @@ impl Turns {
         drop(journal);
         let found = open_journal(data.path()).found;
         for (n, told) in self.told.iter().enumerate() {
-            let of = |kept: &&Kept| files.iter().any(|&(f, m)| m == n && kept.is_of(f));
+            let of = |kept: &&Kept| {
+                files
+                    .iter()
+                    .any(|&(f, m)| m == n && kept.matches_photo(f, Some(self.keys[n])))
+            };
             let has = |is: &dyn Fn(&Kept) -> bool| found.iter().filter(of).any(is);
             let last = |s: &Story<u8>| *s.decided.last().unwrap();
             assert!(
@@ -2591,4 +2600,181 @@ fn no_order_of_events_gives_a_photo_what_is_not_its_own_or_loses_what_was_decide
         saved > 1000 && asked > 100 && behind > 500 && trashed > 50 && undone > 50,
         "{saved} saved, {asked} asked, {behind} behind, {trashed} trashed, {undone} undone"
     );
+}
+
+#[test]
+fn recovery_does_not_apply_edits_to_a_rewritten_tiff() {
+    let dir = TempDir::new("middle");
+    let name = "portrait.tif";
+    let path = dir.path().join(name);
+    let mut image = image::RgbImage::new(512, 512);
+    image.save(&path).unwrap();
+    let mut h = Harness::open(dir);
+    let stamp = FileStamp::read(&path).unwrap();
+    let key = crema_library::PhotoKey::of(&path).unwrap();
+    h.send(Message::CellPressed(h.id(name)));
+    h.key("5");
+    assert_eq!(h.writes.len(), 1);
+    std::thread::sleep(Duration::from_millis(30));
+    for y in 64..448 {
+        for x in 0..512 {
+            image.put_pixel(x, y, image::Rgb([255, 0, 0]));
+        }
+    }
+    image.save(&path).unwrap();
+    fs::File::open(&path)
+        .unwrap()
+        .set_modified(stamp.modified)
+        .unwrap();
+    let current = FileStamp::read(&path).unwrap();
+    assert!(stamp.same_file(current));
+    assert_ne!(stamp.changed, current.changed);
+    assert_eq!(key, crema_library::PhotoKey::of(&path).unwrap());
+    assert_eq!(
+        image::open(&path).unwrap().to_rgb8().get_pixel(256, 256).0,
+        [255, 0, 0]
+    );
+    let mut h = h.crash();
+    h.flush_writes();
+    assert_eq!(on_disk(&h, name).rating.stars(), 0);
+    assert_eq!(what_waits(&h), ["Rating"]);
+}
+
+#[test]
+fn a_new_rating_keeps_a_different_photos_recovery_before_startup_finishes() {
+    distinct_recovery(true);
+}
+
+#[test]
+fn a_new_rating_keeps_a_different_photos_recovery_after_startup() {
+    distinct_recovery(false);
+}
+
+fn distinct_recovery(early: bool) {
+    let h = rated(&["a.jpg"], "4");
+    let path = h.path("a.jpg");
+    let stamp = FileStamp::read(&path).unwrap();
+    let key = crema_library::PhotoKey::of(&path).unwrap();
+    std::thread::sleep(Duration::from_millis(30));
+    for n in 0..=255 {
+        let image = image::RgbImage::from_pixel(8, 8, image::Rgb([n, 90, 100]));
+        image.save(&path).unwrap();
+        if n != 80 && fs::metadata(&path).unwrap().len() == stamp.size {
+            break;
+        }
+    }
+    fs::File::open(&path)
+        .unwrap()
+        .set_modified(stamp.modified)
+        .unwrap();
+    let after = FileStamp::read(&path).unwrap();
+    assert_eq!(
+        (stamp.size, stamp.inode, stamp.modified),
+        (after.size, after.inode, after.modified)
+    );
+    assert_ne!(stamp.changed, after.changed);
+    assert_ne!(key, crema_library::PhotoKey::of(&path).unwrap());
+    let Harness {
+        dir, data, journal, ..
+    } = h;
+    drop(journal);
+    let (mut h, found) = Harness::begin(dir, data, None);
+    assert_eq!(found.len(), 1);
+    if early {
+        rate(&mut h, "2");
+        h.send(Message::Journal(journaler::Heard::Found(found)));
+    } else {
+        h.send(Message::Journal(journaler::Heard::Found(found)));
+        assert_eq!(what_waits(&h), ["Rating"]);
+        h.key("Escape");
+        assert!(h.app.dialog.is_none());
+        rate(&mut h, "2");
+    }
+    assert_eq!(on_disk(&h, "a.jpg").rating.stars(), 2);
+    assert_eq!(what_waits(&h), ["Rating"]);
+    assert_eq!(journaled(h), 1);
+}
+
+#[test]
+fn a_legacy_sidecar_change_is_visible_on_focus() {
+    let mut h = Harness::generated(&["a.jpg"]);
+    let asset = crema_library::asset_of(&h.path("a.jpg")).unwrap().unwrap();
+    let legacy = asset.old_sidecar_path().unwrap();
+    let doc = |n| {
+        format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="{n}"/></rdf:RDF></x:xmpmeta>"#
+        )
+    };
+    fs::write(&legacy, doc(2)).unwrap();
+    h.send(Message::Refresh);
+    assert_eq!(h.meta("a.jpg").rating.stars(), 2);
+    std::thread::sleep(Duration::from_millis(30));
+    fs::write(&legacy, doc(5)).unwrap();
+    assert_eq!(xmp::read(&asset).unwrap().rating.stars(), 5);
+    h.send(Message::WindowFocused);
+    assert_eq!(h.meta("a.jpg").rating.stars(), 5);
+    fs::write(asset.sidecar_path(), b"  ").unwrap();
+    h.send(Message::Refresh);
+    assert_eq!(h.meta("a.jpg").rating.stars(), 5);
+    fs::write(&legacy, doc(3)).unwrap();
+    h.send(Message::WindowFocused);
+    assert_eq!(h.meta("a.jpg").rating.stars(), 3);
+}
+
+fn overlapping_focus_checks(reverse: bool) {
+    let mut h = Harness::generated(&["a.jpg"]);
+    h.rereads = Some(Vec::new());
+    elsewhere(&h, "a.jpg", stars(2));
+    h.send(Message::WindowFocused);
+    std::thread::sleep(Duration::from_millis(30));
+    elsewhere(&h, "a.jpg", stars(5));
+    h.send(Message::WindowFocused);
+    let replies = h.rereads.as_mut().unwrap();
+    assert_eq!(replies.len(), 2);
+    if reverse {
+        replies.reverse();
+    }
+    h.answer_rereads();
+    assert_eq!(h.meta("a.jpg").rating.stars(), 5);
+}
+
+#[test]
+fn newer_focus_check_arrives_first() {
+    overlapping_focus_checks(true);
+}
+
+#[test]
+fn newer_focus_check_arrives_last() {
+    overlapping_focus_checks(false);
+}
+
+#[test]
+fn a_replaced_sidecar_is_visible_when_sync_preserves_its_timestamp() {
+    let mut h = Harness::generated(&["a.jpg"]);
+    elsewhere(&h, "a.jpg", stars(2));
+    h.send(Message::Refresh);
+    assert_eq!(h.meta("a.jpg").rating.stars(), 2);
+    let side = h.path("a.jpg.xmp");
+    let before = FileStamp::read(&side).unwrap();
+    elsewhere(&h, "a.jpg", stars(5));
+    fs::File::open(&side)
+        .unwrap()
+        .set_modified(before.modified)
+        .unwrap();
+    assert_ne!(before.inode, FileStamp::read(&side).unwrap().inode);
+    assert_eq!(on_disk(&h, "a.jpg").rating.stars(), 5);
+    h.send(Message::WindowFocused);
+    assert_eq!(h.meta("a.jpg").rating.stars(), 5);
+}
+
+#[test]
+fn removing_a_broken_sidecar_clears_the_warning_on_focus() {
+    let mut h = Harness::generated(&["a.jpg"]);
+    let side = h.path("a.jpg.xmp");
+    fs::write(&side, b"<broken").unwrap();
+    h.send(Message::WindowFocused);
+    assert!(h.app.unknown_metadata.contains(&h.id("a.jpg")));
+    fs::remove_file(side).unwrap();
+    h.send(Message::WindowFocused);
+    assert!(!h.app.unknown_metadata.contains(&h.id("a.jpg")));
 }

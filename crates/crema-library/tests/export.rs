@@ -1134,3 +1134,61 @@ fn a_replacement_with_the_same_size_and_time_is_not_exported() {
     assert!(failures[0].contains("source.jpg"), "{failures:?}");
     assert!(!settings.folder.exists());
 }
+
+#[test]
+fn an_export_changed_in_place_is_not_published() {
+    let dir = TempDir::new("batch-window");
+    let path = tiny_jpeg(&dir.path().join("tiny.jpg"));
+    let settings = ExportSettings {
+        format: ExportFormat::Jpeg(JpegQuality::new(90).unwrap()),
+        long_edge: None,
+        border: None,
+        dpi: Dpi::default(),
+        copyright: None,
+        folder: dir.path().join("out"),
+    };
+    let item = ExportItem {
+        asset: asset(&path),
+        expected: crema_io::FileStamp::read(&path).unwrap(),
+        companion: None,
+        edits: EditParams::default(),
+        stem: "shared".into(),
+        metadata: None,
+    };
+    let cancel = AtomicBool::new(false);
+    let mut changed = false;
+    let mut second = None;
+    export_batch(
+        &[item.clone(), item],
+        &settings,
+        &cancel,
+        |index, result| {
+            if index == 1 {
+                second = Some(result);
+                return;
+            }
+            let bytes = fs::read(result.unwrap()).unwrap();
+            for _ in 0..300 {
+                for entry in fs::read_dir(&settings.folder).unwrap().flatten() {
+                    if entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".crema-export.")
+                        && fs::read(entry.path()).unwrap() == bytes
+                    {
+                        let data = vec![b'Z'; bytes.len()];
+                        fs::write(entry.path(), &data).unwrap();
+                        changed = true;
+                        return;
+                    }
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        },
+    );
+    assert!(changed, "the second encoder must finish before publication");
+    let error = second.unwrap().unwrap_err();
+    assert!(error.contains("temporary export changed"), "{error}");
+    assert_eq!(names(&settings.folder), ["shared.jpg"]);
+    assert!(image::open(settings.folder.join("shared.jpg")).is_ok());
+}

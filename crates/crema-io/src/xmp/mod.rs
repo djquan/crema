@@ -697,7 +697,12 @@ pub(crate) fn escape_text(value: &str) -> String {
 /// (see [`Asset::old_sidecar_path`]), else the first embedded packet among its files, else
 /// an empty sidecar.
 pub fn read(asset: &Asset) -> Result<Sidecar, XmpError> {
-    match current_document(asset)? {
+    read_tracked(asset, &mut None)
+}
+
+/// Keep the stamp sampled before reading. A blank canonical file can hide a changing legacy file.
+pub fn read_tracked(asset: &Asset, stamp: &mut Option<SidecarStamp>) -> Result<Sidecar, XmpError> {
+    match current_document(asset, stamp)? {
         Some(doc) => parse(&doc),
         None => Ok(Sidecar::default()),
     }
@@ -732,7 +737,7 @@ pub fn owned_sidecars(asset: &Asset) -> Result<Vec<PathBuf>, XmpError> {
 
 /// What the asset's current document (see [`read`]) says describes the picture.
 pub fn read_descriptive(asset: &Asset) -> Descriptive {
-    current_document(asset)
+    current_document(asset, &mut None)
         .ok()
         .flatten()
         .map_or_else(Descriptive::default, |doc| descriptive(&doc))
@@ -1108,10 +1113,47 @@ fn parent_dir(path: &Path) -> &Path {
     }
 }
 
-fn current_document(asset: &Asset) -> Result<Option<String>, XmpError> {
+/// The sidecar supplying metadata. A write acknowledgement may only know its time.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SidecarStamp {
+    Current(FileStamp),
+    Legacy(FileStamp),
+    Unverified(Option<SystemTime>),
+}
+
+impl SidecarStamp {
+    pub fn modified(self) -> Option<SystemTime> {
+        match self {
+            Self::Current(file) | Self::Legacy(file) => Some(file.modified),
+            Self::Unverified(time) => time,
+        }
+    }
+}
+
+/// Missing and unreadable must stay distinct, so a failed read can be retried.
+pub fn sidecar_stamp(asset: &Asset) -> Option<SidecarStamp> {
+    let read = |path: PathBuf, stamp: fn(FileStamp) -> SidecarStamp| match FileStamp::read(&path) {
+        Ok(file) => Some(stamp(file)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => Some(SidecarStamp::Unverified(None)),
+    };
+    read(asset.sidecar_path(), SidecarStamp::Current).or_else(|| {
+        asset
+            .old_sidecar_path()
+            .and_then(|old| read(old, SidecarStamp::Legacy))
+    })
+}
+
+fn current_document(
+    asset: &Asset,
+    stamp: &mut Option<SidecarStamp>,
+) -> Result<Option<String>, XmpError> {
     let path = one_sidecar_path(asset)?;
     if let Some(doc) = read_sidecar(&path)?.text() {
         return Ok(Some(owned_document(asset, &path, doc)?));
+    }
+    if matches!(stamp, Some(SidecarStamp::Current(_))) {
+        *stamp = Some(SidecarStamp::Unverified(None));
     }
     refuse_ambiguous_sidecar(asset)?;
     if let Some(old) = asset.old_sidecar_path()
@@ -1174,6 +1216,9 @@ fn owned_document(asset: &Asset, path: &Path, doc: String) -> Result<String, Xmp
     let mut canonical = asset.primary().name().to_os_string();
     canonical.push(".xmp");
     let assigned = fold_name(path.file_name().unwrap_or_default()) == fold_name(&canonical);
+    if !assigned {
+        check_link(asset, path)?;
+    }
     // A full name assigns a regular file. A link can point to someone else's document.
     if assigned && follow_links(path) == path {
         return Ok(doc);
@@ -1219,19 +1264,24 @@ fn owned_document(asset: &Asset, path: &Path, doc: String) -> Result<String, Xmp
 /// apart can hold two spellings of it, and reading either would lose the other's work.
 fn one_sidecar_path(asset: &Asset) -> Result<PathBuf, XmpError> {
     let path = asset.sidecar_path();
-    let target = follow_links(&path);
-    if target != path
-        && link_has_other_owner(asset, &target).map_err(|source| XmpError::Io {
-            path: path.clone(),
-            source,
-        })?
-    {
-        return Err(XmpError::SourceMismatch(path));
-    }
+    check_link(asset, &path)?;
     if asset.ambiguous_sidecar_path().as_ref() == Some(&path) {
         return Err(XmpError::AmbiguousOwner(path));
     }
     Ok(path)
+}
+
+fn check_link(asset: &Asset, path: &Path) -> Result<(), XmpError> {
+    let target = follow_links(path);
+    if target != path
+        && link_has_other_owner(asset, &target).map_err(|source| XmpError::Io {
+            path: path.to_owned(),
+            source,
+        })?
+    {
+        return Err(XmpError::SourceMismatch(path.to_owned()));
+    }
+    Ok(())
 }
 
 /// A linked document may belong to a live photo before Crema has written an owner tag.

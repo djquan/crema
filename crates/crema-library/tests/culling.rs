@@ -809,3 +809,37 @@ fn a_copy_that_survives_supplies_the_measure_when_the_first_disappears() {
     assert_eq!(bursts[0].frames, [0, 1, 5, 3, 4]);
     assert_eq!(bursts[0].ranking.verdict, Verdict::Suggest(2));
 }
+
+#[allow(dead_code)]
+#[path = "../../crema-io/tests/common/dng.rs"]
+mod dng;
+#[test]
+fn a_replaced_companion_cannot_supply_a_different_face() {
+    use crema_library::{PhotoKey, Spot, cut_out};
+    let dir = TempDir::new("changed-companion");
+    let raw = dir.path().join("a.dng");
+    let jpeg = dir.path().join("a.jpg");
+    fs::write(&raw, dng::with_preview(dng::Photometric::Linear, 1)).unwrap();
+    RgbImage::from_pixel(128, 128, image::Rgb([210, 0, 0]))
+        .save(&jpeg)
+        .unwrap();
+    let spot = Spot {
+        photo: PhotoKey::of(&raw).unwrap(),
+        rect: Rect {
+            x: 0.25,
+            y: 0.25,
+            width: 0.5,
+            height: 0.5,
+        },
+    };
+    let before = cut_out(&raw, &spot, 40).unwrap();
+    RgbImage::from_pixel(128, 128, image::Rgb([0, 0, 210]))
+        .save(&jpeg)
+        .unwrap();
+    assert_eq!(spot.photo, PhotoKey::of(&raw).unwrap());
+    let after = cut_out(&raw, &spot, 40).unwrap();
+    fs::remove_file(jpeg).unwrap();
+    let raw_only = cut_out(&raw, &spot, 40).unwrap();
+    assert_eq!(before, raw_only);
+    assert_eq!(after, raw_only);
+}

@@ -68,7 +68,7 @@ pub struct Scanned {
     /// Missing for a single file or when the JPEG could not be stat'ed.
     pub companion: Option<FileStamp>,
     /// Sampled before reading, so stale contents cannot carry a later write's timestamp.
-    pub sidecar_mtime: Option<std::time::SystemTime>,
+    pub sidecar: Option<xmp::SidecarStamp>,
     pub metadata_readable: bool,
     /// Why this version must leave the sidecar's edits as they are, if it must.
     pub edits_lock: Option<EditsLock>,
@@ -300,11 +300,10 @@ fn read_asset(asset: Asset) -> (Option<Scanned>, Vec<ScanWarning>) {
             })
             .ok()
     });
-    let sidecar_mtime = fs::metadata(asset.sidecar_path())
-        .and_then(|m| m.modified())
-        .ok();
+    let mut stamp = xmp::sidecar_stamp(&asset);
     let mut metadata_readable = true;
-    let sidecar = xmp::read(&asset).unwrap_or_else(|e| {
+    let sidecar = xmp::read_tracked(&asset, &mut stamp).unwrap_or_else(|e| {
+        stamp = Some(xmp::SidecarStamp::Unverified(None));
         metadata_readable = false;
         warnings.push(ScanWarning {
             path: asset.sidecar_path(),
@@ -335,8 +334,9 @@ fn read_asset(asset: Asset) -> (Option<Scanned>, Vec<ScanWarning>) {
         }
     };
 
-    let key = crate::PhotoKey::of(primary)
-        .ok()
+    let key = crate::PhotoKey::covers(file.size)
+        .then(|| crate::PhotoKey::of(primary).ok())
+        .flatten()
         .filter(|_| FileStamp::read(primary).ok() == Some(file));
     let meta = AssetMeta {
         rating: sidecar.rating,
@@ -356,7 +356,7 @@ fn read_asset(asset: Asset) -> (Option<Scanned>, Vec<ScanWarning>) {
             file,
             key,
             companion,
-            sidecar_mtime,
+            sidecar: stamp,
             metadata_readable,
             edits_lock,
         }),

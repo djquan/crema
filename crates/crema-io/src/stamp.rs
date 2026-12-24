@@ -39,7 +39,7 @@ impl FileStamp {
         Self { device: 0, ..self }
     }
 
-    fn from_metadata(file: fs::Metadata) -> io::Result<FileStamp> {
+    pub(crate) fn from_metadata(file: fs::Metadata) -> io::Result<FileStamp> {
         if !file.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

@@ -3,6 +3,7 @@ use std::time::SystemTime;
 
 use crema_core::{Asset, AssetId, AssetMeta, Flag, KeywordPath, Metadata, Query, Rating, arrange};
 use crema_io::FileStamp;
+use crema_io::xmp::SidecarStamp;
 use crema_library::{PhotoKey, Scanned};
 
 /// One scanned asset and the sidecar mtime its metadata was read at (`None` when it had no
@@ -44,7 +45,7 @@ pub struct Library {
     assets: Vec<Asset>,
     meta: Metadata,
     files: HashMap<AssetId, Files>,
-    sidecar_mtimes: HashMap<AssetId, Option<SystemTime>>,
+    sidecars: HashMap<AssetId, Option<SidecarStamp>>,
     revisions: HashMap<AssetId, u64>,
     next_revision: u64,
     by_id: HashMap<AssetId, usize>,
@@ -62,11 +63,7 @@ impl Library {
     /// Adds or replaces assets. The shown list is stale until `requery`.
     pub fn add(&mut self, arrivals: impl IntoIterator<Item = Arrival>) {
         self.recount_touched();
-        for Arrival {
-            scanned,
-            sidecar_mtime,
-        } in arrivals
-        {
+        for Arrival { scanned, .. } in arrivals {
             let id = scanned.asset.id();
             self.revise(id);
             self.files.insert(id, Files::from(&scanned));
@@ -74,7 +71,7 @@ impl Library {
             if let Some(old) = self.meta.insert(id, scanned.meta) {
                 uncount(&mut self.keywords, &old.keywords);
             }
-            self.sidecar_mtimes.insert(id, sidecar_mtime);
+            self.sidecars.insert(id, scanned.sidecar);
             match self.by_id.get(&id) {
                 Some(&i) => self.assets[i] = scanned.asset,
                 None => {
@@ -114,7 +111,7 @@ impl Library {
             }
             self.revisions.remove(id);
             self.files.remove(id);
-            self.sidecar_mtimes.remove(id);
+            self.sidecars.remove(id);
         }
         let ids: HashSet<&AssetId> = ids.iter().collect();
         self.assets.retain(|a| !ids.contains(&a.id()));
@@ -236,13 +233,23 @@ impl Library {
         self.revisions.insert(id, self.next_revision);
     }
 
-    pub fn sidecar_mtime(&self, id: AssetId) -> Option<SystemTime> {
-        self.sidecar_mtimes.get(&id).copied().flatten()
+    pub fn begin_recheck(&mut self, id: AssetId) -> u64 {
+        self.revise(id);
+        self.next_revision
     }
 
-    pub fn set_sidecar_mtime(&mut self, id: AssetId, mtime: Option<SystemTime>) {
-        if self.by_id.contains_key(&id) {
-            self.sidecar_mtimes.insert(id, mtime);
+    #[cfg(test)]
+    pub fn sidecar_mtime(&self, id: AssetId) -> Option<SystemTime> {
+        self.sidecar_stamp(id).and_then(SidecarStamp::modified)
+    }
+
+    pub fn sidecar_stamp(&self, id: AssetId) -> Option<SidecarStamp> {
+        self.sidecars.get(&id).copied().flatten()
+    }
+
+    pub fn set_sidecar_stamp(&mut self, id: AssetId, stamp: Option<SidecarStamp>) {
+        if let Some(sidecar) = self.sidecars.get_mut(&id) {
+            *sidecar = stamp;
         }
     }
 
@@ -309,7 +316,7 @@ mod tests {
                     camera: None,
                     exposure: None,
                 },
-                sidecar_mtime: None,
+                sidecar: None,
                 metadata_readable: true,
                 edits_lock: None,
             },

@@ -116,10 +116,9 @@ impl FolderChecks {
     }
 }
 
+#[cfg(test)]
 pub fn sidecar_mtime(asset: &Asset) -> Option<SystemTime> {
-    fs::metadata(asset.sidecar_path())
-        .and_then(|m| m.modified())
-        .ok()
+    xmp::sidecar_stamp(asset).and_then(xmp::SidecarStamp::modified)
 }
 
 /// A scan batch with each asset's sidecar mtime, and its warnings as text.
@@ -128,7 +127,7 @@ pub fn arrivals(batch: DirBatch) -> (Vec<Arrival>, Vec<ScanNote>) {
         .assets
         .into_iter()
         .map(|scanned| Arrival {
-            sidecar_mtime: scanned.sidecar_mtime,
+            sidecar_mtime: scanned.sidecar.and_then(xmp::SidecarStamp::modified),
             scanned,
         })
         .collect();
@@ -360,15 +359,15 @@ pub fn recheck(entries: Vec<Recheck>) -> Rechecked {
             replaced.insert(photo.to_path_buf());
             continue;
         }
-        let mtime = sidecar_mtime(&entry.asset);
-        if mtime == entry.known {
+        let mut stamp = xmp::sidecar_stamp(&entry.asset);
+        if stamp == entry.known && !matches!(stamp, Some(xmp::SidecarStamp::Unverified(_))) {
             continue;
         }
         read.revisions.insert(entry.id, entry.revision);
-        match xmp::read(&entry.asset) {
+        match xmp::read_tracked(&entry.asset, &mut stamp) {
             Ok(sidecar) => read.rereads.push(Reread {
                 id: entry.id,
-                sidecar_mtime: mtime,
+                sidecar: stamp,
                 rating: sidecar.rating,
                 flag: sidecar.flag,
                 edits_lock: sidecar.edits_lock(),
@@ -901,7 +900,7 @@ mod tests {
     }
 
     #[test]
-    fn recheck_reads_only_sidecars_whose_mtime_moved() {
+    fn recheck_reads_only_sidecars_whose_stamp_changed() {
         let dir = TempDir::new("recheck");
         let a = asset_at(&dir.copy("IMG_4002.JPG"));
         let b = asset_at(&dir.copy("IMG_4095.DNG"));
@@ -942,12 +941,14 @@ mod tests {
         assert_eq!(rereads[0].id, a.id());
         assert_eq!(rereads[0].rating, Rating::new(4).unwrap());
         assert_eq!(rereads[0].flag, Flag::Picked);
-        assert_eq!(rereads[0].sidecar_mtime, sidecar_mtime(&a));
-        assert!(rereads[0].sidecar_mtime.is_some());
+        assert_eq!(rereads[0].sidecar, xmp::sidecar_stamp(&a));
+        assert!(rereads[0].sidecar.is_some());
 
         assert!(
-            recheck(entries(sidecar_mtime(&a), None)).rereads.is_empty(),
-            "a known mtime is not read again"
+            recheck(entries(xmp::sidecar_stamp(&a), None))
+                .rereads
+                .is_empty(),
+            "an unchanged sidecar is not read again"
         );
     }
 

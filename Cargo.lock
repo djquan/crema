@@ -911,6 +911,7 @@ dependencies = [
 name = "crema-io"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "crema-core",
  "heic-rs",
  "image",

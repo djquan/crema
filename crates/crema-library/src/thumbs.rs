@@ -260,17 +260,14 @@ fn make(asset: &Asset, edits: &EditParams) -> Result<Option<Thumbnail>, ThumbErr
 
 /// The photo as the camera made it, upright and without its edits, with a long edge of at
 /// most `edge`. A RAW whose own preview is much smaller than that is developed.
-pub(crate) fn unedited(asset: &Asset, edge: u32) -> Result<RgbImage, ThumbError> {
-    let primary = asset.primary();
+/// Recognition stores the primary's key, so every pixel must come from that file.
+pub(crate) fn unedited(primary: &File, edge: u32) -> Result<RgbImage, ThumbError> {
     if primary.format().is_raw() {
         if let Some(preview) = embedded_preview(primary.path())?
             && preview.image.width().max(preview.image.height()) >= edge / 4 * 3
         {
             let image = shrink(DynamicImage::ImageRgb8(preview.image), edge);
             return Ok(upright(image, preview.orientation));
-        }
-        if let Asset::Pair { jpeg, .. } = asset {
-            return encoded(jpeg.path(), edge);
         }
     } else if primary.format() != Format::Heic {
         return encoded(primary.path(), edge);
@@ -295,7 +292,7 @@ pub(crate) fn camera_picture(asset: &Asset, edge: u32) -> Result<Option<RgbImage
     }
     let primary = asset.primary();
     if !primary.format().is_raw() {
-        return unedited(asset, edge).map(Some);
+        return unedited(primary, edge).map(Some);
     }
     Ok(embedded_preview(primary.path())?.map(|preview| {
         upright(

@@ -638,11 +638,14 @@ fn clicking_a_frame_of_a_burst_moves_the_keyboard_to_it_and_clicking_twice_opens
 fn the_button_of_a_burst_picks_its_suggested_frame_and_the_toolbar_takes_it_back() {
     let mut screen = bursts_page(12, many_bursts(2));
     let sent = screen.click("Pick Suggested, Reject Unmarked");
-    let [Message::PickSuggested(id)] = sent[..] else {
+    let [Message::PickSuggested(_)] = sent[..] else {
         panic!("{sent:?}");
     };
     // No file is behind this library, so the word that the disk takes the pick is given here.
-    screen.send(Message::PickChecked { id, result: Ok(()) });
+    screen.send(Message::PickChecked {
+        ticket: screen.app.next_ticket,
+        result: Ok(()),
+    });
     screen.draw();
     assert_eq!(flag_of(&screen, "IMG_00004.jpg"), Flag::Picked);
     assert_eq!(flag_of(&screen, "IMG_00003.jpg"), Flag::Rejected);

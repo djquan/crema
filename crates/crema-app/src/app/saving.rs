@@ -378,6 +378,7 @@ impl Saves {
                 arrival.scanned.meta.edits = edits.clone();
             }
             arrival.sidecar_mtime = saved.mtime;
+            arrival.scanned.sidecar = Some(crema_io::xmp::SidecarStamp::Unverified(saved.mtime));
             arrival.scanned.metadata_readable = true;
         }
         if let Some(unsaved) = self.unsaved.get(&id) {
@@ -675,7 +676,9 @@ impl App {
         let Some(file) = self.library.file(id) else {
             return Vec::new();
         };
-        let overtaken = self.recovering.overtake(&asset, file, &change);
+        let overtaken = self
+            .recovering
+            .overtake(&asset, file, self.library.photo_key(id), &change);
         let write = self
             .saves
             .change(id, asset, file, self.library.photo_key(id), &was, change);
@@ -695,7 +698,9 @@ impl App {
         let Some(file) = self.library.file(id) else {
             return Vec::new();
         };
-        let overtaken = self.recovering.overtake(&asset, file, &change);
+        let overtaken = self
+            .recovering
+            .overtake(&asset, file, self.library.photo_key(id), &change);
         if overtaken.is_empty() && self.rereads_due == 0 && !self.saves.lacks(id, &change) {
             return Vec::new();
         }
@@ -791,7 +796,7 @@ impl App {
             let sidecar = *sidecar;
             effects.extend(self.adopt(vec![Reread {
                 id: written.id,
-                sidecar_mtime: mtime,
+                sidecar: Some(crema_io::xmp::SidecarStamp::Unverified(mtime)),
                 edits_lock: sidecar.edits_lock(),
                 rating: sidecar.rating,
                 flag: sidecar.flag,

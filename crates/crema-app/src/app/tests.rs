@@ -358,12 +358,12 @@ impl Harness {
                 },
                 Effect::Relocate(order) => self.relocations.push(order),
                 Effect::CheckPick {
-                    id,
+                    ticket,
                     asset,
                     file,
                     sources,
                 } => self.send(Message::PickChecked {
-                    id,
+                    ticket,
                     result: disk::check_pick(&asset, file, &sources),
                 }),
                 Effect::Focus(id) => self.focuses.push(id),
@@ -1733,7 +1733,7 @@ fn big_library(count: usize) -> App {
                     changed: (0, 0),
                 },
                 companion: None,
-                sidecar_mtime: None,
+                sidecar: None,
                 metadata_readable: true,
                 asset,
                 meta: AssetMeta {

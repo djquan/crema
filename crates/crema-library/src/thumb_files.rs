@@ -1,15 +1,13 @@
 //! The thumbnail cache's files: small JPEGs in one flat folder that can all be made again.
 
 use std::fs;
-use std::io::{self, Cursor, Read, Write};
-use std::panic;
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
-use image::codecs::jpeg::JpegDecoder;
-use image::{DynamicImage, ImageDecoder, RgbImage};
+use image::RgbImage;
 
 use crate::thumbs::THUMB_EDGE;
 
@@ -25,14 +23,16 @@ pub fn read(path: &Path) -> Option<RgbImage> {
     if !meta.is_file() || meta.len() > MAX_ENTRY_BYTES {
         return None;
     }
-    let mut file = fs::File::open(path).ok()?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).ok()?;
-    // The decoder fills in what a JPEG cut short lacks, so ask for its end marker.
-    if !bytes.ends_with(&[0xff, 0xd9]) {
+    let file = crema_io::open_regular(path).ok()?;
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    (&file)
+        .take(MAX_ENTRY_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_ENTRY_BYTES {
         return None;
     }
-    let image = panic::catch_unwind(|| decode(&bytes)).ok().flatten()?;
+    let image = crema_io::cached_jpeg(path, &bytes, THUMB_EDGE)?;
     let used = meta.modified().ok()?;
     if used
         .elapsed()
@@ -41,16 +41,6 @@ pub fn read(path: &Path) -> Option<RgbImage> {
         let _ = file.set_modified(SystemTime::now());
     }
     Some(image)
-}
-
-fn decode(bytes: &[u8]) -> Option<RgbImage> {
-    let decoder = JpegDecoder::new(Cursor::new(bytes)).ok()?;
-    let (width, height) = decoder.dimensions();
-    if width.max(height) > THUMB_EDGE {
-        return None;
-    }
-    let image = DynamicImage::from_decoder(decoder).ok()?;
-    Some(image.into_rgb8())
 }
 
 /// What a temporary file's name holds after the entry's own: `.NAME.crema-PID-N.tmp`.

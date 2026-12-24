@@ -296,9 +296,12 @@ impl App {
         mut notes: Vec<ScanNote>,
     ) -> Vec<Effect> {
         let origins = origins(moves);
+        let at_new: BTreeMap<_, _> = arrivals
+            .iter()
+            .map(|arrival| (arrival.scanned.asset.primary().path(), arrival))
+            .collect();
         let known = |from: &Path, to: &Path| -> Vec<FileStamp> {
-            let at_new = |arrival: &&Arrival| arrival.scanned.asset.primary().path() == to;
-            let now = arrivals.iter().find(at_new);
+            let now = at_new.get(to);
             let was = moves
                 .iter()
                 .filter(|moved| moved.from == from && moved.to == to);
@@ -312,7 +315,8 @@ impl App {
             .collect();
         for (to, from) in &origins {
             for &from in from {
-                let recovered = self.recovering.follow(from, to, &known[from]);
+                let key = at_new.get(to).and_then(|a| a.scanned.key);
+                let recovered = self.recovering.follow(from, to, &known[from], key);
                 self.saves.notes.extend(recovered);
                 self.follow_who(from, to);
             }
@@ -511,7 +515,7 @@ impl App {
             }
             rereads.push(Reread {
                 id,
-                sidecar_mtime: arrival.sidecar_mtime,
+                sidecar: scanned.sidecar,
                 rating: scanned.meta.rating,
                 flag: scanned.meta.flag,
                 keywords: scanned.meta.keywords.clone(),

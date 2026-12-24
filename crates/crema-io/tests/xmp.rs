@@ -3404,3 +3404,34 @@ fn a_link_cannot_claim_a_live_raws_stem_sidecar_without_an_owner_tag() {
     ));
     assert_eq!(fs::read_to_string(sidecar).unwrap(), ELEMENT_FORM);
 }
+
+#[test]
+fn a_linked_legacy_name_does_not_import_another_photos_edits() {
+    let dir = TempDir::new("linked-old-name");
+    let src = dir.path().join("src.jpg");
+    let dst = dir.path().join("dst.jpg");
+    image::RgbImage::new(8, 8).save(&src).unwrap();
+    image::RgbImage::new(9, 9).save(&dst).unwrap();
+    let mut assets = crema_core::group_into_assets(vec![src, dst]);
+    let a = assets.remove(0);
+    let b = assets.remove(0);
+    let mut adobe = ELEMENT_FORM.to_owned();
+    adobe.replace_range(
+        adobe.find("<c:Version>").unwrap()..adobe.find("<crs:Exposure2012>").unwrap(),
+        "",
+    );
+    fs::write(a.sidecar_path(), &adobe).unwrap();
+    std::os::unix::fs::symlink(a.sidecar_path(), b.old_sidecar_path().unwrap()).unwrap();
+    let read = xmp::read(&b).map(|data| data.rating.stars());
+    let written = xmp::write(
+        &b,
+        &SidecarChange {
+            rating: Some(rating(4)),
+            ..Default::default()
+        },
+    );
+    assert!(matches!(read, Err(XmpError::SourceMismatch(_))));
+    assert!(matches!(written, Err(XmpError::SourceMismatch(_))));
+    assert!(!b.sidecar_path().exists());
+    assert_eq!(fs::read_to_string(a.sidecar_path()).unwrap(), adobe);
+}

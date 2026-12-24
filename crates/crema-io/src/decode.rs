@@ -1854,6 +1854,35 @@ fn with_encoded<T>(
     use_image(image, colour).map(|result| (result, permit))
 }
 
+/// Cache hits have their own bounded lane so a large RAW cannot stall the grid.
+pub fn cached_jpeg(path: &Path, bytes: &[u8], edge: u32) -> Option<RgbImage> {
+    static CACHE: std::sync::LazyLock<Gate> = std::sync::LazyLock::new(Gate::default);
+    if !bytes.ends_with(&[0xff, 0xd9]) {
+        return None;
+    }
+    let cost = (bytes.len() as u64)
+        .saturating_mul(ENCODED_BYTES_PER_FILE_BYTE)
+        .saturating_add(
+            u64::from(edge)
+                .pow(2)
+                .saturating_mul(ENCODED_BYTES_PER_PIXEL + 4),
+        );
+    let _permit = CACHE.admit(cost, 64 << 20);
+    contain(path, || {
+        let reader = ImageReader::with_format(io::Cursor::new(bytes), ImageFormat::Jpeg);
+        let decoder = sized_decoder(path, reader)?;
+        let (width, height) = decoder.dimensions();
+        if width.max(height) > edge {
+            return Err(DecodeError::Damaged {
+                path: path.to_owned(),
+                reason: TOO_LARGE,
+            });
+        }
+        Ok(strict_jpeg(path, bytes, decoder)?.into_rgb8())
+    })
+    .ok()
+}
+
 /// The image wrapper permits missing scan data and fills it with gray, even before an
 /// intact end marker. Keep its size checks and colour handling, but require a full scan.
 fn strict_jpeg(

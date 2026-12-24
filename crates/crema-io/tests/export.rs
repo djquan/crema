@@ -1007,7 +1007,7 @@ fn a_destination_taken_after_preflight_is_never_overwritten() {
     let dest = dir.path().join("out.tif");
     crema_io::ensure_destination_free(&dest).unwrap();
     let mut temp = crema_io::ExportTemp::new(dir.path()).unwrap();
-    temp.file().write_all(b"completed").unwrap();
+    temp.write_all(b"completed").unwrap();
     std::fs::write(&dest, b"new file").unwrap();
     assert_eq!(
         temp.publish(&dest).unwrap_err().kind(),

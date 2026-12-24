@@ -29,6 +29,11 @@ pub struct PhotoKey([u8; 16]);
 impl PhotoKey {
     const BLOCK: u64 = 64 << 10;
 
+    /// Only these files have no unsampled middle.
+    pub(crate) fn covers(size: u64) -> bool {
+        size <= 2 * Self::BLOCK
+    }
+
     pub fn of(path: &Path) -> io::Result<PhotoKey> {
         let mut file = open_regular(path)?;
         let len = file.metadata()?.len();
@@ -243,7 +248,7 @@ struct Entry {
 impl PhotoKeys {
     pub fn open(dir: &Path) -> io::Result<PhotoKeys> {
         let mut paths = HashMap::new();
-        let log = Log::open(&dir.join("photos.log"), MAGIC, |record| {
+        let log = Log::open(&dir.join("photos.log"), PHOTO_MAGIC, |record| {
             let mut record = Record(record);
             let len = u64::from_le_bytes(record.take()?);
             let modified = u64::from_le_bytes(record.take()?);
@@ -354,7 +359,9 @@ impl PhotoKeys {
     }
 }
 
-const MAGIC: &[u8; 16] = b"crema sightings1";
+const PHOTO_MAGIC: &[u8; 16] = b"crema sightings1";
+/// Earlier detections could describe a companion JPEG under the primary's key.
+const MAGIC: &[u8; 16] = b"crema sightings2";
 
 fn write_look(key: PhotoKey, seen: &[Sighting]) -> Vec<u8> {
     let mut record = key.0.to_vec();

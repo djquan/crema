@@ -164,23 +164,23 @@ impl Kept {
         ));
     }
 
-    /// Whether `file` is the photo this is for, as it was then.
-    pub fn is_of(&self, file: FileStamp) -> bool {
+    /// A rename may change ctime. Only a key covering every byte can then confirm identity.
+    pub fn matches_photo(&self, file: FileStamp, key: Option<crate::PhotoKey>) -> bool {
         (self.modified, self.size) == (micros(file.modified), file.size)
-            && self.identity.is_some_and(|(device, inode, _, _)| {
-                (file.device == 0 || device == file.device as i64) && inode == file.inode as i64
+            && self.identity.is_some_and(|(device, inode, sec, ns)| {
+                (file.device == 0 || device == file.device as i64)
+                    && inode == file.inode as i64
+                    && ((sec, ns) == file.changed
+                        || (crate::PhotoKey::covers(file.size) && key.is_some() && self.key == key))
             })
     }
 
     fn verified(&self, file: FileStamp) -> bool {
-        self.is_of(file)
-            && (self
-                .identity
-                .is_some_and(|(_, _, sec, ns)| (sec, ns) == file.changed)
-                || self.key.is_some_and(|key| {
-                    crate::PhotoKey::of(&self.photo).ok() == Some(key)
-                        && FileStamp::opened(&self.photo).ok() == Some(file)
-                }))
+        self.matches_photo(file, None)
+            || (self.key.is_some()
+                && crate::PhotoKey::covers(file.size)
+                && self.matches_photo(file, crate::PhotoKey::of(&self.photo).ok())
+                && FileStamp::opened(&self.photo).ok() == Some(file))
     }
 
     /// Takes in that `change` was made now to properties that held `was`.
@@ -734,9 +734,7 @@ fn look(kept: &Kept, assets: &[Asset]) -> Result<Verdict, String> {
         kept.verified(file)
     };
     // Taken before the sidecar is read, so a write in between makes the next reread see it.
-    let sidecar_mtime = fs::metadata(asset.sidecar_path())
-        .and_then(|meta| meta.modified())
-        .ok();
+    let sidecar_mtime = xmp::sidecar_stamp(asset).and_then(xmp::SidecarStamp::modified);
     let sidecar = xmp::read(asset).map_err(|e| format!("its sidecar cannot be read: {e}"))?;
     if kept.change.edits.is_some()
         && let Some(lock) = sidecar.edits_lock()

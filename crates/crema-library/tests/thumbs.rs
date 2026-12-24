@@ -730,3 +730,27 @@ fn an_edited_truncated_jpeg_is_never_cached() {
         setup.cached_files()
     );
 }
+
+#[test]
+fn a_damaged_thumbnail_with_an_end_marker_is_rebuilt() {
+    let setup = Setup::new();
+    let cache = setup.cache();
+    let path = setup.files.path().join("a.png");
+    RgbImage::from_fn(512, 512, |x, y| image::Rgb([(x * y) as u8, 240, 30]))
+        .save(&path)
+        .unwrap();
+    let asset = group_into_assets(vec![path]).remove(0);
+    let edits = EditParams::default();
+    let _ = make(&cache, &asset, &edits);
+    let stored = cache.path_for(&asset, &edits).unwrap();
+    let good = make(&cache, &asset, &edits);
+    assert_eq!(good.source, ThumbSource::Cache);
+    let mut bytes = fs::read(&stored).unwrap();
+    bytes.drain(bytes.len() / 2..bytes.len() - 2);
+    fs::write(&stored, bytes).unwrap();
+    let again = make(&cache, &asset, &edits);
+    let repaired = make(&cache, &asset, &edits);
+    assert_eq!(repaired.source, ThumbSource::Cache);
+    assert_eq!(repaired.image, good.image);
+    assert_ne!(again.source, ThumbSource::Cache);
+}

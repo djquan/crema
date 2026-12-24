@@ -9,7 +9,7 @@ use crema_core::{
     Area, AreaKind, Asset, AssetId, Direction, EditParams, Flag, KeywordPath, Query, Rating,
     RatingFilter, SortKey, WhiteBalance,
 };
-use crema_io::xmp::{EditsLock, SidecarChange};
+use crema_io::xmp::{EditsLock, SidecarChange, SidecarStamp};
 use crema_io::{FileStamp, LensCorrection};
 use crema_library::{
     ActiveSource, AlbumId, AlbumKind, Config, ExportItem, ExportSettings, Kept, Note, Root,
@@ -309,7 +309,7 @@ impl fmt::Display for SortChoice {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Reread {
     pub id: AssetId,
-    pub sidecar_mtime: Option<SystemTime>,
+    pub sidecar: Option<SidecarStamp>,
     pub rating: Rating,
     pub flag: Flag,
     pub keywords: BTreeSet<KeywordPath>,
@@ -490,9 +490,9 @@ pub enum Message {
     Relocated(relocator::Heard),
     /// The button of a burst that picks its suggested frame and rejects the rest.
     PickSuggested(AssetId),
-    /// Whether the suggested frame in `id` can take the pick just asked for.
+    /// Whether the suggested frame for `ticket` can take the pick just asked for.
     PickChecked {
-        id: AssetId,
+        ticket: u64,
         result: Result<(), String>,
     },
     ScrollHelp(f32),
@@ -641,8 +641,8 @@ pub struct Recheck {
     pub asset: Asset,
     /// The photo's file, as the library has it.
     pub file: FileStamp,
-    /// The sidecar's mtime, as the library has it.
-    pub known: Option<SystemTime>,
+    /// The current or legacy sidecar as the library last saw it.
+    pub known: Option<SidecarStamp>,
 }
 
 /// Work `update` asks the shell to do. `update` never touches the disk or a thread itself.
@@ -774,7 +774,7 @@ pub enum Effect {
     /// Send `Message::PickChecked` saying whether `asset` can take a pick.
     CheckPick {
         sources: Vec<crema_library::BurstSource>,
-        id: AssetId,
+        ticket: u64,
         asset: Asset,
         file: FileStamp,
     },
@@ -1103,7 +1103,7 @@ impl App {
             Message::Culled(heard) => self.heard_bursts(heard),
             Message::Relocated(heard) => self.relocated(heard),
             Message::PickSuggested(id) => self.accept_suggestion_of(id),
-            Message::PickChecked { id, result } => self.pick_checked(id, result),
+            Message::PickChecked { ticket, result } => self.pick_checked(ticket, result),
             Message::NewAlbum {
                 smart,
                 from_selection,
@@ -1319,6 +1319,8 @@ impl App {
                 effects.extend(self.adopt(read.rereads));
                 let failed = !read.failures.is_empty();
                 for (id, note) in read.failures {
+                    self.library
+                        .set_sidecar_stamp(id, Some(SidecarStamp::Unverified(None)));
                     self.unknown_metadata.insert(id);
                     self.warned.insert(id, note.text.clone());
                     self.scan_warnings.retain(|old| old.path != note.path);
@@ -1708,8 +1710,7 @@ impl App {
                     effects.extend(self.adopt_edits(reread.id, &edits));
                 }
             }
-            self.library
-                .set_sidecar_mtime(reread.id, reread.sidecar_mtime);
+            self.library.set_sidecar_stamp(reread.id, reread.sidecar);
         }
         effects.extend(self.forget_thumbs(&redo));
         (effects, changed)
@@ -2352,7 +2353,7 @@ impl App {
                 !(missing.iter()).any(|folder| asset.primary().path().starts_with(folder))
             })
             .map(|asset| (asset.id(), asset))
-            .map(|(id, asset)| self.recheck_of(id, asset, self.library.sidecar_mtime(id)))
+            .map(|(id, asset)| self.recheck_of(id, asset, self.library.sidecar_stamp(id)))
             .collect();
         self.recheck_all(entries, Duration::ZERO)
     }
@@ -2361,7 +2362,7 @@ impl App {
     pub(super) fn recheck_photos(&mut self, ids: &BTreeSet<AssetId>) -> Vec<Effect> {
         let entry = |&id: &AssetId| {
             let asset = self.library.asset(id)?;
-            Some(self.recheck_of(id, asset, self.library.sidecar_mtime(id)))
+            Some(self.recheck_of(id, asset, self.library.sidecar_stamp(id)))
         };
         let entries = ids.iter().filter_map(entry).collect();
         self.recheck_all(entries, Duration::ZERO)
@@ -2378,15 +2379,21 @@ impl App {
         let entries: Vec<Recheck> = assets
             .map(|asset| {
                 let id = asset.id();
-                self.recheck_of(id, asset, self.library.sidecar_mtime(id))
+                self.recheck_of(id, asset, self.library.sidecar_stamp(id))
             })
             .collect();
         self.recheck_all(entries, SETTLE)
     }
 
-    fn recheck_all(&mut self, entries: Vec<Recheck>, after: Duration) -> Vec<Effect> {
+    fn recheck_all(&mut self, mut entries: Vec<Recheck>, after: Duration) -> Vec<Effect> {
         if entries.is_empty() {
             return Vec::new();
+        }
+        // Supersede earlier reads on dispatch, even if the newer check finds no changes.
+        if after.is_zero() {
+            for entry in &mut entries {
+                entry.revision = self.library.begin_recheck(entry.id);
+            }
         }
         self.rereads_due += 1;
         vec![Effect::Recheck {
@@ -2403,13 +2410,13 @@ impl App {
             return Vec::new();
         };
         // No sidecar was written then, so it is read whatever its time.
-        let entry = self.recheck_of(id, asset, Some(SystemTime::UNIX_EPOCH));
+        let entry = self.recheck_of(id, asset, Some(SidecarStamp::Unverified(None)));
         let mut effects = self.forget_thumbs(&[id]);
         effects.extend(self.recheck_all(vec![entry], Duration::ZERO));
         effects
     }
 
-    fn recheck_of(&self, id: AssetId, asset: &Asset, known: Option<SystemTime>) -> Recheck {
+    fn recheck_of(&self, id: AssetId, asset: &Asset, known: Option<SidecarStamp>) -> Recheck {
         Recheck {
             id,
             revision: self.library.revision(id).unwrap(),

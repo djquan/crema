@@ -507,13 +507,13 @@ impl Shell {
                 Some(Event::App(Message::LooksTimed))
             }),
             Effect::CheckPick {
-                id,
+                ticket,
                 asset,
                 file,
                 sources,
             } => background("checking the suggested frame", move || {
                 let result = disk::check_pick(&asset, file, &sources);
-                Some(Event::App(Message::PickChecked { id, result }))
+                Some(Event::App(Message::PickChecked { ticket, result }))
             }),
             Effect::ExpireNotice { serial, after } => background("the notice timer", move || {
                 thread::sleep(after);

@@ -1,14 +1,14 @@
 //! Staging shared by single-file and batch exports.
 
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read, Seek, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::export::publish_synced;
-use crate::open_regular;
+use crate::{FileStamp, open_regular};
 
 const PREFIX: &str = ".crema-export.";
 const STALE: Duration = Duration::from_secs(10 * 60);
@@ -17,6 +17,19 @@ const STALE: Duration = Duration::from_secs(10 * 60);
 pub struct ExportTemp {
     path: PathBuf,
     file: File,
+    encoded: blake3::Hasher,
+}
+
+impl Write for ExportTemp {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let n = self.file.write(bytes)?;
+        self.encoded.update(&bytes[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
 }
 
 impl ExportTemp {
@@ -30,7 +43,11 @@ impl ExportTemp {
             ));
             match File::create_new(&path) {
                 Ok(file) => {
-                    let temp = Self { path, file };
+                    let temp = Self {
+                        path,
+                        file,
+                        encoded: blake3::Hasher::new(),
+                    };
                     // Volumes without locks also skip cleanup.
                     if let Err(e) = temp.file.lock()
                         && e.kind() != io::ErrorKind::Unsupported
@@ -45,19 +62,30 @@ impl ExportTemp {
         }
     }
 
-    pub fn file(&mut self) -> &mut File {
-        &mut self.file
-    }
-
     pub fn publish(&self, dest: &Path) -> io::Result<()> {
         self.publish_first([dest.to_owned()]).map(drop)
     }
 
-    /// Sync the bytes once, then try names exclusively until one succeeds.
+    /// Check the encoded bytes once. A long collision search only needs to recheck the stamp.
     pub fn publish_first(&self, names: impl IntoIterator<Item = PathBuf>) -> io::Result<PathBuf> {
         self.file.sync_all()?;
+        let stamp = FileStamp::from_metadata(self.file.metadata()?)?;
+        let changed = || io::Error::other("the temporary export changed after encoding");
+        if stamp.size != self.encoded.count() {
+            return Err(changed());
+        }
+        let mut source = &self.file;
+        source.rewind()?;
+        let mut stored = blake3::Hasher::new();
+        io::copy(&mut source.take(stamp.size), &mut stored)?;
+        if stored.finalize() != self.encoded.finalize() {
+            return Err(changed());
+        }
         for dest in names {
-            self.check_path()?;
+            let entry = self.path.symlink_metadata()?;
+            if !entry.is_file() || FileStamp::from_metadata(entry)? != stamp {
+                return Err(changed());
+            }
             match publish_synced(&self.path, &self.file, &dest) {
                 Ok(()) => return Ok(dest),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -67,13 +95,12 @@ impl ExportTemp {
         Err(io::ErrorKind::AlreadyExists.into())
     }
 
-    fn check_path(&self) -> io::Result<()> {
-        let file = self.file.metadata()?;
-        let entry = self.path.symlink_metadata()?;
-        if entry.is_file() && (entry.dev(), entry.ino()) == (file.dev(), file.ino()) {
-            Ok(())
-        } else {
-            Err(io::Error::other("the temporary export was replaced"))
+    fn remove_if_same(path: &Path, file: &File) {
+        if let (Ok(entry), Ok(held)) = (path.symlink_metadata(), file.metadata())
+            && entry.is_file()
+            && (entry.dev(), entry.ino()) == (held.dev(), held.ino())
+        {
+            let _ = fs::remove_file(path);
         }
     }
 
@@ -100,7 +127,7 @@ impl ExportTemp {
                     .and_then(|time| time.elapsed().ok())
                     .is_some_and(|age| age > STALE)
             {
-                drop(Self { path, file });
+                Self::remove_if_same(&path, &file);
             }
         }
     }
@@ -108,9 +135,7 @@ impl ExportTemp {
 
 impl Drop for ExportTemp {
     fn drop(&mut self) {
-        if self.check_path().is_ok() {
-            let _ = fs::remove_file(&self.path);
-        }
+        Self::remove_if_same(&self.path, &self.file);
     }
 }
 

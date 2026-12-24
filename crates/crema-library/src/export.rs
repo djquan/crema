@@ -279,7 +279,7 @@ impl From<NamePattern> for String {
 pub fn write_new(dir: &Path, stem: &str, ext: &str, bytes: &[u8]) -> io::Result<PathBuf> {
     ExportTemp::cleanup(dir);
     let mut temp = ExportTemp::new(dir)?;
-    temp.file().write_all(bytes)?;
+    temp.write_all(bytes)?;
     place_new(&temp, dir, stem, ext, &mut 0)
 }
 
@@ -501,7 +501,7 @@ fn encode_temp(
     };
     fs::create_dir_all(&settings.folder).map_err(|e| in_folder(&e))?;
     let mut temp = ExportTemp::new(&settings.folder).map_err(|e| in_folder(&e))?;
-    encode_to(temp.file(), &developed.image, settings.format, &tags).map_err(|e| match e {
+    encode_to(&mut temp, &developed.image, settings.format, &tags).map_err(|e| match e {
         ExportError::Write(e) => in_folder(&e),
         e => format!("{}: {e}", item.source().display()),
     })?;
