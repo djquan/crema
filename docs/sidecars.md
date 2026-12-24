@@ -59,6 +59,22 @@ A Crema from before masks shows the picture without them and keeps them when it 
 
 The `noise` module holds two shares from 0 to 1 of the noise found in the picture, `grain` and `color`. They default to 0.5 and 1, and the module is off until it is switched on. What counts as noise is measured when the picture is rendered and is not stored. A Crema from before noise reduction shows the picture with its noise and keeps the module when it saves.
 
+## Spots
+
+The `spots` module lists what spot removal covers, in order, because each spot sees what those before it left. `at` is the middle of the covered disc and `from` the middle of the disc its texture comes from, both as fractions of the upright picture, as for masks. `radius` is a fraction of the long side, from 0.0005 to 0.1.
+
+```toml
+[spots]
+enabled = true
+
+[[spots.params.list]]
+at = [0.42, 0.31]
+from = [0.45, 0.29]
+radius = 0.008
+```
+
+A spot outside these limits is kept and does nothing, and so is any past the first 200. A Crema from before spot removal shows the picture with its spots and keeps the module when it saves.
+
 ## Write behavior
 
 - A write changes only the properties above. Every other byte of the document stays as it was.

@@ -1,11 +1,12 @@
 use serde::{Deserialize, Serialize};
 
-use crate::Masks;
+use crate::{Masks, Spots};
 
 /// The whole non-destructive edit of one asset, one module per panel section. The default
 /// is the unedited picture: every module disabled but the lens correction, every parameter
-/// neutral. Modules equal to their default are not serialized, and missing fields deserialize to their defaults, so a stored
-/// edit holds only what changed and documents written by older versions still load.
+/// neutral. Modules equal to their default are not serialized, and missing fields
+/// deserialize to their defaults, so a stored edit holds only what changed and documents
+/// written by older versions still load.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EditParams {
@@ -21,6 +22,8 @@ pub struct EditParams {
     pub enhance: Module<Enhance>,
     #[serde(skip_serializing_if = "is_default")]
     pub noise: Module<Noise>,
+    #[serde(skip_serializing_if = "is_default")]
+    pub spots: Module<Spots>,
     #[serde(skip_serializing_if = "is_default")]
     pub detail: Module<Detail>,
     #[serde(skip_serializing_if = "is_default")]
@@ -43,13 +46,14 @@ impl EditParams {
     /// The stored name of each module, in panel order. A stored edit holds one table per
     /// module under these keys; anything else in it belongs to a newer Crema and is kept as
     /// it is when a module is rewritten.
-    pub const MODULE_KEYS: [&str; 14] = [
+    pub const MODULE_KEYS: [&str; 15] = [
         "geometry",
         "lens",
         "white_balance",
         "tone",
         "enhance",
         "noise",
+        "spots",
         "detail",
         "levels",
         "curves",
@@ -61,7 +65,7 @@ impl EditParams {
     ];
 
     /// Each module's enable checkbox, in panel order.
-    pub fn enabled(&self) -> [bool; 14] {
+    pub fn enabled(&self) -> [bool; 15] {
         [
             self.geometry.enabled,
             self.lens.enabled,
@@ -69,6 +73,7 @@ impl EditParams {
             self.tone.enabled,
             self.enhance.enabled,
             self.noise.enabled,
+            self.spots.enabled,
             self.detail.enabled,
             self.levels.enabled,
             self.curves.enabled,
@@ -447,7 +452,7 @@ mod tests {
 
     #[test]
     fn default_disables_every_module() {
-        let mut every_module_but_the_lens = [false; 14];
+        let mut every_module_but_the_lens = [false; 15];
         every_module_but_the_lens[1] = true;
         assert_eq!(EditParams::default().enabled(), every_module_but_the_lens);
         assert!(!EditParams::default().any_enabled());
@@ -495,7 +500,7 @@ mod tests {
         edits.vignette.enabled = true;
         assert!(edits.any_enabled());
         assert_eq!(edits.enabled().iter().filter(|e| **e).count(), 2);
-        assert!(edits.enabled()[12]);
+        assert!(edits.enabled()[13]);
     }
 
     #[test]
@@ -545,6 +550,7 @@ mod tests {
         every_module.tone.enabled = true;
         every_module.enhance.enabled = true;
         every_module.noise.enabled = true;
+        every_module.spots.enabled = true;
         every_module.detail.enabled = true;
         every_module.levels.enabled = true;
         every_module.curves.enabled = true;
@@ -553,7 +559,7 @@ mod tests {
         every_module.split_toning.enabled = true;
         every_module.vignette.enabled = true;
         every_module.masks.enabled = true;
-        assert_eq!(every_module.enabled(), [true; 14]);
+        assert_eq!(every_module.enabled(), [true; 15]);
         every_module.lens.enabled = false;
         let table = toml::Table::try_from(&every_module).unwrap();
         let mut keys: Vec<&str> = table.keys().map(String::as_str).collect();

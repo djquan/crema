@@ -88,6 +88,7 @@ impl App {
         viewer.mask = Some(MaskSession {
             selected: held.min(Masks::MOST).checked_sub(1),
         });
+        viewer.spotting = None;
         viewer.picker = None;
         viewer.before = false;
         viewer.panel = Panel::Edit;

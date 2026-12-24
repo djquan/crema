@@ -2866,6 +2866,7 @@ mod replacing;
 mod saving;
 mod screen;
 mod settings;
+mod spotting;
 
 #[test]
 fn keys_reach_the_sidebar_the_filter_and_a_pairs_jpeg() {

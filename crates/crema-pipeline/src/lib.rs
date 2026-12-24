@@ -17,10 +17,11 @@ mod output;
 mod param;
 mod pyramid;
 mod resample;
+mod spot;
 
 use std::borrow::Cow;
 
-use crema_core::{Curve, EditParams, Geometry, LinearImage, Noise};
+use crema_core::{Curve, EditParams, Geometry, LinearImage, Noise, Spot, Spots};
 use rayon::prelude::*;
 
 pub use auto::{AutoAdjustments, auto_adjust};
@@ -166,20 +167,52 @@ pub fn wanted_noise(edits: &EditParams) -> Option<&Noise> {
     (edits.noise.enabled && noise::has_effect(&edits.noise.params)).then_some(&edits.noise.params)
 }
 
-/// `src` with the noise reduction `edits` asks for, or `None` when it asks for none.
-fn quieted(src: &LinearImage, edits: &EditParams) -> Option<LinearImage> {
-    let blend = noise::blend(wanted_noise(edits)?);
-    let mut image = clean(src);
+/// The spots `edits` takes out.
+fn wanted_spots(edits: &EditParams) -> &[Spot] {
+    let list = &edits.spots.params.list;
+    let count = if edits.spots.enabled {
+        list.len().min(Spots::MOST)
+    } else {
+        0
+    };
+    &list[..count]
+}
+
+/// `src` with its noise reduced and its spots taken out, as `edits` asks, before anything
+/// else changes it.
+fn prepared<'a>(src: Cow<'a, LinearImage>, edits: &EditParams) -> Cow<'a, LinearImage> {
+    let mut image = match wanted_noise(edits) {
+        Some(noise) => {
+            let blend = noise::blend(noise);
+            let mut image = clean(&src);
+            image
+                .pixels
+                .par_iter_mut()
+                .zip(&src.pixels)
+                .for_each(|(cleaned, pixel)| *cleaned = blend(*pixel, *cleaned));
+            Cow::Owned(image)
+        }
+        None => src,
+    };
+    let spots = wanted_spots(edits);
+    if !spots.is_empty() {
+        let size = (image.width, image.height);
+        let needed = spot::needed(spots, size, Window::whole(size.0, size.1));
+        spot::heal(image.to_mut(), size, &needed);
+    }
     image
-        .pixels
-        .par_iter_mut()
-        .zip(&src.pixels)
-        .for_each(|(cleaned, pixel)| *cleaned = blend(*pixel, *cleaned));
-    Some(image)
 }
 
 /// The pixels of `rect` of the picture `part` belongs to, with `noise` reduced.
-fn quieted_part(part: Part, cleaned: &LinearImage, noise: &Noise, rect: Window) -> LinearImage {
+fn quieted_part(part: Part, noise: Option<(&Noise, &LinearImage)>, rect: Window) -> LinearImage {
+    let Some((noise, cleaned)) = noise else {
+        let inner = Window {
+            x: rect.x - part.rect.x,
+            y: rect.y - part.rect.y,
+            ..rect
+        };
+        return trim(part.image, inner);
+    };
     let blend = noise::blend(noise);
     let (from, across) = (part.rect.width as usize, rect.width as usize);
     let (left, top) = (
@@ -317,12 +350,31 @@ pub fn source_window(
     frame: (u32, u32),
     window: Window,
 ) -> Window {
+    needed(size, edits, frame, window).rect
+}
+
+fn needed(size: (u32, u32), edits: &EditParams, frame: (u32, u32), window: Window) -> spot::Needed {
+    spot::needed(
+        wanted_spots(edits),
+        size,
+        placed_window(size, edits, frame, window),
+    )
+}
+
+/// The rectangle of a `size` picture that lands in `window` of a `frame`-sized output, with
+/// what geometry and detail read around it.
+fn placed_window(
+    size: (u32, u32),
+    edits: &EditParams,
+    frame: (u32, u32),
+    window: Window,
+) -> Window {
     let (fw, fh) = frame;
     let window = window.clamp(fw, fh);
     let (geometry, shaped) = shape(size, edits);
     if enlarges(shaped, frame) {
         let rect = resample::source_rect(shaped, fw, fh, window);
-        return source_window(size, edits, shaped, rect);
+        return placed_window(size, edits, shaped, rect);
     }
     let outer = with_margin(edits, frame, window);
     match geometry {
@@ -378,9 +430,11 @@ fn whole<'a>(src: &'a LinearImage, edits: &EditParams, spec: OutputSpec) -> Cow<
     let edits = bounded((src.width, src.height), edits);
     let (w, h) = frame_size(src.width, src.height, &edits, spec);
     let all = Window::whole(w, h);
-    match quieted(src, &edits) {
-        Some(quiet) => Cow::Owned(linear(Part::whole(&quiet), &edits, (w, h), all).into_owned()),
-        None => linear(Part::whole(src), &edits, (w, h), all),
+    match prepared(Cow::Borrowed(src), &edits) {
+        Cow::Owned(image) => {
+            Cow::Owned(linear(Part::whole(&image), &edits, (w, h), all).into_owned())
+        }
+        Cow::Borrowed(image) => linear(Part::whole(image), &edits, (w, h), all),
     }
 }
 
@@ -423,15 +477,17 @@ pub fn render_part(
     window: Window,
     mark_clipping: bool,
 ) -> RenderOutput {
-    let Some((noise, cleaned)) = wanted_noise(edits).zip(part.cleaned) else {
+    let noise = wanted_noise(edits).zip(part.cleaned);
+    let needed = needed(part.size, edits, frame, window);
+    if noise.is_none() && needed.is_untouched() {
         return encode8(&linear(part, edits, frame, window), mark_clipping);
-    };
-    let rect = source_window(part.size, edits, frame, window);
-    let quiet = quieted_part(part, cleaned, noise, rect);
+    }
+    let mut image = quieted_part(part, noise, needed.rect);
+    spot::heal(&mut image, part.size, &needed);
     let part = Part {
-        image: &quiet,
+        image: &image,
         cleaned: None,
-        rect,
+        rect: needed.rect,
         size: part.size,
     };
     encode8(&linear(part, edits, frame, window), mark_clipping)
@@ -458,7 +514,7 @@ pub fn render16(src: &LinearImage, edits: &EditParams, spec: OutputSpec) -> Rend
 pub fn export16(src: LinearImage, edits: &EditParams, spec: OutputSpec) -> Render16Output {
     let size = (src.width, src.height);
     let edits = bounded(size, edits);
-    let src = quieted(&src, &edits).unwrap_or(src);
+    let src = prepared(Cow::Owned(src), &edits).into_owned();
     let frame = frame_size(size.0, size.1, &edits, spec);
     let all = Window::whole(frame.0, frame.1);
     let (geometry, shaped) = shape(size, &edits);

@@ -23,6 +23,7 @@ mod script;
 mod selection;
 mod shelf;
 mod shell;
+mod spot;
 mod style;
 #[cfg(test)]
 mod testing;

@@ -40,6 +40,8 @@ Everything meets in linear Rec.709. A RAW arrives scene-referred, marked `Referr
 
 Noise is taken out of the decoded picture, before geometry and tone. That is slow, so it does not follow the sliders: `noise.rs` makes one copy of the picture without its noise, and a render blends the two by the sliders' shares, brightness and color apart. A blend is linear, so shrinking and cropping before or after it give the same pixels, and every zoom shows what an export holds. The strength of the noise is measured in the middle 4096 by 4096 pixels, which a picture held whole and one read by region both have. A shrunk picture, such as a thumbnail or the fit view of a panorama, is cleaned as it is, with the noise that shrinking left. The viewer holds the clean copy beside the pyramid, so a picture takes twice the memory while noise reduction is on.
 
+Spots are taken out in the same place, after the noise. `spot.rs` covers a disc with the pixels of another one, and adds the difference between the two along the ring around the spot, spread smoothly over it. The usual way to spread it is to solve an equation over every pixel. On a disc the answer is a sum of a few waves around the ring, so it is fitted to the ring directly, costs little, and comes out the same at every zoom. `source_window` includes the sources of the spots a window touches, so a window still renders exactly what the whole picture does.
+
 ## Why decoding is defended so heavily
 
 Decoders run on files nobody checked, on threads the user is waiting on. Three layers keep a bad file from taking the app down:

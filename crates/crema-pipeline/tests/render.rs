@@ -4,8 +4,8 @@ use common::{Rng, exact_srgb, noise_image};
 use crema_core::{
     BaseLook, BlackWhite, Brush, CropRect, Curve, CurvePoint, Curves, Detail, EditParams, Enhance,
     Geometry, Hsl, HslBand, Lens, Levels, LinearGradient, LinearImage, Mask, MaskShape, Masks,
-    Module, Noise, RadialGradient, Referred, Rotation, SplitToning, Stroke, Tone, Vignette,
-    WhiteBalance,
+    Module, Noise, RadialGradient, Referred, Rotation, SplitToning, Spot, Spots, Stroke, Tone,
+    Vignette, WhiteBalance,
 };
 use crema_pipeline::{
     CLEAN_REACH, Kernel, NoiseProfile, OutputSpec, Part, RenderOutput, Window, auto_white_balance,
@@ -126,6 +126,15 @@ fn random_edits(rng: &mut Rng) -> EditParams {
         noise: on(Noise {
             grain: wild(rng, -0.2, 1.2),
             color: wild(rng, -0.2, 1.2),
+        }),
+        spots: on(Spots {
+            list: (0..rng.below(5))
+                .map(|_| Spot {
+                    at: [wild(rng, -0.05, 1.05), wild(rng, -0.05, 1.05)],
+                    from: [wild(rng, -0.05, 1.05), wild(rng, -0.05, 1.05)],
+                    radius: wild(rng, 0.0, 0.11),
+                })
+                .collect(),
         }),
         detail: on(Detail {
             clarity: wild(rng, -1.2, 1.2),
@@ -933,7 +942,7 @@ fn disabled_modules_are_bit_identical_to_omitting_them() {
     }
 }
 
-fn enabled_flags(e: &mut EditParams) -> [&mut bool; 14] {
+fn enabled_flags(e: &mut EditParams) -> [&mut bool; 15] {
     [
         &mut e.geometry.enabled,
         &mut e.lens.enabled,
@@ -941,6 +950,7 @@ fn enabled_flags(e: &mut EditParams) -> [&mut bool; 14] {
         &mut e.tone.enabled,
         &mut e.enhance.enabled,
         &mut e.noise.enabled,
+        &mut e.spots.enabled,
         &mut e.detail.enabled,
         &mut e.levels.enabled,
         &mut e.curves.enabled,
@@ -961,13 +971,14 @@ fn reset_module(e: &mut EditParams, module: usize) {
         3 => e.tone = d.tone,
         4 => e.enhance = d.enhance,
         5 => e.noise = d.noise,
-        6 => e.detail = d.detail,
-        7 => e.levels = d.levels,
-        8 => e.curves = d.curves,
-        9 => e.hsl = d.hsl,
-        10 => e.black_white = d.black_white,
-        11 => e.split_toning = d.split_toning,
-        12 => e.vignette = d.vignette,
+        6 => e.spots = d.spots,
+        7 => e.detail = d.detail,
+        8 => e.levels = d.levels,
+        9 => e.curves = d.curves,
+        10 => e.hsl = d.hsl,
+        11 => e.black_white = d.black_white,
+        12 => e.split_toning = d.split_toning,
+        13 => e.vignette = d.vignette,
         _ => e.masks = d.masks,
     }
 }

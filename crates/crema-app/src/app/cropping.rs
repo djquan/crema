@@ -29,6 +29,7 @@ impl App {
         ));
         viewer.picker = None;
         viewer.mask = None;
+        viewer.spotting = None;
         viewer.before = false;
         viewer.zoom = Zoom::Fit;
         let mut effects = effects;

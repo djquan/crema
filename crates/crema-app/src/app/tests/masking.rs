@@ -25,7 +25,7 @@ fn add(h: &mut Harness, kind: Kind) {
     h.send(Message::Mask(MaskEdit::Add(kind)));
 }
 
-fn screen(h: &Harness) -> Screen {
+pub(super) fn screen(h: &Harness) -> Screen {
     h.viewer()
         .screen(h.app.viewport(), h.app.scale_factor)
         .expect("the picture is decoded")
@@ -41,7 +41,7 @@ fn handle(h: &Harness, grip: Grip) -> (f32, f32) {
         .1
 }
 
-fn drag(h: &mut Harness, from: (f32, f32), to: (f32, f32)) -> Vec<Quality> {
+pub(super) fn drag(h: &mut Harness, from: (f32, f32), to: (f32, f32)) -> Vec<Quality> {
     h.renders.clear();
     h.send(Message::Pointer(Pointer::Pressed(from.0, from.1)));
     for i in 1..=8 {
@@ -428,9 +428,9 @@ fn a_stroke_that_runs_out_of_room_ends_in_words() {
     assert_eq!(strokes(&h).len(), 2);
 }
 
-/// The middle, in logical pixels on the stage, of what differs between two renders of one
-/// view.
-fn changed(h: &Harness, a: &RenderJob, b: &RenderJob) -> (f32, f32) {
+/// The middle, in logical pixels on the stage, of what differs by more than `levels`
+/// between two renders of one view.
+pub(super) fn changed(h: &Harness, a: &RenderJob, b: &RenderJob, levels: u8) -> (f32, f32) {
     let (a, b) = (a.run(), b.run());
     let bytes = |image: &Handle| match image {
         Handle::Rgba { pixels, .. } => pixels.to_vec(),
@@ -443,7 +443,7 @@ fn changed(h: &Harness, a: &RenderJob, b: &RenderJob) -> (f32, f32) {
     let (a, b_bytes) = (bytes(&a.image), bytes(&b.image));
     assert_eq!(a.len(), b_bytes.len());
     for (i, (p, q)) in a.chunks(4).zip(b_bytes.chunks(4)).enumerate() {
-        if (0..3).any(|c| p[c].abs_diff(q[c]) > 8) {
+        if (0..3).any(|c| p[c].abs_diff(q[c]) > levels) {
             x += (i as u32 % b.width) as f32 + 0.5;
             y += (i as u32 / b.width) as f32 + 0.5;
             n += 1.0;
@@ -501,7 +501,7 @@ fn paint_and_its_tint_land_under_the_pointer_on_a_turned_cropped_and_zoomed_pict
         let dark = h.renders.last().expect("the slider was rendered").clone();
         assert_eq!(dark.show_mask, None);
         for (what, job) in [("tint", &tinted), ("paint", &dark)] {
-            let got = changed(&h, &plain, job);
+            let got = changed(&h, &plain, job, 8);
             let off = (got.0 - at.0).hypot(got.1 - at.1);
             assert!(off < 2.0, "{what} at {zoom} is {off} pixels off");
         }

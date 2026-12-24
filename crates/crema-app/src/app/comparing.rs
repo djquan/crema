@@ -62,6 +62,7 @@ impl App {
         if let Some(viewer) = self.viewer_mut() {
             viewer.auto_request = None;
             viewer.mask = None;
+            viewer.spotting = None;
         }
         let kept = match std::mem::replace(&mut self.route, Route::Grid) {
             Route::Viewer(viewer) if viewer.asset == left => Some(*viewer),

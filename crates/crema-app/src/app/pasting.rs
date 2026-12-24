@@ -30,11 +30,12 @@ pub(super) struct Pasted {
     pub(super) after: EditParams,
 }
 
-/// What plain Paste carries: everything but crop, rotation, and masks, which belong to what
-/// is in each picture, and the lens correction, which moves what lies under them.
+/// What plain Paste carries: everything but crop, rotation, spots, and masks, which belong
+/// to what is in each picture, and the lens correction, which moves what lies under them.
 const PASTE: [bool; Section::ALL.len()] = {
     let mut sections = [true; Section::ALL.len()];
     sections[Section::Crop as usize] = false;
+    sections[Section::Spots as usize] = false;
     sections[Section::Masks as usize] = false;
     sections[Section::Lens as usize] = false;
     sections

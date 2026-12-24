@@ -126,6 +126,7 @@ impl<'a> Evaluator<'a> {
         context.geometry.enabled = false;
         context.masks.enabled = false;
         context.noise.enabled = false;
+        context.spots.enabled = false;
         Self {
             image,
             context,

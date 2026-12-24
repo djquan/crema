@@ -51,7 +51,9 @@ pub use culling::{Culling, Pass, Tone, caption, verdict_words};
 mod exporting;
 mod keywording;
 mod masking;
+mod spotting;
 pub use masking::MaskEdit;
+pub use spotting::SpotEdit;
 mod organization;
 pub(crate) use organization::AlbumUndo;
 pub use organization::{AlbumEdit, AlbumSheet, RuleFlag, RuleRating};
@@ -549,6 +551,7 @@ pub enum Message {
     Expand(Section),
     Crop(CropEdit),
     Mask(MaskEdit),
+    Spot(SpotEdit),
     AutoWhiteBalance,
     Auto,
     AutoAdjusted {
@@ -1580,6 +1583,7 @@ impl App {
             | Message::Expand(_)
             | Message::Crop(_)
             | Message::Mask(_)
+            | Message::Spot(_)
             | Message::AutoWhiteBalance
             | Message::Auto
             | Message::AutoAdjusted { .. }
@@ -1691,6 +1695,7 @@ impl App {
             (None, Route::Grid) => Scope::Grid,
             (None, Route::Viewer(viewer)) if viewer.crop.is_some() => Scope::Crop,
             (None, Route::Viewer(viewer)) if viewer.mask.is_some() => Scope::Mask,
+            (None, Route::Viewer(viewer)) if viewer.spotting.is_some() => Scope::Spots,
             (None, Route::Viewer(_)) => Scope::Viewer,
             (None, Route::Compare(_)) => Scope::Compare,
             (None, Route::People(_)) => Scope::People,
@@ -2693,6 +2698,17 @@ impl App {
                 }
                 None => Vec::new(),
             },
+            Action::OpenSpots => self.update_spot(SpotEdit::Panel(true)),
+            Action::CloseSpots => self.update_spot(SpotEdit::Panel(false)),
+            Action::DeleteSpot => match self.viewer().and_then(Viewer::selected_spot) {
+                Some((index, _)) => self.update_spot(SpotEdit::Remove(index)),
+                None => Vec::new(),
+            },
+            Action::ShowSpots => match self.viewer() {
+                Some(viewer) => self.update_spot(SpotEdit::Circles(!viewer.spot_tip.circles)),
+                None => Vec::new(),
+            },
+            Action::ResizeSpot { larger } => self.step_spot_size(larger),
             Action::CancelCrop => self.cancel_crop(),
             Action::Rotate { clockwise } => self.rotate(clockwise),
             Action::SwapAspect => self.update_viewer(Message::Crop(CropEdit::Swap)),

@@ -9,6 +9,7 @@ mod meta;
 mod orientation;
 mod query;
 mod rating;
+mod spot;
 
 pub use asset::{Asset, AssetId, File, Format, RawKind, SidecarName, fold_name, group_into_assets};
 pub use edit::{
@@ -23,3 +24,4 @@ pub use meta::{AssetMeta, CameraInfo, CaptureTime, ExposureInfo, Metadata};
 pub use orientation::Orientation;
 pub use query::{Direction, Query, RatingFilter, SortKey, arrange, select};
 pub use rating::{Flag, Rating};
+pub use spot::{Spot, Spots};

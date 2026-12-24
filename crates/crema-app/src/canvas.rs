@@ -6,7 +6,7 @@ use crema_pipeline::Histogram;
 use crema_pipeline::crop::Handle;
 use iced::mouse::{self, Button, Cursor, Interaction, ScrollDelta};
 use iced::widget::canvas::{
-    Action, Cache, Event, Fill, Frame, Geometry, Image, Path, Program, Stroke, fill,
+    Action, Cache, Event, Fill, Frame, Geometry, Image, LineDash, Path, Program, Stroke, fill,
 };
 use iced::{Color, Point, Rectangle, Renderer, Size, Theme, Vector};
 
@@ -14,6 +14,7 @@ use crate::app::Message;
 use crate::compare::Pane;
 use crate::crop::{Grip, Guides, grip_at, handle_point};
 use crate::mask::{self, Outline};
+use crate::spot::Circles;
 use crate::viewer::{Channel, Pointer};
 
 /// The picture.
@@ -40,6 +41,8 @@ pub enum Tool {
         zoomed: bool,
     },
     Paint,
+    /// Holds the spots' circles, and makes a spot beside them.
+    Spots(Vec<(Point, f32)>),
 }
 
 impl Tool {
@@ -55,6 +58,8 @@ impl Tool {
             Tool::Mask { handles, zoomed } => {
                 held(*zoomed || handles.iter().any(|h| h.distance(at) <= mask::REACH))
             }
+            Tool::Spots(circles) if circles.iter().any(|(c, r)| c.distance(at) <= *r) => held(true),
+            Tool::Spots(_) => Interaction::Crosshair,
             Tool::Crop(rect) => match grip_at(*rect, (at.x, at.y)) {
                 Grip::Handle(Handle::TopLeft | Handle::BottomRight) => {
                     Interaction::ResizingDiagonallyDown
@@ -195,17 +200,27 @@ pub enum MaskOverlay {
     },
 }
 
+/// A line that shows on light and on dark.
+fn draw_line(frame: &mut Frame, path: &Path, alpha: f32, dashes: &[f32]) {
+    for (color, width) in [(Color::BLACK, 3.0), (Color::WHITE, 1.2)] {
+        let color = Color {
+            a: alpha * if width > 2.0 { 0.35 } else { 1.0 },
+            ..color
+        };
+        let stroke = Stroke {
+            line_dash: LineDash {
+                segments: dashes,
+                offset: 0,
+            },
+            ..Stroke::default().with_color(color).with_width(width)
+        };
+        frame.stroke(path, stroke);
+    }
+}
+
 impl MaskOverlay {
     fn paint(&self, frame: &mut Frame, at: Option<Point>) {
-        let line = |frame: &mut Frame, path: &Path, alpha: f32| {
-            for (color, width) in [(Color::BLACK, 3.0), (Color::WHITE, 1.2)] {
-                let color = Color {
-                    a: alpha * if width > 2.0 { 0.35 } else { 1.0 },
-                    ..color
-                };
-                frame.stroke(path, Stroke::default().with_color(color).with_width(width));
-            }
-        };
+        let line = |frame: &mut Frame, path: &Path, alpha: f32| draw_line(frame, path, alpha, &[]);
         match self {
             MaskOverlay::Shape(outline) => {
                 for (points, alpha) in &outline.lines {
@@ -262,6 +277,82 @@ impl Program<Message> for MaskOverlay {
     }
 }
 
+/// The spots' circles, the selected one's source, and the next spot under the pointer. As
+/// the crop's, it must not shape the pointer.
+pub struct SpotOverlay {
+    /// Each spot's circles, and whether it is the selected one.
+    pub circles: Vec<(Circles, bool)>,
+    /// The next spot's radius.
+    pub radius: f32,
+}
+
+impl SpotOverlay {
+    /// Every circle a press grabs: its middle and how far from it.
+    pub fn grips(&self) -> Vec<(Point, f32)> {
+        let held = self.circles.iter().flat_map(|(c, selected)| {
+            let source = selected.then_some(c.source);
+            let reach = c.reach();
+            [Some(c.place), source]
+                .into_iter()
+                .flatten()
+                .map(move |(x, y)| (Point::new(x, y), reach))
+        });
+        held.collect()
+    }
+
+    fn paint(&self, frame: &mut Frame, at: Option<Point>) {
+        let point = |(x, y): (f32, f32)| Point::new(x, y);
+        for (c, selected) in &self.circles {
+            let place = Path::circle(point(c.place), c.radius);
+            if !selected {
+                draw_line(frame, &place, 0.5, &[]);
+                continue;
+            }
+            draw_line(frame, &place, 1.0, &[]);
+            draw_line(
+                frame,
+                &Path::circle(point(c.source), c.radius),
+                1.0,
+                &[4.0, 3.0],
+            );
+            let across = point(c.source) - point(c.place);
+            let length = across.x.hypot(across.y);
+            if length > 2.0 * c.radius {
+                let rim = across * (c.radius / length);
+                let link = Path::line(point(c.place) + rim, point(c.source) - rim);
+                draw_line(frame, &link, 0.6, &[]);
+            }
+        }
+        let Some(at) = at else {
+            return;
+        };
+        let grips = self.grips();
+        if !grips
+            .iter()
+            .any(|(center, reach)| center.distance(at) <= *reach)
+        {
+            draw_line(frame, &Path::circle(at, self.radius), 0.8, &[]);
+        }
+    }
+}
+
+impl Program<Message> for SpotOverlay {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &(),
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        cursor: Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        self.paint(&mut frame, cursor.position_in(bounds));
+        vec![frame.into_geometry()]
+    }
+}
+
 impl Program<Message> for Stage<'_> {
     /// Whether the left button went down over the stage and is still down.
     type State = bool;
@@ -298,7 +389,9 @@ impl Program<Message> for Stage<'_> {
                 let (x, y) = relative(p);
                 Pointer::Wheel(lines, x, y)
             }
-            Event::Mouse(mouse::Event::CursorMoved { .. }) if self.tool == Tool::Paint => {
+            Event::Mouse(mouse::Event::CursorMoved { .. })
+                if matches!(self.tool, Tool::Paint | Tool::Spots(_)) =>
+            {
                 return Some(Action::request_redraw());
             }
             _ => return None,

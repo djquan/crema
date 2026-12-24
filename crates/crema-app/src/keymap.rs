@@ -152,8 +152,8 @@ impl Mods {
 }
 
 /// Where a binding applies. `Browse` covers the grid, the viewer, and compare. `Crop` is
-/// the viewer with the crop tool open and `Mask` with the mask tool open; each takes the
-/// keyboard to itself.
+/// the viewer with the crop tool open, `Mask` with the mask tool open, and `Spots` with the
+/// spot tool open; each takes the keyboard to itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
     Grid,
@@ -162,6 +162,7 @@ pub enum Scope {
     Browse,
     Crop,
     Mask,
+    Spots,
     People,
     /// The Bursts page.
     Cull,
@@ -242,6 +243,15 @@ pub enum Action {
     DeleteMask,
     /// Shows or hides the red tint where the selected mask applies.
     ShowMask,
+    /// Opens the spot tool.
+    OpenSpots,
+    CloseSpots,
+    DeleteSpot,
+    /// Shows or hides the circles of the spots.
+    ShowSpots,
+    ResizeSpot {
+        larger: bool,
+    },
     ToggleEraser,
     ResizeBrush {
         larger: bool,
@@ -342,6 +352,12 @@ impl Action {
             Action::CloseMasks => "Close masks".into(),
             Action::DeleteMask => "Delete the selected mask".into(),
             Action::ShowMask => "Show where the mask applies".into(),
+            Action::OpenSpots => "Spot removal".into(),
+            Action::CloseSpots => "Close spot removal".into(),
+            Action::DeleteSpot => "Delete the selected spot".into(),
+            Action::ShowSpots => "Show the circles".into(),
+            Action::ResizeSpot { larger: true } => "Larger spot".into(),
+            Action::ResizeSpot { larger: false } => "Smaller spot".into(),
             Action::ToggleEraser => "Paint or erase".into(),
             Action::ResizeBrush { larger: true } => "Larger brush".into(),
             Action::ResizeBrush { larger: false } => "Smaller brush".into(),
@@ -530,6 +546,24 @@ pub const KEYMAP: &[Binding] = {
         bind(ch('2'), M::COMMAND, Mask, Zoom(ZoomTo::Scale(2.0))),
         bind(ch('='), M::COMMAND, Mask, Zoom(ZoomTo::In)),
         bind(ch('-'), M::COMMAND, Mask, Zoom(ZoomTo::Out)),
+        bind(ch('s'), M::NONE, Viewer, OpenSpots),
+        bind(ch('s'), M::NONE, Spots, CloseSpots),
+        bind(named(Named::Escape), M::NONE, Spots, CloseSpots),
+        bind(named(Named::Enter), M::NONE, Spots, CloseSpots),
+        bind(named(Named::Delete), M::NONE, Spots, DeleteSpot),
+        bind(named(Named::Backspace), M::NONE, Spots, DeleteSpot),
+        bind(ch('o'), M::NONE, Spots, ShowSpots),
+        bind(ch(']'), M::NONE, Spots, ResizeSpot { larger: true }),
+        bind(ch('['), M::NONE, Spots, ResizeSpot { larger: false }),
+        bind(ch('z'), M::COMMAND, Spots, Undo),
+        bind(ch('z'), M::SHIFT_COMMAND, Spots, Redo),
+        bind(ch('y'), M::COMMAND, Spots, Redo),
+        bind(ch('\\'), M::NONE, Spots, ShowOriginal),
+        bind(ch('0'), M::COMMAND, Spots, Zoom(ZoomTo::Fit)),
+        bind(ch('1'), M::COMMAND, Spots, Zoom(ZoomTo::Scale(1.0))),
+        bind(ch('2'), M::COMMAND, Spots, Zoom(ZoomTo::Scale(2.0))),
+        bind(ch('='), M::COMMAND, Spots, Zoom(ZoomTo::In)),
+        bind(ch('-'), M::COMMAND, Spots, Zoom(ZoomTo::Out)),
         bind(ch('k'), M::NONE, Browse, ToggleCompare),
         bind(named(Named::Escape), M::NONE, Compare, LeaveCompare),
         bind(ch('s'), M::ALT_COMMAND, Browse, ToggleSidebar),
@@ -562,6 +596,7 @@ pub const KEYMAP: &[Binding] = {
         bind(ch('q'), M::COMMAND, Browse, Quit),
         bind(ch('q'), M::COMMAND, Crop, Quit),
         bind(ch('q'), M::COMMAND, Mask, Quit),
+        bind(ch('q'), M::COMMAND, Spots, Quit),
         bind(ch('q'), M::COMMAND, People, Quit),
         bind(ch('q'), M::COMMAND, Cull, Quit),
         bind(ch('q'), M::COMMAND, Dialog, Quit),
@@ -582,12 +617,13 @@ pub struct HelpSection {
 }
 
 impl Scope {
-    pub const ALL: [Scope; 9] = [
+    pub const ALL: [Scope; 10] = [
         Scope::Browse,
         Scope::Grid,
         Scope::Viewer,
         Scope::Crop,
         Scope::Mask,
+        Scope::Spots,
         Scope::Compare,
         Scope::People,
         Scope::Cull,
@@ -601,6 +637,7 @@ impl Scope {
             Scope::Viewer => "Viewer",
             Scope::Crop => "Crop",
             Scope::Mask => "Masks",
+            Scope::Spots => "Spot Removal",
             Scope::Compare => "Compare",
             Scope::People => "People & Pets",
             Scope::Cull => "Bursts",
@@ -887,6 +924,7 @@ mod tests {
                 "Viewer",
                 "Crop",
                 "Masks",
+                "Spot Removal",
                 "Compare",
                 "People & Pets",
                 "Bursts",

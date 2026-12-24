@@ -775,3 +775,47 @@ fn walking_down_the_bursts_keeps_the_frame_on_screen_and_the_page_in_step() {
     screen.assert_in_step();
     assert_eq!(screen.app.scroll_y, 0.0);
 }
+
+#[test]
+fn a_mouse_places_a_spot_and_drags_its_source() {
+    let mut h = Harness::fixtures();
+    h.view("IMG_4002.JPG");
+    h.key("s");
+    let mut screen = Screen::new(h.app);
+    let corner = stage_corner(&screen.app);
+    let (width, height) = screen.app.viewport_logical();
+    let at = Point::new(width * 0.4, height * 0.45);
+    screen.drag(at + corner, at + corner);
+    let circles = |app: &App| {
+        let viewer = app.viewer().unwrap();
+        let on = viewer.screen(app.viewport(), app.scale_factor).unwrap();
+        let (_, spot) = viewer.selected_spot().expect("the spot is selected");
+        crate::spot::circles(spot, &on).unwrap()
+    };
+    let placed = circles(&screen.app);
+    let point = |(x, y): (f32, f32)| Point::new(x, y);
+    assert!(point(placed.place).distance(at) < 0.1);
+    let to = point(placed.source) + Vector::new(24.0, 18.0);
+    screen.drag(point(placed.source) + corner, to + corner);
+    let moved = circles(&screen.app);
+    assert!(point(moved.source).distance(to) < 0.1);
+    assert!(point(moved.place).distance(at) < 0.1);
+    screen.paint();
+    screen.click("Delete Spot");
+    assert!(screen.app.viewer().unwrap().selected_spot().is_none());
+    assert!(screen.texts().iter().any(|t| t == "None"));
+}
+
+#[test]
+fn spots_no_render_uses_are_counted_and_drawn_around() {
+    let list = spotting::damaged().into_iter().cycle().take(230).collect();
+    let mut h = spotting::stored(list);
+    h.key("s");
+    h.send(Message::ToggleSection(Section::Spots));
+    let mut screen = Screen::new(h.app);
+    let words = screen.texts().join("\n");
+    assert!(words.contains("230 spots"), "{words}");
+    assert!(words.contains("30 more past the 200"), "{words}");
+    assert!(words.contains("Spots are switched off here"), "{words}");
+    screen.paint();
+}

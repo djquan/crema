@@ -18,7 +18,7 @@ use crema_core::{Flag, KeywordPath};
 
 use crate::app::{
     AlbumEdit, App, Ask, CropEdit, KeywordEdit, MaskEdit, Message, Naming, Route, RuleFlag,
-    RuleRating, Thumb, Who,
+    RuleRating, SpotEdit, Thumb, Who,
 };
 use crate::compare::Pane;
 use crate::crop::{Grip, Guides, Mapping, Preset};
@@ -104,9 +104,12 @@ pub enum Step {
         frames: u32,
     },
     Mask(MaskEdit),
+    Spot(SpotEdit),
     /// Presses at one fraction of the picture on screen, moves to the other over this many
     /// frames, lets go, waits for the full render, and logs the frame rate.
-    MaskDrag {
+    /// `word` is the step's name.
+    ToolDrag {
+        word: &'static str,
         from: (f32, f32),
         to: (f32, f32),
         frames: u32,
@@ -388,7 +391,8 @@ fn parse_step(word: &str) -> Result<Step, String> {
             }
         }
         "mask" => Step::Mask(mask_edit(word, arg)?),
-        "mask-drag" => {
+        "spot" => Step::Spot(spot_edit(word, arg)?),
+        "mask-drag" | "spot-drag" => {
             let bad = || format!("{word}: expected X:Y=X:Y/FRAMES");
             let (from, rest) = arg.split_once('=').ok_or_else(bad)?;
             let (to, frames) = rest.split_once('/').ok_or_else(bad)?;
@@ -396,7 +400,12 @@ fn parse_step(word: &str) -> Result<Step, String> {
                 let (x, y) = text.split_once(':').ok_or_else(bad)?;
                 Ok::<_, String>((number(x)?, number(y)?))
             };
-            Step::MaskDrag {
+            Step::ToolDrag {
+                word: if name == "spot-drag" {
+                    "spot-drag"
+                } else {
+                    "mask-drag"
+                },
                 from: point(from)?,
                 to: point(to)?,
                 frames: (number(frames)? as u32).max(1),
@@ -440,6 +449,22 @@ fn mask_edit(word: &str, arg: &str) -> Result<MaskEdit, String> {
         ("toggle", _) => MaskEdit::Toggle(index()?),
         ("invert", _) => MaskEdit::Invert(index()?),
         ("remove", _) => MaskEdit::Remove(index()?),
+        _ => return Err(bad()),
+    })
+}
+
+/// `open`, `close`, `size=RADIUS` in percent of the long side, `circles=on`, `circles=off`,
+/// or `remove` with a spot's number from 0.
+fn spot_edit(word: &str, arg: &str) -> Result<SpotEdit, String> {
+    let bad = || format!("{word}: unknown spot step");
+    let (name, value) = arg.split_once('=').unwrap_or((arg, ""));
+    Ok(match (name, value) {
+        ("open", "") => SpotEdit::Panel(true),
+        ("close", "") => SpotEdit::Panel(false),
+        ("size", _) => SpotEdit::Size(value.parse::<f32>().map_err(|_| bad())? / 100.0),
+        ("circles", "on") => SpotEdit::Circles(true),
+        ("circles", "off") => SpotEdit::Circles(false),
+        ("remove", _) => SpotEdit::Remove(value.parse().map_err(|_| bad())?),
         _ => return Err(bad()),
     })
 }
@@ -805,8 +830,14 @@ impl Script {
             Step::Crop(edit) => vec![Op::Dispatch(Message::Crop(edit))],
             Step::CropDrag { grip, frames } => return self.crop_drag(app, now, grip, frames),
             Step::Mask(edit) => vec![Op::Dispatch(Message::Mask(edit))],
-            Step::MaskDrag { from, to, frames } => {
-                return self.mask_drag(app, now, from, to, frames);
+            Step::Spot(edit) => vec![Op::Dispatch(Message::Spot(edit))],
+            Step::ToolDrag {
+                word,
+                from,
+                to,
+                frames,
+            } => {
+                return self.tool_drag(app, now, word, from, to, frames);
             }
             Step::Pan { pane, by, frames } => return self.pan(app, now, pane, by, frames),
             Step::WaitScan
@@ -939,20 +970,24 @@ impl Script {
 }
 
 impl Script {
-    fn mask_drag(
+    fn tool_drag(
         &mut self,
         app: &App,
         now: Instant,
+        word: &'static str,
         from: (f32, f32),
         to: (f32, f32),
         frames: u32,
     ) -> Vec<Op> {
         let Some(rect) = app
             .viewer()
-            .filter(|v| v.selected_mask().is_some())
+            .filter(|v| match word {
+                "spot-drag" => v.spotting.is_some(),
+                _ => v.selected_mask().is_some(),
+            })
             .and_then(|v| v.frame_rect(app.viewport()))
         else {
-            return vec![Op::Fail("mask-drag: no mask is selected".into())];
+            return vec![Op::Fail(format!("{word}: the tool has nothing to drag"))];
         };
         let k = app.scale_factor;
         let log = self.stage_drag.get_or_insert_with(|| StageDragLog {
@@ -974,7 +1009,7 @@ impl Script {
             shown: Vec::new(),
             rendering: Vec::new(),
         });
-        let (ops, done) = stage_drag(log, app, now, Message::Pointer, "mask-drag");
+        let (ops, done) = stage_drag(log, app, now, Message::Pointer, word);
         if done {
             self.stage_drag = None;
             self.advance();
@@ -1806,6 +1841,27 @@ mod tests {
     }
 
     #[test]
+    fn parses_spot_steps() {
+        assert_eq!(
+            parse("spot:open spot:size=2.5 spot:circles=off spot:remove=1 spot:close spot-drag:0.1:0.2=0.3:0.4/9")
+                .unwrap(),
+            [
+                Step::Spot(SpotEdit::Panel(true)),
+                Step::Spot(SpotEdit::Size(0.025)),
+                Step::Spot(SpotEdit::Circles(false)),
+                Step::Spot(SpotEdit::Remove(1)),
+                Step::Spot(SpotEdit::Panel(false)),
+                Step::ToolDrag {
+                    word: "spot-drag",
+                    from: (0.1, 0.2),
+                    to: (0.3, 0.4),
+                    frames: 9,
+                },
+            ]
+        );
+    }
+
+    #[test]
     fn parses_mask_steps() {
         assert_eq!(
             parse("mask:open mask:add=radial mask:invert=2 mask:show=off mask:close edit:masks.0.exposure=-1 mask-drag:0.1:0.2=0.3:0.4/30")
@@ -1817,7 +1873,8 @@ mod tests {
                 Step::Mask(MaskEdit::Show(false)),
                 Step::Mask(MaskEdit::Panel(false)),
                 Step::Edit(Knob::Mask(0, MaskPart::Exposure), -1.0),
-                Step::MaskDrag {
+                Step::ToolDrag {
+                    word: "mask-drag",
                     from: (0.1, 0.2),
                     to: (0.3, 0.4),
                     frames: 30
@@ -1825,6 +1882,9 @@ mod tests {
             ]
         );
         for bad in [
+            "spot:add",
+            "spot:size=big",
+            "spot-drag:0.1:0.2/3",
             "mask:add=lasso",
             "mask:select",
             "mask:show=maybe",

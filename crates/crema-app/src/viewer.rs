@@ -36,6 +36,7 @@ use iced::widget::image::{Allocation, Handle};
 use crate::crop::{CropSession, Mapping};
 use crate::mask::{self, MaskSession, Screen, Tip};
 use crate::panel::{Section, nearest_band};
+use crate::spot::{self, SpotSession};
 
 pub const MAX_SCALE: f32 = 8.0;
 /// How much one wheel line zooms.
@@ -630,13 +631,14 @@ pub enum Panel {
     Keywords,
 }
 
-/// How the side panel was left: its tab, which edit sections are open, and the brush. The
-/// next picture opens with the panel the same way.
+/// How the side panel was left: its tab, which edit sections are open, the brush, and the
+/// size of a spot. The next picture opens with the panel the same way.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PanelLayout {
     pub panel: Panel,
     pub expanded: [bool; Section::ALL.len()],
     pub tip: Tip,
+    pub spot_tip: spot::Tip,
 }
 
 impl Default for PanelLayout {
@@ -647,6 +649,7 @@ impl Default for PanelLayout {
             panel: Panel::Edit,
             expanded,
             tip: Tip::default(),
+            spot_tip: spot::Tip::default(),
         }
     }
 }
@@ -671,7 +674,7 @@ pub enum Picker {
     HslBand,
 }
 
-/// A slider, a curve point, or a mask moving, or a brush stroke. What it shows is the
+/// A slider, a curve point, or a mask, or a spot moving, or a brush stroke. What it shows is the
 /// history's preview until it ends.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Drag {
@@ -684,6 +687,13 @@ pub enum Drag {
         from: [f64; 2],
     },
     Paint,
+    /// The selected spot, held since a press at this source fraction.
+    Spot {
+        grip: spot::Grip,
+        from: [f64; 2],
+        /// The press that holds it made it.
+        fresh: bool,
+    },
 }
 
 /// The file facts the info panel lists.
@@ -738,6 +748,9 @@ pub struct Viewer {
     /// Tint where the selected mask applies.
     pub show_mask: bool,
     pub tip: Tip,
+    /// The spot tool, while it is open.
+    pub spotting: Option<SpotSession>,
+    pub spot_tip: spot::Tip,
 }
 
 impl Viewer {
@@ -782,6 +795,8 @@ impl Viewer {
             mask: None,
             show_mask: false,
             tip: layout.tip,
+            spotting: None,
+            spot_tip: layout.spot_tip,
         }
     }
 
@@ -790,6 +805,7 @@ impl Viewer {
             panel: self.panel,
             expanded: self.expanded,
             tip: self.tip,
+            spot_tip: self.spot_tip,
         }
     }
 
@@ -830,18 +846,23 @@ impl Viewer {
     /// Records `edits` as one entry. A drag in progress is over: its preview is dropped.
     pub fn record(&mut self, edits: EditParams) {
         self.auto_request = None;
-        self.keeping_the_mask(|history| history.push(edits));
+        self.keeping_the_selection(|history| history.push(edits));
         self.drag = None;
     }
 
-    /// Runs `step` on the history, keeping the selection on the mask it is on.
-    fn keeping_the_mask<T>(&mut self, step: impl FnOnce(&mut History) -> T) -> T {
-        let Some(session) = &mut self.mask else {
-            return step(&mut self.history);
-        };
-        let before = self.history.current().masks.params.list.clone();
+    /// Runs `step` on the history, keeping the selection on the mask or spot it is on.
+    fn keeping_the_selection<T>(&mut self, step: impl FnOnce(&mut History) -> T) -> T {
+        let before = self.history.current().clone();
         let done = step(&mut self.history);
-        session.follow(&before, &self.history.current().masks.params.list);
+        let after = self.history.current();
+        if let Some(MaskSession { selected }) = &mut self.mask {
+            let (before, after) = (&before.masks.params.list, &after.masks.params.list);
+            *selected = mask::follow(*selected, before, after);
+        }
+        if let Some(SpotSession { selected }) = &mut self.spotting {
+            let (before, after) = (&before.spots.params.list, &after.spots.params.list);
+            *selected = mask::follow(*selected, before, after);
+        }
         done
     }
 
@@ -849,14 +870,14 @@ impl Viewer {
     pub fn undo(&mut self) -> bool {
         self.auto_request = None;
         self.drag = None;
-        self.keeping_the_mask(History::undo)
+        self.keeping_the_selection(History::undo)
     }
 
     /// Steps forward. Never during a drag, whose preview would discard the redo tail.
     /// Returns whether the edits changed.
     pub fn redo(&mut self) -> bool {
         self.auto_request = None;
-        self.keeping_the_mask(History::redo)
+        self.keeping_the_selection(History::redo)
     }
 
     /// The edits the picture shows: none for the before view or a pair's JPEG, and the
@@ -913,7 +934,7 @@ impl Viewer {
         (!self.before && (self.show_mask || mask::is_neutral(mask))).then_some(index)
     }
 
-    /// Between the edited picture and the stage, for the mask tool's handles.
+    /// Between the edited picture and the stage, for the handles of the mask and spot tools.
     pub fn screen(&self, viewport: (f32, f32), scale_factor: f32) -> Option<Screen> {
         if self.before || self.crop.is_some() {
             return None;

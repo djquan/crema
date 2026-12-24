@@ -14,7 +14,7 @@ Use Crema on a library whose originals, sidecars, and settings are backed up. Cr
 - **Organize.** Add folders through the native folder picker. Collect photos across folders in manual albums, or create smart albums with saved rules. Albums survive restarts without copying photos.
 - **Cull.** Rate 0 to 5 stars, flag, reject, and move to Trash. Every action applies to the whole selection. In compare, ratings, flags, keywords, copying edits, and Trash apply to the focused side.
 - **Find the best of a burst.** The Bursts page shows photos shot in a run as one group each, suggests the sharpest frame, and marks the soft ones. Crema only suggests; you pick. See [Pick the best of a burst](docs/culling.md).
-- **Edit.** One-click Auto adjusts tone, contrast, and vibrancy. Crop and rotate, white balance, tone, enhance, [noise reduction](#noise-reduction), detail, levels, curves, HSL, black and white, split toning, and vignette remain available. [Masks](#masks) adjust one part of a picture. Undo works per picture, and you can copy and paste edits across a selection. Undo in the grid takes back the last paste.
+- **Edit.** One-click Auto adjusts tone, contrast, and vibrancy. Crop and rotate, white balance, tone, enhance, [noise reduction](#noise-reduction), detail, levels, curves, HSL, black and white, split toning, and vignette remain available. [Spot removal](#spot-removal) takes out dust and blemishes, and [masks](#masks) adjust one part of a picture. Undo works per picture, and you can copy and paste edits across a selection. Undo in the grid takes back the last paste.
 - **Compare.** Shows two pictures side by side with synchronized zoom and pan.
 - **Find people and pets.** Optional, and off by default. Models you choose to download run on your computer and group photos by who is in them. Photos never leave it. See [Find people and pets](docs/recognition.md).
 - **Keyword.** Hierarchical keywords, written the way Lightroom reads them.
@@ -115,6 +115,11 @@ Press `?` in the app for the full list. `Cmd` means Ctrl outside macOS.
 | Viewer | `Enter`, `Esc` | Back to the grid |
 | Viewer | `C` | Crop tool. `Enter` or `C` finishes, `Esc` cancels, `X` swaps orientation |
 | Viewer | `[`, `]` | Rotate a quarter turn |
+| Viewer | `S` | Spot removal |
+| Spot removal | `[`, `]` | Smaller, larger spot |
+| Spot removal | `O` | Show the circles |
+| Spot removal | `Delete` | Delete the selected spot |
+| Spot removal | `Esc`, `Enter`, or `S` | Close spot removal |
 | Viewer | `M` | Masks |
 | Masks | `[`, `]` | Smaller, larger brush |
 | Masks | `X`, or hold `Option` or `Alt` | Switch between painting and erasing |
@@ -146,6 +151,14 @@ Switch on **Noise Reduction** for a photo taken in little light. It starts with 
 - **Color Speckle** is the red, green, and blue dots. They are seldom worth keeping. Thin, strongly colored lines lose some color at 100.
 
 Crema measures how strong the noise is in the photo itself, so the same setting does little to a clean photo and much to a noisy one. That makes it safe to paste onto a whole shoot. The first time takes a few seconds for a large photo, while the noise is found; the sliders are immediate after that.
+
+## Spot removal
+
+Press `S`, or click **Spots…** in the Spot Removal section, then click dust, a blemish, or anything small. Crema covers it with a place nearby that continues what is around the spot, and matches the color to the edge, so no seam shows on skin or sky. Choose a size a little larger than the thing.
+
+Drag a circle to move a spot. When Crema chose a poor source, drag the dashed circle to a better one. Each spot is one step to undo. Spots stay on their place when you crop, turn, or straighten.
+
+A picture holds up to 200 spots. **Paste** leaves them out; Paste Special can include them, for dust on the sensor that sits in the same place in every photo. Spot removal copies from the same picture and invents nothing, so it does not suit a large object in front of a detailed background.
 
 ## Masks
 
@@ -209,7 +222,7 @@ The workspace has seven crates:
 - **Albums.** Membership is stored by absolute path. Crema [follows photos that move](docs/organization.md#albums-follow-photos-that-move) when the content proves which photo it is. It cannot follow a photo that another program rewrote on the way, one that is only kept online, or one over 2 GiB.
 - **Crashes.** Changes that could not be saved yet, such as to an unavailable drive, are kept and [recovered at the next start](docs/sidecars.md#recover-changes-after-a-crash). A slider, crop, or brush stroke still in progress is lost.
 - **Lens correction.** Crema reads the correction data a camera wrote into the file: Sony ARW distortion, dark corner, and color fringing tables, and the WarpRectilinear opcode of a DNG. Olympus ORF is left out, and so is a DNG whose warp has tangential terms. It is on for every picture and switches off per picture in the Lens Correction section. The picture is zoomed in by up to about 2.5% so no corner is left empty, which moves content under masks (see [sidecars](docs/sidecars.md)).
-- **Not built.** Selecting a subject or sky for a mask, spot removal, presets, LUTs, a native menu bar, and compare beyond two pictures.
+- **Not built.** Selecting a subject or sky for a mask, presets, LUTs, a native menu bar, and compare beyond two pictures.
 
 ## Documentation
 

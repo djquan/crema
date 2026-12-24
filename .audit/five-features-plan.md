@@ -15,9 +15,9 @@ Noise reduction
 
 Spot removal
 
-- [ ] A click removes a spot from a source chosen by Crema. The source and the size can be changed by hand.
-- [ ] A spot stays on its place through crop, turn, and straighten, and no seam shows on a smooth sky.
-- [ ] Undo, redo, sidecars, and Paste Special carry spots. Plain Paste leaves them out.
+- [x] A click removes a spot from a source chosen by Crema. The source and the size can be changed by hand.
+- [x] A spot stays on its place through crop, turn, and straighten, and no seam shows on a smooth sky.
+- [x] Undo, redo, sidecars, and Paste Special carry spots. Plain Paste leaves them out.
 
 Presets
 

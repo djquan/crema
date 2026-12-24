@@ -112,28 +112,24 @@ pub struct MaskSession {
     pub selected: Option<usize>,
 }
 
-impl MaskSession {
-    /// Keeps the same mask selected when the list goes from `before` to `after` by undo,
-    /// redo, or an edit from outside, and none when that mask is gone.
-    pub fn follow(&mut self, before: &[Mask], after: &[Mask]) {
-        let Some(selected) = self.selected.filter(|i| *i < before.len()) else {
-            return;
-        };
-        if before.len() == after.len() {
-            return;
-        }
-        let alike = |pairs: &mut dyn Iterator<Item = (&Mask, &Mask)>| {
-            pairs.take_while(|(a, b)| a == b).count()
-        };
-        let first = alike(&mut before.iter().zip(after));
-        let last = alike(&mut before.iter().rev().zip(after.iter().rev()));
-        self.selected = if selected < first {
-            Some(selected)
-        } else if before.len() - selected <= last {
-            Some(selected + after.len() - before.len())
-        } else {
-            None
-        };
+/// The place of `selected` once its list has gone from `before` to `after` by undo, redo, or
+/// an edit from outside: that of the same item, or none when it is gone. A place past the end
+/// of `before` is for an item about to be added, and stays.
+pub fn follow<T: PartialEq>(selected: Option<usize>, before: &[T], after: &[T]) -> Option<usize> {
+    let index = selected?;
+    if index >= before.len() || before.len() == after.len() {
+        return selected;
+    }
+    let alike =
+        |pairs: &mut dyn Iterator<Item = (&T, &T)>| pairs.take_while(|(a, b)| a == b).count();
+    let first = alike(&mut before.iter().zip(after));
+    let last = alike(&mut before.iter().rev().zip(after.iter().rev()));
+    if index < first {
+        selected
+    } else if before.len() - index <= last {
+        Some(index + after.len() - before.len())
+    } else {
+        None
     }
 }
 
@@ -591,9 +587,7 @@ mod tests {
         let [a, b, c] = [0.1, 0.2, 0.3].map(mask);
         let after = |selected, before: &[&Mask], now: &[&Mask]| {
             let list = |masks: &[&Mask]| masks.iter().map(|m| (*m).clone()).collect::<Vec<_>>();
-            let mut session = MaskSession { selected };
-            session.follow(&list(before), &list(now));
-            session.selected
+            follow(selected, &list(before), &list(now))
         };
         assert_eq!(after(Some(0), &[&b], &[&a, &b]), Some(1));
         assert_eq!(after(Some(1), &[&a, &b], &[&b]), Some(0));
@@ -603,6 +597,7 @@ mod tests {
         assert_eq!(after(Some(1), &[&a, &b], &[&a, &c]), Some(1), "it changed");
         assert_eq!(after(Some(0), &[&a], &[]), None);
         assert_eq!(after(None, &[&a], &[&a, &b]), None);
+        assert_eq!(after(Some(1), &[&a], &[&a, &b]), Some(1), "it is new");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! The one-up viewer: left rail, image stage, edit, info, or keywords panel, and filmstrip.
 
-use crema_core::{Asset, Flag, Format, MaskShape, Masks};
+use crema_core::{Asset, Flag, Format, MaskShape, Masks, Spots};
 use crema_pipeline::{BAND_CENTERS, curve_values};
 use iced::widget::text::Wrapping;
 use iced::widget::tooltip::Position;
@@ -11,13 +11,16 @@ use iced::widget::{
 use iced::{Alignment, Color, ContentFit, Element, Fill, Point, Rectangle};
 
 use crate::app::{
-    App, CropEdit, FILM_H, MaskEdit, Message, PANEL_W, RAIL_W, STATUS_H, TOOLBAR_H, Thumb,
+    App, CropEdit, FILM_H, MaskEdit, Message, PANEL_W, RAIL_W, STATUS_H, SpotEdit, TOOLBAR_H, Thumb,
 };
-use crate::canvas::{CropOverlay, CurveEditor, HistogramChart, MaskOverlay, Stage, Tool};
+use crate::canvas::{
+    CropOverlay, CurveEditor, HistogramChart, MaskOverlay, SpotOverlay, Stage, Tool,
+};
 use crate::crop::{CropSession, Guides, MAX_ANGLE, Preset};
-use crate::keymap::{self, Action};
+use crate::keymap::{self, Action, Scope};
 use crate::mask::{self, Kind, Tip};
 use crate::panel::{BANDS, Knob, MaskPart, Section};
+use crate::spot;
 use crate::style;
 use crate::viewer::{
     Channel, Panel, Picker, Side, Source, Viewer, Zoom, ZoomTo, film_range, info_rows, shutter,
@@ -132,6 +135,7 @@ impl App {
         let masked = viewer
             .selected_mask()
             .zip(viewer.screen(self.viewport(), k));
+        let spots = self.spot_overlay(viewer);
         let zoomed = viewer.zoom != Zoom::Fit;
         let tool = match (&crop, viewer.picker, &masked) {
             (Some((session, mapping)), _, _) => Tool::Crop(mapping.rect(session.rect())),
@@ -148,6 +152,7 @@ impl App {
             },
             (None, None, None) => Tool::Pan { zoomed },
         };
+        let tool = spots.as_ref().map_or(tool, |s| Tool::Spots(s.grips()));
         let stage = canvas(Stage {
             image: image.map(|(f, rect)| (&f.image, rect)),
             tool,
@@ -183,7 +188,10 @@ impl App {
             .width(Fill)
             .height(Fill)
             .into(),
-            (None, None) => Space::new().into(),
+            (None, None) => match spots {
+                Some(spots) => canvas(spots).width(Fill).height(Fill).into(),
+                None => Space::new().into(),
+            },
         };
         let note = match (&viewer.source, viewer.before, viewer.picker) {
             (Source::Failed(reason), _, _) => Some(reason.clone()),
@@ -214,10 +222,7 @@ impl App {
     fn panel<'a>(&'a self, viewer: &'a Viewer) -> Element<'a, Message> {
         let tab = |label: &'static str, panel: Panel| {
             button(text(label).size(12).center())
-                .on_press_maybe(
-                    (viewer.crop.is_none() && viewer.mask.is_none())
-                        .then_some(Message::Panel(panel)),
-                )
+                .on_press_maybe((self.scope() == Scope::Viewer).then_some(Message::Panel(panel)))
                 .width(Fill)
                 .padding([4, 0])
                 .style(style::segment(viewer.panel == panel))
@@ -231,6 +236,7 @@ impl App {
         let body = match (&viewer.crop, viewer.panel) {
             (Some(session), _) => crop_panel(session),
             (None, _) if viewer.mask.is_some() => self.mask_panel(viewer),
+            (None, _) if viewer.spotting.is_some() => self.spot_panel(viewer),
             (None, Panel::Edit) => self.edit_panel(viewer),
             (None, Panel::Info) => self.info_panel(viewer),
             (None, Panel::Keywords) => self.keywords_panel(),
@@ -483,27 +489,23 @@ impl App {
                     parts.push(text(line).size(11).color(style::MUTED).into());
                 }
             }
+            Section::Spots => {
+                let ready = editable && viewer.source_size().is_some();
+                parts.push(tool_row(
+                    "Spots…",
+                    ready.then_some(Action::OpenSpots),
+                    edits.spots.params.list.len(),
+                    "spot",
+                ));
+            }
             Section::Masks => {
                 let ready = editable && viewer.source_size().is_some();
-                let held = edits.masks.params.list.len();
-                parts.push(
-                    row![
-                        small_button(
-                            "Masks…",
-                            ready.then_some(Message::Action(Action::OpenMasks))
-                        ),
-                        Space::new().width(Fill),
-                        text(match held {
-                            0 => "None".to_owned(),
-                            1 => "1 mask".to_owned(),
-                            n => format!("{n} masks"),
-                        })
-                        .size(11)
-                        .color(style::MUTED),
-                    ]
-                    .align_y(Alignment::Center)
-                    .into(),
-                );
+                parts.push(tool_row(
+                    "Masks…",
+                    ready.then_some(Action::OpenMasks),
+                    edits.masks.params.list.len(),
+                    "mask",
+                ));
             }
             Section::WhiteBalance => parts.push(
                 row![
@@ -720,20 +722,105 @@ impl App {
                 .color(style::MUTED),
             );
         }
-        let finish = row![
-            action_button("↶", Action::Undo, editable && viewer.history().can_undo()),
-            action_button("↷", Action::Redo, editable && viewer.history().can_redo()),
-            Space::new().width(Fill),
-            button(text("Done").size(11))
-                .on_press(Message::Action(Action::CloseMasks))
-                .padding([4, 12])
-                .style(style::primary),
-        ]
-        .spacing(6)
-        .padding([4, 6])
-        .align_y(Alignment::Center);
-        let body = body.padding(iced::Padding::from([4, 6]).right(12));
-        column![scrollable(body).height(Fill), finish].into()
+        tool_panel(viewer, body, editable, Action::CloseMasks)
+    }
+
+    fn spot_overlay(&self, viewer: &Viewer) -> Option<SpotOverlay> {
+        viewer.spotting?;
+        let screen = viewer.screen(self.viewport(), self.scale_factor)?;
+        let selected = viewer.selected_spot().map(|(index, _)| index);
+        let list = &viewer.history().current().spots.params.list;
+        let circles = list
+            .iter()
+            .take(Spots::MOST)
+            .enumerate()
+            .map(|(index, spot)| (spot, selected == Some(index)))
+            .filter(|(_, selected)| *selected || viewer.spot_tip.circles)
+            .filter_map(|(spot, selected)| Some((spot::circles(spot, &screen)?, selected)))
+            .collect();
+        Some(SpotOverlay {
+            circles,
+            radius: viewer.spot_tip.radius * screen.long_side(),
+        })
+    }
+
+    /// The spot tool's controls, in place of the edit panel while it is open.
+    fn spot_panel<'a>(&'a self, viewer: &'a Viewer) -> Element<'a, Message> {
+        let blocked = self.edit_block(viewer);
+        let editable = blocked.is_none();
+        let spots = &viewer.history().current().spots;
+        let held = spots.params.list.len();
+        let selected = viewer.selected_spot();
+        let muted = |words: String| text(words).size(11).color(style::MUTED);
+        let mut body = column![text("Spot Removal").size(13)]
+            .spacing(8)
+            .padding([4, 6]);
+        if let Some(why) = blocked {
+            body = body.push(text(why).size(11).color(style::PICK));
+        }
+        body = body.push(muted(
+            "Click dust, a blemish, or anything small to take it out. Choose a size a little \
+             larger than the thing."
+                .to_owned(),
+        ));
+        if !spots.enabled && held > 0 {
+            body = body.push(
+                text("Spots are switched off here. Changing one switches them back on.")
+                    .size(11)
+                    .color(style::PICK),
+            );
+        }
+        let radius = selected.map_or(viewer.spot_tip.radius, |(_, spot)| spot.radius);
+        let mut size = slider(0.0..=1.0, spot::size_position(radius), |t| {
+            Message::Spot(SpotEdit::Size(spot::size_at(t)))
+        })
+        .step(0.005_f32)
+        .height(14);
+        if selected.is_some() {
+            size = size.on_release(Message::SlideReleased);
+        }
+        body = body.push(
+            column![
+                row![
+                    text("Size").size(11).width(Fill),
+                    muted(format!("{:.1}", radius * 100.0))
+                ],
+                size
+            ]
+            .spacing(1),
+        );
+        body = body.push(
+            checkbox(viewer.spot_tip.circles)
+                .label("Show the circles (O)")
+                .on_toggle(|on| Message::Spot(SpotEdit::Circles(on)))
+                .text_size(11)
+                .size(13),
+        );
+        let remove = selected
+            .filter(|_| editable)
+            .map(|(index, _)| Message::Spot(SpotEdit::Remove(index)));
+        body = body.push(
+            row![
+                muted(counted(held, "spot")),
+                Space::new().width(Fill),
+                small_button("Delete Spot", remove),
+            ]
+            .align_y(Alignment::Center),
+        );
+        if let Some(extra) = held.checked_sub(Spots::MOST).filter(|n| *n > 0) {
+            body = body.push(muted(format!(
+                "{extra} more past the {} a picture can use. They do nothing.",
+                Spots::MOST
+            )));
+        }
+        if selected.is_some() {
+            body = body.push(muted(
+                "Drag the circle to move it. Drag the dashed one to choose what covers it. \
+                 [ and ] change the size."
+                    .to_owned(),
+            ));
+        }
+        tool_panel(viewer, body, editable, Action::CloseSpots)
     }
 
     pub(super) fn filmstrip<'a>(&'a self, viewer: &'a Viewer) -> Element<'a, Message> {
@@ -885,6 +972,53 @@ fn crop_panel(session: &CropSession) -> Element<'_, Message> {
     .padding([4, 6])
     .align_y(Alignment::Center);
     column![scrollable(body).height(Fill), finish].into()
+}
+
+/// A tool's controls over its Undo, Redo, and Done.
+fn tool_panel<'a>(
+    viewer: &Viewer,
+    controls: Column<'a, Message>,
+    editable: bool,
+    close: Action,
+) -> Element<'a, Message> {
+    let finish = row![
+        action_button("↶", Action::Undo, editable && viewer.history().can_undo()),
+        action_button("↷", Action::Redo, editable && viewer.history().can_redo()),
+        Space::new().width(Fill),
+        button(text("Done").size(11))
+            .on_press(Message::Action(close))
+            .padding([4, 12])
+            .style(style::primary),
+    ]
+    .spacing(6)
+    .padding([4, 6])
+    .align_y(Alignment::Center);
+    let controls = controls.padding(iced::Padding::from([4, 6]).right(12));
+    column![scrollable(controls).height(Fill), finish].into()
+}
+
+fn counted(held: usize, noun: &str) -> String {
+    match held {
+        0 => "None".to_owned(),
+        1 => format!("1 {noun}"),
+        n => format!("{n} {noun}s"),
+    }
+}
+
+/// A section's button that opens a tool, and how many of its things the picture has.
+fn tool_row<'a>(
+    label: &'static str,
+    open: Option<Action>,
+    held: usize,
+    noun: &'static str,
+) -> Element<'a, Message> {
+    row![
+        small_button(label, open.map(Message::Action)),
+        Space::new().width(Fill),
+        text(counted(held, noun)).size(11).color(style::MUTED),
+    ]
+    .align_y(Alignment::Center)
+    .into()
 }
 
 /// What the brush paints with: painting or erasing, its size, softness, and strength.

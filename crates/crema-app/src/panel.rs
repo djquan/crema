@@ -60,6 +60,10 @@ macro_rules! section_module {
                 let $m = $($borrow)+ $e.vignette;
                 $body
             }
+            Section::Spots => {
+                let $m = $($borrow)+ $e.spots;
+                $body
+            }
             Section::Masks => {
                 let $m = $($borrow)+ $e.masks;
                 $body
@@ -77,6 +81,7 @@ pub enum Section {
     Tone,
     Enhance,
     Noise,
+    Spots,
     Detail,
     Levels,
     Curves,
@@ -88,13 +93,14 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Section; 14] = [
+    pub const ALL: [Section; 15] = [
         Section::Crop,
         Section::Lens,
         Section::WhiteBalance,
         Section::Tone,
         Section::Enhance,
         Section::Noise,
+        Section::Spots,
         Section::Detail,
         Section::Levels,
         Section::Curves,
@@ -117,6 +123,7 @@ impl Section {
             Section::Tone => "Tone",
             Section::Enhance => "Enhance",
             Section::Noise => "Noise Reduction",
+            Section::Spots => "Spot Removal",
             Section::Detail => "Detail",
             Section::Levels => "Levels",
             Section::Curves => "Curves",
@@ -137,6 +144,7 @@ impl Section {
             Section::Tone => "tone",
             Section::Enhance => "enhance",
             Section::Noise => "noise",
+            Section::Spots => "spots",
             Section::Detail => "detail",
             Section::Levels => "levels",
             Section::Curves => "curves",
@@ -165,6 +173,7 @@ impl Section {
             Section::Tone => to.tone = from.tone.clone(),
             Section::Enhance => to.enhance = from.enhance.clone(),
             Section::Noise => to.noise = from.noise.clone(),
+            Section::Spots => to.spots = from.spots.clone(),
             Section::Detail => to.detail = from.detail.clone(),
             Section::Levels => to.levels = from.levels.clone(),
             Section::Curves => to.curves = from.curves.clone(),
@@ -197,7 +206,7 @@ impl Section {
             Section::Noise => vec![Grain, ColorSpeckle],
             Section::Detail => vec![Clarity, Sharpen],
             Section::Levels => vec![Black, White, Gamma],
-            Section::Curves | Section::Masks => Vec::new(),
+            Section::Spots | Section::Curves | Section::Masks => Vec::new(),
             Section::Hsl => HslPart::ALL
                 .iter()
                 .map(|&part| Hsl(hsl_band, part))
