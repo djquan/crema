@@ -726,6 +726,8 @@ pub struct Viewer {
     pub detail: Option<Arc<Detail>>,
     /// The part asked for and not decoded yet.
     pub asked: Option<DetailAsk>,
+    /// A part could not be decoded. None is asked for again until the view leaves full size.
+    pub unread: bool,
     history: History,
     pub auto_request: Option<u64>,
     next_auto: u64,
@@ -781,6 +783,7 @@ impl Viewer {
             cleaned: Cleaned::default(),
             detail: None,
             asked: None,
+            unread: false,
             history,
             auto_request: None,
             next_auto: 0,
@@ -971,6 +974,7 @@ impl Viewer {
         self.cleaned = Cleaned::Missing;
         self.detail = None;
         self.asked = None;
+        self.unread = false;
     }
 
     /// The edited image's size at full resolution, once decoded.
@@ -1027,7 +1031,10 @@ impl Viewer {
             let asked = self
                 .asked
                 .is_some_and(|a| serves(a.rect, a.noise.is_some()));
-            if !held && !asked && quality == Quality::Full && self.lens.asked.is_none() {
+            if !(held || asked || self.unread)
+                && quality == Quality::Full
+                && self.lens.asked.is_none()
+            {
                 let rect = widen(reads, source.size());
                 self.asked = Some(DetailAsk { rect, noise });
                 wanted = self.asked;
@@ -1037,6 +1044,7 @@ impl Viewer {
             if quality == Quality::Full {
                 self.detail = None;
                 self.asked = None;
+                self.unread = false;
             }
             None
         };
@@ -1070,6 +1078,7 @@ impl Viewer {
         if self.asked == Some(ask) {
             self.asked = None;
         }
+        self.unread = result.is_err();
         self.detail = Some(result?);
         Ok(())
     }

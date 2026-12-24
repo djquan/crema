@@ -139,6 +139,30 @@ fn a_picture_too_big_to_hold_shows_the_same_at_full_size_as_one_held_whole() {
 }
 
 #[test]
+fn a_full_size_part_that_cannot_be_read_is_asked_for_once_until_the_next_zoom() {
+    let dir = TempDir::new("unread");
+    let path = dir.copy(JPEG);
+    let mut h = Harness::open(dir);
+    h.hold = 3_100_000;
+    h.view(JPEG);
+    let bytes = fs::read(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    h.send(Message::Zoom(ZoomTo::Scale(1.0)));
+    h.render_all();
+    assert_eq!(h.details.len(), 1);
+    assert!(h.viewer().settled());
+    assert!(h.app.notice_words().is_some(), "it says why");
+
+    fs::write(&path, bytes).unwrap();
+    h.send(Message::Zoom(ZoomTo::Fit));
+    h.render_all();
+    h.send(Message::Zoom(ZoomTo::Scale(1.0)));
+    h.render_all();
+    assert_eq!(h.details.len(), 2);
+    assert!(h.viewer().detail.is_some());
+}
+
+#[test]
 fn a_detail_on_screen_stays_until_its_clean_one_is_read() {
     let mut h = Harness::fixtures();
     h.hold = 3_100_000;
