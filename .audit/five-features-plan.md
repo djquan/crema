@@ -33,8 +33,8 @@ Subject and sky
 
 Release
 
-- [ ] One script builds an archive for Linux that installs, starts, and uninstalls, checked in a real window from the archive.
-- [ ] Version, change list, and third-party licenses are in it. Nothing is published.
+- [x] One script builds an archive for Linux that installs, starts, and uninstalls, checked in a real window from the archive.
+- [x] Version, change list, and third-party licenses are in it. Nothing is published.
 
 All: suite, clippy, and fmt clean with no new failures; docs updated; independent review; nothing pushed.
 

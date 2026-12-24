@@ -161,12 +161,16 @@ impl Screen {
 
     /// Presses the left button at `from`, moves to `to`, and lets go.
     fn drag(&mut self, from: Point, to: Point) {
-        use mouse::{Button, Event as Mouse};
+        self.drag_with(mouse::Button::Left, from, to);
+    }
+
+    fn drag_with(&mut self, button: mouse::Button, from: Point, to: Point) {
+        use mouse::Event as Mouse;
         for (event, at) in [
             (Mouse::CursorMoved { position: from }, from),
-            (Mouse::ButtonPressed(Button::Left), from),
+            (Mouse::ButtonPressed(button), from),
             (Mouse::CursorMoved { position: to }, to),
-            (Mouse::ButtonReleased(Button::Left), to),
+            (Mouse::ButtonReleased(button), to),
         ] {
             self.event(Event::Mouse(event), mouse::Cursor::Available(at));
         }
@@ -774,6 +778,42 @@ fn walking_down_the_bursts_keeps_the_frame_on_screen_and_the_page_in_step() {
     }
     screen.assert_in_step();
     assert_eq!(screen.app.scroll_y, 0.0);
+}
+
+#[test]
+fn the_middle_button_moves_a_zoomed_picture_under_the_spot_tool() {
+    let mut h = Harness::fixtures();
+    h.view("IMG_4002.JPG");
+    h.key("s");
+    h.key("cmd+1");
+    let mut screen = Screen::new(h.app);
+    let corner = stage_corner(&screen.app);
+    let window = |app: &App| app.viewer().unwrap().view(app.viewport()).unwrap().window;
+    let (before, from) = (window(&screen.app), Point::new(300.0, 250.0));
+    let to = from - Vector::new(120.0, 70.0);
+    screen.drag_with(mouse::Button::Middle, from + corner, to + corner);
+    let after = window(&screen.app);
+    let k = screen.app.scale_factor;
+    let moved = [after.x - before.x, after.y - before.y].map(|v| v as f32 / k);
+    assert!(
+        (moved[0] - 120.0).abs() < 2.0 && (moved[1] - 70.0).abs() < 2.0,
+        "{moved:?}"
+    );
+    screen.drag_with(mouse::Button::Right, from + corner, to + corner);
+    assert_eq!(window(&screen.app), after);
+    let spots = |app: &App| {
+        app.viewer()
+            .unwrap()
+            .history()
+            .current()
+            .spots
+            .params
+            .list
+            .len()
+    };
+    assert_eq!(spots(&screen.app), 0);
+    screen.drag(from + corner, from + corner);
+    assert_eq!(spots(&screen.app), 1, "the left button still places one");
 }
 
 #[test]
