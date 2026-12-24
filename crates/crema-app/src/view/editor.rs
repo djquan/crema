@@ -1,6 +1,6 @@
 //! The one-up viewer: left rail, image stage, edit, info, or keywords panel, and filmstrip.
 
-use crema_core::{Asset, Flag, Format, MaskShape, Masks, Spots};
+use crema_core::{AreaKind, Asset, Flag, Format, MaskShape, Masks, Spots};
 use crema_pipeline::{BAND_CENTERS, curve_values};
 use iced::widget::text::Wrapping;
 use iced::widget::tooltip::Position;
@@ -617,8 +617,14 @@ impl App {
         let selected = viewer.selected_mask();
         let room = editable && list.len() < Masks::MOST && viewer.source_size().is_some();
         let add = Row::with_children(Kind::ALL.map(|kind| {
-            button(text(format!("+ {}", kind.title())).size(11).center())
-                .on_press_maybe(room.then_some(Message::Mask(MaskEdit::Add(kind))))
+            let busy = kind == Kind::Area(AreaKind::Sky) && viewer.mask.is_some_and(|m| m.finding);
+            let words = if busy {
+                "Looking…".to_owned()
+            } else {
+                format!("+ {}", kind.title())
+            };
+            button(text(words).size(11).center())
+                .on_press_maybe((room && !busy).then_some(Message::Mask(MaskEdit::Add(kind))))
                 .width(Fill)
                 .padding([5, 0])
                 .style(style::segment(false))
@@ -723,6 +729,9 @@ impl App {
                     }
                     MaskShape::Brush(_) => {
                         "Drag to paint. Hold Alt to erase. [ and ] size the brush."
+                    }
+                    MaskShape::Area(_) => {
+                        "Found in the picture and fitted to its edges. ◩ takes all the rest instead."
                     }
                 })
                 .size(11)

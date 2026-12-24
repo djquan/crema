@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::edit::is_default;
-use crate::{Enhance, Tone, WhiteBalance};
+use crate::{Area, Enhance, Tone, WhiteBalance};
 
 /// The parts of the picture that get adjustments of their own, applied in order after the
 /// edits of the whole picture.
@@ -58,6 +58,8 @@ pub enum MaskShape {
     Linear(LinearGradient),
     Radial(RadialGradient),
     Brush(Brush),
+    /// A part of the picture found by looking at it.
+    Area(Area),
 }
 
 /// Full on the far side of `full`, fading to nothing at `none`.

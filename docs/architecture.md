@@ -42,6 +42,8 @@ Noise is taken out of the decoded picture, before geometry and tone. That is slo
 
 Spots are taken out in the same place, after the noise. `spot.rs` covers a disc with the pixels of another one, and adds the difference between the two along the ring around the spot, spread smoothly over it. The usual way to spread it is to solve an equation over every pixel. On a disc the answer is a sum of a few waves around the ring, so it is fitted to the ring directly, costs little, and comes out the same at every zoom. `source_window` includes the sources of the spots a window touches, so a window still renders exactly what the whole picture does.
 
+The sky of a mask is found once, when asked for, and stored in the sidecar as a map; a render only reads the map. `area.rs` floods down from the top of a small copy over smooth pixels that could be sky, learns the colors of what it reached and of what lies below, and floods again with those. The result is then fitted to the edges of a larger copy. It looks at the picture as the user turned and exposed it.
+
 ## Why decoding is defended so heavily
 
 Decoders run on files nobody checked, on threads the user is waiting on. Three layers keep a bad file from taking the app down:
@@ -70,6 +72,7 @@ Each kind of work has its own policy, because each has a different idea of what 
 | Settings and names | One writer that saves the newest queued snapshot, retains it for retry, and flushes it before normal exit | `latest_writer.rs` |
 | Recognition | One thread owns what was seen. It looks at photos on a third of the cores, saves as it goes, and stops for a newer order | `recognizer.rs`, `crema-library/src/recognition.rs` |
 | Album repair | One thread owns `album-keys.log`. It records what new members hold, then looks for the ones that are missing. A newer order cancels the look under way, but what the person decided is always written down | `relocator.rs`, `crema-library/src/relocate.rs`, `crema-library/src/keybook.rs` |
+| Sky for a mask | Background analysis of a proxy, about half a second; dropped when the mask tool or the picture closed since | `shell.rs`, `disk.rs`, `crema-pipeline/src/area.rs` |
 | Auto adjustment | Background analysis with bounded image statistics and trial renders; results apply only to the matching viewer session and request | `shell.rs`, `disk.rs`, `crema-pipeline/src/auto.rs` |
 | Export | A cancellable batch that publishes completed temps without replacing files, with exclusive streaming on filesystems without hard links | `crema-library/src/export.rs` |
 

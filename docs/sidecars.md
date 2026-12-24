@@ -53,6 +53,18 @@ none = [0.5, 0.45]
 exposure_ev = -0.7
 ```
 
+The mask of a sky holds a map of it, so showing it needs nothing that found it:
+
+```toml
+[masks.params.list.shape.area]
+of = "sky"
+width = 1024
+height = 768
+data = "/4CAMAAB..."
+```
+
+The map covers the whole upright picture and says for each place, 0 to 255, how much it belongs. Its rows run from the top. A 0 or a 255 is followed by how many more of the same come, seven bits to a byte with the lowest first and the top bit set on all but the last; any other value stands for itself. `data` is that in Base64 without padding, usually 10 to 50 KB. A map that is longer than 2048 on a side, or whose data does not fill it exactly, does nothing.
+
 A Crema from before masks shows the picture without them and keeps them when it saves. A kind of mask this Crema does not know locks the picture's edits instead of dropping the mask.
 
 ## Noise reduction

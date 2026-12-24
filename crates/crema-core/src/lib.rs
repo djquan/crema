@@ -1,3 +1,4 @@
+mod area;
 mod asset;
 pub mod cull;
 mod edit;
@@ -11,6 +12,7 @@ mod query;
 mod rating;
 mod spot;
 
+pub use area::{Area, AreaKind};
 pub use asset::{Asset, AssetId, File, Format, RawKind, SidecarName, fold_name, group_into_assets};
 pub use edit::{
     Aspect, BlackWhite, CropRect, Curve, CurvePoint, Curves, Detail, EditParams, Enhance, Geometry,

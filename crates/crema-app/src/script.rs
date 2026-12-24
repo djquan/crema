@@ -439,7 +439,7 @@ fn parse_step(word: &str) -> Result<Step, String> {
     })
 }
 
-/// `open`, `close`, `add=linear`, `add=radial`, `add=brush`, `show=on`, `show=off`, or
+/// `open`, `close`, `add=linear`, `add=radial`, `add=brush`, `add=sky`, `show=on`, `show=off`, or
 /// `select`, `toggle`, `invert`, or `remove` with a mask's number from 0.
 fn mask_edit(word: &str, arg: &str) -> Result<MaskEdit, String> {
     let bad = || format!("{word}: unknown mask step");
@@ -1651,6 +1651,8 @@ fn organization_dump(app: &App) -> String {
 
 #[cfg(test)]
 mod tests {
+    use crema_core::AreaKind;
+
     use super::*;
     use crate::panel::MaskPart;
     use iced::keyboard::key::Named;
@@ -1924,11 +1926,12 @@ mod tests {
     #[test]
     fn parses_mask_steps() {
         assert_eq!(
-            parse("mask:open mask:add=radial mask:invert=2 mask:show=off mask:close edit:masks.0.exposure=-1 mask-drag:0.1:0.2=0.3:0.4/30")
+            parse("mask:open mask:add=radial mask:add=sky mask:invert=2 mask:show=off mask:close edit:masks.0.exposure=-1 mask-drag:0.1:0.2=0.3:0.4/30")
                 .unwrap(),
             [
                 Step::Mask(MaskEdit::Panel(true)),
                 Step::Mask(MaskEdit::Add(Kind::Radial)),
+                Step::Mask(MaskEdit::Add(Kind::Area(AreaKind::Sky))),
                 Step::Mask(MaskEdit::Invert(2)),
                 Step::Mask(MaskEdit::Show(false)),
                 Step::Mask(MaskEdit::Panel(false)),

@@ -1,7 +1,7 @@
 //! The mask tool: which mask is in hand, where its handles lie on screen, and what dragging
 //! one does to its shape. Unlike the crop tool, every change goes to the history at once.
 
-use crema_core::{Brush, LinearGradient, Mask, MaskShape, RadialGradient, Stroke};
+use crema_core::{AreaKind, Brush, LinearGradient, Mask, MaskShape, RadialGradient, Stroke};
 use crema_pipeline::Place;
 
 use crate::viewer::View;
@@ -23,16 +23,25 @@ pub enum Kind {
     Linear,
     Radial,
     Brush,
+    /// Found in the picture instead of drawn on it.
+    Area(AreaKind),
 }
 
 impl Kind {
-    pub const ALL: [Kind; 3] = [Kind::Linear, Kind::Radial, Kind::Brush];
+    /// The kinds that can be added.
+    pub const ALL: [Kind; 4] = [
+        Kind::Linear,
+        Kind::Radial,
+        Kind::Brush,
+        Kind::Area(AreaKind::Sky),
+    ];
 
     pub fn of(shape: &MaskShape) -> Kind {
         match shape {
             MaskShape::Linear(_) => Kind::Linear,
             MaskShape::Radial(_) => Kind::Radial,
             MaskShape::Brush(_) => Kind::Brush,
+            MaskShape::Area(area) => Kind::Area(area.of),
         }
     }
 
@@ -41,6 +50,8 @@ impl Kind {
             Kind::Linear => "Linear",
             Kind::Radial => "Radial",
             Kind::Brush => "Brush",
+            Kind::Area(AreaKind::Sky) => "Sky",
+            Kind::Area(AreaKind::Subject) => "Subject",
         }
     }
 
@@ -50,6 +61,8 @@ impl Kind {
             Kind::Linear => "linear",
             Kind::Radial => "radial",
             Kind::Brush => "brush",
+            Kind::Area(AreaKind::Sky) => "sky",
+            Kind::Area(AreaKind::Subject) => "subject",
         }
     }
 
@@ -110,6 +123,8 @@ impl Tip {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MaskSession {
     pub selected: Option<usize>,
+    /// The sky is being looked for, for a mask of it.
+    pub finding: bool,
 }
 
 /// The place of `selected` once its list has gone from `before` to `after` by undo, redo, or
@@ -227,15 +242,15 @@ impl Screen {
     }
 }
 
-/// A new shape in the middle of what is on screen.
-pub fn fresh(kind: Kind, screen: &Screen) -> MaskShape {
+/// A new shape in the middle of what is on screen. `None` for an area, which has to be found.
+pub fn fresh(kind: Kind, screen: &Screen) -> Option<MaskShape> {
     let ((x, y), (w, h)) = screen.shown();
     let at = |fx: f32, fy: f32| {
         screen
             .on_picture((x + w * fx, y + h * fy))
             .map(|v| v as f32)
     };
-    match kind {
+    Some(match kind {
         Kind::Linear => MaskShape::Linear(LinearGradient {
             full: at(0.5, 0.25),
             none: at(0.5, 0.6),
@@ -247,7 +262,8 @@ pub fn fresh(kind: Kind, screen: &Screen) -> MaskShape {
             feather: 0.5,
         }),
         Kind::Brush => MaskShape::Brush(Brush::default()),
-    }
+        Kind::Area(_) => return None,
+    })
 }
 
 /// Unit vectors along the ellipse's width and height.
@@ -298,7 +314,7 @@ pub fn handles(shape: &MaskShape, screen: &Screen) -> Vec<(Grip, (f32, f32))> {
                 (Grip::Turn, (center.0 + dx * arm, center.1 + dy * arm)),
             ]
         }
-        MaskShape::Brush(_) => Vec::new(),
+        MaskShape::Brush(_) | MaskShape::Area(_) => Vec::new(),
     }
 }
 
@@ -358,7 +374,7 @@ fn lines_and_dots(shape: &MaskShape, screen: &Screen) -> Outline {
             }
             lines
         }
-        MaskShape::Brush(_) => Vec::new(),
+        MaskShape::Brush(_) | MaskShape::Area(_) => Vec::new(),
     };
     Outline { lines, dots }
 }
@@ -497,13 +513,13 @@ mod tests {
     #[test]
     fn a_new_shape_lies_in_the_middle_of_the_view_upright_on_screen() {
         let screen = turned();
-        let shape = fresh(Kind::Linear, &screen);
+        let shape = fresh(Kind::Linear, &screen).unwrap();
         let [(_, full), (_, gone), _] = handles(&shape, &screen)[..] else {
             panic!("a gradient has three handles");
         };
         assert!((full.0 - 250.0).abs() < 0.01 && (gone.0 - 250.0).abs() < 0.01);
         assert!(full.1 < gone.1, "full above, gone below");
-        let shape = fresh(Kind::Radial, &screen);
+        let shape = fresh(Kind::Radial, &screen).unwrap();
         assert!(close(handles(&shape, &screen)[0].1, (250.0, 250.0)));
     }
 
@@ -511,7 +527,7 @@ mod tests {
     fn a_dragged_handle_ends_up_under_the_pointer() {
         let screen = turned();
         for kind in [Kind::Linear, Kind::Radial] {
-            let shape = fresh(kind, &screen);
+            let shape = fresh(kind, &screen).unwrap();
             for (index, (grip, at)) in handles(&shape, &screen).into_iter().enumerate() {
                 if grip == Grip::Turn {
                     continue;
@@ -533,7 +549,7 @@ mod tests {
     #[test]
     fn turning_points_the_arm_at_the_pointer() {
         let screen = turned();
-        let shape = fresh(Kind::Radial, &screen);
+        let shape = fresh(Kind::Radial, &screen).unwrap();
         let to = (400.0, 330.0);
         let after = dragged(
             &shape,
@@ -554,7 +570,7 @@ mod tests {
     #[test]
     fn a_press_takes_the_nearest_handle_in_reach_or_none() {
         let screen = turned();
-        let shape = fresh(Kind::Linear, &screen);
+        let shape = fresh(Kind::Linear, &screen).unwrap();
         let full = handles(&shape, &screen)[0].1;
         assert_eq!(
             grip_at(&shape, &screen, (full.0 + 5.0, full.1)),

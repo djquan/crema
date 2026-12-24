@@ -13,3 +13,8 @@ ts	phase	decision	why	evidence	result
 2026-12-23T22:12	presets	White Balance goes only onto the kind of file it came from	The numbers mean something else in a RAW than in a JPEG	a_look_saved_from_one_picture_goes_onto_a_selection_and_undo_takes_it_back	kept
 2026-12-23T22:14	presets	The Export sheet always starts without a preset	One left over from last time would change files by surprise	an_export_can_carry_a_preset_that_no_sidecar_gets	kept
 2026-12-23T22:30	presets	Real window	The panel had no room for one more button in its last row, which pushed Reset off the edge	Presets moved beside Auto; saved, applied to 3 photos, and chosen on export in the window	fixed
+2026-12-24T04:14	sky	Sky is found without a model; Subject waits for one	Sky has color, smoothness, and place to go by, so it needs no download. A subject has none of these	crema-pipeline/src/area.rs; contact sheets of 8 scenes and 1195 dog portraits	kept
+2026-12-24T04:14	sky	Store the map itself, 1024 on the long side, runs packed	It must render without what found it, and the same in a later version	10 to 50 KB in the sidecar; round trip and damage tests	kept
+2026-12-24T04:14	sky	Clicking Sky on a picture without one may mask a plain wall	Missing a real sky is the worse mistake, since the user asked for one. Undo takes it back	129 of 1195 portraits before the last change; 27 of 40 of those checked still do after it	accepted
+2026-12-24T04:14	sky	Favor sky above the horizon line	A lake with the colors of the sky ate 7.7% of the sky in the drawn landscape	the_sky_is_found_down_to_the_hills_and_not_in_the_lake went from 7.7% to under 1% wrong	fixed
+2026-12-24T04:14	sky	Real window		Mask found on the lake photo, 49 fps while dragging with the machine at load 60	checked

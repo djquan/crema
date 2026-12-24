@@ -168,6 +168,7 @@ A mask limits an adjustment to part of the picture. Press `M`, or click **Masksâ
 - **Linear** fades from full to nothing between two lines, for skies and foregrounds.
 - **Radial** covers an ellipse with a soft edge, for a face or a pool of light. Invert it to change everything around it.
 - **Brush** covers what you paint.
+- **Sky** covers the sky, down to the edges of what stands in front of it. Crema works it out on this machine with no model to download. It finds a sky that reaches the top of the picture as you turned and exposed it. A plain bright wall there can pass for one; press Undo when it does. Invert the mask to change everything but the sky.
 
 Each mask has its own exposure, highlights, shadows, midtones, contrast, saturation, vibrancy, temperature, and tint. The covered part shows in red until you move a slider, and whenever **Show where it applies** is on. A mask stays on its part of the picture when you crop, turn, or straighten afterward.
 
@@ -233,7 +234,7 @@ The workspace has seven crates:
 - **Albums.** Membership is stored by absolute path. Crema [follows photos that move](docs/organization.md#albums-follow-photos-that-move) when the content proves which photo it is. It cannot follow a photo that another program rewrote on the way, one that is only kept online, or one over 2 GiB.
 - **Crashes.** Changes that could not be saved yet, such as to an unavailable drive, are kept and [recovered at the next start](docs/sidecars.md#recover-changes-after-a-crash). A slider, crop, or brush stroke still in progress is lost.
 - **Lens correction.** Crema reads the correction data a camera wrote into the file: Sony ARW distortion, dark corner, and color fringing tables, and the WarpRectilinear opcode of a DNG. Olympus ORF is left out, and so is a DNG whose warp has tangential terms. It is on for every picture and switches off per picture in the Lens Correction section. The picture is zoomed in by up to about 2.5% so no corner is left empty, which moves content under masks (see [sidecars](docs/sidecars.md)).
-- **Not built.** Selecting a subject or sky for a mask, LUTs, a native menu bar, and compare beyond two pictures.
+- **Not built.** Selecting a subject for a mask, LUTs, a native menu bar, and compare beyond two pictures.
 
 ## Documentation
 

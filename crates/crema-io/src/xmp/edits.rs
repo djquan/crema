@@ -63,7 +63,9 @@ pub enum MergeError {
 
 #[cfg(test)]
 mod tests {
-    use crema_core::{Brush, LinearGradient, Mask, MaskShape, Masks, Module, Stroke};
+    use crema_core::{
+        Area, AreaKind, Brush, LinearGradient, Mask, MaskShape, Masks, Module, Stroke,
+    };
 
     use super::*;
 
@@ -104,6 +106,19 @@ mod tests {
         assert!(!text.contains("enhance"), "{text}");
         assert!(text.contains("0.1234"), "{text}");
         assert!(!text.contains("0.12340"), "{text}");
+    }
+
+    #[test]
+    fn a_found_area_round_trips_and_one_of_an_unknown_part_is_refused() {
+        let alpha: Vec<u8> = (0..64 * 48)
+            .map(|at| (at % 64 * 5).min(255) as u8)
+            .collect();
+        let area = Area::new(AreaKind::Sky, 64, 48, &alpha).unwrap();
+        let edits = masked(vec![MaskShape::Area(area)]);
+        let text = encode_edits(&edits).unwrap();
+        assert_eq!(decode_edits(&text).unwrap(), edits);
+        assert!(text.contains("of = \"sky\""), "{text}");
+        assert!(decode_edits(&text.replace("\"sky\"", "\"water\"")).is_err());
     }
 
     #[test]

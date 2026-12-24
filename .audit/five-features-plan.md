@@ -27,8 +27,9 @@ Presets
 
 Subject and sky
 
-- [ ] A mask kind that holds a selection made by a model, stored so that it renders without the model.
-- [ ] Everything but the model file works and is tested without a download. Which model, its size, and its license are written down for the owner to decide.
+- [x] A mask kind that holds a found part of the picture, stored so that it renders without what found it.
+- [x] Sky, with no model: found from color, smoothness, and place, and fitted to the edges in the picture.
+- [ ] Subject. Waits for the owner to choose a model. The mask kind can already hold one, and a build that cannot find subjects still shows those a later one stored.
 
 Release
 
@@ -58,3 +59,15 @@ Cleaning is the slow part and does not depend on the sliders, so it is done once
 ## Parked for the user
 
 Pushing. Publishing a release. Real high-ISO samples. A model for subject and sky.
+
+## A model for the subject
+
+Finding a subject by color and place alone fails on ordinary photos, so it needs a model. The code that runs one depends on the names, sizes, and operators in the file, so it is written once the file is chosen and here.
+
+| Model | File | Size | License | Notes |
+| --- | --- | --- | --- | --- |
+| BiRefNet_lite | `model_fp16.onnx` from `onnx-community/BiRefNet_lite-ONNX` | 115 MB, or 224 MB in full precision | MIT | First choice. Takes 1024 by 1024. Newest and best at fine edges. Whether `rten` runs its operators shows only with the file |
+| IS-Net general use | `isnet-general-use.onnx`, a conversion of the authors' weights | about 179 MB | Code Apache-2.0; no separate statement for the weights | Second choice, of plain convolutions that `rten` should run |
+| U2-Net small | `u2netp.onnx` | about 5 MB | Apache-2.0 | Takes 320 by 320, so its edges are rough. For a small download only |
+
+BiRefNet_lite and IS-Net were trained on DIS5K, whose terms of use are a document of their own that was not read here.

@@ -1,7 +1,10 @@
-//! The mask tool's half of `App::update`: its panel, and dragging and painting on the
+//! The mask tool's half of `App::update`: its panel, finding the sky, and dragging and
+//! painting on the
 //! picture. Each drag or stroke is one history entry.
 
-use crema_core::{Mask, MaskShape, Masks};
+use std::sync::Arc;
+
+use crema_core::{Area, AreaKind, Mask, MaskShape, Masks};
 
 use super::{App, Effect, Severity};
 use crate::mask::{self, Kind, MaskSession, Tip};
@@ -36,7 +39,13 @@ impl App {
                 }
                 effects
             }
-            MaskEdit::Add(kind) => self.add_mask(kind),
+            MaskEdit::Add(Kind::Area(AreaKind::Sky)) => self.find_sky(),
+            MaskEdit::Add(kind) => {
+                let (viewport, k) = (self.viewport(), self.scale_factor);
+                self.viewer()
+                    .and_then(|v| mask::fresh(kind, &v.screen(viewport, k)?))
+                    .map_or_else(Vec::new, |shape| self.add_mask(shape))
+            }
             MaskEdit::Select(index) => {
                 let Some(session) = self.viewer_mut().and_then(|v| v.mask.as_mut()) else {
                     return Vec::new();
@@ -87,6 +96,7 @@ impl App {
         let held = viewer.history().current().masks.params.list.len();
         viewer.mask = Some(MaskSession {
             selected: held.min(Masks::MOST).checked_sub(1),
+            finding: false,
         });
         viewer.spotting = None;
         viewer.picker = None;
@@ -96,25 +106,79 @@ impl App {
         effects
     }
 
-    fn add_mask(&mut self, kind: Kind) -> Vec<Effect> {
-        let (viewport, k) = (self.viewport(), self.scale_factor);
+    fn find_sky(&mut self) -> Vec<Effect> {
+        if !self.has_room_for_a_mask() {
+            return Vec::new();
+        }
         let Some(viewer) = self.editor() else {
             return Vec::new();
         };
-        let Some(screen) = viewer.screen(viewport, k) else {
+        let Some(source) = viewer.pyramid().map(Arc::clone) else {
             return Vec::new();
         };
-        let held = viewer.history().current().masks.params.list.len();
-        if held >= Masks::MOST {
+        let Some(tool) = viewer.mask.as_mut().filter(|tool| !tool.finding) else {
+            return Vec::new();
+        };
+        tool.finding = true;
+        vec![Effect::FindSky {
+            session: viewer.session,
+            source,
+            edits: Box::new(viewer.history().current().clone()),
+        }]
+    }
+
+    /// Adds a mask of the sky that was looked for, unless the tool or the picture was closed
+    /// since.
+    pub(super) fn sky_found(&mut self, session: u64, sky: Option<Area>) -> Vec<Effect> {
+        let tool = self
+            .viewer_mut()
+            .filter(|v| v.session == session)
+            .and_then(|v| v.mask.as_mut())
+            .filter(|tool| tool.finding);
+        let Some(tool) = tool else {
+            return Vec::new();
+        };
+        tool.finding = false;
+        match sky {
+            Some(sky) => {
+                let mut effects = self.end_drag();
+                effects.extend(self.add_mask(MaskShape::Area(sky)));
+                effects
+            }
+            None => {
+                self.tell(
+                    Severity::Info,
+                    "No sky was found at the top of this picture",
+                );
+                Vec::new()
+            }
+        }
+    }
+
+    /// Whether the picture can take another mask, saying so when it cannot.
+    fn has_room_for_a_mask(&mut self) -> bool {
+        let room = self
+            .viewer()
+            .is_some_and(|v| v.history().current().masks.params.list.len() < Masks::MOST);
+        if !room {
             self.tell(
                 Severity::Info,
                 format!("A picture holds at most {} masks", Masks::MOST),
             );
+        }
+        room
+    }
+
+    fn add_mask(&mut self, shape: MaskShape) -> Vec<Effect> {
+        if !self.has_room_for_a_mask() {
             return Vec::new();
         }
-        let shape = mask::fresh(kind, &screen);
+        let Some(viewer) = self.editor() else {
+            return Vec::new();
+        };
         viewer.mask = Some(MaskSession {
-            selected: Some(held),
+            selected: Some(viewer.history().current().masks.params.list.len()),
+            finding: viewer.mask.is_some_and(|tool| tool.finding),
         });
         self.change(|e| {
             e.masks.params.list.push(Mask::new(shape));

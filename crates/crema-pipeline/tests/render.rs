@@ -2,10 +2,10 @@ mod common;
 
 use common::{Rng, exact_srgb, noise_image};
 use crema_core::{
-    BaseLook, BlackWhite, Brush, CropRect, Curve, CurvePoint, Curves, Detail, EditParams, Enhance,
-    Geometry, Hsl, HslBand, Lens, Levels, LinearGradient, LinearImage, Mask, MaskShape, Masks,
-    Module, Noise, RadialGradient, Referred, Rotation, SplitToning, Spot, Spots, Stroke, Tone,
-    Vignette, WhiteBalance,
+    Area, AreaKind, BaseLook, BlackWhite, Brush, CropRect, Curve, CurvePoint, Curves, Detail,
+    EditParams, Enhance, Geometry, Hsl, HslBand, Lens, Levels, LinearGradient, LinearImage, Mask,
+    MaskShape, Masks, Module, Noise, RadialGradient, Referred, Rotation, SplitToning, Spot, Spots,
+    Stroke, Tone, Vignette, WhiteBalance,
 };
 use crema_pipeline::{
     CLEAN_REACH, Kernel, NoiseProfile, OutputSpec, Part, RenderOutput, Window, auto_white_balance,
@@ -194,7 +194,7 @@ fn random_mask(rng: &mut Rng) -> Mask {
         }
     };
     let point = |rng: &mut Rng| [wild(rng, -0.2, 1.2), wild(rng, -0.2, 1.2)];
-    let shape = match rng.below(3) {
+    let shape = match rng.below(4) {
         0 => MaskShape::Linear(LinearGradient {
             full: point(rng),
             none: point(rng),
@@ -205,6 +205,11 @@ fn random_mask(rng: &mut Rng) -> Mask {
             angle_deg: wild(rng, -400.0, 400.0),
             feather: wild(rng, -0.2, 1.2),
         }),
+        2 => {
+            let (w, h) = (1 + rng.below(9), 1 + rng.below(9));
+            let alpha: Vec<u8> = (0..w * h).map(|_| rng.below(256) as u8).collect();
+            MaskShape::Area(Area::new(AreaKind::Sky, w, h, &alpha).unwrap())
+        }
         _ => MaskShape::Brush(Brush {
             strokes: (0..rng.below(4))
                 .map(|_| Stroke {

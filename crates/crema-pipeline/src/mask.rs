@@ -12,7 +12,7 @@
 //! Source units measure both axes in the picture's long side, so a circle is a circle.
 
 use crema_core::{
-    EditParams, Geometry, LinearGradient, LinearImage, Mask, MaskShape, Masks, Module,
+    Area, EditParams, Geometry, LinearGradient, LinearImage, Mask, MaskShape, Masks, Module,
     RadialGradient, Rotation, Stroke,
 };
 use rayon::prelude::*;
@@ -199,6 +199,45 @@ enum Field {
         fade: f64,
     },
     Brush(Vec<Painted>),
+    Area(Map),
+}
+
+/// An area's map, read between its places.
+struct Map {
+    width: usize,
+    height: usize,
+    alpha: Vec<u8>,
+    /// Source units to places.
+    scale: [f64; 2],
+}
+
+impl Map {
+    fn new(area: &Area, place: &Place) -> Option<Map> {
+        Some(Map {
+            width: area.width as usize,
+            height: area.height as usize,
+            alpha: area.alpha()?,
+            scale: [
+                f64::from(area.width) / place.aspect[0],
+                f64::from(area.height) / place.aspect[1],
+            ],
+        })
+    }
+
+    fn at(&self, p: [f64; 2]) -> f32 {
+        let between = |v: f64, size: usize| {
+            let v = (v - 0.5).clamp(0.0, (size - 1) as f64);
+            let low = v as usize;
+            (low, (low + 1).min(size - 1), (v - low as f64) as f32)
+        };
+        let (x0, x1, fx) = between(p[0] * self.scale[0], self.width);
+        let (y0, y1, fy) = between(p[1] * self.scale[1], self.height);
+        let row = |y: usize| {
+            let at = |x: usize| f32::from(self.alpha[y * self.width + x]);
+            at(x0) + (at(x1) - at(x0)) * fx
+        };
+        (row(y0) + (row(y1) - row(y0)) * fy) / 255.0
+    }
 }
 
 /// A stroke ready to weigh rows.
@@ -248,6 +287,7 @@ impl Weight {
                 }
                 Field::Brush(strokes)
             }
+            MaskShape::Area(area) => Field::Area(Map::new(area, &place)?),
         };
         Some(Weight {
             place,
@@ -285,6 +325,11 @@ impl Weight {
                     let r =
                         (m[0][0] * d[0] + m[0][1] * d[1]).hypot(m[1][0] * d[0] + m[1][1] * d[1]);
                     *w = ease(((1.0 - r) / fade).clamp(0.0, 1.0) as f32);
+                }
+            }
+            Field::Area(map) => {
+                for (i, w) in out.iter_mut().enumerate() {
+                    *w = map.at(at(i));
                 }
             }
             Field::Brush(strokes) => {

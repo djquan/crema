@@ -4,8 +4,8 @@ mod common;
 
 use common::Rng;
 use crema_core::{
-    Brush, CropRect, EditParams, Enhance, Geometry, LinearGradient, LinearImage, Mask, MaskShape,
-    Masks, Module, RadialGradient, Rotation, Stroke, Tone,
+    Area, AreaKind, Brush, CropRect, EditParams, Enhance, Geometry, LinearGradient, LinearImage,
+    Mask, MaskShape, Masks, Module, RadialGradient, Rotation, Stroke, Tone,
 };
 use crema_pipeline::{
     MOST_POINTS, OutputSpec, Place, Window, auto_adjust, render, render_linear, show_mask,
@@ -107,6 +107,69 @@ fn an_ellipse_is_round_in_pixels_whatever_the_shape_of_the_picture() {
         across.abs_diff(40) <= 1 && down.abs_diff(40) <= 1,
         "{across} by {down}"
     );
+}
+
+/// The left half of a picture, on a map much smaller than it.
+fn left_half() -> Area {
+    let alpha: Vec<u8> = (0..20 * 10)
+        .map(|at| if at % 20 < 10 { 255 } else { 0 })
+        .collect();
+    Area::new(AreaKind::Sky, 20, 10, &alpha).unwrap()
+}
+
+#[test]
+fn an_area_applies_where_its_map_says_and_blends_between_its_places() {
+    let w = weights(
+        200,
+        100,
+        &with(vec![brighter(MaskShape::Area(left_half()))]),
+    );
+    for y in [0, 50, 99] {
+        let row = &w[y * 200..][..200];
+        assert!(row[..95].iter().all(|w| near(*w, 1.0)));
+        assert!(row[105..].iter().all(|w| near(*w, 0.0)));
+        assert!(
+            (row[99] + row[100] - 1.0).abs() < 0.02,
+            "{} {}",
+            row[99],
+            row[100]
+        );
+    }
+}
+
+#[test]
+fn an_area_stays_on_its_part_of_a_picture_that_is_turned_and_cropped() {
+    let mut edits = with(vec![brighter(MaskShape::Area(left_half()))]);
+    edits.geometry = on(Geometry {
+        rotation: Rotation::Deg90,
+        crop: Some(CropRect {
+            x: 0.0,
+            y: 0.25,
+            width: 1.0,
+            height: 0.5,
+        }),
+        ..Geometry::default()
+    });
+    // Turned clockwise the left half is the upper one, and the crop keeps its lower half.
+    let w = weights(200, 100, &edits);
+    assert_eq!(w.len(), 100 * 100);
+    let row = |y: usize| &w[y * 100..][..100];
+    assert!(row(44).iter().all(|w| near(*w, 1.0)));
+    assert!(row(56).iter().all(|w| near(*w, 0.0)));
+}
+
+#[test]
+fn an_area_whose_map_is_damaged_changes_nothing() {
+    let mut area = left_half();
+    area.width = 21;
+    for inverted in [false, true] {
+        let mask = Mask {
+            inverted,
+            ..brighter(MaskShape::Area(area.clone()))
+        };
+        let w = weights(60, 40, &with(vec![mask]));
+        assert!(w.iter().all(|w| *w == 0.0), "inverted {inverted}");
+    }
 }
 
 #[test]

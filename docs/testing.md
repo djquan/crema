@@ -151,7 +151,7 @@ Run `crema-app --help` for the general steps. Organization steps are listed belo
 
 | Steps | Purpose |
 | --- | --- |
-| `mask:open`, `mask:close`, `mask:add=linear\|radial\|brush` | Open or close the mask tool, or add a mask |
+| `mask:open`, `mask:close`, `mask:add=linear\|radial\|brush\|sky` | Open or close the mask tool, or add a mask. `wait-render` waits for the sky too |
 | `mask:select=N`, `mask:toggle=N`, `mask:invert=N`, `mask:remove=N` | Act on the Nth mask from zero |
 | `mask:show=on\|off` | Show where the selected mask applies |
 | `mask-drag:X:Y=X:Y/FRAMES` | Drag from one fraction of the picture on screen to another: a handle, or a brush stroke |

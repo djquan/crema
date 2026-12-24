@@ -2,7 +2,8 @@
 //! leaves to undo, against real decodes and renders.
 
 use crema_core::{
-    Brush, CropRect, LinearGradient, Mask, MaskShape, Masks, RadialGradient, Rotation, Stroke,
+    Area, AreaKind, Brush, CropRect, LinearGradient, Mask, MaskShape, Masks, RadialGradient,
+    Rotation, Stroke,
 };
 use crema_io::xmp::{self, SidecarChange};
 use iced::widget::image::Handle;
@@ -94,6 +95,8 @@ pub(super) fn damaged() -> Vec<Mask> {
         angle_deg: 0.0,
         feather: 0.5,
     };
+    let mut area = Area::new(AreaKind::Sky, 2, 2, &[0, 80, 160, 255]).unwrap();
+    area.width = 9;
     [f32::NAN, f32::INFINITY, 1e38]
         .into_iter()
         .flat_map(|bad| {
@@ -116,6 +119,7 @@ pub(super) fn damaged() -> Vec<Mask> {
                 }),
             ]
         })
+        .chain([MaskShape::Area(area)])
         .map(Mask::new)
         .collect()
 }
@@ -142,6 +146,93 @@ fn a_new_mask_is_selected_and_tinted_until_it_changes_the_picture() {
     assert_eq!(h.app.scope(), Scope::Viewer);
     assert_eq!(h.renders.last().unwrap().show_mask, None, "the tool closed");
     assert_eq!(masks(&h).len(), 1, "the mask stays");
+}
+
+const SKY: Kind = Kind::Area(AreaKind::Sky);
+
+#[test]
+fn the_sky_becomes_a_mask_that_is_one_step_to_undo_and_is_there_again_later() {
+    let mut h = opened(JPEG);
+    add(&mut h, SKY);
+    assert!(!h.app.settled(), "the search is part of what is under way");
+    assert!(masks(&h).is_empty());
+    add(&mut h, SKY);
+    assert_eq!(
+        h.skies.len(),
+        1,
+        "a second click while it looks asks for nothing"
+    );
+    h.find_skies();
+    let found = masks(&h);
+    let MaskShape::Area(sky) = &found[0].shape else {
+        panic!("{:?} is no area", found[0].shape);
+    };
+    let alpha = sky.alpha().unwrap();
+    let (first, last) = (alpha[sky.width as usize * 9 / 10], alpha[alpha.len() - 1]);
+    assert_eq!((first, last), (255, 0), "it is above and the grass is not");
+    assert_eq!(h.renders.last().unwrap().show_mask, Some(0));
+
+    h.send(Message::SetKnob(Knob::Mask(0, MaskPart::Exposure), -1.0));
+    let darker = masks(&h);
+    h.flush_writes();
+    let saved = xmp::read(h.app.library.asset(h.id(JPEG)).unwrap()).unwrap();
+    assert_eq!(saved.edits.unwrap().masks.params.list, darker);
+    h.key("cmd+z");
+    h.key("cmd+z");
+    assert!(masks(&h).is_empty());
+}
+
+#[test]
+fn a_sky_found_after_the_tool_or_the_picture_closed_is_dropped() {
+    let mut h = opened(JPEG);
+    add(&mut h, SKY);
+    h.key("Escape");
+    h.find_skies();
+    assert!(masks(&h).is_empty());
+
+    h.key("m");
+    add(&mut h, SKY);
+    h.send(Message::FilmPressed(h.id(RAW)));
+    h.key("m");
+    h.find_skies();
+    assert!(masks(&h).is_empty());
+    assert!(h.meta(JPEG).edits.masks.params.list.is_empty());
+}
+
+#[test]
+fn a_mask_added_while_the_sky_is_looked_for_stays_beside_it() {
+    let mut h = opened(JPEG);
+    add(&mut h, SKY);
+    add(&mut h, Kind::Brush);
+    h.send(Message::Pointer(Pointer::Pressed(200.0, 200.0)));
+    h.send(Message::Pointer(Pointer::Moved(260.0, 200.0)));
+    h.send(Message::Before(true));
+    h.find_skies();
+    let kinds: Vec<Kind> = masks(&h).iter().map(|m| Kind::of(&m.shape)).collect();
+    assert_eq!(kinds, [Kind::Brush, SKY]);
+    let MaskShape::Brush(brush) = &masks(&h)[0].shape else {
+        unreachable!()
+    };
+    assert_eq!(brush.strokes.len(), 1, "the stroke under way is kept");
+    assert_eq!(h.viewer().selected_mask().unwrap().0, 1);
+}
+
+#[test]
+fn a_picture_without_a_sky_says_so_and_changes_nothing() {
+    let dir = TempDir::new("no-sky");
+    image::RgbImage::from_pixel(64, 64, image::Rgb([60, 30, 10]))
+        .save(dir.path().join("wood.png"))
+        .unwrap();
+    let mut h = Harness::open(dir);
+    h.view("wood.png");
+    h.key("m");
+    add(&mut h, SKY);
+    h.find_skies();
+    assert!(masks(&h).is_empty() && h.writes.is_empty());
+    let words = h.app.notice_words().unwrap();
+    assert!(words.contains("No sky was found"), "{words}");
+    add(&mut h, SKY);
+    assert_eq!(h.skies.len(), 1, "it can be asked again");
 }
 
 #[test]

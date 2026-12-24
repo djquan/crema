@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 use std::{fs, iter, thread};
 
-use crema_core::{Asset, AssetId, EditParams, Flag, LinearImage, WhiteBalance};
+use crema_core::{Area, Asset, AssetId, EditParams, Flag, LinearImage, WhiteBalance};
 use crema_io::{
     Extent, FileStamp, LensCorrection, Parts, Region, decode_lens, embedded_preview, read_exif, xmp,
 };
@@ -228,6 +228,18 @@ pub fn auto_adjust(source: &Pyramid, edits: &EditParams) -> Option<AutoAdjustmen
         })
         .unwrap_or(top);
     crema_pipeline::auto_adjust(proxy, edits)
+}
+
+/// The sky of the picture as `edits` turn and expose it.
+pub fn find_sky(source: &Pyramid, edits: &EditParams) -> Option<Area> {
+    let top = source.top();
+    let (width, height) = frame_size(
+        top.width,
+        top.height,
+        &EditParams::default(),
+        OutputSpec::LongEdge(1024),
+    );
+    crema_pipeline::find_sky(source.covering(width, height), edits)
 }
 
 /// The White Balance that makes the neighbourhood of `point` (a fraction of the frame

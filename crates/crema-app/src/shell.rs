@@ -574,6 +574,17 @@ impl Shell {
                     result,
                 }))
             }),
+            Effect::FindSky {
+                session,
+                source,
+                edits,
+            } => background("finding the sky", move || {
+                let find = || disk::find_sky(&source, &edits);
+                Some(Event::App(Message::SkyFound {
+                    session,
+                    sky: panic::catch_unwind(AssertUnwindSafe(find)).unwrap_or(None),
+                }))
+            }),
             Effect::SampleWhite {
                 session,
                 source,

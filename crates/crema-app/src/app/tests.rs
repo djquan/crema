@@ -37,6 +37,7 @@ struct Harness {
     next: Option<PathBuf>,
     renders: Vec<RenderJob>,
     auto: Vec<Effect>,
+    skies: Vec<Effect>,
     /// The full-resolution parts the viewer asked for, each decoded at once.
     details: Vec<DetailAsk>,
     /// Pictures to take the noise out of wait here until a test does it.
@@ -190,6 +191,7 @@ impl Harness {
             next: None,
             renders: Vec::new(),
             auto: Vec::new(),
+            skies: Vec::new(),
             details: Vec::new(),
             cleans: Vec::new(),
             hold: disk::HELD_PIXELS,
@@ -295,6 +297,7 @@ impl Harness {
                 }
                 Effect::Render(job) => self.renders.push(*job),
                 Effect::AutoAdjust { .. } => self.auto.push(effect),
+                Effect::FindSky { .. } => self.skies.push(effect),
                 Effect::Detail {
                     session,
                     path,
@@ -405,6 +408,21 @@ impl Harness {
                 request,
                 result,
             });
+        }
+    }
+
+    fn find_skies(&mut self) {
+        for effect in std::mem::take(&mut self.skies) {
+            let Effect::FindSky {
+                session,
+                source,
+                edits,
+            } = effect
+            else {
+                unreachable!()
+            };
+            let sky = disk::find_sky(&source, &edits);
+            self.send(Message::SkyFound { session, sky });
         }
     }
 
