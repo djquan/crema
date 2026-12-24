@@ -52,8 +52,10 @@ const MEASURED: usize = 3;
 const SAMPLE: u32 = 4096;
 /// Side of the blocks noise is measured in, at the finest level.
 const BLOCK: usize = 16;
-/// Blocks brighter than this are left out: a clipped sky has no noise.
+/// Blocks brighter than this are left out: near white, noise is squeezed or cut off.
 const BRIGHTEST: f32 = 0.8;
+/// Blocks with a larger share of still pixels than this are left out. Noise makes few.
+const MOST_STILL: f32 = 0.125;
 /// Detail this many times the power of the noise is kept whole, so more counts as this. A
 /// lamp next to a dark wall would otherwise drown the wall's noise in rounding.
 const CLEAR: f32 = 1e4;
@@ -366,10 +368,11 @@ fn measure(image: &LinearImage, part: Window) -> NoiseProfile {
     for top in (0..h).step_by(strip) {
         let rows = top..(top + strip).min(h);
         let mut cut = Strip::cut(image, part, rows.clone(), reach);
+        let still = still_pixels(image, part, rows.clone());
         for (level, patches) in patches.iter_mut().enumerate() {
             let details = cut.next_level(level, &mut spare);
             for (patches, detail) in patches.iter_mut().zip(details) {
-                patches.extend(blocks(&cut, &detail, rows.len(), BLOCK << level));
+                patches.extend(blocks(&cut, &detail, &still, BLOCK << level));
                 spare.give(detail);
             }
         }
@@ -389,13 +392,44 @@ fn measure(image: &LinearImage, part: Window) -> NoiseProfile {
     }))
 }
 
-/// The whole `block`-sided blocks in the `rows` rows a strip is about.
-fn blocks(cut: &Strip, detail: &[f32], rows: usize, block: usize) -> Vec<Patch> {
-    let (across, down) = (cut.w / block, rows / block);
-    (0..across * down)
+/// Which pixels in `rows` of the `part` of `image` say nothing about its noise: a channel cut
+/// off at black or white, or a color no different from the four around it. A drawn border, a
+/// crushed night, or a flat fill would otherwise pass for the calmest place of a noisy picture.
+fn still_pixels(image: &LinearImage, part: Window, rows: Range<usize>) -> Vec<bool> {
+    let (w, h) = (part.width as usize, part.height as usize);
+    let across = image.width as usize;
+    let start = part.y as usize * across + part.x as usize;
+    let at = |x: usize, y: usize| image.pixels[start + y * across + x];
+    (rows.start * w..rows.end * w)
         .into_par_iter()
         .map(|i| {
-            let (x, y) = (i % across * block, cut.above + i / across * block);
+            let (x, y) = (i % w, i / w);
+            let pixel = at(x, y);
+            pixel.iter().any(|v| *v == 0.0 || *v >= 1.0)
+                || (at(x.saturating_sub(1), y) == pixel
+                    && at((x + 1).min(w - 1), y) == pixel
+                    && at(x, y.saturating_sub(1)) == pixel
+                    && at(x, (y + 1).min(h - 1)) == pixel)
+        })
+        .collect()
+}
+
+/// The whole `block`-sided blocks in the rows a strip is about that can tell of noise, where
+/// `still` says which pixels of those rows cannot.
+fn blocks(cut: &Strip, detail: &[f32], still: &[bool], block: usize) -> Vec<Patch> {
+    let (across, down) = (cut.w / block, still.len() / cut.w / block);
+    (0..across * down)
+        .into_par_iter()
+        .filter_map(|i| {
+            let (x, y) = (i % across * block, i / across * block);
+            let quiet = (y..y + block)
+                .flat_map(|row| &still[row * cut.w + x..][..block])
+                .filter(|still| **still)
+                .count();
+            if quiet as f32 > MOST_STILL * (block * block) as f32 {
+                return None;
+            }
+            let y = cut.above + y;
             let (mut brightness, mut power) = (0.0f64, 0.0f64);
             for row in y..y + block {
                 for at in row * cut.w + x..row * cut.w + x + block {
@@ -404,10 +438,10 @@ fn blocks(cut: &Strip, detail: &[f32], rows: usize, block: usize) -> Vec<Patch> 
                 }
             }
             let n = (block * block) as f64;
-            Patch {
+            Some(Patch {
                 brightness: (brightness / n) as f32,
                 power: (power / n) as f32,
-            }
+            })
         })
         .filter(|p| p.brightness < BRIGHTEST && p.power.is_finite())
         .collect()

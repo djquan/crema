@@ -1840,6 +1840,107 @@ fn noise_reduction_brings_a_noisy_picture_nearer_the_one_without_noise() {
 }
 
 #[test]
+fn a_border_a_frame_or_a_flat_area_does_not_hide_the_noise_beside_it() {
+    let mut rng = Rng::new(77);
+    let (w, h) = (1000, 800);
+    let still = scene(w, h);
+    let noisy = speckled(&still, &mut rng, 1.0);
+    let plain = apart(&reduced(&noisy, 1.0, 1.0), &still);
+    type Place = fn(u32, u32) -> bool;
+    let places: [(&str, f32, Place); 6] = [
+        ("a thin black band", 0.0, |_, y| y < 9),
+        ("a black band", 0.0, |_, y| y < 17),
+        ("bars", 0.0, |_, y| !(80..720).contains(&y)),
+        ("a gray band", 0.2, |_, y| y < 35),
+        ("a gray frame", 0.2, |x, y| {
+            !(16..984).contains(&x) || !(16..784).contains(&y)
+        }),
+        ("a gray corner", 0.2, |x, y| x < 300 && y < 300),
+    ];
+    for (name, value, inside) in places {
+        let drawn = |image: &LinearImage| {
+            let mut image = image.clone();
+            for (i, p) in image.pixels.iter_mut().enumerate() {
+                if inside(i as u32 % w, i as u32 / w) {
+                    *p = [value; 3];
+                }
+            }
+            image
+        };
+        let after = apart(&reduced(&drawn(&noisy), 1.0, 1.0), &drawn(&still));
+        assert!(
+            after.0 < 1.15 * plain.0 && after.1 < 1.15 * plain.1,
+            "{name}: {after:?} is left, and {plain:?} without it"
+        );
+    }
+}
+
+#[test]
+fn a_night_with_crushed_blacks_loses_its_noise_where_it_shows() {
+    let mut rng = Rng::new(78);
+    let (w, h) = (1000, 800);
+    let pixels = (0..w * h)
+        .map(|i| [0.4 * (i % w) as f32 / w as f32 - 0.18; 3])
+        .collect();
+    let still = LinearImage::new(w, h, pixels).unwrap();
+    // The camera cuts off below black, noise and all.
+    let bright = still.with_pixels(
+        w,
+        h,
+        still.pixels.iter().map(|p| p.map(|v| v + 0.18)).collect(),
+    );
+    let mut noisy = speckled(&bright.unwrap(), &mut rng, 1.0);
+    for v in noisy.pixels.iter_mut().flatten() {
+        *v -= 0.18;
+    }
+    for v in noisy.pixels.iter_mut().flatten() {
+        *v = v.max(0.0);
+    }
+    let lit = |image: &LinearImage| {
+        let rect = Window {
+            x: 600,
+            y: 0,
+            width: 400,
+            height: h,
+        };
+        cut(image, rect)
+    };
+    let before = apart(&lit(&noisy), &lit(&still));
+    let after = apart(&lit(&reduced(&noisy, 1.0, 1.0)), &lit(&still));
+    assert!(
+        after.0 < 0.45 * before.0 && after.1 < 0.35 * before.1,
+        "{before:?} became {after:?}"
+    );
+}
+
+#[test]
+fn a_sky_cut_off_at_white_does_not_hide_the_noise_below_it() {
+    let (w, h) = (1000, 800);
+    let land = Window {
+        x: 0,
+        y: h / 2,
+        width: w,
+        height: h / 2,
+    };
+    let left = |sky: Option<f32>| {
+        let mut still = scene(w, h);
+        if let Some(sky) = sky {
+            still.pixels[..(w * h / 3) as usize].fill([sky; 3]);
+        }
+        let mut noisy = speckled(&still, &mut Rng::new(79), 1.0);
+        for v in noisy.pixels.iter_mut().flatten() {
+            *v = v.min(1.0);
+        }
+        apart(&cut(&reduced(&noisy, 1.0, 1.0), land), &cut(&still, land))
+    };
+    let (plain, under) = (left(None), left(Some(1.05)));
+    assert!(
+        under.0 < 1.15 * plain.0 && under.1 < 1.15 * plain.1,
+        "{under:?} is left, and {plain:?} without the sky"
+    );
+}
+
+#[test]
 fn noise_reduction_leaves_a_picture_without_noise_alone() {
     let still = scene(640, 512);
     let (light, color) = apart(&reduced(&still, 1.0, 1.0), &still);
