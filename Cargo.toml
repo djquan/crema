@@ -56,3 +56,7 @@ codegen-units = 1
 # Decoding a 61 MP RAW in an unoptimized build takes seconds; optimize dependencies even in dev.
 [profile.dev.package."*"]
 opt-level = 3
+
+# Its tests render thousands of pictures.
+[profile.dev.package.crema-pipeline]
+opt-level = 3
