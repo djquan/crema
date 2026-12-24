@@ -687,3 +687,46 @@ fn a_thousand_photos_are_measured_and_grouped_in_the_order_they_were_shot() {
     assert_eq!(found.len(), 200, "five frames a burst");
     assert!(found.iter().all(|b| b.frames.len() == 5));
 }
+
+#[test]
+fn a_failed_frame_is_not_suggested_from_last_time() {
+    let roll = Roll::new("cull-unavailable");
+    burst_of_five(&roll, 1, "a", CANON, "2026:10:04 08:04:58");
+    assert_eq!(roll.measured().failed, 0);
+    let photos = roll.photos();
+    let mut culler = Culler::open(&roll.cache).unwrap();
+    fs::rename(photos[2].primary().path(), roll.dir.path().join("away.jpg")).unwrap();
+    let pass = culler
+        .measure(&photos, 2, &AtomicBool::new(false), |_| {})
+        .unwrap();
+    assert_eq!(pass.failed, 1);
+    let groups = culler.bursts(&photos, &Faces::default());
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].frames, [0, 1, 3, 4]);
+}
+
+#[test]
+fn partial_results_only_show_verified_pairs_and_keep_the_original_positions() {
+    let roll = Roll::new("cull-partial");
+    burst_of_five(&roll, 1, "a", CANON, "2026:10:04 08:04:58");
+    for i in 0..5 {
+        pair_up(&roll, &format!("a{i}"));
+    }
+    let photos = roll.photos();
+    let mut culler = Culler::open(&roll.cache).unwrap();
+    let go = AtomicBool::new(false);
+    assert_eq!(culler.measure(&photos, 2, &go, |_| {}).unwrap().failed, 0);
+    fs::remove_file(photos[1].primary().path()).unwrap();
+    fs::write(roll.dir.path().join("photos/a3.jpg"), b"unreadable").unwrap();
+    let first = culler.measure(&photos[..3], 2, &go, |_| {}).unwrap();
+    assert_eq!(first.failed, 1);
+    let frames = |culler: &Culler| {
+        let groups = culler.bursts(&photos, &Faces::default());
+        assert_eq!(groups.len(), 1);
+        groups[0].frames.clone()
+    };
+    assert_eq!(frames(&culler), [0, 2]);
+    let last = culler.measure_chunk(&photos[3..], 2, &go, |_| {}).unwrap();
+    assert_eq!(last.failed, 1);
+    assert_eq!(frames(&culler), [0, 2, 4]);
+}

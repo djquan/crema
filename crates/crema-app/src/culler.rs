@@ -148,14 +148,17 @@ fn pass(
         ..Progress::default()
     };
     let mut told = Instant::now();
-    let mut tell_bursts = |culler: &Culler, force: bool| {
-        if (force || told.elapsed() >= every) && !cancel.load(Ordering::Relaxed) {
-            let faces = Faces::read(sightings, recognition);
+    let mut faces: Option<Faces> = None;
+    let mut tell_bursts = |culler: &Culler, measured: &[Asset]| {
+        if !cancel.load(Ordering::Relaxed) {
+            if let Some(faces) = &mut faces {
+                faces.refresh();
+            }
+            let faces = faces.get_or_insert_with(|| Faces::read(sightings, recognition));
             tell(Heard::Bursts {
                 turn: *turn,
-                bursts: culler.bursts(photos, &faces),
+                bursts: culler.bursts(measured, faces),
             });
-            told = Instant::now();
         }
     };
     for chunk in photos.chunks(CHUNK) {
@@ -164,7 +167,7 @@ fn pass(
         }
         let before = end;
         let done = culler
-            .measure(chunk, workers(), cancel, |inside| {
+            .measure_chunk(chunk, workers(), cancel, |inside| {
                 tell(Heard::Measuring {
                     turn: *turn,
                     progress: Progress {
@@ -177,9 +180,12 @@ fn pass(
             .map_err(io)?;
         end.done += done.done;
         end.failed += done.failed;
-        tell_bursts(&culler, false);
+        if end.done < total && told.elapsed() >= every {
+            tell_bursts(&culler, &photos[..end.done]);
+            told = Instant::now();
+        }
     }
-    tell_bursts(&culler, true);
+    tell_bursts(&culler, photos);
     Ok(end)
 }
 
@@ -247,10 +253,7 @@ mod tests {
             }
             at
         };
-        assert_eq!(
-            measured_when_told(Duration::ZERO),
-            [CHUNK, CHUNK + 1, CHUNK + 1]
-        );
+        assert_eq!(measured_when_told(Duration::ZERO), [CHUNK, CHUNK + 1]);
         assert_eq!(measured_when_told(Duration::MAX), [CHUNK + 1]);
     }
 }

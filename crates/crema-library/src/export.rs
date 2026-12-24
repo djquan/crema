@@ -8,17 +8,16 @@ use std::io::{self, Write};
 use std::num::NonZeroU32;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
 
-use crema_core::{CaptureTime, EditParams, LinearImage, Orientation, Rating};
+use crema_core::{Asset, CaptureTime, EditParams, LinearImage, Orientation, Rating};
 use crema_io::{
-    Copyright, DecodeError, Dpi, ExportError, ExportFormat, Extent, KeptMetadata, LensCorrection,
-    Rgb16Image, Tags, decode_lens, encode_to, read_exif,
+    Copyright, DecodeError, Dpi, ExportError, ExportFormat, ExportTemp, Extent, FileStamp, Gps,
+    KeptMetadata, LensCorrection, Rgb16Image, Tags, decode_lens, encode_to, xmp,
 };
-use crema_pipeline::{OutputSpec, export16, orient};
+use crema_pipeline::{OutputSpec, export_pixels16, export_size, orient};
 
 use crate::border::{Border, add_border};
 
@@ -30,21 +29,94 @@ pub fn develop(
     long_edge: Option<NonZeroU32>,
     border: Option<Border>,
 ) -> Result<Rgb16Image, DecodeError> {
-    let decoded = decode_lens(file, Extent::Full, LensCorrection::when(edits.lens.enabled))?;
-    if let Some(reason) = decoded.damage {
-        return Err(DecodeError::Damaged {
-            path: file.to_path_buf(),
-            reason,
-        });
+    develop_for_export(file, edits, long_edge, border, ExportFormat::Tiff16).map(|d| d.image)
+}
+
+/// The render and encoder share one reservation, released when encoding finishes.
+pub struct Developed {
+    pub image: Rgb16Image,
+    gps: Option<Gps>,
+    _permit: crema_io::ExportPermit,
+}
+
+pub(crate) const MAX_OUTPUT_BYTES: usize = 2 << 30;
+
+/// The largest simultaneous pixel buffers during rendering, framing, or encoding.
+fn export_cost(
+    source: (u32, u32),
+    frame: (u32, u32),
+    border: Option<Border>,
+    format: ExportFormat,
+) -> Option<u64> {
+    let area = |(w, h): (u32, u32)| u64::from(w) * u64::from(h);
+    let (w, h) = match border {
+        Some(b) => b.dimensions(frame.0, frame.1)?,
+        None => frame,
+    };
+    let pixels = area((w, h));
+    let encoded = match format {
+        ExportFormat::Jpeg(_) if w.max(h) > u32::from(u16::MAX) => return None,
+        ExportFormat::Jpeg(_) => pixels.checked_mul(9)?,
+        // The PNG encoder keeps RGB8, a compressed frame and filter rows.
+        ExportFormat::Png => pixels.checked_mul(15)?.checked_add(u64::from(w) * 12)?,
+        ExportFormat::Tiff16 => {
+            let strip = (u64::from(w) * 6).max(1 << 20);
+            pixels.checked_mul(6)?.checked_add(2 * strip)?
+        }
+    };
+    let framed = if border.is_some() {
+        pixels
+            .checked_add(area(frame))?
+            .checked_mul(6)?
+            .checked_add(u64::from(w) * 6)?
+    } else {
+        0
+    };
+    let output = encoded.max(framed);
+    if output > MAX_OUTPUT_BYTES as u64 {
+        return None;
     }
-    let upright = upright(decoded.image, decoded.exif.orientation);
+    let working = area(source).max(area(frame)).checked_mul(24)?;
+    Some(output.max(working))
+}
+
+/// Develop for a specific encoder, keeping the output reservation until the caller is done.
+pub fn develop_for_export(
+    file: &Path,
+    edits: &EditParams,
+    long_edge: Option<NonZeroU32>,
+    border: Option<Border>,
+    format: ExportFormat,
+) -> Result<Developed, DecodeError> {
+    let decoded = decode_lens(file, Extent::Full, LensCorrection::when(edits.lens.enabled))?
+        .complete(file)?;
+    let mut size = (decoded.image.width, decoded.image.height);
+    if decoded.exif.orientation.transposes() {
+        size = (size.1, size.0);
+    }
     let spec = long_edge.map_or(OutputSpec::Full, |edge| OutputSpec::LongEdge(edge.get()));
-    let rendered = export16(upright, edits, spec);
-    let image = Rgb16Image::new(rendered.width, rendered.height, rendered.rgb16)
-        .expect("export16 returns three samples per pixel");
-    Ok(match border {
-        Some(border) => add_border(image, border),
+    let frame = export_size(size.0, size.1, edits, spec);
+    let too_large = || DecodeError::Io {
+        path: file.to_owned(),
+        source: io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the output is too large for this format or the export memory budget. Reduce the long edge or border",
+        ),
+    };
+    let bytes = export_cost(size, frame, border, format).ok_or_else(too_large)?;
+    let permit = crema_io::reserve_export(bytes);
+    let upright = upright(decoded.image, decoded.exif.orientation);
+    let rendered = export_pixels16(upright, edits, spec);
+    let image = Rgb16Image::new(frame.0, frame.1, rendered)
+        .expect("export_pixels16 returns three samples per pixel");
+    let image = match border {
+        Some(border) => add_border(image, border).ok_or_else(too_large)?,
         None => image,
+    };
+    Ok(Developed {
+        image,
+        gps: decoded.exif.gps.map(|gps| *gps),
+        _permit: permit,
     })
 }
 
@@ -200,92 +272,20 @@ impl From<NamePattern> for String {
 /// `stem` so the file is never hidden, and a name too long for the filesystem is cut short.
 /// Temporary files an export killed mid-write left in `dir` are removed first.
 pub fn write_new(dir: &Path, stem: &str, ext: &str, bytes: &[u8]) -> io::Result<PathBuf> {
-    remove_stale_temps(dir);
-    let (temp, mut file) = Temp::new(dir)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    temp.place(dir, stem, ext)
-}
-
-/// An export's bytes in a hidden file in the output folder, removed unless it is placed.
-struct Temp {
-    path: PathBuf,
-}
-
-impl Temp {
-    fn new(dir: &Path) -> io::Result<(Temp, fs::File)> {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        loop {
-            let path = dir.join(format!(
-                "{}{}.tmp",
-                own_temps(),
-                COUNTER.fetch_add(1, Ordering::Relaxed)
-            ));
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(file) => return Ok((Temp { path }, file)),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e),
-            }
-        }
-    }
-
-    /// Moves the file to a name of its own, as [`write_new`] describes.
-    fn place(self, dir: &Path, stem: &str, ext: &str) -> io::Result<PathBuf> {
-        let stem = match stem.trim_start_matches('.') {
-            "" => "export",
-            stem => stem,
-        };
-        place_new(&self.path, dir, stem, ext)
-    }
-}
-
-impl Drop for Temp {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
-const TEMP_PREFIX: &str = ".crema-export.";
-
-/// What the names of this process's temporary files start with.
-fn own_temps() -> String {
-    format!("{TEMP_PREFIX}{}.", std::process::id())
-}
-
-/// How long a temporary file goes untouched before it counts as a killed export's: a write
-/// in flight touches its file far more often than this.
-const STALE_TEMP: Duration = Duration::from_secs(10 * 60);
-
-/// Removes the temporary files a killed export left in `dir`. This process's own are never
-/// those, however old: a laptop may have slept in the middle of a batch.
-fn remove_stale_temps(dir: &Path) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let own = own_temps();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let another_exports = name.to_str().is_some_and(|n| {
-            n.starts_with(TEMP_PREFIX) && n.ends_with(".tmp") && !n.starts_with(&own)
-        });
-        let stale = || {
-            let modified = entry.metadata().and_then(|m| m.modified()).ok()?;
-            Some(modified.elapsed().ok()? > STALE_TEMP)
-        };
-        if another_exports && stale() == Some(true) {
-            let _ = fs::remove_file(entry.path());
-        }
-    }
+    ExportTemp::cleanup(dir);
+    let mut temp = ExportTemp::new(dir)?;
+    temp.file().write_all(bytes)?;
+    place_new(&temp, dir, stem, ext)
 }
 
 /// The longest file name, in bytes, that APFS, HFS+, and exFAT all take.
 const NAME_MAX: usize = 255;
 
-fn place_new(temp: &Path, dir: &Path, stem: &str, ext: &str) -> io::Result<PathBuf> {
+fn place_new(temp: &ExportTemp, dir: &Path, stem: &str, ext: &str) -> io::Result<PathBuf> {
+    let stem = match stem.trim_start_matches('.') {
+        "" => "export",
+        stem => stem,
+    };
     for n in 0u32.. {
         let suffix = match n {
             0 => format!(".{ext}"),
@@ -296,7 +296,7 @@ fn place_new(temp: &Path, dir: &Path, stem: &str, ext: &str) -> io::Result<PathB
             end -= 1;
         }
         let dest = dir.join(format!("{}{suffix}", &stem[..end]));
-        match crema_io::publish_new(temp, &dest) {
+        match temp.publish(&dest) {
             Ok(()) => return Ok(dest),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
@@ -309,10 +309,36 @@ fn place_new(temp: &Path, dir: &Path, stem: &str, ext: &str) -> io::Result<PathB
 /// and the metadata to keep, if any.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExportItem {
-    pub source: PathBuf,
+    pub asset: Asset,
+    pub expected: FileStamp,
+    pub companion: Option<FileStamp>,
     pub edits: EditParams,
     pub stem: String,
     pub metadata: Option<KeptMetadata>,
+}
+
+impl ExportItem {
+    pub fn source(&self) -> &Path {
+        self.asset.primary().path()
+    }
+
+    fn check_source(&self) -> Result<(), String> {
+        let check = |path: &Path, expected| match FileStamp::read(path) {
+            Ok(stamp) if Some(stamp) == expected => Ok(()),
+            Ok(_) => Err(format!(
+                "{}: the photo changed since it was selected",
+                path.display()
+            )),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        };
+        check(self.source(), Some(self.expected))?;
+        if self.metadata.is_some()
+            && let Asset::Pair { jpeg, .. } = &self.asset
+        {
+            check(jpeg.path(), self.companion)?;
+        }
+        Ok(())
+    }
 }
 
 /// How every file of a batch is written.
@@ -345,8 +371,11 @@ pub fn export_batch(
     cancel: &AtomicBool,
     mut done: impl FnMut(usize, Result<PathBuf, String>),
 ) -> bool {
+    if items.is_empty() || cancel.load(Ordering::Relaxed) {
+        return !items.is_empty();
+    }
     let mut finished = 0;
-    remove_stale_temps(&settings.folder);
+    ExportTemp::cleanup(&settings.folder);
     let ran = panic::catch_unwind(AssertUnwindSafe(|| {
         run_batch(items, settings, cancel, &mut done, &mut finished)
     }));
@@ -385,8 +414,8 @@ fn run_batch(
                         continue;
                     }
                     let item = &items[index];
-                    let outcome: Result<Temp, String> = image.and_then(|image| {
-                        contained(&item.source, || encode_temp(item, settings, &image))
+                    let outcome: Result<ExportTemp, String> = image.and_then(|image| {
+                        contained(item.source(), || encode_temp(item, settings, &image))
                     });
                     let _ = encoded.send((index, outcome));
                 }
@@ -409,58 +438,74 @@ fn run_batch(
                 break;
             }
             let placed =
-                outcome.and_then(|temp| contained(&item.source, || place(item, settings, temp)));
+                outcome.and_then(|temp| contained(item.source(), || place(item, settings, temp)));
             done(index, placed);
             *finished += 1;
         }
     });
 }
 
-fn render(item: &ExportItem, settings: &ExportSettings) -> Result<Rgb16Image, String> {
-    contained(&item.source, || {
-        develop(
-            &item.source,
+fn render(
+    item: &ExportItem,
+    settings: &ExportSettings,
+) -> Result<(Developed, Option<KeptMetadata>), String> {
+    contained(item.source(), || {
+        item.check_source()?;
+        let mut kept = item.metadata.clone();
+        if let Some(metadata) = &mut kept {
+            metadata.descriptive = xmp::read_descriptive(&item.asset);
+            item.check_source()?;
+        }
+        let mut developed = develop_for_export(
+            item.source(),
             &item.edits,
             settings.long_edge,
             settings.border,
+            settings.format,
         )
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+        item.check_source()?;
+        if let Some(metadata) = &mut kept {
+            metadata.gps = developed.gps.take();
+        }
+        Ok((developed, kept))
     })
 }
 
-/// Encodes `image` into a temporary file in the output folder.
 fn encode_temp(
     item: &ExportItem,
     settings: &ExportSettings,
-    image: &Rgb16Image,
-) -> Result<Temp, String> {
+    (developed, kept): &(Developed, Option<KeptMetadata>),
+) -> Result<ExportTemp, String> {
     let in_folder = |e: &dyn fmt::Display| format!("{}: {e}", settings.folder.display());
-    let kept = item.metadata.clone().map(|kept| KeptMetadata {
-        gps: read_exif(&item.source)
-            .ok()
-            .and_then(|exif| exif.gps)
-            .map(|gps| *gps),
-        ..kept
-    });
     let tags = Tags {
         dpi: settings.dpi,
         copyright: settings.copyright.as_ref(),
         kept: kept.as_ref(),
     };
     fs::create_dir_all(&settings.folder).map_err(|e| in_folder(&e))?;
-    let (temp, mut file) = Temp::new(&settings.folder).map_err(|e| in_folder(&e))?;
-    encode_to(&mut file, image, settings.format, &tags).map_err(|e| match e {
+    let mut temp = ExportTemp::new(&settings.folder).map_err(|e| in_folder(&e))?;
+    encode_to(temp.file(), &developed.image, settings.format, &tags).map_err(|e| match e {
         ExportError::Write(e) => in_folder(&e),
-        e => format!("{}: {e}", item.source.display()),
+        e => format!("{}: {e}", item.source().display()),
     })?;
-    file.sync_all().map_err(|e| in_folder(&e))?;
     Ok(temp)
 }
 
 /// Gives a finished `temp` its final name, returning the path.
-fn place(item: &ExportItem, settings: &ExportSettings, temp: Temp) -> Result<PathBuf, String> {
-    temp.place(&settings.folder, &item.stem, extension(settings.format))
-        .map_err(|e| format!("{}: {e}", settings.folder.display()))
+fn place(
+    item: &ExportItem,
+    settings: &ExportSettings,
+    temp: ExportTemp,
+) -> Result<PathBuf, String> {
+    item.check_source()?;
+    place_new(
+        &temp,
+        &settings.folder,
+        &item.stem,
+        extension(settings.format),
+    )
+    .map_err(|e| format!("{}: {e}", settings.folder.display()))
 }
 
 /// Runs one picture's develop or write, turning a panic into an error naming `source`, so
@@ -473,6 +518,29 @@ pub fn contained<T>(source: &Path, run: impl FnOnce() -> Result<T, String>) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_limits_apply_after_framing_and_before_allocation() {
+        let border = Some(Border {
+            width: crate::BorderWidth::MAX,
+            color: crate::Srgb8::WHITE,
+        });
+        let jpeg = ExportFormat::Jpeg(crema_io::JpegQuality::new(90).unwrap());
+        for frame in [
+            (50_000, 1),
+            (1, 50_000),
+            (u32::MAX, 1),
+            (u32::MAX, u32::MAX),
+        ] {
+            for format in [jpeg, ExportFormat::Png, ExportFormat::Tiff16] {
+                assert_eq!(export_cost(frame, frame, border, format), None);
+            }
+        }
+        let narrow = (65_536, 1);
+        assert_eq!(export_cost(narrow, narrow, None, jpeg), None);
+        assert!(export_cost(narrow, narrow, None, ExportFormat::Png).is_some());
+        assert!(export_cost((9504, 6336), (9504, 6336), border, jpeg).is_some());
+    }
 
     fn fields(stem: &str, index: usize, count: usize) -> NameFields<'_> {
         NameFields {

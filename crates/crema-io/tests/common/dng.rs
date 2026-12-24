@@ -101,3 +101,43 @@ pub fn file(mut tags: Vec<Tag>, samples: &[u16]) -> Vec<u8> {
     head.extend(bytes);
     head
 }
+
+/// A 64 by 48 DNG with an uncompressed 32 by 24 RGB preview.
+pub fn with_preview(kind: Photometric, orientation: u16) -> Vec<u8> {
+    let mut raw = tags(64, 48, kind);
+    raw.retain(|tag| tag.0 != 274);
+    raw.push(short(274, &[orientation]));
+    let channels = match kind {
+        Photometric::Bayer => 1,
+        Photometric::Linear => 3,
+    };
+    let mosaic = vec![0; 64 * 48 * channels];
+    let naming = |sub: u32| {
+        let mut tags = raw.clone();
+        tags.push(long(330, &[sub]));
+        file(tags, &mosaic)
+    };
+    let sub = naming(0).len() as u32;
+    let mut file = naming(sub);
+    let gray = [128; 32 * 24 * 3];
+    let entries = [
+        (254_u16, 1_u32),
+        (256, 32),
+        (257, 24),
+        (258, 8),
+        (259, 1),
+        (262, 2),
+        (273, sub + 2 + 10 * 12 + 4),
+        (277, 3),
+        (278, 24),
+        (279, gray.len() as u32),
+    ];
+    file.extend((entries.len() as u16).to_le_bytes());
+    for (tag, value) in entries {
+        file.extend([tag, 4].map(u16::to_le_bytes).concat());
+        file.extend([1, value].map(u32::to_le_bytes).concat());
+    }
+    file.extend([0; 4]);
+    file.extend(gray);
+    file
+}

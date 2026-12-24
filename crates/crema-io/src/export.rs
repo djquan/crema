@@ -13,10 +13,11 @@ use exif::{Context, Field, In, Rational, SRational, Tag, Value};
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 
+use crate::ExportTemp;
 use crate::embedded::{JPEG_XMP_SIGNATURE, PNG_XMP_KEYWORD};
 use crate::exif::{Coordinate, Fraction, Gps};
 use crate::icc::SRGB;
-use crate::xmp::{Descriptive, escape_text, keyword_bags, write_temp};
+use crate::xmp::{Descriptive, escape_text, keyword_bags};
 
 /// TIFF tag 700, which holds an XMP packet as bytes.
 const TIFF_XMP: Tag = Tag(Context::Tiff, 700);
@@ -35,7 +36,8 @@ pub struct Rgb16Image {
 impl Rgb16Image {
     /// `None` unless both sides are at least 1 and `samples.len() == width * height * 3`.
     pub fn new(width: u32, height: u32, samples: Vec<u16>) -> Option<Rgb16Image> {
-        let expected = usize::try_from(u64::from(width) * u64::from(height) * 3).ok()?;
+        let expected =
+            usize::try_from((u64::from(width) * u64::from(height)).checked_mul(3)?).ok()?;
         (width > 0 && height > 0 && samples.len() == expected).then_some(Rgb16Image {
             width,
             height,
@@ -275,8 +277,7 @@ pub fn encode(img: &Rgb16Image, format: ExportFormat, tags: &Tags) -> Result<Vec
     Ok(encoded)
 }
 
-/// [`encode`] into `out`. A TIFF's pixels stream into it a strip at a time; the other formats
-/// are encoded in memory first.
+/// Streams encoded bytes into `out`, inserting metadata as the encoder writes its header.
 pub fn encode_to(
     out: &mut impl Write,
     img: &Rgb16Image,
@@ -296,10 +297,38 @@ pub fn encode_to(
         fields.extend(resolution_fields(tags.dpi));
         Some(exif_blob(&fields)?)
     };
+    let mut extra = Vec::new();
+    if quality.is_some() {
+        if let Some(packet) = packet {
+            let length =
+                u16::try_from(JPEG_XMP_SIGNATURE.len() + packet.len() + 2).map_err(|_| {
+                    ExportError::XmpTooLarge {
+                        bytes: packet.len(),
+                    }
+                })?;
+            extra.extend_from_slice(&[0xff, 0xe1]);
+            extra.extend_from_slice(&length.to_be_bytes());
+            extra.extend_from_slice(JPEG_XMP_SIGNATURE);
+            extra.extend_from_slice(packet.as_bytes());
+        }
+    } else {
+        if let Some(packet) = packet {
+            // Compression flag and method, then an empty language and translated keyword.
+            let itxt = [PNG_XMP_KEYWORD, &[0, 0, 0, 0], packet.as_bytes()].concat();
+            png_chunk(&mut extra, b"iTXt", &itxt);
+        }
+        let ppm = tags.dpi.pixels_per_metre().to_be_bytes();
+        png_chunk(&mut extra, b"pHYs", &[&ppm[..], &ppm[..], &[1]].concat());
+    }
+    let mut stream = Header {
+        out: io::BufWriter::new(out),
+        jpeg: quality.is_some(),
+        prefix: Vec::new(),
+        extra,
+    };
     let pixels = img.to_rgb8();
-    let mut encoded = Vec::new();
     if let Some(quality) = quality {
-        let mut encoder = JpegEncoder::new_with_quality(&mut encoded, quality.get());
+        let mut encoder = JpegEncoder::new_with_quality(&mut stream, quality.get());
         encoder.set_pixel_density(PixelDensity::dpi(tags.dpi.get()));
         encoder
             .set_icc_profile(SRGB.clone())
@@ -310,11 +339,8 @@ pub fn encode_to(
                 .expect("the JPEG encoder takes EXIF");
         }
         encoder.write_image(&pixels, img.width, img.height, ExtendedColorType::Rgb8)?;
-        if let Some(packet) = &packet {
-            encoded = insert_jpeg_xmp(encoded, packet)?;
-        }
     } else {
-        let mut encoder = PngEncoder::new(&mut encoded);
+        let mut encoder = PngEncoder::new(&mut stream);
         encoder
             .set_icc_profile(SRGB.clone())
             .expect("the PNG encoder takes a profile");
@@ -324,17 +350,28 @@ pub fn encode_to(
                 .expect("the PNG encoder takes EXIF");
         }
         encoder.write_image(&pixels, img.width, img.height, ExtendedColorType::Rgb8)?;
-        let ppm = tags.dpi.pixels_per_metre().to_be_bytes();
-        let phys = [&ppm[..], &ppm[..], &[1]].concat();
-        encoded = insert_png_chunk(encoded, b"pHYs", &phys);
-        if let Some(packet) = &packet {
-            // Compression flag and method, then an empty language and translated keyword.
-            let itxt = [PNG_XMP_KEYWORD, &[0, 0, 0, 0], packet.as_bytes()].concat();
-            encoded = insert_png_chunk(encoded, b"iTXt", &itxt);
-        }
     }
-    out.write_all(&encoded)?;
+    if !stream.extra.is_empty() {
+        return Err(io::Error::other("the encoder did not finish its header").into());
+    }
+    stream.flush()?;
     Ok(())
+}
+
+/// Early rejection only. Publication must still be exclusive.
+pub fn ensure_destination_free(dest: &Path) -> Result<(), ExportError> {
+    let source = match std::fs::symlink_metadata(dest) {
+        Ok(_) => io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "the destination already exists",
+        ),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => e,
+    };
+    Err(ExportError::Io {
+        path: dest.to_path_buf(),
+        source,
+    })
 }
 
 /// Encodes `img` at `dest`, refusing any existing file or symlink.
@@ -344,26 +381,15 @@ pub fn export(
     tags: &Tags,
     dest: &Path,
 ) -> Result<(), ExportError> {
-    let encoded = encode(img, format, tags)?;
+    ensure_destination_free(dest)?;
     let error = |source| ExportError::Io {
         path: dest.to_path_buf(),
         source,
     };
-    match std::fs::symlink_metadata(dest) {
-        Ok(_) => {
-            return Err(error(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "the destination already exists",
-            )));
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(error(e)),
-    }
-    let temp = write_temp(dest, &encoded).map_err(error)?;
-    let result = publish_new(&temp, dest);
-    let removed = std::fs::remove_file(temp);
-    result.map_err(error)?;
-    removed.map_err(error)
+    let dir = dest.parent().unwrap_or(Path::new("."));
+    let mut temp = ExportTemp::new(dir).map_err(error)?;
+    encode_to(temp.file(), img, format, tags)?;
+    temp.publish(dest).map_err(error)
 }
 
 /// Publishes a completed temporary file without replacing a destination. Filesystems
@@ -786,37 +812,59 @@ fn xmp_packet(tags: &Tags) -> Option<String> {
     ))
 }
 
-/// Adds an XMP APP1 segment after the APPn segments that open `jpeg`.
-fn insert_jpeg_xmp(jpeg: Vec<u8>, packet: &str) -> Result<Vec<u8>, ExportError> {
-    let mut at = 2;
-    while jpeg.len() >= at + 4 && jpeg[at] == 0xFF && (0xE0..=0xEF).contains(&jpeg[at + 1]) {
-        at += 2 + usize::from(u16::from_be_bytes([jpeg[at + 2], jpeg[at + 3]]));
-    }
-    let payload = [JPEG_XMP_SIGNATURE, packet.as_bytes()].concat();
-    let length = u16::try_from(payload.len() + 2).map_err(|_| ExportError::XmpTooLarge {
-        bytes: packet.len(),
-    })?;
-    let mut out = Vec::with_capacity(jpeg.len() + payload.len() + 4);
-    out.extend_from_slice(&jpeg[..at]);
-    out.extend_from_slice(&[0xFF, 0xE1]);
-    out.extend_from_slice(&length.to_be_bytes());
-    out.extend_from_slice(&payload);
-    out.extend_from_slice(&jpeg[at..]);
-    Ok(out)
+/// Keeps only the prefix needed to find the end of JPEG's APP segments or PNG's IHDR.
+struct Header<W> {
+    out: W,
+    jpeg: bool,
+    prefix: Vec<u8>,
+    extra: Vec<u8>,
 }
 
-/// Adds a chunk of `kind` holding `data` right after the PNG's `IHDR`.
-fn insert_png_chunk(png: Vec<u8>, kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
-    const AFTER_IHDR: usize = 8 + 4 + 4 + 13 + 4;
-    let chunk = [&kind[..], data].concat();
+impl<W> Header<W> {
+    fn insertion(&self) -> Option<usize> {
+        if !self.jpeg {
+            const AFTER_IHDR: usize = 8 + 4 + 4 + 13 + 4;
+            return (self.prefix.len() >= AFTER_IHDR).then_some(AFTER_IHDR);
+        }
+        let mut at = 2;
+        loop {
+            let header = self.prefix.get(at..at + 4)?;
+            if header[0] != 0xff || !(0xe0..=0xef).contains(&header[1]) {
+                return Some(at);
+            }
+            at += 2 + usize::from(u16::from_be_bytes([header[2], header[3]]));
+        }
+    }
+}
+
+impl<W: Write> Write for Header<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.extra.is_empty() {
+            return self.out.write(bytes);
+        }
+        let count = bytes.len().min(4096);
+        self.prefix.extend_from_slice(&bytes[..count]);
+        if let Some(at) = self.insertion() {
+            self.out.write_all(&self.prefix[..at])?;
+            self.out.write_all(&self.extra)?;
+            self.out.write_all(&self.prefix[at..])?;
+            self.extra.clear();
+        }
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
+    }
+}
+
+fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     let length = u32::try_from(data.len()).expect("a metadata chunk is small");
-    let mut out = Vec::with_capacity(png.len() + chunk.len() + 8);
-    out.extend_from_slice(&png[..AFTER_IHDR]);
     out.extend_from_slice(&length.to_be_bytes());
-    out.extend_from_slice(&chunk);
-    out.extend_from_slice(&crc32(&chunk).to_be_bytes());
-    out.extend_from_slice(&png[AFTER_IHDR..]);
-    out
+    let start = out.len();
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    out.extend_from_slice(&crc32(&out[start..]).to_be_bytes());
 }
 
 /// The CRC-32 PNG chunks carry (ISO 3309, reflected, polynomial 0xEDB88320).

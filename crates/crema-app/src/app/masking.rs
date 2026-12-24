@@ -120,11 +120,13 @@ impl App {
         let Some(source) = viewer.pyramid().map(Arc::clone) else {
             return Vec::new();
         };
+        let request = viewer.next_request();
         let Some(tool) = viewer.mask.as_mut().filter(|tool| tool.finding.is_none()) else {
             return Vec::new();
         };
-        tool.finding = Some(of);
+        tool.finding = Some((of, request));
         vec![Effect::FindArea {
+            request,
             of,
             session: viewer.session,
             source,
@@ -140,6 +142,7 @@ impl App {
     pub(super) fn area_found(
         &mut self,
         session: u64,
+        request: u64,
         of: AreaKind,
         found: Result<Option<Area>, String>,
     ) -> Vec<Effect> {
@@ -147,7 +150,7 @@ impl App {
             .viewer_mut()
             .filter(|v| v.session == session)
             .and_then(|v| v.mask.as_mut())
-            .filter(|tool| tool.finding == Some(of));
+            .filter(|tool| tool.finding == Some((of, request)));
         let Some(tool) = tool else {
             return Vec::new();
         };

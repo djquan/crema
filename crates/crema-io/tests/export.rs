@@ -985,3 +985,35 @@ fn keywords_past_a_jpeg_segment_are_refused_and_other_formats_keep_them() {
     };
     assert!(encode(&gradient(), jpeg90(), &keeping(&metadata)).is_ok());
 }
+
+#[test]
+fn a_streamed_export_matches_the_encoded_bytes_in_every_format() {
+    let dir = TempDir::new("export-stream");
+    let metadata = kept();
+    let tags = keeping(&metadata);
+    let image = gradient();
+    for (format, ext) in formats() {
+        let path = dir.path().join(format!("image.{ext}"));
+        let expected = encode(&image, format, &tags).unwrap();
+        export(&image, format, &tags, &path).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), expected);
+    }
+}
+
+#[test]
+fn a_destination_taken_after_preflight_is_never_overwritten() {
+    use std::io::Write;
+    let dir = TempDir::new("export-after-preflight");
+    let dest = dir.path().join("out.tif");
+    crema_io::ensure_destination_free(&dest).unwrap();
+    let mut temp = crema_io::ExportTemp::new(dir.path()).unwrap();
+    temp.file().write_all(b"completed").unwrap();
+    std::fs::write(&dest, b"new file").unwrap();
+    assert_eq!(
+        temp.publish(&dest).unwrap_err().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    drop(temp);
+    assert_eq!(std::fs::read(&dest).unwrap(), b"new file");
+    assert_eq!(dir.entries(), ["out.tif"]);
+}

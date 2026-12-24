@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::EditParams;
 
 /// Undo history as a list of snapshots. A slider drag sends `preview` on every move and
@@ -10,7 +12,7 @@ use crate::EditParams;
 /// ```
 #[derive(Clone, Debug)]
 pub struct History {
-    states: Vec<EditParams>,
+    states: Vec<Arc<EditParams>>,
     cursor: usize,
     pending: Option<EditParams>,
 }
@@ -18,7 +20,7 @@ pub struct History {
 impl History {
     pub fn new(initial: EditParams) -> History {
         History {
-            states: vec![initial],
+            states: vec![Arc::new(initial)],
             cursor: 0,
             pending: None,
         }
@@ -40,10 +42,11 @@ impl History {
 
     /// Fills in what `current` leaves open, as no change of the user's: nothing is recorded.
     pub fn fill_in(&mut self, edits: EditParams) {
-        *self
-            .pending
-            .as_mut()
-            .unwrap_or(&mut self.states[self.cursor]) = edits;
+        if self.pending.is_some() {
+            self.pending = Some(edits);
+        } else {
+            self.states[self.cursor] = Arc::new(edits);
+        }
     }
 
     /// Records the pending preview as one entry.
@@ -57,11 +60,11 @@ impl History {
     /// current entry records nothing. Any pending preview is dropped.
     pub fn push(&mut self, edits: EditParams) {
         self.pending = None;
-        if edits == self.states[self.cursor] {
+        if edits == *self.states[self.cursor] {
             return;
         }
         self.states.truncate(self.cursor + 1);
-        self.states.push(edits);
+        self.states.push(Arc::new(edits));
         self.cursor += 1;
     }
 
@@ -69,7 +72,7 @@ impl History {
     /// entry. Returns whether `current` changed.
     pub fn undo(&mut self) -> bool {
         if let Some(pending) = self.pending.take()
-            && pending != self.states[self.cursor]
+            && pending != *self.states[self.cursor]
         {
             return true;
         }
@@ -91,11 +94,7 @@ impl History {
     }
 
     pub fn can_undo(&self) -> bool {
-        self.cursor > 0
-            || self
-                .pending
-                .as_ref()
-                .is_some_and(|p| *p != self.states[self.cursor])
+        self.cursor > 0 || self.pending.as_ref().is_some_and(|p| p != self.recorded())
     }
 
     pub fn can_redo(&self) -> bool {

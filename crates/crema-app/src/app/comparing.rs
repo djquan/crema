@@ -60,7 +60,7 @@ impl App {
         effects.extend(self.finish_crop());
         self.keep_history();
         if let Some(viewer) = self.viewer_mut() {
-            viewer.auto_request = None;
+            viewer.cancel_analysis();
             viewer.mask = None;
             viewer.spotting = None;
         }
@@ -227,6 +227,12 @@ impl App {
         match self.compare() {
             Some(compare) => vec![compare.focused().asset],
             None if self.bursts_page() => self.selection.focus().into_iter().collect(),
+            None if self.selection.len() == 1 && self.selection.focus().is_some() => self
+                .selection
+                .focus()
+                .filter(|&id| self.library.position(id).is_some())
+                .into_iter()
+                .collect(),
             None => self.selection.in_order(self.library.shown()),
         }
     }

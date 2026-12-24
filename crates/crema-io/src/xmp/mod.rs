@@ -8,7 +8,7 @@ mod scan;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -703,6 +703,33 @@ pub fn read(asset: &Asset) -> Result<Sidecar, XmpError> {
     }
 }
 
+/// Existing XMP files that can safely move with the asset. A migrated sidecar
+/// does not establish ownership of the legacy document it was seeded from.
+pub fn owned_sidecars(asset: &Asset) -> Result<Vec<PathBuf>, XmpError> {
+    let mut paths = Vec::new();
+    let current = one_sidecar_path(asset)?;
+    refuse_ambiguous_sidecar(asset)?;
+    for path in std::iter::once(current).chain(asset.old_sidecar_path()) {
+        match read_sidecar(&path)? {
+            SidecarFile::Missing => {
+                // A dangling link cannot establish ownership.
+                match fs::symlink_metadata(&path) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(source) => return Err(XmpError::Io { path, source }),
+                    Ok(_) => return Err(XmpError::AmbiguousOwner(path)),
+                }
+            }
+            SidecarFile::Empty => return Err(XmpError::Empty(path)),
+            SidecarFile::Text(doc) => match owned_document(asset, &path, doc) {
+                Ok(_) => paths.push(path),
+                Err(XmpError::SourceMismatch(_)) => {}
+                Err(error) => return Err(error),
+            },
+        }
+    }
+    Ok(paths)
+}
+
 /// What the asset's current document (see [`read`]) says describes the picture.
 pub fn read_descriptive(asset: &Asset) -> Descriptive {
     current_document(asset)
@@ -730,7 +757,7 @@ pub fn check_write(asset: &Asset, change: &SidecarChange) -> Result<(), XmpError
     let job = Job::unbound(asset, change);
     let refused = stage(0, &job, path, &mut staged);
     for s in staged {
-        fs::remove_file(&s.tmp).map_err(|source| XmpError::Io {
+        remove_temp(&s.tmp, &s.lock).map_err(|source| XmpError::Io {
             path: s.tmp,
             source,
         })?;
@@ -785,20 +812,31 @@ pub fn write_batch(jobs: &[Job]) -> Vec<Result<Sidecar, XmpError>> {
         };
         sweep_stale_temps(&dir);
         let mut staged: Vec<Staged> = Vec::new();
+        let mut destinations = HashSet::new();
+        let mut bytes = 0;
         let mut written = false;
         for &index in &indices {
             let job = &jobs[index];
             let path = follow_links(&job.asset.sidecar_path());
             let old = job.asset.old_sidecar_path().map(|old| follow_links(&old));
-            if staged
-                .iter()
-                .any(|s| s.path == path || Some(&s.path) == old.as_ref())
+            if staged.len() >= 64
+                || bytes >= 8 << 20
+                || destinations.contains(&path)
+                || old.is_some_and(|old| destinations.contains(&old))
             {
-                written |= commit(&dir, &mut staged, &mut results);
+                written |= commit(&dir, &mut staged, jobs, &mut results);
+                destinations.clear();
+                bytes = 0;
             }
             results[index] = stage(index, job, path, &mut staged);
+            if results[index].is_none() {
+                let saved = staged.last().expect("staged job");
+                destinations.insert(saved.path.clone());
+                bytes +=
+                    saved.doc.len() + saved.original.as_ref().map_or(0, |(_, text)| text.len());
+            }
         }
-        written |= commit(&dir, &mut staged, &mut results);
+        written |= commit(&dir, &mut staged, jobs, &mut results);
         if written && let Err(error) = flush_drive(&dir) {
             for index in indices {
                 if results[index].as_ref().is_some_and(Result::is_ok) {
@@ -848,7 +886,21 @@ struct Staged {
     index: usize,
     path: PathBuf,
     tmp: PathBuf,
+    lock: fs::File,
+    original: Option<(PathBuf, String)>,
     doc: String,
+}
+
+fn check_photo(asset: &Asset, file: Option<FileStamp>) -> Result<(), XmpError> {
+    let photo = asset.primary().path();
+    let now = FileStamp::read(photo).map_err(|source| XmpError::Io {
+        path: photo.to_path_buf(),
+        source,
+    })?;
+    if file.is_some_and(|expected| now != expected) {
+        return Err(XmpError::Replaced(photo.to_path_buf()));
+    }
+    Ok(())
 }
 
 /// Patches one job's change into the document at `path`, its asset's sidecar, with the
@@ -865,33 +917,36 @@ fn stage(
     path: PathBuf,
     staged: &mut Vec<Staged>,
 ) -> Option<Result<Sidecar, XmpError>> {
-    // Changes to a photo that moved away would be left behind in a sidecar of nothing.
-    let photo = asset.primary().path();
-    match FileStamp::read(photo) {
-        Err(source) if source.kind() == io::ErrorKind::NotFound => {
-            let path = photo.to_path_buf();
-            return Some(Err(XmpError::Io { path, source }));
-        }
-        Ok(now) if file.is_some_and(|file| file != now) => {
-            return Some(Err(XmpError::Replaced(photo.to_path_buf())));
-        }
-        Ok(_) | Err(_) => {}
+    if let Err(error) = check_photo(asset, file) {
+        return Some(Err(error));
     }
-    let current = match current_document_for_write(asset) {
-        Ok(current) => current,
+    let original = match sidecar_for_write(asset, EMPTY_WAIT) {
+        Ok(original) => original,
         Err(e) => return Some(Err(e)),
     };
+    let embedded = if original.is_none() {
+        match embedded_seed(asset) {
+            Ok(doc) => doc,
+            Err(e) => return Some(Err(e)),
+        }
+    } else {
+        None
+    };
+    let current = original
+        .as_ref()
+        .map(|(_, text)| text)
+        .or(embedded.as_ref());
     if let (Some(expects), Some(doc)) = (expects, &current)
         && let Some(written) = written_at(&path).or_else(|| written_at(&asset.old_sidecar_path()?))
         && parse(doc).is_ok_and(|now| !expects(&now, Some(written)))
     {
         return Some(Err(XmpError::Outdated(path)));
     }
-    let patched = match patch(current.as_deref().unwrap_or(MINIMAL_DOCUMENT), change) {
+    let patched = match patch(current.map_or(MINIMAL_DOCUMENT, String::as_str), change) {
         Ok(patched) => patched,
         Err(e) => return Some(Err(e)),
     };
-    if current.as_deref() == Some(patched.as_str()) {
+    if current == Some(&patched) {
         return Some(parse(&patched));
     }
     let source = source_file(asset);
@@ -900,8 +955,10 @@ fn stage(
         Err(e) => return Some(Err(e)),
     };
     match write_temp(&path, patched.as_bytes()) {
-        Ok(tmp) => {
+        Ok((tmp, lock)) => {
             staged.push(Staged {
+                original,
+                lock,
                 index,
                 path,
                 tmp,
@@ -923,6 +980,7 @@ fn stage(
 fn commit(
     dir: &Path,
     staged: &mut Vec<Staged>,
+    jobs: &[Job],
     results: &mut [Option<Result<Sidecar, XmpError>>],
 ) -> bool {
     if staged.is_empty() {
@@ -931,21 +989,32 @@ fn commit(
     let flushed = flush_drive(dir);
     let mut written = false;
     for s in staged.drain(..) {
-        let renamed = match &flushed {
-            Ok(()) => fs::rename(&s.tmp, &s.path),
-            Err(e) => Err(io::Error::new(e.kind(), e.to_string())),
+        let job = &jobs[s.index];
+        let error = |source| XmpError::Io {
+            path: s.path.clone(),
+            source,
         };
-        results[s.index] = Some(match renamed {
+        let publish = || {
+            if let Err(e) = &flushed {
+                return Err(error(io::Error::new(e.kind(), e.to_string())));
+            }
+            if follow_links(&job.asset.sidecar_path()) != s.path
+                || sidecar_for_write(job.asset, Duration::ZERO)? != s.original
+            {
+                return Err(XmpError::Outdated(s.path.clone()));
+            }
+            verify_temp(&s.tmp, &s.lock).map_err(error)?;
+            check_photo(job.asset, job.file)?;
+            fs::rename(&s.tmp, &s.path).map_err(error)
+        };
+        results[s.index] = Some(match publish() {
             Ok(()) => {
                 written = true;
                 parse(&s.doc)
             }
-            Err(source) => {
-                let _ = fs::remove_file(&s.tmp);
-                Err(XmpError::Io {
-                    path: s.path,
-                    source,
-                })
+            Err(error) => {
+                let _ = remove_temp(&s.tmp, &s.lock);
+                Err(error)
             }
         });
     }
@@ -1027,30 +1096,28 @@ fn current_document(asset: &Asset) -> Result<Option<String>, XmpError> {
     embedded_document(asset)
 }
 
-/// [`current_document`] for a write, which must not take an empty sidecar for a missing one:
-/// another app may have truncated it to rewrite it in place, and patching a bare document
-/// over it would lose everything that app was about to write back. The write waits
-/// [`EMPTY_WAIT`] for the document to appear, then refuses.
-fn current_document_for_write(asset: &Asset) -> Result<Option<String>, XmpError> {
-    let path = one_sidecar_path(asset)?;
-    let deadline = Instant::now() + EMPTY_WAIT;
-    loop {
-        match read_sidecar(&path)? {
-            SidecarFile::Empty if Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(50));
+/// The sidecar supplying a write, including its name so a migration or a new
+/// destination between staging and publication cannot silently replace it.
+fn sidecar_for_write(asset: &Asset, wait: Duration) -> Result<Option<(PathBuf, String)>, XmpError> {
+    let current = one_sidecar_path(asset)?;
+    let deadline = Instant::now() + wait;
+    for path in std::iter::once(current).chain(asset.old_sidecar_path()) {
+        loop {
+            match read_sidecar(&path)? {
+                SidecarFile::Empty if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                SidecarFile::Empty => return Err(XmpError::Empty(path)),
+                SidecarFile::Text(doc) => {
+                    let owned = owned_document(asset, &path, doc)?;
+                    return Ok(Some((path, owned)));
+                }
+                SidecarFile::Missing => break,
             }
-            SidecarFile::Empty => return Err(XmpError::Empty(path)),
-            SidecarFile::Text(doc) => return Ok(Some(owned_document(asset, &path, doc)?)),
-            SidecarFile::Missing => break,
         }
+        refuse_ambiguous_sidecar(asset)?;
     }
-    refuse_ambiguous_sidecar(asset)?;
-    if let Some(old) = asset.old_sidecar_path()
-        && let Some(doc) = read_sidecar(&old)?.text()
-    {
-        return Ok(Some(owned_document(asset, &old, doc)?));
-    }
-    embedded_seed(asset)
+    Ok(None)
 }
 
 fn written_at(path: &Path) -> Option<SystemTime> {
@@ -1085,24 +1152,35 @@ fn owned_document(asset: &Asset, path: &Path, doc: String) -> Result<String, Xmp
         return Ok(doc);
     }
     let scan = scan::scan(&doc)?;
-    let expected = source_file(asset);
-    let sources: Vec<&Value> = scan
+    if scan.insertion.is_none() {
+        return Err(XmpError::NoDescription);
+    }
+    let mut sources = scan
         .found
         .iter()
-        .filter(|found| found.prop == Prop::SourceFile)
-        .map(|found| &found.value)
-        .collect();
-    if sources
+        .filter(|found| found.prop == Prop::SourceFile);
+    if let Some(first) = sources.next() {
+        let Value::Text(owner) = &first.value else {
+            return Err(XmpError::AmbiguousOwner(path.to_path_buf()));
+        };
+        let valid = owner
+            .strip_prefix("name:")
+            .is_some_and(|name| !name.is_empty())
+            || owner.strip_prefix("bytes:").is_some_and(|bytes| {
+                !bytes.is_empty()
+                    && bytes.len().is_multiple_of(2)
+                    && bytes.bytes().all(|b| b.is_ascii_hexdigit())
+            });
+        if !valid || sources.any(|other| other.value != first.value) {
+            return Err(XmpError::AmbiguousOwner(path.to_path_buf()));
+        }
+        if *owner != source_file(asset) {
+            return Err(XmpError::SourceMismatch(path.to_path_buf()));
+        }
+    } else if scan
+        .found
         .iter()
-        .any(|source| !matches!(source, Value::Text(value) if *value == expected))
-    {
-        return Err(XmpError::SourceMismatch(path.to_path_buf()));
-    }
-    if sources.is_empty()
-        && scan
-            .found
-            .iter()
-            .any(|found| matches!(found.prop, Prop::Edits | Prop::Flag | Prop::Version))
+        .any(|found| matches!(found.prop, Prop::Edits | Prop::Flag | Prop::Version))
     {
         return Err(XmpError::AmbiguousOwner(path.to_path_buf()));
     }
@@ -1194,10 +1272,12 @@ fn embedded_seed(asset: &Asset) -> Result<Option<String>, XmpError> {
 pub fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let dir = parent_dir(path);
     sweep_stale_temps(dir);
-    let tmp = write_temp(path, bytes)?;
-    let renamed = flush_drive(dir).and_then(|()| fs::rename(&tmp, path));
+    let (tmp, lock) = write_temp(path, bytes)?;
+    let renamed = flush_drive(dir)
+        .and_then(|()| verify_temp(&tmp, &lock))
+        .and_then(|()| fs::rename(&tmp, path));
     if renamed.is_err() {
-        let _ = fs::remove_file(&tmp);
+        let _ = remove_temp(&tmp, &lock);
     }
     renamed?;
     flush_drive(dir)
@@ -1228,8 +1308,8 @@ const O_SYNC: i32 = 0o4010000;
 const O_SYNC: i32 = 0x80;
 
 /// Writes `bytes` to a new temporary file beside `path`, through to the drive, and returns
-/// its path. Refuses when `path` exists and is read-only.
-pub(crate) fn write_temp(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
+/// its path and lock. Refuses when `path` exists and is read-only.
+fn write_temp(path: &Path, bytes: &[u8]) -> io::Result<(PathBuf, fs::File)> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let dir = parent_dir(path);
     let existing = match fs::OpenOptions::new()
@@ -1266,23 +1346,60 @@ pub(crate) fn write_temp(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
         }
     };
     let result = (|| {
+        file.try_lock().map_err(io::Error::from)?;
         if let Some(meta) = &existing {
             file.set_permissions(meta.permissions())?;
         }
         file.write_all(bytes)
     })();
     match result {
-        Ok(()) => Ok(tmp),
+        Ok(()) => Ok((tmp, file)),
         Err(e) => {
-            let _ = fs::remove_file(&tmp);
+            let _ = remove_temp(&tmp, &file);
             Err(e)
         }
     }
 }
 
+/// A file manager can replace even a locked temporary by renaming over it.
+fn verify_temp(path: &Path, lock: &fs::File) -> io::Result<()> {
+    let held = lock.metadata()?;
+    let named = fs::symlink_metadata(path)?;
+    if held.dev() == named.dev() && held.ino() == named.ino() {
+        Ok(())
+    } else {
+        Err(io::Error::other("another file replaced the temporary"))
+    }
+}
+
+fn remove_temp(path: &Path, lock: &fs::File) -> io::Result<()> {
+    verify_temp(path, lock)?;
+    fs::remove_file(path)
+}
+
 /// How old a temporary file must be before a later writer takes it for a leftover of a
 /// writer that was killed mid-write.
 const STALE_TEMP: Duration = Duration::from_secs(60);
+
+fn is_temp(name: &str) -> bool {
+    let Some((base, id)) = name
+        .strip_prefix('.')
+        .and_then(|name| name.strip_suffix(".tmp"))
+        .and_then(|name| name.rsplit_once(TEMP_MARKER))
+    else {
+        return false;
+    };
+    let Some((pid, counter)) = id.split_once('-') else {
+        return false;
+    };
+    !base.is_empty()
+        && pid
+            .parse::<u32>()
+            .is_ok_and(|n| n != 0 && n.to_string() == pid)
+        && counter
+            .parse::<u64>()
+            .is_ok_and(|n| n.to_string() == counter)
+}
 
 /// Removes temporary files left in `dir` by a writer killed mid-write, once per directory
 /// per process, so sync tools do not carry them around forever. Only Crema's own names are
@@ -1304,18 +1421,20 @@ fn sweep_stale_temps(dir: &Path) {
         let Some(name) = name.to_str() else {
             continue;
         };
-        if !name.starts_with('.') || !name.ends_with(".tmp") || !name.contains(TEMP_MARKER) {
+        if !is_temp(name) {
             continue;
         }
-        let stale = entry
-            .metadata()
-            .ok()
-            .filter(|m| m.is_file())
-            .and_then(|m| m.modified().ok())
-            .and_then(|modified| modified.elapsed().ok())
-            .is_some_and(|age| age >= STALE_TEMP);
-        if stale {
-            let _ = fs::remove_file(entry.path());
+        if entry.file_type().is_ok_and(|kind| kind.is_file())
+            && let Ok(file) = crate::open_regular(&entry.path())
+            && file.try_lock().is_ok()
+            && file
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age >= STALE_TEMP)
+        {
+            let _ = remove_temp(&entry.path(), &file);
         }
     }
 }

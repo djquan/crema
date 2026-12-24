@@ -25,6 +25,12 @@ fn names(dir: &std::path::Path) -> Vec<String> {
     names
 }
 
+fn asset(path: &std::path::Path) -> crema_core::Asset {
+    crema_core::group_into_assets([path.to_owned()])
+        .pop()
+        .unwrap()
+}
+
 fn brighter() -> EditParams {
     let mut edits = EditParams::default();
     edits.tone.enabled = true;
@@ -48,7 +54,7 @@ fn develop_frames_the_resized_render() {
         (bare.width() + 20, bare.height() + 20),
         "2.5% of the 400 pixel long edge, not of the source's"
     );
-    assert_eq!(framed, add_border(bare, border));
+    assert_eq!(framed, add_border(bare, border).unwrap());
 }
 
 #[test]
@@ -193,9 +199,11 @@ fn a_batch_clears_a_killed_exports_temp_files_but_never_its_own() {
         path
     };
     let own = hour_old(&format!(".crema-export.{}.777.tmp", std::process::id()));
-    let killed = hour_old(".crema-export.0.777.tmp");
+    let killed = hour_old(".crema-export.99999.777.tmp");
     let item = ExportItem {
-        source,
+        asset: asset(source.as_path()),
+        expected: crema_io::FileStamp::read(source.as_path()).unwrap(),
+        companion: None,
         edits: EditParams::default(),
         stem: "photo".into(),
         metadata: None,
@@ -332,11 +340,14 @@ fn a_batch_renders_each_item_with_its_edits_and_lists_failures() {
         folder: out.clone(),
     };
     let item = |stem: &str, edits: EditParams, source: PathBuf| ExportItem {
-        source,
+        asset: asset(source.as_path()),
+        expected: crema_io::FileStamp::read(source.as_path()).unwrap(),
+        companion: None,
         edits,
         stem: stem.into(),
         metadata: None,
     };
+    let missing = dir.write("photos/missing.jpg", b"gone");
     let items = [
         item("plain", EditParams::default(), source.clone()),
         item("bright", brighter(), source.clone()),
@@ -347,6 +358,7 @@ fn a_batch_renders_each_item_with_its_edits_and_lists_failures() {
         ),
         item("plain", EditParams::default(), source.clone()),
     ];
+    fs::remove_file(missing).unwrap();
     let mut results = Vec::new();
     let cancelled = export_batch(&items, &settings, &AtomicBool::new(false), |i, r| {
         results.push((i, r))
@@ -403,7 +415,9 @@ fn cancelling_stops_before_the_next_item() {
     };
     let items: Vec<ExportItem> = (0..3)
         .map(|i| ExportItem {
-            source: source.clone(),
+            asset: asset(source.as_path()),
+            expected: crema_io::FileStamp::read(source.as_path()).unwrap(),
+            companion: None,
             edits: EditParams::default(),
             stem: format!("n{i}"),
             metadata: None,
@@ -435,7 +449,9 @@ fn a_panic_outside_any_item_ends_the_batch_instead_of_unwinding_into_the_caller(
     };
     let items: Vec<ExportItem> = (0..3)
         .map(|i| ExportItem {
-            source: source.clone(),
+            asset: asset(source.as_path()),
+            expected: crema_io::FileStamp::read(source.as_path()).unwrap(),
+            companion: None,
             edits: EditParams::default(),
             stem: format!("n{i}"),
             metadata: None,
@@ -464,7 +480,9 @@ fn a_jpeg_cut_short_fails_its_export_by_name() {
     };
     let items: Vec<ExportItem> = [&cut, &whole]
         .map(|source| ExportItem {
-            source: source.clone(),
+            asset: asset(source.as_path()),
+            expected: crema_io::FileStamp::read(source.as_path()).unwrap(),
+            companion: None,
             edits: EditParams::default(),
             stem: source.file_stem().unwrap().to_str().unwrap().to_string(),
             metadata: None,
@@ -499,7 +517,9 @@ fn keeping_metadata_keeps_the_sources_position_and_stripping_drops_it() {
         folder: dir.path().join("out"),
     };
     let item = |stem: &str, metadata| ExportItem {
-        source: source.clone(),
+        asset: asset(source.as_path()),
+        expected: crema_io::FileStamp::read(source.as_path()).unwrap(),
+        companion: None,
         edits: EditParams::default(),
         stem: stem.into(),
         metadata,
@@ -532,7 +552,9 @@ fn a_cancel_after_the_last_write_is_not_a_cancelled_batch() {
     };
     let items: Vec<ExportItem> = (0..2)
         .map(|i| ExportItem {
-            source: source.clone(),
+            asset: asset(source.as_path()),
+            expected: crema_io::FileStamp::read(source.as_path()).unwrap(),
+            companion: None,
             edits: EditParams::default(),
             stem: format!("n{i}"),
             metadata: None,
@@ -566,7 +588,9 @@ fn a_folder_that_cannot_be_made_is_reported_against_the_folder() {
         folder: folder.clone(),
     };
     let items = [ExportItem {
-        source: source.clone(),
+        asset: asset(source.as_path()),
+        expected: crema_io::FileStamp::read(source.as_path()).unwrap(),
+        companion: None,
         edits: EditParams::default(),
         stem: "x".into(),
         metadata: None,
@@ -611,7 +635,9 @@ fn a_batch_places_files_in_item_order_whichever_encodes_first() {
         folder: out.clone(),
     };
     let item = |source: &PathBuf, stem: &str| ExportItem {
-        source: source.clone(),
+        asset: asset(source.as_path()),
+        expected: crema_io::FileStamp::read(source.as_path()).unwrap(),
+        companion: None,
         edits: EditParams::default(),
         stem: stem.into(),
         metadata: None,
@@ -697,7 +723,9 @@ fn a_batch_writes_the_bytes_encode_makes_in_every_format() {
         };
         let items: Vec<ExportItem> = (0..5)
             .map(|i| ExportItem {
-                source: source.clone(),
+                asset: asset(source.as_path()),
+                expected: crema_io::FileStamp::read(source.as_path()).unwrap(),
+                companion: None,
                 edits: brighter(),
                 stem: format!("n{i}"),
                 metadata: None,
@@ -748,7 +776,9 @@ fn an_encode_error_fails_only_its_item_and_leaves_nothing() {
         folder: out.clone(),
     };
     let item = |stem: &str, metadata: Option<KeptMetadata>| ExportItem {
-        source: source.clone(),
+        asset: asset(source.as_path()),
+        expected: crema_io::FileStamp::read(source.as_path()).unwrap(),
+        companion: None,
         edits: EditParams::default(),
         stem: stem.into(),
         metadata,
@@ -800,7 +830,9 @@ fn cancelling_leaves_no_temporary_file() {
     };
     let items: Vec<ExportItem> = (0..12)
         .map(|i| ExportItem {
-            source: source.clone(),
+            asset: asset(source.as_path()),
+            expected: crema_io::FileStamp::read(source.as_path()).unwrap(),
+            companion: None,
             edits: EditParams::default(),
             stem: format!("n{i}"),
             metadata: None,
@@ -838,7 +870,9 @@ fn a_batch_cancelled_before_it_starts_writes_nothing() {
     };
     let items: Vec<ExportItem> = (0..2)
         .map(|i| ExportItem {
-            source: source.clone(),
+            asset: asset(source.as_path()),
+            expected: crema_io::FileStamp::read(source.as_path()).unwrap(),
+            companion: None,
             edits: EditParams::default(),
             stem: format!("n{i}"),
             metadata: None,
@@ -872,7 +906,9 @@ fn kept_metadata_border_resolution_and_copyright_reach_the_file() {
         folder: dir.path().join("out"),
     };
     let items = [ExportItem {
-        source,
+        asset: asset(source.as_path()),
+        expected: crema_io::FileStamp::read(source.as_path()).unwrap(),
+        companion: None,
         edits: EditParams::default(),
         stem: "kept".into(),
         metadata: Some(KeptMetadata {
@@ -906,4 +942,114 @@ fn kept_metadata_border_resolution_and_copyright_reach_the_file() {
         String::from_utf8(tags.stdout).unwrap(),
         "240\n240\n(C) Crema\n© Crema\n5\n"
     );
+}
+
+#[test]
+fn export_leaves_unrelated_temporary_files_alone() {
+    let dir = TempDir::new("export-ownership");
+    let file = dir.write(".crema-export.notes.tmp", b"notes");
+    fs::File::open(&file)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+        .unwrap();
+    write_new(
+        dir.path(),
+        "out",
+        "jpg",
+        &common::shoot::jpeg(&common::shoot::scene(4), None),
+    )
+    .unwrap();
+    assert_eq!(fs::read(file).unwrap(), b"notes");
+}
+
+#[test]
+fn cleanup_leaves_locked_exports_links_and_malformed_names_untouched() {
+    let dir = TempDir::new("export-locked");
+    let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+    for name in [
+        "1",
+        "1.",
+        ".1",
+        "1.1.1",
+        "0.777",
+        "+1.3",
+        "01.1",
+        "1.-2",
+        "4294967296.1",
+        "1.18446744073709551616",
+    ] {
+        let file = dir.write(&format!(".crema-export.{name}.tmp"), b"keep");
+        fs::File::open(&file).unwrap().set_modified(old).unwrap();
+    }
+    let busy = dir.write(".crema-export.99999.7.tmp", b"busy");
+    let lock = fs::File::open(&busy).unwrap();
+    lock.lock().unwrap();
+    lock.set_modified(old).unwrap();
+    let link = dir.path().join(".crema-export.99999.8.tmp");
+    std::os::unix::fs::symlink(&busy, &link).unwrap();
+    let folder = dir.path().join(".crema-export.99999.9.tmp");
+    fs::create_dir(&folder).unwrap();
+    let before = names(dir.path());
+    crema_io::ExportTemp::cleanup(dir.path());
+    assert_eq!(names(dir.path()), before);
+    assert_eq!(fs::read(link).unwrap(), b"busy");
+    drop(lock);
+}
+
+#[test]
+fn a_wide_frame_is_refused_by_name_before_allocating_its_border() {
+    let dir = TempDir::new("export-oversized");
+    let file = dir.path().join("panorama.png");
+    image::RgbImage::new(50_000, 1).save(&file).unwrap();
+    let border = Border {
+        width: BorderWidth::MAX,
+        color: Srgb8::WHITE,
+    };
+    let reason = develop(&file, &EditParams::default(), None, Some(border))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        reason.contains("panorama.png") && reason.contains("too large"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn keeping_metadata_refuses_a_replaced_companion_before_reading_its_packet() {
+    let dir = TempDir::new("export-companion");
+    let raw = dir.write("pair.orf", b"raw");
+    let jpeg = dir.write(
+        "pair.jpg",
+        &common::shoot::jpeg(&common::shoot::scene(1), None),
+    );
+    let pair = crema_core::group_into_assets([raw.clone(), jpeg.clone()])
+        .pop()
+        .unwrap();
+    let item = ExportItem {
+        asset: pair,
+        expected: crema_io::FileStamp::read(&raw).unwrap(),
+        companion: Some(crema_io::FileStamp::read(&jpeg).unwrap()),
+        edits: EditParams::default(),
+        stem: "pair".into(),
+        metadata: Some(KeptMetadata::default()),
+    };
+    fs::write(&jpeg, b"replacement").unwrap();
+    let settings = ExportSettings {
+        format: ExportFormat::Png,
+        long_edge: None,
+        border: None,
+        dpi: Dpi::default(),
+        copyright: None,
+        folder: dir.path().join("out"),
+    };
+    let mut failures = Vec::new();
+    assert!(!export_batch(
+        &[item],
+        &settings,
+        &AtomicBool::new(false),
+        |_, result| failures.push(result.unwrap_err())
+    ));
+    assert_eq!(failures.len(), 1);
+    assert!(failures[0].contains("pair.jpg"), "{failures:?}");
+    assert!(!settings.folder.exists());
 }

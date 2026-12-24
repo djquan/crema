@@ -515,6 +515,20 @@ pub fn render16(src: &LinearImage, edits: &EditParams, spec: OutputSpec) -> Rend
 /// `render16` that gives up `src`: its pixels are edited in place, or freed once geometry or
 /// resizing has replaced them, before detail needs planes of its own.
 pub fn export16(src: LinearImage, edits: &EditParams, spec: OutputSpec) -> Render16Output {
+    encode16(&export_linear(src, edits, spec))
+}
+
+/// The rendered dimensions after fitting oversized stored crops back inside the image.
+pub fn export_size(width: u32, height: u32, edits: &EditParams, spec: OutputSpec) -> (u32, u32) {
+    frame_size(width, height, &bounded((width, height), edits), spec)
+}
+
+/// The RGB samples of `export16` without collecting display statistics.
+pub fn export_pixels16(src: LinearImage, edits: &EditParams, spec: OutputSpec) -> Vec<u16> {
+    output::pixels16(&export_linear(src, edits, spec))
+}
+
+fn export_linear(src: LinearImage, edits: &EditParams, spec: OutputSpec) -> LinearImage {
     let size = (src.width, src.height);
     let edits = spot::sourced(&src, bounded(size, edits));
     let src = prepared(Cow::Owned(src), &edits).into_owned();
@@ -532,7 +546,7 @@ pub fn export16(src: LinearImage, edits: &EditParams, spec: OutputSpec) -> Rende
         drop(src);
         placed
     };
-    encode16(&finish(Cow::Owned(image), size, &edits, frame, all, all))
+    finish(Cow::Owned(image), size, &edits, frame, all, all).into_owned()
 }
 
 fn encode16(image: &LinearImage) -> Render16Output {

@@ -108,22 +108,25 @@ impl Selection {
         *self = Selection::default();
     }
 
-    /// Drops ids `order` no longer holds. A focus that went away moves to the asset now at
-    /// its old position, `fallback`, so culling under a filter walks on to the next one.
-    pub fn retain(&mut self, order: &[AssetId], fallback: Option<AssetId>) {
-        let shown: HashSet<AssetId> = order.iter().copied().collect();
-        self.set.retain(|id| shown.contains(id));
-        if self.anchor.is_some_and(|a| !shown.contains(&a)) {
+    /// Drops hidden ids. A focus that went away moves to the asset now at its old
+    /// position, `fallback`, so culling under a filter walks on to the next one.
+    pub fn retain(
+        &mut self,
+        position: impl Fn(AssetId) -> Option<usize>,
+        fallback: Option<AssetId>,
+    ) {
+        self.set.retain(|id| position(*id).is_some());
+        if self.anchor.is_some_and(|a| position(a).is_none()) {
             self.anchor = None;
         }
-        if self.focus.is_some_and(|f| !shown.contains(&f)) {
+        if self.focus.is_some_and(|f| position(f).is_none()) {
             self.focus = None;
             if self.set.is_empty() {
                 if let Some(next) = fallback {
                     self.select_only(next);
                 }
             } else {
-                self.focus = order.iter().copied().find(|id| self.set.contains(id));
+                self.focus = self.set.iter().copied().min_by_key(|&id| position(id));
             }
         }
     }
@@ -236,7 +239,7 @@ mod tests {
         let mut s = Selection::default();
         s.select_only(order[2]);
         let remaining: Vec<AssetId> = order.iter().copied().filter(|&id| id != order[2]).collect();
-        s.retain(&remaining, Some(order[3]));
+        s.retain(|id| remaining.iter().position(|&r| r == id), Some(order[3]));
         assert_eq!(s.in_order(&remaining), [order[3]]);
         assert_eq!(s.focus(), Some(order[3]));
     }
@@ -248,7 +251,7 @@ mod tests {
         s.select_only(order[1]);
         s.extend_to(order[3], &order);
         let remaining = vec![order[0], order[2], order[4]];
-        s.retain(&remaining, Some(order[4]));
+        s.retain(|id| remaining.iter().position(|&r| r == id), Some(order[4]));
         assert_eq!(s.in_order(&remaining), [order[2]]);
         assert_eq!(s.focus(), Some(order[2]));
     }

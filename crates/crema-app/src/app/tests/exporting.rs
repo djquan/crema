@@ -274,7 +274,7 @@ fn starting_saves_the_defaults_and_names_each_item_by_the_pattern() {
     let stems: Vec<&str> = items.iter().map(|i| i.stem.as_str()).collect();
     assert_eq!(stems, ["4_DSC00294_1", "0_IMG_4002_2", "0_P8050110_3"]);
     assert_eq!(
-        items[2].source,
+        items[2].source(),
         h.path("P8050110.ORF"),
         "a pair exports its RAW"
     );
@@ -741,4 +741,98 @@ fn quit_anyway_does_nothing_while_an_export_holds_the_quit() {
     h.send(Message::StopExportAndQuit);
     h.send(Message::QuitAnyway);
     assert_eq!(h.exits, 0);
+}
+
+#[test]
+fn unreadable_edits_prevent_export_and_report_the_photo() {
+    let mut h = Harness::generated(&["a.jpg"]);
+    let sidecar = h.app.library.asset(h.id("a.jpg")).unwrap().sidecar_path();
+    fs::write(&sidecar,r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:crema="https://crema.photo/ns/1.0/" crema:Version="99" crema:Edits="bad TOML"/></rdf:RDF>"#).unwrap();
+    h = Harness::open(h.dir);
+    assert!(h.app.saves().edits_locked(h.id("a.jpg")).is_some());
+    let out = TempDir::new("export");
+    open_over(&mut h, &[0], out.path());
+    h.key("Enter");
+    h.run_exports();
+    assert!(
+        names_in(out.path()).is_empty(),
+        "exported {:?} with locked edits, phase {:?}",
+        names_in(out.path()),
+        phase(&h)
+    );
+}
+
+#[test]
+fn the_export_sheet_refuses_a_replaced_photo() {
+    let mut h = Harness::generated(&["a.jpg"]);
+    let out = TempDir::new("export-changed");
+    open_over(&mut h, &[0], out.path());
+    h.key("Enter");
+    assert_eq!(h.exports.len(), 1);
+    image::RgbImage::new(72, 48)
+        .save(h.dir.path().join("a.jpg"))
+        .unwrap();
+    h.run_exports();
+    assert!(names_in(out.path()).is_empty(), "{:?}", phase(&h));
+}
+
+#[test]
+fn a_batch_reports_changed_and_unreadable_photos_and_keeps_good_edits() {
+    let mut h = Harness::generated(&["a.jpg", "b.jpg", "c.jpg", "d.jpg"]);
+    let broken = h.app.library.asset(h.id("b.jpg")).unwrap().sidecar_path();
+    let newer = h.app.library.asset(h.id("c.jpg")).unwrap().sidecar_path();
+    fs::write(&broken, "<rdf:RDF><open></rdf:RDF>").unwrap();
+    let text = r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:crema="https://crema.photo/ns/1.0/" crema:Version="99" crema:Edits="bad TOML"/></rdf:RDF>"#;
+    fs::write(&newer, text).unwrap();
+    h = Harness::open(h.dir);
+    assert!(h.app.unknown_metadata.contains(&h.id("b.jpg")));
+    let out = TempDir::new("export-mixed");
+    h.click(3, Mods::NONE);
+    h.key("4");
+    open_over(&mut h, &[0, 1, 2, 3], out.path());
+    edit(&mut h, FormEdit::Pattern("{n}-{rating}-{name}".into()));
+    h.key("Enter");
+    image::RgbImage::new(72, 48).save(h.path("a.jpg")).unwrap();
+    h.run_exports();
+    let Phase::Finished {
+        progress,
+        cancelled: false,
+    } = phase(&h)
+    else {
+        panic!("unexpected phase {:?}", phase(&h));
+    };
+    assert_eq!((progress.total, progress.done()), (4, 4));
+    assert_eq!(progress.failed.len(), 3);
+    for name in ["a.jpg", "b.jpg", "c.jpg"] {
+        assert!(
+            progress.failed.iter().any(|reason| reason.contains(name)),
+            "{progress:?}"
+        );
+    }
+    assert_eq!(names_in(out.path()), ["4-4-d.jpg"]);
+    assert_eq!(
+        fs::read_to_string(broken).unwrap(),
+        "<rdf:RDF><open></rdf:RDF>"
+    );
+    assert_eq!(fs::read_to_string(newer).unwrap(), text);
+}
+
+#[test]
+fn keeping_descriptive_metadata_reads_the_document_in_the_worker() {
+    let mut h = Harness::generated(&["photo.jpg"]);
+    let out = TempDir::new("export-late-metadata");
+    let sidecar = h
+        .app
+        .library
+        .asset(h.id("photo.jpg"))
+        .unwrap()
+        .sidecar_path();
+    open_over(&mut h, &[0], out.path());
+    h.key("Enter");
+    fs::write(sidecar, r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:creator><rdf:Seq><rdf:li>Dan</rdf:li></rdf:Seq></dc:creator></rdf:Description></rdf:RDF>"#).unwrap();
+    h.run_exports();
+    let packet = crema_io::embedded_xmp(&out.path().join("photo.jpg"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(xmp::descriptive(&packet).creators, ["Dan"]);
 }

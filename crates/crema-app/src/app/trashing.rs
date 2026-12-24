@@ -14,6 +14,7 @@ pub struct Doomed {
     pub asset: Asset,
     /// The photo as the window showed it. Another one that has its name by now stays.
     pub file: FileStamp,
+    pub companion: Option<FileStamp>,
 }
 
 pub(super) struct Trashing {
@@ -37,14 +38,20 @@ impl App {
         effects.extend(self.finish_crop());
         self.drop_asked();
         for viewer in self.sessions_mut() {
-            viewer.auto_request = None;
+            viewer.cancel_analysis();
         }
         let assets = ids
             .into_iter()
             .filter_map(|id| {
                 let asset = self.library.asset(id)?.clone();
                 let file = self.library.file(id)?;
-                Some(Doomed { id, asset, file })
+                let companion = self.library.companion(id);
+                Some(Doomed {
+                    id,
+                    asset,
+                    file,
+                    companion,
+                })
             })
             .collect();
         self.trashing = Some(Trashing {
@@ -155,43 +162,137 @@ impl App {
     }
 }
 
+/// While moving photos, worker replies can finish existing work. Anything that
+/// could start a new sidecar write was cancelled when the move began.
 pub(super) fn background(message: &Message) -> bool {
-    matches!(
-        message,
+    match message {
         Message::Scanned { .. }
-            | Message::ScanFailed { .. }
-            | Message::ScanFinished { .. }
-            | Message::SettingsSaved(_)
-            | Message::FolderPicked(_)
-            | Message::FolderProbed { .. }
-            | Message::Thumb { .. }
-            | Message::Written(_)
-            | Message::NotCached(_)
-            | Message::RetryWrites(_)
-            | Message::Reread { .. }
-            | Message::Trashed(_)
-            | Message::Failed(_)
-            | Message::RootsChecked { .. }
-            | Message::WindowResized(_)
-            | Message::WindowMoved(_)
-            | Message::WindowFocused
-            | Message::WindowUnfocused
-            | Message::ScaleFactor(_)
-            | Message::Previewed { .. }
-            | Message::Decoded { .. }
-            | Message::Info { .. }
-            | Message::Detailed { .. }
-            | Message::Rendered { .. }
-            | Message::Presented { .. }
-            | Message::Exported { .. }
-            | Message::ExportDone { .. }
-            | Message::NoticeExpired(_)
-            | Message::Heard(_)
-            | Message::Culled(_)
-            | Message::Journal(_)
-            | Message::KeptChecked(_)
-            | Message::LooksTimed
-            | Message::Relocated(_)
-            | Message::Closing
-    )
+        | Message::ScanFailed { .. }
+        | Message::SettingsSaved(..)
+        | Message::ExitFailed(..)
+        | Message::FolderPicked(..)
+        | Message::ScanFinished { .. }
+        | Message::Thumb { .. }
+        | Message::Written(..)
+        | Message::NotCached(..)
+        | Message::RetryWrites(..)
+        | Message::Reread { .. }
+        | Message::Trashed(..)
+        | Message::Failed(..)
+        | Message::WindowResized(..)
+        | Message::WindowFocused
+        | Message::RootsChecked { .. }
+        | Message::WindowUnfocused
+        | Message::FolderProbed { .. }
+        | Message::NoticeExpired(..)
+        | Message::Heard(..)
+        | Message::Culled(..)
+        | Message::Journal(..)
+        | Message::KeptChecked(..)
+        | Message::LooksTimed
+        | Message::Relocated(..)
+        | Message::ScaleFactor(..)
+        | Message::Previewed { .. }
+        | Message::Decoded { .. }
+        | Message::Info { .. }
+        | Message::Detailed { .. }
+        | Message::Cleaned { .. }
+        | Message::Rendered { .. }
+        | Message::Presented { .. }
+        | Message::Exported { .. }
+        | Message::ExportDone { .. }
+        | Message::WindowMoved(..)
+        | Message::Closing => true,
+        Message::RetrySettings
+        | Message::SelectSource(..)
+        | Message::Refresh
+        | Message::NewAlbum { .. }
+        | Message::EditAlbum(..)
+        | Message::AlbumEdit(..)
+        | Message::DeleteAlbum(..)
+        | Message::ChooseAlbum
+        | Message::AlbumSearch(..)
+        | Message::AddToAlbum(..)
+        | Message::RemoveFromAlbum
+        | Message::UndoAlbumChange
+        | Message::PickFolder
+        | Message::OpenFolderSettings(..)
+        | Message::FolderSettingsSubfolders(..)
+        | Message::RemoveFolderSetting
+        | Message::Retry
+        | Message::ShowUnsaved
+        | Message::QuitAnyway
+        | Message::KeepExporting
+        | Message::StopExportAndQuit
+        | Message::Key(..)
+        | Message::Modifiers(..)
+        | Message::TextFocus(..)
+        | Message::Action(..)
+        | Message::CellPressed(..)
+        | Message::CellContextCandidate(..)
+        | Message::PhotoContext { .. }
+        | Message::AlbumPointer(..)
+        | Message::AlbumTargetCandidate(..)
+        | Message::CellOpened(..)
+        | Message::Scrolled { .. }
+        | Message::ScrollTo(..)
+        | Message::Sort(..)
+        | Message::ToggleDirection
+        | Message::Filter(..)
+        | Message::ClearFilter
+        | Message::Search(..)
+        | Message::Keyword(..)
+        | Message::PasteSection(..)
+        | Message::Preset(..)
+        | Message::ThumbSize(..)
+        | Message::SelectFolder(..)
+        | Message::ToggleSubfolders(..)
+        | Message::RemoveFolder(..)
+        | Message::FolderInput(..)
+        | Message::AddFolder
+        | Message::ToggleSidebar
+        | Message::DismissNotice
+        | Message::ShowScanWarnings
+        | Message::Recognize(..)
+        | Message::ShowRecovered
+        | Message::Recovered(..)
+        | Message::PickSuggested(..)
+        | Message::PickChecked { .. }
+        | Message::ScrollHelp(..)
+        | Message::KeyReleased(..)
+        | Message::FilmPressed(..)
+        | Message::Sampled { .. }
+        | Message::Slide(..)
+        | Message::SlideReleased
+        | Message::SetKnob(..)
+        | Message::Nudge(..)
+        | Message::ToggleSection(..)
+        | Message::ResetSection(..)
+        | Message::ResetAll
+        | Message::Expand(..)
+        | Message::Crop(..)
+        | Message::Mask(..)
+        | Message::Spot(..)
+        | Message::AreaFound { .. }
+        | Message::AutoWhiteBalance
+        | Message::Auto
+        | Message::AutoAdjusted { .. }
+        | Message::Pick(..)
+        | Message::HslBand(..)
+        | Message::CurveChannel(..)
+        | Message::CurvePressed(..)
+        | Message::CurveMoved(..)
+        | Message::CurveReleased
+        | Message::CurveRemove(..)
+        | Message::HistogramChannel(..)
+        | Message::Panel(..)
+        | Message::ToggleClipping
+        | Message::ToggleSide
+        | Message::Zoom(..)
+        | Message::Pointer(..)
+        | Message::PanePointer(..)
+        | Message::Before(..)
+        | Message::ExportForm(..)
+        | Message::ExportPreset(..) => false,
+    }
 }

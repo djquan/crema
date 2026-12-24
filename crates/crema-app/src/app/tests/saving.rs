@@ -880,7 +880,7 @@ fn a_failed_move_leaves_the_viewer_on_its_picture() {
     let id = h.id("a.jpg");
     let failure = TrashFailure {
         reason: "no trash here".into(),
-        partial: false,
+        rescan: false,
     };
     h.send(Message::Trashed(vec![(id, Err(failure))]));
     assert_eq!(h.viewer().asset, id);

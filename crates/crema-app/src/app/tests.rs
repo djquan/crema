@@ -318,11 +318,13 @@ impl Harness {
                     self.send(Message::Presented { session, frame })
                 }
                 Effect::SampleWhite {
+                    request,
                     session,
                     source,
                     edits,
                     point,
                 } => self.send(Message::Sampled {
+                    request,
                     session,
                     white_balance: disk::sample_white(&source, &edits, point),
                 }),
@@ -414,6 +416,7 @@ impl Harness {
     fn find_areas(&mut self) {
         for effect in std::mem::take(&mut self.searches) {
             let Effect::FindArea {
+                request,
                 of,
                 session,
                 source,
@@ -424,7 +427,12 @@ impl Harness {
             };
             let models = ModelStore::new(PathBuf::from("no models"));
             let found = disk::find_area(of, &models, &source, &edits);
-            self.send(Message::AreaFound { session, of, found });
+            self.send(Message::AreaFound {
+                session,
+                request,
+                of,
+                found,
+            });
         }
     }
 
@@ -838,6 +846,23 @@ fn every_filter_menu_item_round_trips_and_filters() {
 }
 
 #[test]
+fn rating_without_a_matching_filter_keeps_thumbnail_requests_alive() {
+    let mut h = Harness::generated(&["a.jpg", "b.jpg", "c.jpg"]);
+    h.click(0, Mods::NONE);
+    let ticket = h.ticket(h.id("b.jpg"));
+    h.key("4");
+    h.key("x");
+    assert_eq!(h.ticket(h.id("b.jpg")), ticket);
+    assert_eq!(h.meta("a.jpg").rating, Rating::new(4).unwrap());
+    assert_eq!(h.meta("a.jpg").flag, Flag::Rejected);
+    h.send(Message::Filter(FilterItem::Unrated));
+    h.click(0, Mods::NONE);
+    h.key("3");
+    assert_eq!(h.focused().as_deref(), Some("c.jpg"));
+    assert_eq!(h.names(), ["c.jpg"]);
+}
+
+#[test]
 fn rating_under_a_filter_moves_the_focus_to_the_next_asset() {
     let mut h = Harness::fixtures();
     h.send(Message::Filter(FilterItem::Unrated));
@@ -1148,11 +1173,12 @@ fn rate_then_trash(h: &mut Harness, name: &str, sidecar: &str) {
         for Doomed { id, asset, .. } in batch {
             assert_eq!(xmp::read(&asset).unwrap().rating, Rating::MAX);
             let result = disk::trash_paths(&asset)
+                .unwrap()
                 .into_iter()
                 .try_for_each(fs::remove_file)
                 .map_err(|e| TrashFailure {
                     reason: e.to_string(),
-                    partial: true,
+                    rescan: true,
                 });
             h.send(Message::Trashed(vec![(id, result)]));
         }
@@ -1228,7 +1254,7 @@ fn delete_asks_first_and_trashes_the_selection_with_its_pairs() {
         [single, pair]
     );
     let pair_asset = &batch[1].asset;
-    let mut paths = disk::trash_paths(pair_asset);
+    let mut paths = disk::trash_paths(pair_asset).unwrap();
     paths.sort();
     assert_eq!(
         paths,
@@ -1245,7 +1271,7 @@ fn delete_asks_first_and_trashes_the_selection_with_its_pairs() {
             pair,
             Err(TrashFailure {
                 reason: "P8050110.xmp is locked".into(),
-                partial: false,
+                rescan: false,
             }),
         ),
     ]));
@@ -1269,14 +1295,14 @@ fn a_trash_that_moved_part_of_an_asset_rescans_the_folder() {
             pair,
             Err(TrashFailure {
                 reason: "P8050110.JPG: denied".into(),
-                partial: true,
+                rescan: true,
             }),
         ),
         (
             single,
             Err(TrashFailure {
                 reason: "P8020007.xmp is locked".into(),
-                partial: false,
+                rescan: false,
             }),
         ),
     ]));
@@ -1673,6 +1699,7 @@ fn big_library(count: usize) -> App {
         .into_iter()
         .map(|asset| Arrival {
             scanned: Scanned {
+                companion: None,
                 sidecar_mtime: None,
                 metadata_readable: true,
                 asset,

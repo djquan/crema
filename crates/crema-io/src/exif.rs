@@ -143,9 +143,10 @@ pub fn read_exif(path: &Path) -> Result<ExifSummary, ExifError> {
         })?);
     }
     if classify(path)? == Format::Heic {
-        let bytes = read_whole(path)?;
-        let summary = from_container(path, Cursor::new(&bytes));
-        return match contain(path, || heic::plan(&bytes).map_err(|e| heic_error(path, e))) {
+        let input = read_whole(path)?;
+        let bytes = input.bytes.as_slice();
+        let summary = from_container(path, Cursor::new(bytes));
+        return match contain(path, || heic::plan(bytes).map_err(|e| heic_error(path, e))) {
             Ok(plan) => Ok(ExifSummary {
                 dimensions: Some(plan.upright),
                 ..summary.unwrap_or_default()

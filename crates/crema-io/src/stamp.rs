@@ -14,6 +14,12 @@ pub struct FileStamp {
 impl FileStamp {
     pub fn read(photo: &Path) -> io::Result<FileStamp> {
         let file = fs::metadata(photo)?;
+        if !file.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a regular photo file",
+            ));
+        }
         Ok(FileStamp {
             modified: file.modified()?,
             size: file.len(),

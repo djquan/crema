@@ -1771,6 +1771,10 @@ fn giving_up_the_source_exports_the_same_picture() {
             OutputSpec::LongEdge(1 + rng.below(100))
         };
         let want = render16(&src, &edits, spec);
+        let size = crema_pipeline::export_size(src.width, src.height, &edits, spec);
+        assert_eq!(size, (want.width, want.height));
+        let pixels = crema_pipeline::export_pixels16(src.clone(), &edits, spec);
+        assert_eq!(pixels, want.rgb16, "case {case}");
         let got = export16(src, &edits, spec);
         assert_eq!((got.width, got.height), (want.width, want.height));
         assert!(got.rgb16 == want.rgb16, "case {case}: {spec:?} {edits:?}");

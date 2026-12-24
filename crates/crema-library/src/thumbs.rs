@@ -24,7 +24,7 @@ const JPEG_QUALITY: u8 = 85;
 /// photo takes.
 const BUDGET_BYTES: u64 = 4 << 30;
 /// Bumped whenever thumbnail rendering changes, so old cache entries stop matching.
-const KEY_VERSION: &str = "crema-thumb-7";
+const KEY_VERSION: &str = "crema-thumb-8";
 
 /// Where a thumbnail's pixels came from, cheapest first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -312,7 +312,8 @@ fn encoded(path: &Path, edge: u32) -> Result<RgbImage, ThumbError> {
 
 fn developed(file: &File, edits: &EditParams, edge: u32) -> Result<RgbImage, ThumbError> {
     let lens = LensCorrection::when(edits.lens.enabled);
-    let decoded = decode_lens(file.path(), Extent::LongEdge(edge * 2), lens)?;
+    let decoded =
+        decode_lens(file.path(), Extent::LongEdge(edge * 2), lens)?.complete(file.path())?;
     let upright = orient(&decoded.image, decoded.exif.orientation);
     let out = render(&upright, edits, OutputSpec::LongEdge(edge));
     let rgba = RgbaImage::from_raw(out.width, out.height, out.rgba8)
@@ -349,20 +350,25 @@ pub fn image_orientation(orientation: Orientation) -> metadata::Orientation {
 }
 
 #[cfg(test)]
+#[path = "../../crema-io/tests/common/dng.rs"]
+mod dng;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crema_core::LinearImage;
 
     #[test]
     fn the_preview_of_a_raw_held_upright_is_measured_upright() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/raw/IMG_4103.DNG");
-        let asset = crema_core::group_into_assets(vec![path]).remove(0);
-        let picture = camera_picture(&asset, 400).unwrap().unwrap();
-        assert!(
-            picture.width() < picture.height(),
-            "{:?}",
-            picture.dimensions()
-        );
+        for kind in [dng::Photometric::Bayer, dng::Photometric::Linear] {
+            let path =
+                std::env::temp_dir().join(format!("crema-upright-{}.dng", std::process::id()));
+            fs::write(&path, dng::with_preview(kind, 6)).unwrap();
+            let asset = crema_core::group_into_assets(vec![path.clone()]).remove(0);
+            let picture = camera_picture(&asset, 400).unwrap().unwrap();
+            fs::remove_file(path).unwrap();
+            assert_eq!(picture.dimensions(), (24, 32));
+        }
     }
 
     #[test]

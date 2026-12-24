@@ -127,6 +127,24 @@ fn auto_cannot_start_while_loading_cropping_viewing_original_or_read_only() {
 }
 
 #[test]
+fn a_late_white_balance_sample_cannot_replace_a_newer_one_or_a_manual_edit() {
+    let mut h = harness();
+    let first = h.app.update(Message::AutoWhiteBalance);
+    let second = h.app.update(Message::AutoWhiteBalance);
+    h.perform(first);
+    assert!(h.writes.is_empty());
+    h.perform(second);
+    assert!(edits(&h).white_balance.enabled);
+    let old = h.app.update(Message::AutoWhiteBalance);
+    h.send(Message::SetKnob(Knob::Exposure, 0.75));
+    let before = edits(&h);
+    let count = h.writes.len();
+    h.perform(old);
+    assert_eq!(h.writes.len(), count);
+    assert_eq!(edits(&h), before);
+}
+
+#[test]
 fn auto_ignores_results_after_manual_edits_even_when_undone() {
     for undo in [false, true] {
         let mut h = harness();

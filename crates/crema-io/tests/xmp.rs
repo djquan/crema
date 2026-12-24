@@ -3038,3 +3038,209 @@ fn a_change_for_one_file_is_refused_when_another_takes_the_name_while_the_folder
         rating(5)
     );
 }
+
+#[test]
+fn a_save_keeps_an_unrelated_temporary_file() {
+    let dir = TempDir::new("other-temp");
+    let other = dir.path().join(".trip.crema-backup.tmp");
+    fs::write(&other, b"notes").unwrap();
+    fs::File::open(&other)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(3600))
+        .unwrap();
+    write_atomically(&dir.path().join("config.toml"), b"").unwrap();
+    assert_eq!(fs::read(other).unwrap(), b"notes");
+}
+
+#[test]
+fn an_empty_title_preserves_a_creator_and_rights() {
+    let doc = r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:dc="http://purl.org/dc/elements/1.1/"><rdf:Description><dc:title/><dc:creator><rdf:Seq><rdf:li>Ann</rdf:li></rdf:Seq></dc:creator><dc:rights><rdf:Alt><rdf:li xml:lang="x-default">Owner</rdf:li></rdf:Alt></dc:rights></rdf:Description></rdf:RDF>"#;
+    let read = xmp::descriptive(doc);
+    assert_eq!(read.creators, ["Ann"]);
+    assert_eq!(read.rights.as_deref(), Some("Owner"));
+}
+
+#[test]
+fn a_replacement_during_batch_staging_is_not_rated() {
+    replace_during_staging(Replacement::Photo);
+}
+
+#[test]
+fn staging_preserves_a_new_sidecar_written_by_someone_else() {
+    replace_during_staging(Replacement::Sidecar);
+}
+
+#[test]
+fn a_replacement_at_a_temporary_path_is_neither_published_nor_deleted() {
+    replace_during_staging(Replacement::Temporary);
+}
+
+enum Replacement {
+    Photo,
+    Sidecar,
+    Temporary,
+}
+
+fn replace_during_staging(what: Replacement) {
+    let dir = TempDir::new("staged");
+    let photo = |name: &str| {
+        let path = dir.path().join(name);
+        image::RgbImage::new(8, 8).save(&path).unwrap();
+        crema_core::group_into_assets(vec![path]).remove(0)
+    };
+    let (a, b) = (photo("a.jpg"), photo("b.jpg"));
+    let change = SidecarChange {
+        rating: Some(rating(4)),
+        ..Default::default()
+    };
+    let original = FileStamp::read(a.primary().path()).unwrap();
+    let waiting = b.sidecar_path();
+    fs::write(&waiting, b"").unwrap();
+    thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            xmp::write_batch(&[
+                Job {
+                    file: Some(original),
+                    ..Job::unbound(&a, &change)
+                },
+                Job::unbound(&b, &change),
+            ])
+        });
+        let start = Instant::now();
+        let temporary = loop {
+            if let Some(name) = dir
+                .entries()
+                .into_iter()
+                .find(|name| name.starts_with(".a.jpg.xmp.crema-"))
+            {
+                break dir.path().join(name);
+            }
+            assert!(start.elapsed() < Duration::from_secs(3));
+            thread::sleep(Duration::from_millis(2));
+        };
+        let path = a.primary().path();
+        match what {
+            Replacement::Photo => {
+                fs::rename(path, dir.path().join("away.jpg")).unwrap();
+                image::RgbImage::new(72, 48).save(path).unwrap();
+                assert_ne!(FileStamp::read(path).unwrap(), original);
+            }
+            Replacement::Temporary => {
+                let notes = dir.path().join("my-notes");
+                fs::write(&notes, b"unrelated replacement").unwrap();
+                fs::rename(notes, &temporary).unwrap();
+            }
+            Replacement::Sidecar => fs::write(a.sidecar_path(), ELEMENT_FORM).unwrap(),
+        }
+        fs::write(&waiting, ELEMENT_FORM).unwrap();
+        let result = writer.join().unwrap();
+        assert!(result[1].is_ok(), "{result:?}");
+        let error = result[0].as_ref().unwrap_err();
+        match what {
+            Replacement::Photo => {
+                assert!(matches!(error, XmpError::Replaced(p) if p == path));
+                assert!(!a.sidecar_path().exists());
+                assert!(!temporary.exists());
+            }
+            Replacement::Temporary => {
+                assert_eq!(fs::read(&temporary).unwrap(), b"unrelated replacement");
+                assert!(!a.sidecar_path().exists());
+            }
+            Replacement::Sidecar => {
+                assert!(matches!(error, XmpError::Outdated(p) if p == &a.sidecar_path()));
+                assert_eq!(fs::read_to_string(a.sidecar_path()).unwrap(), ELEMENT_FORM);
+                assert!(!temporary.exists());
+            }
+        }
+    });
+}
+
+#[test]
+fn cleanup_keeps_malformed_names_links_and_active_writes() {
+    let dir = TempDir::new("sweep");
+    let old = SystemTime::now() - Duration::from_secs(3600);
+    let names = [
+        ".name.crema-0-1.tmp",
+        ".name.crema-1-2-3.tmp",
+        ".name.crema-1-.tmp",
+        ".name.crema-01-1.tmp",
+        ".name.crema-1-+1.tmp",
+        ".name.crema--3.tmp",
+        "..crema-1-1.tmp",
+        "name.crema-1-1.tmp",
+        ".name.crema-1-2.tmp.bak",
+        ".name.crema-3-2.tmp",
+        ".name.crema-3-3.tmp",
+    ];
+    for name in names {
+        let path = dir.path().join(name);
+        fs::write(&path, b"private").unwrap();
+        fs::File::open(path).unwrap().set_modified(old).unwrap();
+    }
+    let active = fs::File::open(dir.path().join(".name.crema-3-2.tmp")).unwrap();
+    active.lock().unwrap();
+    let link = dir.path().join(".name.crema-7-8.tmp");
+    std::os::unix::fs::symlink(dir.path().join(names[0]), &link).unwrap();
+    let fresh = dir.path().join(".name.crema-7-9.tmp");
+    fs::write(&fresh, b"fresh").unwrap();
+    write_atomically(&dir.path().join("config"), b"saved").unwrap();
+    for name in &names[..names.len() - 1] {
+        assert_eq!(
+            fs::read(dir.path().join(name)).unwrap(),
+            b"private",
+            "{name}"
+        );
+    }
+    assert!(!dir.path().join(".name.crema-3-3.tmp").exists());
+    assert!(link.is_symlink());
+    assert_eq!(fs::read(fresh).unwrap(), b"fresh");
+}
+
+#[test]
+fn an_unreadable_photo_stamp_refuses_a_write() {
+    let dir = TempDir::new("loop");
+    let photo = dir.path().join("loop.jpg");
+    std::os::unix::fs::symlink(&photo, &photo).unwrap();
+    let asset = single(photo.clone());
+    let change = SidecarChange {
+        rating: Some(rating(2)),
+        ..Default::default()
+    };
+    assert!(matches!(xmp::write(&asset, &change), Err(XmpError::Io {path, ..}) if path == photo));
+    assert!(!asset.sidecar_path().exists());
+}
+
+#[test]
+fn a_surviving_raw_leaves_its_former_siblings_sidecar_alone() {
+    use common::dng;
+    let dir = TempDir::new("survivor");
+    let path = dir.path().join("a.dng");
+    let raw = dng::file(dng::tags(32, 32, dng::Photometric::Bayer), &[750; 32 * 32]);
+    fs::write(&path, &raw).unwrap();
+    let survivor = single(path.clone());
+    let stem = survivor.sidecar_path();
+    let former = single(dir.path().join("a.orf"));
+    let document = bound_to_source(ELEMENT_FORM, &former);
+    fs::write(&stem, &document).unwrap();
+    assert!(xmp::owned_sidecars(&survivor).unwrap().is_empty());
+    assert!(matches!(
+        xmp::read(&survivor),
+        Err(XmpError::SourceMismatch(_))
+    ));
+    assert!(matches!(
+        xmp::write(&survivor, &full_change()),
+        Err(XmpError::SourceMismatch(_))
+    ));
+    assert_eq!(fs::read_to_string(&stem).unwrap(), document);
+    let conflict = document.replace(
+        "<c:Version>",
+        "<c:SourceFile>name:a.dng</c:SourceFile><c:Version>",
+    );
+    fs::write(&stem, &conflict).unwrap();
+    assert!(matches!(
+        xmp::owned_sidecars(&survivor),
+        Err(XmpError::AmbiguousOwner(_))
+    ));
+    assert_eq!(fs::read_to_string(&stem).unwrap(), conflict);
+    assert_eq!(fs::read(path).unwrap(), raw);
+}

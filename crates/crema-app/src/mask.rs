@@ -122,7 +122,7 @@ impl Tip {
 pub struct MaskSession {
     pub selected: Option<usize>,
     /// What is being looked for, for a mask of it.
-    pub finding: Option<AreaKind>,
+    pub finding: Option<(AreaKind, u64)>,
 }
 
 /// The place of `selected` once its list has gone from `before` to `after` by undo, redo, or

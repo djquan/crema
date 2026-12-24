@@ -265,10 +265,15 @@ fn with_subjects() -> Harness {
 }
 
 fn answer(h: &mut Harness, found: Result<Option<Area>, String>) {
-    let session = h.viewer().session;
-    h.searches.clear();
+    let Effect::FindArea {
+        session, request, ..
+    } = h.searches.remove(0)
+    else {
+        unreachable!()
+    };
     h.send(Message::AreaFound {
         session,
+        request,
         of: AreaKind::Subject,
         found,
     });
@@ -712,4 +717,50 @@ fn paint_and_its_tint_land_under_the_pointer_on_a_turned_cropped_and_zoomed_pict
             assert!(off < 2.0, "{what} at {zoom} is {off} pixels off");
         }
     }
+}
+
+#[test]
+fn reopening_sky_ignores_the_first_reply() {
+    let mut h = Harness::generated(&["a.jpg"]);
+    h.view("a.jpg");
+    h.key("m");
+    add(&mut h, SKY);
+    h.key("Escape");
+    h.send(Message::SetKnob(Knob::Exposure, 1.0));
+    h.key("m");
+    add(&mut h, SKY);
+    assert_eq!(h.searches.len(), 2);
+    let second = h.searches.pop().unwrap();
+    h.find_areas();
+    assert_eq!(
+        h.viewer().mask.unwrap().finding.map(|(of, _)| of),
+        Some(AreaKind::Sky),
+        "new request was cleared by the first reply"
+    );
+    h.searches.push(second);
+    h.find_areas();
+    assert!(h.viewer().mask.unwrap().finding.is_none());
+}
+
+#[test]
+fn only_the_current_subject_search_adds_an_undo_step() {
+    let mut h = Harness::generated(&["a.jpg"]);
+    h.view("a.jpg");
+    h.send(Message::Recognize(Ask::Subjects(true)));
+    h.send(Message::Heard(Heard::Models(vec![crema_library::SUBJECT])));
+    for _ in 0..2 {
+        h.key("m");
+        add(&mut h, SUBJECT);
+        if h.searches.len() == 1 {
+            h.key("Escape");
+        }
+    }
+    let first = Area::new(AreaKind::Subject, 1, 1, &[42]).unwrap();
+    let second = Area::new(AreaKind::Subject, 1, 1, &[200]).unwrap();
+    answer(&mut h, Ok(Some(first)));
+    assert!(masks(&h).is_empty() && h.writes.is_empty());
+    answer(&mut h, Ok(Some(second.clone())));
+    assert_eq!(masks(&h)[0].shape, MaskShape::Area(second));
+    h.key("cmd+z");
+    assert!(masks(&h).is_empty());
 }

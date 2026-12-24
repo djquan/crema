@@ -241,6 +241,33 @@ impl<'a> Record<'a> {
     }
 }
 
+/// Follows a log without taking the writer's right to repair a torn record. The returned
+/// offset only advances over complete records, so the next read retries the torn end.
+pub(crate) fn read_since(
+    file: &mut File,
+    magic: &[u8; NAME],
+    start: u64,
+    mut read: impl FnMut(&[u8]) -> Option<()>,
+) -> io::Result<u64> {
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let mut rest = if start == 0 {
+        let Some(rest) = bytes.strip_prefix(magic) else {
+            return Ok(0);
+        };
+        rest
+    } else {
+        &bytes
+    };
+    while let Some((record, after)) = next_record(rest)
+        && read(record).is_some()
+    {
+        rest = after;
+    }
+    Ok(start + (bytes.len() - rest.len()) as u64)
+}
+
 /// Hands each whole record of the file to `read` until one is damaged or `read` refuses it.
 /// Returns whether that was all there is.
 pub(crate) fn read_all(

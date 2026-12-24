@@ -29,7 +29,7 @@ pub use crate::lens::Parts;
 use crate::lens::{Correction, Frame, Grid, Placement, Profile, sony_profile};
 use crate::opcode::{Shading, Target, shading, warp};
 use crate::tiff::{self, Tiff};
-use crate::untrusted::{open_regular, read_all, read_regular};
+use crate::untrusted::{open_regular, read_all};
 
 #[derive(Debug, thiserror::Error)]
 pub enum DecodeError {
@@ -72,6 +72,19 @@ pub struct Decoded {
     pub damage: Option<&'static str>,
     /// What the file's own lens data corrects, whether this decode applied it or not.
     pub lens: Parts,
+}
+
+impl Decoded {
+    /// Require complete pixels before displaying, caching or exporting a picture.
+    pub fn complete(self, path: &Path) -> Result<Self, DecodeError> {
+        match self.damage {
+            Some(reason) => Err(DecodeError::Damaged {
+                path: path.to_path_buf(),
+                reason,
+            }),
+            None => Ok(self),
+        }
+    }
 }
 
 /// Whether a decode applies the lens correction a file's own data describes: distortion, dark
@@ -225,8 +238,13 @@ struct Queue {
 
 static GATE: std::sync::LazyLock<Gate> = std::sync::LazyLock::new(Gate::default);
 
+/// Share the decode budget with a render and its encoder. Reserve only after decoding.
+pub fn reserve_export(bytes: u64) -> Permit {
+    GATE.admit(bytes, DECODE_BUDGET)
+}
+
 /// Holds `cost` bytes of a gate's budget until dropped.
-struct Permit {
+pub struct Permit {
     gate: &'static Gate,
     cost: u64,
 }
@@ -1650,7 +1668,7 @@ struct Encoded {
 
 enum Contents {
     /// A JPEG, which its decoder and the check for a missing end both read to the last byte.
-    Whole(Vec<u8>),
+    Whole(BufferedInput),
     OnDisk(fs::File),
 }
 
@@ -1682,9 +1700,9 @@ impl Encoded {
             reason: "it does not begin as a JPEG, PNG, or TIFF does",
         })?;
         let contents = match format {
-            ImageFormat::Jpeg => {
-                Contents::Whole(read_all(file, MOST_WHOLE_BYTES).map_err(io_error)?)
-            }
+            ImageFormat::Jpeg => Contents::Whole(
+                BufferedInput::read(file, len, ENCODED_BYTES_PER_FILE_BYTE).map_err(io_error)?,
+            ),
             ImageFormat::Png | ImageFormat::Tiff => Contents::OnDisk(file),
             other => {
                 return Err(DecodeError::Unimplemented {
@@ -1704,7 +1722,7 @@ impl Encoded {
     /// before the next is made.
     fn reader(&self) -> io::Result<BufReader<Box<dyn ReadSeek + '_>>> {
         Ok(BufReader::new(match &self.contents {
-            Contents::Whole(bytes) => Box::new(io::Cursor::new(bytes)),
+            Contents::Whole(input) => Box::new(io::Cursor::new(&input.bytes)),
             Contents::OnDisk(file) => {
                 let mut file = file;
                 file.rewind()?;
@@ -1738,7 +1756,8 @@ impl Encoded {
     /// Why the picture is not all there, for a JPEG, whose decoder fills what is missing with
     /// gray.
     fn damage(&self) -> Option<&'static str> {
-        let cut_short = matches!(&self.contents, Contents::Whole(jpeg) if jpeg_ends_early(jpeg));
+        let cut_short =
+            matches!(&self.contents, Contents::Whole(jpeg) if jpeg_ends_early(&jpeg.bytes));
         cut_short.then_some("the file ends before its picture data does")
     }
 }
@@ -1765,12 +1784,12 @@ fn with_encoded<T>(
         source,
     })?;
     let mut decoder = file.decoder(path)?;
-    let colour = conversion(profile.or_else(|| own_profile(&mut decoder)));
     let (width, height) = decoder.dimensions();
     let cost = decoder.total_bytes()
         + u64::from(width) * u64::from(height) * ENCODED_BYTES_PER_PIXEL
         + file.len * ENCODED_BYTES_PER_FILE_BYTE;
     let _permit = GATE.admit(cost, DECODE_BUDGET);
+    let colour = conversion(profile.or_else(|| own_profile(&mut decoder)));
     let mut image = DynamicImage::from_decoder(decoder).map_err(|e| image_error(path, e))?;
     match &mut image {
         DynamicImage::ImageRgb32F(floats) => make_finite(floats),
@@ -1862,9 +1881,36 @@ const HEIC_BYTES_PER_FILE_BYTE: u64 = 4;
 /// be priced.
 const MOST_WHOLE_BYTES: u64 = 1 << 30;
 
+// A worker must finish reading the header to price the decode. Always take this
+// separate reservation first, so no worker has to upgrade a partial decode permit.
+const INPUT_BUDGET: u64 = 256 << 20;
+static INPUTS: std::sync::LazyLock<Gate> = std::sync::LazyLock::new(Gate::default);
+
+pub(crate) struct BufferedInput {
+    pub(crate) bytes: Vec<u8>,
+    _permit: Permit,
+}
+
+impl BufferedInput {
+    fn read(file: fs::File, len: u64, copies: u64) -> io::Result<Self> {
+        let limit = len.min(MOST_WHOLE_BYTES);
+        let permit = INPUTS.admit(limit * copies, INPUT_BUDGET);
+        let bytes = read_all(file, limit)?;
+        Ok(Self {
+            bytes,
+            _permit: permit,
+        })
+    }
+}
+
 /// The bytes of a HEIC, unless it is far too large to be one.
-pub(crate) fn read_whole(path: &Path) -> Result<Vec<u8>, DecodeError> {
-    read_regular(path, MOST_WHOLE_BYTES).map_err(|source| DecodeError::Io {
+pub(crate) fn read_whole(path: &Path) -> Result<BufferedInput, DecodeError> {
+    let read = || {
+        let file = open_regular(path)?;
+        let len = file.metadata()?.len();
+        BufferedInput::read(file, len, HEIC_BYTES_PER_FILE_BYTE)
+    };
+    read().map_err(|source| DecodeError::Io {
         path: path.to_path_buf(),
         source,
     })
@@ -1890,16 +1936,17 @@ pub(crate) fn heic_error(path: &Path, source: heic_rs::Error) -> DecodeError {
 }
 
 fn decode_heic(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
-    let bytes = read_whole(path)?;
-    let plan = heic::plan(&bytes).map_err(|e| heic_error(path, e))?;
+    let input = read_whole(path)?;
+    let bytes = input.bytes.as_slice();
+    let plan = heic::plan(bytes).map_err(|e| heic_error(path, e))?;
     let cost = plan
         .coded_pixels
         .saturating_mul(HEIC_BYTES_PER_PIXEL)
         .saturating_add(bytes.len() as u64 * HEIC_BYTES_PER_FILE_BYTE);
     let _permit = GATE.admit(cost, DECODE_BUDGET);
-    let picture = heic::decode(&bytes, &plan).map_err(|e| heic_error(path, e))?;
+    let picture = heic::decode(bytes, &plan).map_err(|e| heic_error(path, e))?;
     let dimensions = (picture.image.width(), picture.image.height());
-    let summary = exif::from_container(path, io::Cursor::new(&bytes)).unwrap_or_default();
+    let summary = exif::from_container(path, io::Cursor::new(bytes)).unwrap_or_default();
     let cropped = match stored_extent(extent, summary.orientation, dimensions) {
         Extent::Region(r) => picture.image.crop_imm(r.x, r.y, r.width, r.height),
         _ => picture.image,
@@ -2047,6 +2094,30 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
+    fn whole_inputs_reserve_their_copies_until_the_last_read() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/synthetic/sane.HEIC");
+        let input = read_whole(&path).unwrap();
+        assert_eq!(
+            input._permit.cost,
+            input.bytes.len() as u64 * HEIC_BYTES_PER_FILE_BYTE
+        );
+        drop(input);
+
+        let path = std::env::temp_dir().join(format!("crema-buffer-{}.jpg", std::process::id()));
+        RgbImage::from_pixel(8, 6, image::Rgb([30, 80, 140]))
+            .save(&path)
+            .unwrap();
+        let jpeg = Encoded::open(&path).unwrap();
+        let Contents::Whole(input) = jpeg.contents else {
+            panic!("the JPEG was not buffered")
+        };
+        assert_eq!(input._permit.cost, jpeg.len * ENCODED_BYTES_PER_FILE_BYTE);
+        let grown = BufferedInput::read(open_regular(&path).unwrap(), jpeg.len - 1, 2);
+        assert!(matches!(grown, Err(e) if e.kind() == io::ErrorKind::FileTooLarge));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn an_encoded_preview_waits_for_the_shared_memory_budget() {
         use std::sync::mpsc;
         use std::time::Duration;
@@ -2083,35 +2154,7 @@ mod tests {
         use std::sync::mpsc;
         use std::time::Duration;
 
-        let raw = dng::tags(64, 48, dng::Photometric::Bayer);
-        let mosaic = vec![0; 64 * 48];
-        let naming = |sub: u32| {
-            let mut tags = raw.clone();
-            tags.push(dng::long(330, &[sub]));
-            dng::file(tags, &mosaic)
-        };
-        let sub = naming(0).len() as u32;
-        let mut file = naming(sub);
-        let gray = [128; 32 * 24 * 3];
-        let entries = [
-            (254_u16, 1_u32),
-            (256, 32),
-            (257, 24),
-            (258, 8),
-            (259, 1),
-            (262, 2),
-            (273, sub + 2 + 10 * 12 + 4),
-            (277, 3),
-            (278, 24),
-            (279, gray.len() as u32),
-        ];
-        file.extend((entries.len() as u16).to_le_bytes());
-        for (tag, value) in entries {
-            file.extend([tag, 4].map(u16::to_le_bytes).concat());
-            file.extend([1, value].map(u32::to_le_bytes).concat());
-        }
-        file.extend([0; 4]);
-        file.extend(gray);
+        let file = dng::with_preview(dng::Photometric::Bayer, 1);
         let path =
             std::env::temp_dir().join(format!("crema-huge-preview-{}.dng", std::process::id()));
         fs::write(&path, file).unwrap();

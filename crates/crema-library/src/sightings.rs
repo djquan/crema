@@ -7,16 +7,18 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fmt;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crema_io::open_regular;
 use crema_vision::{Embedding, Kind, Rect, Sighting, Species};
 use serde::{Deserialize, Serialize};
 
-use crate::log::{Log, Record, read_all};
+use crate::log::{Log, Record, read_since};
 use crate::models::PeopleModel;
 
 /// A photo by its content: the hash of its length, its first block, and its last.
@@ -28,7 +30,7 @@ impl PhotoKey {
     const BLOCK: u64 = 64 << 10;
 
     pub fn of(path: &Path) -> io::Result<PhotoKey> {
-        let mut file = File::open(path)?;
+        let mut file = open_regular(path)?;
         let len = file.metadata()?.len();
         let mut hasher = blake3::Hasher::new();
         hasher.update(&len.to_le_bytes());
@@ -99,17 +101,63 @@ impl Subject {
     }
 }
 
-/// Where each subject was seen, for readers that must not disturb a look going on: the file
-/// is read and never opened for writing, so a torn end is left for the look to cut off.
-pub(crate) fn places(dir: &Path, subject: Subject) -> HashMap<PhotoKey, Vec<Rect>> {
-    let mut places: HashMap<PhotoKey, Vec<Rect>> = HashMap::new();
-    // What cannot be read counts as not looked at yet.
-    let _ = read_all(&dir.join(subject.file()), MAGIC, |record| {
-        let (key, seen) = read_look(record)?;
-        places.insert(key, seen.iter().map(|s| s.rect).collect());
-        Some(())
-    });
-    places
+/// The rectangles of one subject, read without disturbing a look going on.
+pub(crate) struct Places {
+    path: PathBuf,
+    source: Option<fs::Metadata>,
+    end: u64,
+    rects: HashMap<PhotoKey, Vec<Rect>>,
+}
+
+impl Places {
+    pub(crate) fn open(dir: &Path, subject: Subject) -> Places {
+        let mut places = Places {
+            path: dir.join(subject.file()),
+            source: None,
+            end: 0,
+            rects: HashMap::new(),
+        };
+        places.refresh();
+        places
+    }
+
+    pub(crate) fn get(&self, key: PhotoKey) -> &[Rect] {
+        self.rects.get(&key).map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn refresh(&mut self) {
+        if self.read().is_err() {
+            self.source = None;
+            self.rects.clear();
+            self.end = 0;
+        }
+    }
+
+    fn read(&mut self) -> io::Result<()> {
+        let mut file = open_regular(&self.path)?;
+        let now = file.metadata()?;
+        if let Some(old) = &self.source {
+            let same = (old.dev(), old.ino()) == (now.dev(), now.ino());
+            if same
+                && old.len() == now.len()
+                && old.ctime() == now.ctime()
+                && old.ctime_nsec() == now.ctime_nsec()
+            {
+                return Ok(());
+            }
+            if !same || now.len() <= old.len() || now.len() < self.end {
+                self.rects.clear();
+                self.end = 0;
+            }
+        }
+        self.end = read_since(&mut file, MAGIC, self.end, |record| {
+            let (key, rects) = read_look(record, |_, rect, _, _| rect)?;
+            self.rects.insert(key, rects);
+            Some(())
+        })?;
+        self.source = Some(now);
+        Ok(())
+    }
 }
 
 /// The sightings of one subject, on disk and in memory.
@@ -122,7 +170,12 @@ impl Sightings {
     pub fn open(dir: &Path, subject: Subject) -> io::Result<Sightings> {
         let mut photos = HashMap::new();
         let log = Log::open(&dir.join(subject.file()), MAGIC, |record| {
-            let (key, seen) = read_look(record)?;
+            let (key, seen) = read_look(record, |kind, rect, score, vector| Sighting {
+                kind,
+                rect,
+                score,
+                embedding: Embedding::from_bytes(vector),
+            })?;
             photos.insert(key, seen);
             Some(())
         })?;
@@ -158,6 +211,9 @@ pub(crate) struct Stamp {
 impl Stamp {
     pub(crate) fn of(path: &Path) -> io::Result<Stamp> {
         let meta = fs::metadata(path)?;
+        if !meta.is_file() {
+            return Err(io::Error::other("not a regular photo file"));
+        }
         Ok(Stamp::new(meta.len(), meta.modified().ok()))
     }
 
@@ -170,11 +226,17 @@ impl Stamp {
     }
 }
 
-/// Which photo each path held when it was last looked at, so that an unchanged file is not
-/// opened again.
+/// Which photo each path held when it was last looked at, so an unchanged file need not
+/// be hashed again.
 pub struct PhotoKeys {
     log: Log,
-    paths: HashMap<PathBuf, (Stamp, PhotoKey)>,
+    paths: HashMap<PathBuf, Entry>,
+}
+
+struct Entry {
+    stamp: Stamp,
+    key: PhotoKey,
+    checked: bool,
 }
 
 impl PhotoKeys {
@@ -188,7 +250,14 @@ impl PhotoKeys {
             };
             let key = PhotoKey(record.take()?);
             let path = OsString::from_vec(record.0.to_vec()).into();
-            paths.insert(path, (stamp, key));
+            paths.insert(
+                path,
+                Entry {
+                    stamp,
+                    key,
+                    checked: false,
+                },
+            );
             Some(())
         })?;
         Ok(PhotoKeys { log, paths })
@@ -196,25 +265,64 @@ impl PhotoKeys {
 
     /// The photo `path` held at its last look, without touching the disk.
     pub fn known(&self, path: &Path) -> Option<PhotoKey> {
-        self.paths.get(path).map(|&(_, key)| key)
+        self.paths.get(path).map(|entry| entry.key)
+    }
+
+    pub(crate) fn start_pass(&mut self) {
+        for entry in self.paths.values_mut() {
+            entry.checked = false;
+        }
+    }
+
+    /// Last seen and verified in this pass, even when the log has older entries.
+    pub(crate) fn checked(&self, path: &Path) -> Option<PhotoKey> {
+        self.paths
+            .get(path)
+            .filter(|entry| entry.checked)
+            .map(|entry| entry.key)
+    }
+
+    pub(crate) fn unchanged(&self, path: &Path) -> Option<PhotoKey> {
+        let entry = self.paths.get(path)?;
+        (Stamp::of(path).ok()? == entry.stamp).then_some(entry.key)
+    }
+
+    pub(crate) fn invalidate(&mut self, path: &Path) {
+        if let Some(entry) = self.paths.get_mut(path) {
+            entry.checked = false;
+        }
     }
 
     /// The photo `path` holds now.
     pub fn key(&mut self, path: &Path) -> io::Result<PhotoKey> {
+        self.invalidate(path);
         let stamp = Stamp::of(path)?;
-        if let Some(&(known, key)) = self.paths.get(path)
-            && known == stamp
+        if let Some(entry) = self.paths.get_mut(path)
+            && entry.stamp == stamp
         {
-            return Ok(key);
+            // Permission can change without changing the stamp.
+            open_regular(path)?;
+            entry.checked = true;
+            return Ok(entry.key);
         }
         let key = PhotoKey::of(path)?;
+        if Stamp::of(path)? != stamp {
+            return Err(io::Error::other("photo changed while reading"));
+        }
         let mut record = Vec::new();
         record.extend(stamp.len.to_le_bytes());
         record.extend(stamp.modified.to_le_bytes());
         record.extend(key.0);
         record.extend(path.as_os_str().as_bytes());
         self.log.append(&record)?;
-        self.paths.insert(path.to_path_buf(), (stamp, key));
+        self.paths.insert(
+            path.to_path_buf(),
+            Entry {
+                stamp,
+                key,
+                checked: true,
+            },
+        );
         Ok(key)
     }
 }
@@ -245,7 +353,10 @@ fn write_look(key: PhotoKey, seen: &[Sighting]) -> Vec<u8> {
     record
 }
 
-fn read_look(record: &[u8]) -> Option<(PhotoKey, Vec<Sighting>)> {
+fn read_look<T>(
+    record: &[u8],
+    mut keep: impl FnMut(Kind, Rect, f32, &[u8]) -> T,
+) -> Option<(PhotoKey, Vec<T>)> {
     let mut record = Record(record);
     let key = PhotoKey(record.take()?);
     let mut seen = Vec::new();
@@ -268,12 +379,7 @@ fn read_look(record: &[u8]) -> Option<(PhotoKey, Vec<Sighting>)> {
         let score = record.float()?;
         let len = u16::from_le_bytes(record.take()?) as usize;
         let vector = record.slice(len)?;
-        seen.push(Sighting {
-            kind,
-            rect,
-            score,
-            embedding: Embedding::from_bytes(vector),
-        });
+        seen.push(keep(kind, rect, score, vector));
     }
     Some((key, seen))
 }
@@ -364,6 +470,40 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn culling_follows_whole_sightings_and_forgets_a_replaced_or_truncated_log() {
+        let folder = Folder::new("follow");
+        let path = folder.0.join("pets.log");
+        let pet = sighting(Kind::Animal(Species::Cat), 0.3, Some(&[1.0, 0.1]));
+        let mut writer = Sightings::open(&folder.0, Subject::Pets).unwrap();
+        writer.insert(key(1), vec![pet.clone()]).unwrap();
+        let mut places = Places::open(&folder.0, Subject::Pets);
+        let first = places.end;
+        assert_eq!(places.get(key(1)), &[pet.rect]);
+        writer.insert(key(2), vec![pet.clone()]).unwrap();
+        let both = fs::read(&path).unwrap();
+        fs::write(&path, &both[..both.len() - 1]).unwrap();
+        places.refresh();
+        assert_eq!(places.end, first);
+        assert!(places.get(key(2)).is_empty());
+        fs::write(&path, &both).unwrap();
+        places.refresh();
+        assert_eq!(places.get(key(2)), &[pet.rect]);
+        fs::write(&path, &both[..first as usize]).unwrap();
+        places.refresh();
+        assert!(places.get(key(2)).is_empty());
+        assert_eq!(places.get(key(1)), &[pet.rect]);
+        fs::rename(&path, path.with_extension("old")).unwrap();
+        let mut new = Sightings::open(&folder.0, Subject::Pets).unwrap();
+        new.insert(key(3), vec![pet.clone()]).unwrap();
+        places.refresh();
+        assert!(places.get(key(1)).is_empty());
+        assert_eq!(places.get(key(3)), &[pet.rect]);
+        fs::remove_file(&path).unwrap();
+        places.refresh();
+        assert!(places.get(key(3)).is_empty());
+    }
+
+    #[test]
     fn each_model_keeps_its_own_sightings() {
         let folder = Folder::new("models");
         let small = Subject::People(PeopleModel::Small);
@@ -439,7 +579,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_path_is_read_again_only_once_its_file_changes() {
+    fn a_path_is_hashed_again_only_once_its_file_changes() {
         let folder = Folder::new("again");
         let data = folder.0.join("data");
         let mut keys = PhotoKeys::open(&data).unwrap();
@@ -454,6 +594,21 @@ pub(crate) mod tests {
         folder.photo("a.jpg", b"another");
         assert_ne!(keys.key(&path).unwrap(), first);
         assert!(keys.key(&folder.0.join("missing.jpg")).is_err());
+    }
+
+    #[test]
+    fn lost_read_permission_invalidates_even_an_unchanged_photo() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = Folder::new("permission");
+        let mut keys = PhotoKeys::open(&folder.0.join("data")).unwrap();
+        let path = folder.photo("a.jpg", b"one");
+        let key = keys.key(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::File::open(&path).is_err() {
+            assert!(keys.key(&path).is_err());
+            assert_eq!(keys.known(&path), Some(key));
+            assert_eq!(keys.checked(&path), None);
+        }
     }
 
     #[test]

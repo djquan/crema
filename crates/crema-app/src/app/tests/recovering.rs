@@ -928,7 +928,7 @@ fn an_answer_during_a_move_to_the_trash_counts_once_that_is_over() {
     assert!(h.writes.is_empty(), "no sidecar is written on the way");
     let failure = TrashFailure {
         reason: "no Trash here".into(),
-        partial: false,
+        rescan: false,
     };
     h.send(Message::Trashed(vec![(h.id("a.jpg"), Err(failure))]));
     h.flush_writes();
@@ -2332,7 +2332,7 @@ impl Turns {
             // The disk refuses, or it would take another photo.
             let failure = TrashFailure {
                 reason: "no".into(),
-                partial: false,
+                rescan: false,
             };
             let answers = gone
                 .iter()

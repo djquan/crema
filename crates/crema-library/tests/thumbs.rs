@@ -714,3 +714,19 @@ fn a_cache_that_cannot_be_written_still_delivers_thumbnails_and_says_so_once() {
         "a new failure after a success is news"
     );
 }
+
+#[test]
+fn an_edited_truncated_jpeg_is_never_cached() {
+    let setup = Setup::new();
+    let bytes = common::shoot::jpeg(&common::shoot::scene(2), None);
+    let path = setup.files.write("cut.jpg", &bytes[..bytes.len() / 2]);
+    let asset = group_into_assets(vec![path]).remove(0);
+    let cache = setup.cache();
+    assert!(cache.thumbnail(&asset, &EditParams::default()).is_err());
+    let result = cache.thumbnail(&asset, &exposure(0.5)).map(|t| t.source);
+    assert!(
+        result.is_err() && setup.cached_files().is_empty(),
+        "{result:?}, cache {:?}",
+        setup.cached_files()
+    );
+}

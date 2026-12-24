@@ -46,20 +46,37 @@ impl App {
                 let assets: Vec<_> = sheet
                     .ids
                     .iter()
-                    .filter_map(|&id| library.asset(id).zip(library.meta(id)))
+                    .filter_map(|&id| {
+                        Some((library.asset(id)?, library.meta(id)?, library.companion(id)))
+                    })
                     .collect();
                 let preset = sheet.preset.as_deref();
                 let preset = preset.and_then(|name| self.config.presets.get(name));
-                let items = export::items(assets.into_iter(), &defaults, preset);
+                let mut items = export::items(assets.into_iter(), &defaults, preset);
+                let total = items.len();
+                let mut failed = Vec::new();
+                items.retain(|item| {
+                    let id = item.asset.id();
+                    let reason = self.saves.edits_locked(id).or_else(|| {
+                        self.unknown_metadata
+                            .contains(&id)
+                            .then_some("the saved edits could not be read")
+                    });
+                    if let Some(reason) = reason {
+                        let name = item.asset.primary().name().to_string_lossy();
+                        failed.push(format!("{name}: {reason}"));
+                    }
+                    reason.is_none()
+                });
                 self.next_batch += 1;
                 let batch = self.next_batch;
                 self.exporting.insert(batch);
                 sheet.phase = Phase::Running {
                     progress: Progress {
                         batch,
-                        total: items.len(),
+                        total,
                         written: Vec::new(),
-                        failed: Vec::new(),
+                        failed,
                     },
                     cancelling: false,
                 };

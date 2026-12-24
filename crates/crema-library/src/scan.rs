@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crema_core::{Asset, AssetMeta, EditParams, fold_name, group_into_assets};
 use crema_io::xmp::{self, EditsError, EditsLock, XmpError};
-use crema_io::{ExifError, raw_cut_short, read_shot_info};
+use crema_io::{ExifError, FileStamp, raw_cut_short, read_shot_info};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -62,6 +62,8 @@ pub struct ScanWarning {
 pub struct Scanned {
     pub asset: Asset,
     pub meta: AssetMeta,
+    /// Missing for a single file or when the JPEG could not be stat'ed.
+    pub companion: Option<FileStamp>,
     /// Sampled before reading, so stale contents cannot carry a later write's timestamp.
     pub sidecar_mtime: Option<std::time::SystemTime>,
     pub metadata_readable: bool,
@@ -199,7 +201,7 @@ pub fn asset_of(path: &Path) -> io::Result<Option<Asset>> {
 }
 
 /// Every asset of the folder `dir` itself.
-pub(crate) fn assets_in(dir: &Path) -> io::Result<Vec<Asset>> {
+pub fn assets_in(dir: &Path) -> io::Result<Vec<Asset>> {
     Ok(group_into_assets(list(dir)?.0))
 }
 
@@ -274,8 +276,7 @@ fn read_assets(dir: &Path, assets: Vec<Asset>) -> DirBatch {
 fn read_asset(asset: Asset) -> (Option<Scanned>, Vec<ScanWarning>) {
     let mut warnings = Vec::new();
     let primary = asset.primary().path();
-    let read = fs::metadata(primary).and_then(|m| Ok((m.modified()?, m.len())));
-    let (modified, size) = match read {
+    let FileStamp { modified, size } = match FileStamp::read(primary) {
         Ok(read) => read,
         Err(e) => {
             let warning = ScanWarning {
@@ -286,6 +287,16 @@ fn read_asset(asset: Asset) -> (Option<Scanned>, Vec<ScanWarning>) {
         }
     };
 
+    let companion = asset.files().nth(1).and_then(|jpeg| {
+        FileStamp::read(jpeg.path())
+            .map_err(|error| {
+                warnings.push(ScanWarning {
+                    path: jpeg.path().to_path_buf(),
+                    problem: Problem::Unstattable(error),
+                });
+            })
+            .ok()
+    });
     let sidecar_mtime = fs::metadata(asset.sidecar_path())
         .and_then(|m| m.modified())
         .ok();
@@ -336,6 +347,7 @@ fn read_asset(asset: Asset) -> (Option<Scanned>, Vec<ScanWarning>) {
         Some(Scanned {
             asset,
             meta,
+            companion,
             sidecar_mtime,
             metadata_readable,
             edits_lock,

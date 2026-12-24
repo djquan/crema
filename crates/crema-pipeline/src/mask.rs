@@ -11,6 +11,8 @@
 //!
 //! Source units measure both axes in the picture's long side, so a circle is a circle.
 
+use std::sync::Arc;
+
 use crema_core::{
     Area, EditParams, Geometry, LinearGradient, LinearImage, Mask, MaskShape, Masks, Module,
     RadialGradient, Rotation, Stroke,
@@ -206,7 +208,7 @@ enum Field {
 struct Map {
     width: usize,
     height: usize,
-    alpha: Vec<u8>,
+    alpha: Arc<[u8]>,
     /// Source units to places.
     scale: [f64; 2],
 }
@@ -216,7 +218,7 @@ impl Map {
         Some(Map {
             width: area.width as usize,
             height: area.height as usize,
-            alpha: area.alpha()?,
+            alpha: area.shared_alpha()?,
             scale: [
                 f64::from(area.width) / place.aspect[0],
                 f64::from(area.height) / place.aspect[1],

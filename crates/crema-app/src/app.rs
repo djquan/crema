@@ -539,6 +539,7 @@ pub enum Message {
     },
     /// The White Balance an eyedropper click or Auto measured.
     Sampled {
+        request: u64,
         session: u64,
         white_balance: WhiteBalance,
     },
@@ -558,6 +559,7 @@ pub enum Message {
     Spot(SpotEdit),
     /// What a search for a part of the picture came to, `None` when it shows none.
     AreaFound {
+        request: u64,
         session: u64,
         of: AreaKind,
         found: Result<Option<Area>, String>,
@@ -737,6 +739,7 @@ pub enum Effect {
     /// Measure the White Balance that neutralizes `point` (a fraction of the frame) of the
     /// image under `edits`' geometry, or the whole image's average when `None`.
     SampleWhite {
+        request: u64,
         session: u64,
         source: Arc<Pyramid>,
         edits: Box<EditParams>,
@@ -750,6 +753,7 @@ pub enum Effect {
     },
     /// Look for a part of the picture, for a mask of it.
     FindArea {
+        request: u64,
         of: AreaKind,
         session: u64,
         source: Arc<Pyramid>,
@@ -1354,7 +1358,7 @@ impl App {
                     self.tell(Severity::Error, words);
                 }
                 let mut effects = match self.source.clone() {
-                    Some(source) if failures.iter().any(|f| f.partial) => self.open_source(source),
+                    Some(source) if failures.iter().any(|f| f.rescan) => self.open_source(source),
                     _ => self.requery(),
                 };
                 effects.extend(self.recheck_photos(&stayed));
@@ -2104,24 +2108,20 @@ impl App {
             .selection
             .focus()
             .and_then(|id| self.library.position(id));
-        let source = self.source.as_ref();
-        let rules = source
-            .and_then(|s| match s {
-                ActiveSource::Album(id) => self.config.organization.album(*id),
-                _ => None,
-            })
-            .and_then(|a| match &a.kind {
-                AlbumKind::Smart { rules } => Some(rules.query()),
-                _ => None,
-            });
+        let album = self.config.organization.kind_for(self.source.as_ref());
+        let rules = match album {
+            Some(AlbumKind::Smart { rules }) => Some(rules.query()),
+            _ => None,
+        };
         // A smart album leaves out what its rules cannot judge.
         let reads_metadata = rules.as_ref().is_some_and(|rules| {
             rules.rating != RatingFilter::default()
                 || rules.flag.is_some()
                 || !rules.keywords.is_empty()
         });
+        let in_album = matches!(self.source, Some(ActiveSource::Album(_)));
         let belongs = |asset: &Asset| {
-            source.is_none_or(|s| self.config.organization.contains(s, asset))
+            (!in_album || album.is_some_and(|a| a.contains(asset)))
                 && self.recognition.shows(asset.primary().path())
                 && !(reads_metadata && self.unknown_metadata.contains(&asset.id()))
         };
@@ -2132,7 +2132,8 @@ impl App {
         let fallback = old
             .filter(|_| !self.bursts_page())
             .and_then(|i| shown.get(i.min(shown.len().saturating_sub(1))).copied());
-        self.selection.retain(shown, fallback);
+        self.selection
+            .retain(|id| self.library.position(id), fallback);
         let mut effects = self.keep_scroll_in_range();
         effects.extend(self.recheck_compare(old));
         if let Some(viewer) = self.viewer()
@@ -2781,12 +2782,9 @@ impl App {
                 effects.extend(self.confirm(id, asset, change.clone()));
                 continue;
             }
-            let Some(meta) = self.library.meta_mut(id) else {
-                continue;
-            };
-            (meta.rating, meta.flag) = after;
-            let ratings = (Tag::Rating(before.0), Tag::Rating(meta.rating));
-            let flags = (Tag::Flag(before.1), Tag::Flag(meta.flag));
+            self.library.set_tags(id, after);
+            let ratings = (Tag::Rating(before.0), Tag::Rating(after.0));
+            let flags = (Tag::Flag(before.1), Tag::Flag(after.1));
             let changed = [ratings, flags].into_iter().filter(|(was, set)| was != set);
             was.extend(changed.map(|(was, set)| Tagged { id, was, set }));
             let was = SidecarChange {
@@ -2796,8 +2794,22 @@ impl App {
             };
             effects.extend(self.write(id, asset, was, change.clone()));
         }
-        if !effects.is_empty() {
-            effects.extend(self.requery());
+        if !was.is_empty() {
+            let depends = |rating, flag: Option<Flag>| {
+                (change.rating.is_some() && rating != RatingFilter::default())
+                    || (change.flag.is_some() && flag.is_some())
+            };
+            let query = &self.config.last_query;
+            if depends(query.rating, query.flag)
+                || matches!(self.config.organization.kind_for(self.source.as_ref()), Some(AlbumKind::Smart { rules })
+                    if depends(rules.rating, rules.flag))
+            {
+                effects.extend(self.requery());
+            } else {
+                self.dismiss_photo_context();
+                self.album_drag = None;
+                self.album_pointer = None;
+            }
         }
         (effects, was)
     }

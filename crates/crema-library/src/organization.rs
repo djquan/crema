@@ -53,6 +53,16 @@ pub enum AlbumKind {
     },
 }
 
+impl AlbumKind {
+    /// Smart rules are applied separately against metadata.
+    pub fn contains(&self, asset: &Asset) -> bool {
+        match self {
+            Self::Manual { members } => asset.files().any(|f| members.contains(f.path())),
+            Self::Smart { .. } => true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Album {
     pub id: AlbumId,
@@ -169,6 +179,13 @@ impl Organization {
         self.albums.iter().find(|a| a.id == id)
     }
 
+    pub fn kind_for(&self, source: Option<&ActiveSource>) -> Option<&AlbumKind> {
+        match source? {
+            ActiveSource::Album(id) => self.album(*id).map(|a| &a.kind),
+            _ => None,
+        }
+    }
+
     pub fn create(&mut self, name: String, kind: AlbumKind) -> Option<AlbumId> {
         if self.protected() || name.trim().is_empty() || self.next_id == u64::MAX {
             return None;
@@ -211,13 +228,7 @@ impl Organization {
 
     pub fn contains(&self, source: &ActiveSource, asset: &Asset) -> bool {
         match source {
-            ActiveSource::Album(id) => match self.album(*id).map(|a| &a.kind) {
-                Some(AlbumKind::Manual { members }) => {
-                    asset.files().any(|f| members.contains(f.path()))
-                }
-                Some(AlbumKind::Smart { .. }) => true,
-                None => false,
-            },
+            ActiveSource::Album(id) => self.album(*id).is_some_and(|a| a.kind.contains(asset)),
             _ => true,
         }
     }

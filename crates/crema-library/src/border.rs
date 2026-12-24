@@ -131,16 +131,28 @@ impl Default for Border {
     }
 }
 
+impl Border {
+    pub(crate) fn dimensions(self, width: u32, height: u32) -> Option<(u32, u32)> {
+        let extra = self.width.pixels(width.max(height)).checked_mul(2)?;
+        Some((width.checked_add(extra)?, height.checked_add(extra)?))
+    }
+}
+
 /// `image` framed by `border` on all four sides, so each dimension grows by twice the
 /// border's thickness. The thickness is a share of `image`'s own long edge.
-pub fn add_border(image: Rgb16Image, border: Border) -> Rgb16Image {
-    let (width, height) = (image.width() as usize, image.height() as usize);
+/// Returns `None` when the frame exceeds the export memory budget.
+pub fn add_border(image: Rgb16Image, border: Border) -> Option<Rgb16Image> {
+    let width = image.width() as usize;
+    let (w, h) = border.dimensions(image.width(), image.height())?;
+    let samples = (w as usize).checked_mul(h as usize)?.checked_mul(3)?;
+    if samples.checked_mul(2)? > crate::export::MAX_OUTPUT_BYTES {
+        return None;
+    }
     let thickness = border.width.pixels(image.width().max(image.height())) as usize;
-    let out_width = width + 2 * thickness;
-    let out_height = height + 2 * thickness;
+    let out_width = w as usize;
     let full_row: Vec<u16> = border.color.to_rgb16().repeat(out_width);
     let side = &full_row[..thickness * 3];
-    let mut samples = Vec::with_capacity(out_width * out_height * 3);
+    let mut samples = Vec::with_capacity(samples);
     for _ in 0..thickness {
         samples.extend_from_slice(&full_row);
     }
@@ -152,9 +164,7 @@ pub fn add_border(image: Rgb16Image, border: Border) -> Rgb16Image {
     for _ in 0..thickness {
         samples.extend_from_slice(&full_row);
     }
-    let size = |n: usize| u32::try_from(n).expect("a bordered export fits u32 dimensions");
-    Rgb16Image::new(size(out_width), size(out_height), samples)
-        .expect("every row has a side, the image's row, and a side")
+    Rgb16Image::new(w, h, samples)
 }
 
 #[cfg(test)]
@@ -198,7 +208,7 @@ mod tests {
                 thickness,
                 "{w}x{h} at {permille}"
             );
-            let out = add_border(numbered(w, h), border);
+            let out = add_border(numbered(w, h), border).unwrap();
             assert_eq!(
                 (out.width(), out.height()),
                 (w + 2 * thickness, h + 2 * thickness),
@@ -218,7 +228,8 @@ mod tests {
                 width: width(100),
                 color,
             },
-        );
+        )
+        .unwrap();
         let t = 4;
         assert_eq!((out.width(), out.height()), (w + 2 * t, h + 2 * t));
         let fill = [18 * 257, 52 * 257, 86 * 257];

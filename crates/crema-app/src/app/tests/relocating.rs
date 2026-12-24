@@ -941,7 +941,7 @@ fn the_half_of_a_pair_that_was_trashed_is_not_replaced_by_a_copy() {
     fs::remove_file(&raw).unwrap();
     let half = TrashFailure {
         reason: "the JPEG stayed".into(),
-        partial: true,
+        rescan: true,
     };
     h.send(Message::Trashed(vec![(sent[0], Err(half))]));
     h.relocate(&mut keys);
@@ -963,7 +963,7 @@ fn a_photo_put_back_from_the_trash_or_never_moved_there_is_followed_again() {
             let sent = ask_to_trash(&mut h, "home/b.jpg");
             let stayed = TrashFailure {
                 reason: "there is no Trash".into(),
-                partial: false,
+                rescan: false,
             };
             let result = if put_back { Ok(()) } else { Err(stayed) };
             if put_back {
@@ -2066,7 +2066,7 @@ fn a_photo_that_took_a_name_and_could_not_go_to_the_trash_is_not_exchanged_for_t
     let sent = ask_to_trash(&mut h, "trip/IMG_1.jpg");
     let stayed = TrashFailure {
         reason: "there is no Trash".into(),
-        partial: false,
+        rescan: false,
     };
     h.send(Message::Trashed(vec![(sent[0], Err(stayed))]));
     h.relocate(&mut keys);

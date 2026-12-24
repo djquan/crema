@@ -6,7 +6,7 @@ The workflow follows Nitro, the Mac photo editor from Gentlemen Coders: cull in 
 
 **Status:** Crema is young, and no release exists yet. CI builds and tests it on Linux and macOS. Native app workflows have also been checked on macOS, including adding selected photos to albums by drag and drop. Linux desktop behavior still needs hands-on verification.
 
-Use Crema on a library whose originals, sidecars, and settings are backed up. Crema writes sidecar format version 2, which earlier builds treat as read-only for edits. [Production readiness](docs/production-readiness.md) lists the known limits, and [Sidecars](docs/sidecars.md) covers migrating existing sidecars.
+Use Crema on a library whose originals, sidecars, and settings are backed up. Crema writes edits in sidecar format version 3. Earlier builds may treat those edits as read-only. Metadata-only changes preserve the existing version, with a minimum of 2. [Production readiness](docs/production-readiness.md) lists the known limits, and [Sidecars](docs/sidecars.md) covers migrating existing sidecars.
 
 ## What it does
 
@@ -233,6 +233,7 @@ The workspace has seven crates:
 
 - **HEIC.** Crema shows the standard picture and ignores HDR gain maps and alpha. It refuses 4:2:2 and 4:4:4 pictures (many Canon `.hif` files), PQ and HLG HDR, AV1 or JPEG inside HEIF, and image sequences, and it says which one applies.
 - **iPhone ProRAW.** Apple tone-maps each frame, so Crema's develop can differ from Apple's preview.
+- **Large exports.** Crema checks the final dimensions including the border. If the estimated output buffers need more than 2 GiB, reduce the long edge or border. JPEG also limits each side to 65,535 pixels.
 - **Color.** Output is sRGB only. A P3 export is not available. A JPEG, PNG, or TIFF whose profile is not a matrix and curves is read as sRGB, so its colors can be wrong. So is an Adobe RGB file marked only in EXIF.
 - **Albums.** Membership is stored by absolute path. Crema [follows photos that move](docs/organization.md#albums-follow-photos-that-move) when the content proves which photo it is. It cannot follow a photo that another program rewrote on the way, one that is only kept online, or one over 2 GiB.
 - **Crashes.** Changes that could not be saved yet, such as to an unavailable drive, are kept and [recovered at the next start](docs/sidecars.md#recover-changes-after-a-crash). A slider, crop, or brush stroke still in progress is lost.

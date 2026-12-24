@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::SystemTime;
 
-use crema_core::{Asset, AssetId, AssetMeta, KeywordPath, Metadata, Query, arrange};
+use crema_core::{Asset, AssetId, AssetMeta, Flag, KeywordPath, Metadata, Query, Rating, arrange};
 use crema_io::FileStamp;
 use crema_library::Scanned;
 
@@ -33,6 +33,7 @@ fn stamp_of(meta: &AssetMeta) -> FileStamp {
 pub struct Library {
     assets: Vec<Asset>,
     meta: Metadata,
+    companions: HashMap<AssetId, FileStamp>,
     sidecar_mtimes: HashMap<AssetId, Option<SystemTime>>,
     revisions: HashMap<AssetId, u64>,
     next_revision: u64,
@@ -62,6 +63,7 @@ impl Library {
             if let Some(old) = self.meta.insert(id, scanned.meta) {
                 uncount(&mut self.keywords, &old.keywords);
             }
+            self.record_companion(id, scanned.companion);
             self.sidecar_mtimes.insert(id, sidecar_mtime);
             match self.by_id.get(&id) {
                 Some(&i) => self.assets[i] = scanned.asset,
@@ -73,17 +75,29 @@ impl Library {
         }
     }
 
-    /// The files of the asset with this id are now those of `asset`, which `meta` was read of.
-    /// What is known of its rating, keywords and edits stays.
-    pub fn moved(&mut self, asset: Asset, read: &AssetMeta) {
-        let id = asset.id();
+    /// Updates file locations and stamps without changing ratings, keywords or edits.
+    pub fn moved(&mut self, scanned: &Scanned) {
+        let id = scanned.asset.id();
         if let Some(&at) = self.by_id.get(&id) {
-            self.assets[at] = asset;
+            self.assets[at] = scanned.asset.clone();
+            self.record_companion(id, scanned.companion);
             self.revise(id);
         }
         if let Some(meta) = self.meta.get_mut(&id) {
-            (meta.modified, meta.size) = (read.modified, read.size);
+            (meta.modified, meta.size) = (scanned.meta.modified, scanned.meta.size);
         }
+    }
+
+    fn record_companion(&mut self, id: AssetId, stamp: Option<FileStamp>) {
+        if let Some(stamp) = stamp {
+            self.companions.insert(id, stamp);
+        } else {
+            self.companions.remove(&id);
+        }
+    }
+
+    pub fn companion(&self, id: AssetId) -> Option<FileStamp> {
+        self.companions.get(&id).copied()
     }
 
     pub fn remove(&mut self, ids: &[AssetId]) {
@@ -93,6 +107,7 @@ impl Library {
                 uncount(&mut self.keywords, &old.keywords);
             }
             self.revisions.remove(id);
+            self.companions.remove(id);
             self.sidecar_mtimes.remove(id);
         }
         let ids: HashSet<&AssetId> = ids.iter().collect();
@@ -188,6 +203,13 @@ impl Library {
         self.meta.get(&id).map(stamp_of)
     }
 
+    pub fn set_tags(&mut self, id: AssetId, tags: (Rating, Flag)) {
+        if let Some(meta) = self.meta.get_mut(&id) {
+            (meta.rating, meta.flag) = tags;
+            self.revise(id);
+        }
+    }
+
     pub fn meta_mut(&mut self, id: AssetId) -> Option<&mut AssetMeta> {
         if self.meta.contains_key(&id) {
             self.revise(id);
@@ -257,6 +279,7 @@ mod tests {
         let path = PathBuf::from("/p").join(name);
         Arrival {
             scanned: Scanned {
+                companion: None,
                 asset: group_into_assets([path]).remove(0),
                 meta: AssetMeta {
                     rating: Rating::UNRATED,

@@ -53,6 +53,7 @@ fn is_ns(resolved: &ResolveResult, namespace: &str) -> bool {
 pub fn descriptive(doc: &str) -> Descriptive {
     let mut out = Descriptive::default();
     let mut reader = NsReader::from_str(doc);
+    reader.config_mut().expand_empty_elements = true;
     let mut open: Option<(String, Vec<(bool, String)>)> = None;
     let mut item: Option<(bool, String)> = None;
     loop {
@@ -62,19 +63,26 @@ pub fn descriptive(doc: &str) -> Descriptive {
         let (dc, rdf) = (is_ns(&resolved, DC_NS), is_ns(&resolved, RDF_NS));
         match event {
             Event::Eof => return out,
-            Event::Start(e) | Event::Empty(e) if open.is_none() => {
+            Event::Start(e) if open.is_none() => {
                 if rdf && e.local_name().as_ref() == "Description" {
                     attributes(&reader, &e, &mut out);
                 }
                 let local = e.local_name();
                 if dc && PROPERTIES.contains(&local.as_ref()) {
                     open = Some((local.as_ref().to_owned(), Vec::new()));
+                    item = Some((true, String::new()));
                 }
             }
             Event::Start(e) if rdf && e.local_name().as_ref() == "li" => {
                 item = Some((is_default(&e), String::new()));
             }
+            Event::Start(_) => item = None,
             Event::Text(text) => {
+                if let Some((_, value)) = &mut item {
+                    value.push_str(&text.into_inner());
+                }
+            }
+            Event::CData(text) => {
                 if let Some((_, value)) = &mut item {
                     value.push_str(&text.into_inner());
                 }
@@ -87,13 +95,20 @@ pub fn descriptive(doc: &str) -> Descriptive {
             Event::End(e) => {
                 let local = e.local_name();
                 if rdf && local.as_ref() == "li" {
-                    if let (Some(done), Some((_, values))) = (item.take(), &mut open) {
+                    if let (Some(done), Some((_, values))) = (item.take(), &mut open)
+                        && !done.1.trim().is_empty()
+                    {
                         values.push(done);
                     }
                 } else if dc
                     && open.as_ref().is_some_and(|(p, _)| p == local.as_ref())
-                    && let Some((property, values)) = open.take()
+                    && let Some((property, mut values)) = open.take()
                 {
+                    if let Some(done) = item.take()
+                        && !done.1.trim().is_empty()
+                    {
+                        values.push(done);
+                    }
                     out.set(&property, values);
                 }
             }
@@ -163,6 +178,25 @@ mod tests {
   </rdf:Description>
  </rdf:RDF>
 </x:xmpmeta>"#;
+
+    #[test]
+    fn empty_fields_do_not_hide_later_values_or_cdata() {
+        let packet = ELEMENTS
+            .replace(
+                "<dc:title>",
+                "<dc:title/><dc:creator/><dc:rights/><dc:title>",
+            )
+            .replace("Lake &amp; sky", "<![CDATA[Lake & sky]]>");
+        assert_eq!(descriptive(&packet), descriptive(ELEMENTS));
+        let packet = ELEMENTS.replace(
+            "<dc:title>",
+            "<dc:title><![CDATA[Plain & direct]]></dc:title><dc:title>",
+        );
+        assert_eq!(
+            descriptive(&packet).title.as_deref(),
+            Some("Plain & direct")
+        );
+    }
 
     #[test]
     fn elements_read_with_x_default_first() {

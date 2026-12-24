@@ -24,7 +24,7 @@ use crate::log::{Log, Record};
 use crate::models::Recognition;
 use crate::pool::caught;
 use crate::recognition::Progress;
-use crate::sightings::{PhotoKey, PhotoKeys, Subject, places};
+use crate::sightings::{PhotoKey, PhotoKeys, Places, Subject};
 use crate::thumbs::{camera_file, camera_picture};
 
 /// Starts a new file whenever what is measured changes, so that old numbers are not mixed
@@ -33,7 +33,7 @@ const MAGIC: &[u8; 16] = b"crema measures02";
 
 /// Where faces and animals were seen, by photo.
 #[derive(Default)]
-pub struct Faces(HashMap<PhotoKey, Vec<Rect>>);
+pub struct Faces(Vec<Places>);
 
 impl Faces {
     /// Reads what recognition has found so far for the subjects that are on, without
@@ -42,13 +42,28 @@ impl Faces {
     pub fn read(sightings: &Path, wanted: &Recognition) -> Faces {
         let people = wanted.people.map(Subject::People);
         let pets = wanted.pets.then_some(Subject::Pets);
-        let mut all: HashMap<PhotoKey, Vec<Rect>> = HashMap::new();
-        for subject in people.into_iter().chain(pets) {
-            for (key, rects) in places(sightings, subject) {
-                all.entry(key).or_default().extend(rects);
-            }
+        Faces(
+            people
+                .into_iter()
+                .chain(pets)
+                .map(|subject| Places::open(sightings, subject))
+                .collect(),
+        )
+    }
+
+    /// Includes any new complete sightings since the previous update.
+    pub fn refresh(&mut self) {
+        for places in &mut self.0 {
+            places.refresh();
         }
-        Faces(all)
+    }
+
+    fn regions(&self, key: PhotoKey) -> Vec<Region> {
+        self.0
+            .iter()
+            .flat_map(|places| places.get(key))
+            .filter_map(region)
+            .collect()
     }
 }
 
@@ -62,6 +77,7 @@ pub struct Burst {
 
 pub struct Culler {
     keys: PhotoKeys,
+    measuring: bool,
     log: Log,
     measures: HashMap<PhotoKey, Measure>,
 }
@@ -77,6 +93,7 @@ impl Culler {
         })?;
         Ok(Culler {
             keys: PhotoKeys::open(dir)?,
+            measuring: false,
             log,
             measures,
         })
@@ -92,6 +109,21 @@ impl Culler {
         cancel: &AtomicBool,
         progress: impl FnMut(Progress),
     ) -> io::Result<Progress> {
+        if self.measuring {
+            self.keys.start_pass();
+        }
+        self.measure_chunk(photos, workers, cancel, progress)
+    }
+
+    /// Adds the next chunk to the current pass. A newly opened culler starts empty.
+    pub fn measure_chunk(
+        &mut self,
+        photos: &[Asset],
+        workers: usize,
+        cancel: &AtomicBool,
+        progress: impl FnMut(Progress),
+    ) -> io::Result<Progress> {
+        self.measuring = true;
         self.measure_by(measure_photo, photos, workers, cancel, progress)
     }
 
@@ -116,10 +148,14 @@ impl Culler {
             }
             let read = camera_file(photo).path();
             // Faces are kept by the photo itself, which is not the file read here for a pair.
-            if read != photo.primary().path() {
-                let _ = self.keys.key(photo.primary().path());
-            }
-            match self.keys.key(read) {
+            let key = self.keys.key(photo.primary().path()).and_then(|primary| {
+                if read == photo.primary().path() {
+                    Ok(primary)
+                } else {
+                    self.keys.key(read)
+                }
+            });
+            match key {
                 Err(_) => {
                     at.failed += 1;
                     at.done += 1;
@@ -140,17 +176,26 @@ impl Culler {
                             wanted.get(next.fetch_add(1, Ordering::Relaxed))
                     {
                         let measured = caught(|| look(photo));
-                        if sender.send((key, measured.ok().flatten())).is_err() {
+                        if sender.send((key, photo, measured.ok().flatten())).is_err() {
                             break;
                         }
                     }
                 });
             }
             drop(sender);
-            for (key, measured) in receiver {
-                match measured {
-                    Some(measure) => self.insert(key, measure)?,
-                    None => at.failed += 1,
+            for (key, photo, measured) in receiver {
+                let same = |file: &crema_core::File| {
+                    self.keys
+                        .checked(file.path())
+                        .is_some_and(|key| self.keys.unchanged(file.path()) == Some(key))
+                };
+                if let Some(measure) = measured
+                    && photo.files().all(same)
+                {
+                    self.insert(key, measure)?;
+                } else {
+                    self.keys.invalidate(photo.primary().path());
+                    at.failed += 1;
                 }
                 at.done += 1;
                 progress(at);
@@ -168,28 +213,31 @@ impl Culler {
     /// The bursts among `photos`, from what is measured of them. A photo not measured, with
     /// no capture time, or without a look-alike shot close to it is in none.
     pub fn bursts(&self, photos: &[Asset], faces: &Faces) -> Vec<Burst> {
-        let known: Vec<(usize, &Measure)> = photos
+        let current = |path: &Path| {
+            if self.measuring {
+                self.keys.checked(path)
+            } else {
+                self.keys.unchanged(path)
+            }
+        };
+        let known: Vec<_> = photos
             .iter()
             .enumerate()
             .filter_map(|(at, photo)| {
-                let key = self.keys.known(camera_file(photo).path())?;
-                Some((at, self.measures.get(&key)?))
+                let primary = current(photo.primary().path())?;
+                let key = match photo {
+                    Asset::Single { .. } => primary,
+                    Asset::Pair { jpeg, .. } => current(jpeg.path())?,
+                };
+                Some((at, self.measures.get(&key)?, primary))
             })
             .collect();
-        let measures: Vec<&Measure> = known.iter().map(|&(_, measure)| measure).collect();
+        let measures: Vec<&Measure> = known.iter().map(|&(_, measure, _)| measure).collect();
         cull::bursts(&measures)
             .into_iter()
             .map(|group| {
-                let regions: Vec<Vec<Region>> = group
-                    .iter()
-                    .map(|&at| {
-                        self.keys
-                            .known(photos[known[at].0].primary().path())
-                            .and_then(|key| faces.0.get(&key))
-                            .map(|rects| rects.iter().filter_map(region).collect())
-                            .unwrap_or_default()
-                    })
-                    .collect();
+                let regions: Vec<Vec<Region>> =
+                    group.iter().map(|&at| faces.regions(known[at].2)).collect();
                 let contenders: Vec<Contender> = group
                     .iter()
                     .zip(&regions)

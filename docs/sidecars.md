@@ -109,7 +109,7 @@ Crema refuses to guess. To retain those edits, close Crema and assign the sideca
 1. Back up the sidecar.
 2. Identify the original image the edits were made for.
 3. Rename `STEM.xmp` to that image's complete filename plus `.xmp`. For example, assign edits made for `A.ORF` to `A.ORF.xmp`.
-4. Reopen the folder. The next changed write records the owner and upgrades the sidecar to version 2.
+4. Reopen the folder. The next changed write records the owner. Writing edits sets version 3. A metadata-only write keeps the existing version or raises it to 2 if needed.
 
 A stem sidecar whose source name does not match the image is refused. A full filename sidecar is an explicit ownership assignment.
 

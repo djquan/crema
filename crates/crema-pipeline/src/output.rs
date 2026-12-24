@@ -182,10 +182,26 @@ pub fn rgba8(image: &LinearImage, mark_clipping: bool) -> Encoded<u8> {
     )
 }
 
+fn quantize16(v: f32) -> u16 {
+    (v * 65535.0 + 0.5) as u16
+}
+
+pub fn pixels16(image: &LinearImage) -> Vec<u16> {
+    let transfer = transfer(image.referred);
+    let mut samples = vec![0; image.pixels.len() * 3];
+    samples
+        .par_chunks_exact_mut(3)
+        .zip(&image.pixels)
+        .for_each(|(out, pixel)| {
+            out.copy_from_slice(&pixel.map(|v| quantize16(transfer.sample(v)[0])));
+        });
+    samples
+}
+
 pub fn rgb16(image: &LinearImage) -> Encoded<u16> {
     finish::<u16, 3>(
         image,
-        |v| (v * 65535.0 + 0.5) as u16,
+        quantize16,
         |q| ((u32::from(q) * 255 + 32767) / 65535) as usize,
         0,
         |_, _| {},

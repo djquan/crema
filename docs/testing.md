@@ -35,7 +35,7 @@ The script copies named files from `~/Pictures/Photos`, or from the folder in `C
 cargo test --workspace
 ```
 
-Four tests are ignored by default. Two measure render or Auto timing, and two compare partial and whole-file reads across a library. Locate them with `rg -n '#\[ignore' crates` before running the relevant test explicitly.
+Five tests are ignored by default. Two measure render or Auto timing, two compare partial and whole-file reads across a library, and one compares subject masks with the full model. Locate them with `rg -n '#\[ignore' crates` before running the relevant test explicitly.
 
 ## What CI runs
 

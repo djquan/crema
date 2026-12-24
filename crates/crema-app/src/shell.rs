@@ -585,21 +585,32 @@ impl Shell {
                 }))
             }),
             Effect::FindArea {
+                request,
                 of,
                 session,
                 source,
                 edits,
             } => {
-                self.finder.find(session, Search { of, source, edits });
+                self.finder.find(
+                    session,
+                    Search {
+                        request,
+                        of,
+                        source,
+                        edits,
+                    },
+                );
                 Task::none()
             }
             Effect::SampleWhite {
+                request,
                 session,
                 source,
                 edits,
                 point,
             } => background("sampling white balance", move || {
                 Some(Event::App(Message::Sampled {
+                    request,
                     session,
                     white_balance: disk::sample_white(&source, &edits, point),
                 }))
@@ -616,7 +627,7 @@ impl Shell {
                     let ran = panic::catch_unwind(AssertUnwindSafe(|| {
                         export_batch(&items, &settings, &cancel, |index, result| {
                             let result = result.map_err(|reason| {
-                                failure_text(&items[index].source, &settings.folder, &reason)
+                                failure_text(items[index].source(), &settings.folder, &reason)
                             });
                             let _ = tx.unbounded_send(Message::Exported { batch, result });
                         })
@@ -758,7 +769,7 @@ pub(crate) fn trash_end(
                     id,
                     Err(disk::TrashFailure {
                         reason: reason.clone(),
-                        partial: true,
+                        rescan: true,
                     }),
                 )
             })

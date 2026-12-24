@@ -1230,7 +1230,7 @@ fn a_photo_that_was_rewritten_or_that_moved_can_go_to_the_trash() {
     h.relocate(&mut keys);
     for name in ["a.jpg", "moved.jpg", "c.jpg"] {
         let photo = doomed(&mut h, name);
-        assert!(!disk::not_as_shown(&photo.asset, photo.file), "{name}");
+        assert!(disk::can_trash(&photo), "{name}");
         h.send(Message::Trashed(vec![(photo.id, Ok(()))]));
     }
 }
@@ -1480,5 +1480,66 @@ fn an_album_photo_whose_folder_is_a_link_by_now_can_go_to_the_trash() {
     h.send(Message::WindowFocused);
     h.relocate(&mut keys);
     let doomed = doomed(&mut h, "P8020007.JPG");
-    assert!(!disk::not_as_shown(&doomed.asset, doomed.file));
+    assert!(disk::can_trash(&doomed));
+}
+
+#[path = "../../../../crema-io/tests/common/dng.rs"]
+mod dng;
+
+#[test]
+fn a_changed_missing_or_split_pair_stays_whole_and_refreshes() {
+    for change in ["changed", "missing", "split"] {
+        let dir = TempDir::new(change);
+        let raw = dir.path().join("a.dng");
+        let jpeg = dir.path().join("a.jpg");
+        let stem = dir.path().join("a.xmp");
+        fs::write(&raw, dng::with_preview(dng::Photometric::Linear, 1)).unwrap();
+        image::RgbImage::new(8, 8).save(&jpeg).unwrap();
+        let asset = crate::testing::asset_at(&raw);
+        xmp::write(
+            &asset,
+            &SidecarChange {
+                rating: Rating::new(4),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut h = Harness::open(dir);
+        let photo = doomed(&mut h, "a.dng");
+        assert!(disk::can_trash(&photo));
+        match change {
+            "changed" => image::RgbImage::new(64, 48).save(&jpeg).unwrap(),
+            "missing" => fs::rename(&jpeg, h.path("away.jpg")).unwrap(),
+            "split" => fs::copy(&stem, h.path("a.jpg.xmp")).map(drop).unwrap(),
+            _ => unreachable!(),
+        }
+        let snapshot = || {
+            fs::read_dir(raw.parent().unwrap())
+                .unwrap()
+                .map(|entry| {
+                    let path = entry.unwrap().path();
+                    let data = fs::read(&path).unwrap();
+                    (path, data)
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let before = snapshot();
+        let results = disk::trash(vec![photo]);
+        assert!(results[0].1.as_ref().unwrap_err().rescan, "{change}");
+        h.send(Message::Trashed(results));
+        assert_eq!(snapshot(), before, "{change}");
+        assert_eq!(h.names().len(), if change == "changed" { 1 } else { 2 });
+    }
+}
+
+#[test]
+fn a_link_to_the_same_folder_does_not_block_a_move() {
+    let mut h = Harness::generated(&["a.jpg"]);
+    let photo = doomed(&mut h, "a.jpg");
+    let dir = TempDir::new("link");
+    let moved = dir.path().join("moved");
+    let folder = h.dir.path().to_path_buf();
+    fs::rename(&folder, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &folder).unwrap();
+    assert!(disk::can_trash(&photo));
 }

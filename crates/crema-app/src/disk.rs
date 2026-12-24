@@ -176,7 +176,9 @@ struct Upright {
 }
 
 fn decode_upright(path: &Path, extent: Extent, lens: LensCorrection) -> Result<Upright, String> {
-    let decoded = decode_lens(path, extent, lens).map_err(|e| e.to_string())?;
+    let decoded = decode_lens(path, extent, lens)
+        .and_then(|decoded| decoded.complete(path))
+        .map_err(|e| e.to_string())?;
     let orientation = decoded.exif.orientation;
     let (w, h) = decoded
         .exif
@@ -375,17 +377,20 @@ pub fn reveal(paths: &[PathBuf]) -> Result<(), String> {
     }
 }
 
-/// The asset's sidecars, then its files: everything that goes to the trash together, in the
-/// order it goes. An old `STEM.xmp` from an earlier Crema is the asset's alone whenever it
-/// has one, and goes too, migrated or not, so a later file of that stem never reads it. So
-/// does Camera Raw's `STEM.acr`.
-pub fn trash_paths(asset: &Asset) -> Vec<PathBuf> {
-    iter::once(asset.sidecar_path())
-        .chain(asset.old_sidecar_path())
-        .chain(asset.camera_raw_path())
-        .filter(|sidecar| sidecar.is_file())
-        .chain(asset.files().map(|f| f.path().to_path_buf()))
-        .collect()
+/// The sidecars that belong to this asset go first, so they cannot be left behind
+/// for a later picture with the same name.
+pub fn trash_paths(asset: &Asset) -> Result<Vec<PathBuf>, String> {
+    let mut paths = xmp::owned_sidecars(asset).map_err(|error| error.to_string())?;
+    if let Some(acr) = asset.camera_raw_path() {
+        match fs::metadata(&acr) {
+            Ok(meta) if meta.is_file() => paths.push(acr),
+            Ok(_) => return Err(format!("{} is not a regular file", acr.display())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("{}: {error}", acr.display())),
+        }
+    }
+    paths.extend(asset.files().map(|file| file.path().to_path_buf()));
+    Ok(paths)
 }
 
 /// Why an asset did not go to the trash whole.
@@ -393,55 +398,94 @@ pub fn trash_paths(asset: &Asset) -> Vec<PathBuf> {
 pub struct TrashFailure {
     /// The file that stayed, and why.
     pub reason: String,
-    /// Some of its files went before one failed, so the folder no longer matches the grid.
-    pub partial: bool,
+    /// A partial move or a failed preflight means the folder may differ from the grid.
+    pub rescan: bool,
 }
 
-/// Moves each asset's files and sidecar to the trash. Nothing of an asset moves when one of
-/// its files is locked or when it is [`not_as_shown`]. The sidecar goes first, so a picture
-/// never leaves while its sidecar stays behind as an orphan that a later file of the same name
-/// would pick up.
+/// Resolves one folder per bounded group, then checks each member just before moving it.
 pub fn trash(photos: Vec<Doomed>) -> Vec<(AssetId, Result<(), TrashFailure>)> {
+    const GROUP: usize = 64;
     let context = trash_context();
-    photos
-        .into_iter()
-        .map(|Doomed { id, asset, file }| {
-            let result = if not_as_shown(&asset, file) {
-                let photo = asset.primary().path().display();
-                Err(TrashFailure {
-                    reason: format!("{photo} changed on disk meanwhile"),
-                    partial: false,
-                })
-            } else {
-                trash_one(&context, &trash_paths(&asset))
-            };
-            (id, result)
-        })
-        .collect()
+    let mut folders = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for (index, photo) in photos.iter().enumerate() {
+        let dir = photo
+            .asset
+            .primary()
+            .path()
+            .parent()
+            .unwrap_or(Path::new(""));
+        folders.entry(dir).or_default().push((index, photo));
+    }
+    let mut results = Vec::with_capacity(photos.len());
+    for (dir, folder) in folders {
+        for group in folder.chunks(GROUP) {
+            let listed = crema_library::assets_in(dir).map(|assets| {
+                assets
+                    .into_iter()
+                    .map(|asset| (asset.primary().name().to_owned(), asset))
+                    .collect::<HashMap<_, _>>()
+            });
+            for &(index, photo) in group {
+                let primary = photo.asset.primary();
+                let paths = match &listed {
+                    Ok(assets) => preflight(photo, assets.get(primary.name())),
+                    Err(error) => Err(format!("{}: {error}", primary.path().display())),
+                };
+                let result = paths
+                    .map_err(|reason| TrashFailure {
+                        reason,
+                        rescan: true,
+                    })
+                    .and_then(|paths| trash_one(&context, &paths));
+                results.push((index, (photo.id, result)));
+            }
+        }
+    }
+    results.sort_unstable_by_key(|&(index, _)| index);
+    results.into_iter().map(|(_, result)| result).collect()
 }
 
-/// Whether `asset`, which was shown as `file`, is another photo by now, or has a file that
-/// joined it and that nobody saw.
-pub(crate) fn not_as_shown(asset: &Asset, file: FileStamp) -> bool {
-    let photo = asset.primary().path();
-    // By name, as the folder may be reached another way by now.
-    let shown = |now: &crema_core::File| asset.files().any(|file| file.name() == now.name());
-    FileStamp::read(photo).is_ok_and(|now| now != file)
-        || crema_library::asset_of(photo)
-            .is_ok_and(|now| now.is_some_and(|now| !now.files().all(shown)))
+fn preflight(photo: &Doomed, current: Option<&Asset>) -> Result<Vec<PathBuf>, String> {
+    let changed = |path: &Path| format!("{} changed on disk meanwhile", path.display());
+    let primary = photo.asset.primary().path();
+    let current = current.ok_or_else(|| changed(primary))?;
+    // Compare names because the same folder may now be reached through a link.
+    if !current
+        .files()
+        .map(|f| f.name())
+        .eq(photo.asset.files().map(|f| f.name()))
+    {
+        return Err(changed(primary));
+    }
+    let paths = trash_paths(current).map_err(|why| format!("{}: {why}", primary.display()))?;
+    for (file, expected) in current.files().zip([Some(photo.file), photo.companion]) {
+        let path = file.path();
+        let stamp =
+            FileStamp::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        if Some(stamp) != expected {
+            return Err(changed(path));
+        }
+    }
+    Ok(paths)
+}
+
+#[cfg(test)]
+pub(crate) fn can_trash(photo: &Doomed) -> bool {
+    crema_library::asset_of(photo.asset.primary().path())
+        .is_ok_and(|asset| preflight(photo, asset.as_ref()).is_ok())
 }
 
 fn trash_one(context: &trash::TrashContext, paths: &[PathBuf]) -> Result<(), TrashFailure> {
     if let Some(path) = paths.iter().find(|p| locked(p)) {
         return Err(TrashFailure {
             reason: format!("{} is locked", path.display()),
-            partial: false,
+            rescan: false,
         });
     }
     for (moved, path) in paths.iter().enumerate() {
         context.delete(path).map_err(|e| TrashFailure {
             reason: format!("{}: {e}", path.display()),
-            partial: moved > 0,
+            rescan: moved > 0,
         })?;
     }
     Ok(())
@@ -551,7 +595,7 @@ mod tests {
         let sidecar = dir.copy("P8050110.xmp");
         let asset = asset_at(&raw);
         assert!(matches!(asset, Asset::Pair { .. }));
-        let paths = trash_paths(&asset);
+        let paths = trash_paths(&asset).unwrap();
         assert_eq!(paths[0], sidecar, "the sidecar goes first");
         let mut files = paths[1..].to_vec();
         files.sort();
@@ -568,7 +612,7 @@ mod tests {
         let sidecar = dir.copy("P8050110.xmp");
         let acr = dir.path().join("P8050110.acr");
         fs::write(&acr, b"camera raw").unwrap();
-        let mut paths = trash_paths(&asset_at(&raw));
+        let mut paths = trash_paths(&asset_at(&raw)).unwrap();
         paths.sort();
         let mut expected = vec![raw, jpeg, sidecar, acr];
         expected.sort();
@@ -586,7 +630,7 @@ mod tests {
         let asset = asset_at(&file);
         assert_eq!(asset.old_sidecar_path().as_deref(), Some(old.as_path()));
         assert_eq!(
-            trash_paths(&asset),
+            trash_paths(&asset).unwrap(),
             [old.clone(), file.clone()],
             "no orphan left"
         );
@@ -594,7 +638,7 @@ mod tests {
         let current = asset.sidecar_path();
         fs::write(&current, OLD_SIDECAR).unwrap();
         assert_eq!(
-            trash_paths(&asset),
+            trash_paths(&asset).unwrap(),
             [current, old, file],
             "once migrated, the old file it was seeded from goes too"
         );
@@ -617,7 +661,7 @@ mod tests {
             },
         )
         .unwrap();
-        for path in trash_paths(&asset) {
+        for path in trash_paths(&asset).unwrap() {
             fs::remove_file(path).unwrap();
         }
         let raw = dir.path().join("A.ORF");
@@ -635,7 +679,7 @@ mod tests {
     fn a_single_without_a_sidecar_trashes_just_its_file() {
         let dir = TempDir::new("trash-single");
         let file = dir.copy("IMG_4002.JPG");
-        assert_eq!(trash_paths(&asset_at(&file)), vec![file]);
+        assert_eq!(trash_paths(&asset_at(&file)).unwrap(), vec![file]);
     }
 
     /// A sidecar locked in Finder keeps its whole asset out of the trash and is named as
@@ -644,9 +688,11 @@ mod tests {
     #[test]
     fn a_locked_sidecar_keeps_the_whole_asset_and_is_named() {
         let dir = TempDir::new("trash-locked");
-        let raw = dir.copy("P8050110.ORF");
-        let jpeg = dir.copy("P8050110.JPG");
-        let sidecar = dir.copy("P8050110.xmp");
+        let jpeg = dir.path().join("locked.jpg");
+        RgbImage::new(8, 8).save(&jpeg).unwrap();
+        let asset = asset_at(&jpeg);
+        let sidecar = asset.sidecar_path();
+        fs::write(&sidecar, OLD_SIDECAR).unwrap();
         let chflags = |flag: &str| {
             let status = std::process::Command::new("chflags")
                 .arg(flag)
@@ -656,8 +702,12 @@ mod tests {
             assert!(status.success());
         };
         chflags("uchg");
-        let asset = asset_at(&raw);
-        let results = trash(vec![(asset.id(), asset.clone())]);
+        let results = trash(vec![Doomed {
+            id: asset.id(),
+            file: file_of(&asset),
+            companion: None,
+            asset: asset.clone(),
+        }]);
         chflags("nouchg");
         assert_eq!(
             results,
@@ -665,11 +715,11 @@ mod tests {
                 asset.id(),
                 Err(TrashFailure {
                     reason: format!("{} is locked", sidecar.display()),
-                    partial: false,
+                    rescan: false,
                 })
             )]
         );
-        for path in [&raw, &jpeg, &sidecar] {
+        for path in [&jpeg, &sidecar] {
             assert!(path.exists(), "{} stays", path.display());
         }
     }
@@ -697,6 +747,34 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_truncated_jpeg_is_refused_by_name_in_the_viewer_and_at_full_zoom() {
+        let dir = TempDir::new("truncated");
+        let path = dir.path().join("cut.jpg");
+        RgbImage::from_pixel(128, 128, image::Rgb([40, 60, 90]))
+            .save(&path)
+            .unwrap();
+        let mut bytes = fs::read(&path).unwrap();
+        bytes.truncate(bytes.len() - 2);
+        fs::write(&path, bytes).unwrap();
+        let rect = Window {
+            x: 0,
+            y: 0,
+            width: 40,
+            height: 40,
+        };
+        for error in [
+            decode_pyramid(&path, HELD_PIXELS, LensCorrection::On).err(),
+            decode_detail(&path, rect, LensCorrection::On).err(),
+        ] {
+            let message = error.unwrap();
+            assert!(
+                message.contains("cut.jpg") && message.contains("ends before"),
+                "{message}"
+            );
+        }
     }
 
     #[test]
@@ -851,5 +929,52 @@ mod tests {
         fs::create_dir_all(&services).unwrap();
         fs::write(services.join("org.freedesktop.portal.Desktop.service"), b"").unwrap();
         assert!(found());
+    }
+
+    #[test]
+    fn a_missing_primary_blocks_the_move() {
+        let dir = TempDir::new("missing");
+        let path = dir.path().join("a.jpg");
+        RgbImage::new(8, 8).save(&path).unwrap();
+        let asset = asset_at(&path);
+        let file = file_of(&asset);
+        fs::rename(path, dir.path().join("away.jpg")).unwrap();
+        let result = trash(vec![Doomed {
+            id: asset.id(),
+            asset,
+            file,
+            companion: None,
+        }]);
+        assert!(result[0].1.as_ref().unwrap_err().rescan);
+    }
+
+    #[test]
+    fn the_trash_list_excludes_another_photos_edits() {
+        let dir = TempDir::new("wrong-owner");
+        let path = dir.path().join("a.jpg");
+        RgbImage::new(8, 8).save(&path).unwrap();
+        let old = dir.path().join("a.xmp");
+        fs::write(&old,r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:crema="https://crema.photo/ns/1.0/" crema:Version="2" crema:SourceFile="name:a.orf"/></rdf:RDF>"#).unwrap();
+        let asset = asset_at(&path);
+        assert!(matches!(
+            xmp::read(&asset),
+            Err(xmp::XmpError::SourceMismatch(_))
+        ));
+        assert!(!trash_paths(&asset).unwrap().contains(&old));
+        let full = asset.sidecar_path();
+        fs::copy(&old, &full).unwrap();
+        assert_eq!(trash_paths(&asset).unwrap(), [full.clone(), path.clone()]);
+        let before = fs::read(&full).unwrap();
+        fs::write(&old, b"<x:xmpmeta").unwrap();
+        let result = trash(vec![Doomed {
+            id: asset.id(),
+            file: file_of(&asset),
+            companion: None,
+            asset,
+        }]);
+        assert!(result[0].1.as_ref().unwrap_err().rescan);
+        assert_eq!(fs::read(&full).unwrap(), before);
+        assert_eq!(fs::read(&old).unwrap(), b"<x:xmpmeta");
+        assert!(path.is_file());
     }
 }

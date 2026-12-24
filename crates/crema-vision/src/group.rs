@@ -116,28 +116,117 @@ struct Cluster {
     sum: Vec<f32>,
 }
 
+type Neighbour = (f32, usize);
+
+fn closest(a: &Neighbour, b: &Neighbour) -> std::cmp::Ordering {
+    b.0.total_cmp(&a.0).then(a.1.cmp(&b.1))
+}
+
+struct Face<'a> {
+    values: &'a [i8],
+    scale: f32,
+    at: usize,
+    near: Vec<Neighbour>,
+}
+
+impl Face<'_> {
+    fn consider(&mut self, candidate: Neighbour) {
+        if self.near.len() == NEIGHBOURS {
+            if !closest(&candidate, &self.near[NEIGHBOURS - 1]).is_lt() {
+                return;
+            }
+            self.near.pop();
+        }
+        let at = self
+            .near
+            .partition_point(|item| closest(item, &candidate).is_lt());
+        self.near.insert(at, candidate);
+    }
+
+    fn compare(&mut self, others: &mut [Face<'_>], limit: f32) {
+        for other in others {
+            if self.values.len() != other.values.len() {
+                continue;
+            }
+            let product = dot(self.values, other.values) as f32;
+            // Rounding can put the two directions on different sides of the limit.
+            let forward = product * self.scale * other.scale;
+            let reverse = product * other.scale * self.scale;
+            if forward >= limit {
+                self.consider((forward, other.at));
+            }
+            if reverse >= limit {
+                other.consider((reverse, self.at));
+            }
+        }
+    }
+}
+
+// Each worker owns one row of blocks. It merges the opposite ends of its
+// comparisons once per block, keeping the lock out of the inner loop.
+const BLOCK: usize = 128;
+
+fn nearest<'a>(
+    strangers: &[usize],
+    seen: &[&'a Embedding],
+    scales: &[f32],
+    limit: f32,
+) -> Vec<Face<'a>> {
+    use std::sync::Mutex;
+    let block = |n: usize| {
+        let start = n * BLOCK;
+        (start..(start + BLOCK).min(strangers.len()))
+            .map(|at| Face {
+                values: seen[strangers[at]].values(),
+                scale: scales[at],
+                at,
+                near: Vec::new(),
+            })
+            .collect::<Vec<_>>()
+    };
+    let blocks: Vec<_> = (0..strangers.len().div_ceil(BLOCK))
+        .map(|i| Mutex::new(block(i)))
+        .collect();
+    let merge = |i: usize, local: Vec<Face<'a>>| {
+        let mut saved = blocks[i].lock().unwrap();
+        for (face, found) in saved.iter_mut().zip(local) {
+            for pair in found.near {
+                face.consider(pair);
+            }
+        }
+    };
+    (0..blocks.len()).into_par_iter().for_each(|i| {
+        let mut row = block(i);
+        for j in 0..row.len() {
+            let (before, rest) = row.split_at_mut(j);
+            rest[0].compare(before, limit);
+        }
+        for j in i + 1..blocks.len() {
+            let mut other = block(j);
+            for face in &mut row {
+                face.compare(&mut other, limit);
+            }
+            merge(j, other);
+        }
+        merge(i, row);
+    });
+    blocks
+        .into_iter()
+        .flat_map(|block| block.into_inner().unwrap())
+        .collect()
+}
+
 /// Joins the closest first, as long as the two groups are alike on average, so one blurred
 /// face between two people does not chain them together.
 fn join(strangers: &[usize], seen: &[&Embedding], limit: f32) -> Vec<Vec<usize>> {
     let scales: Vec<f32> = strangers.iter().map(|&i| seen[i].scale()).collect();
-    let mut pairs: Vec<(f32, usize, usize)> = (0..strangers.len())
-        .into_par_iter()
-        .flat_map_iter(|a| {
-            let one = seen[strangers[a]].values();
-            let mut near: Vec<(f32, usize)> = (0..strangers.len())
-                .filter(|&b| b != a)
-                .filter_map(|b| {
-                    let other = seen[strangers[b]].values();
-                    if one.len() != other.len() {
-                        return None;
-                    }
-                    let likeness = dot(one, other) as f32 * scales[a] * scales[b];
-                    (likeness >= limit).then_some((likeness, b))
-                })
-                .collect();
-            near.sort_by(|x, y| y.0.total_cmp(&x.0).then(x.1.cmp(&y.1)));
-            near.truncate(NEIGHBOURS);
-            near.into_iter()
+    let mut faces = nearest(strangers, seen, &scales, limit);
+    let mut pairs: Vec<_> = faces
+        .iter_mut()
+        .flat_map(|face| {
+            let a = face.at;
+            face.near
+                .drain(..)
                 .map(move |(likeness, b)| (likeness, a.min(b), a.max(b)))
         })
         .collect();
@@ -146,14 +235,14 @@ fn join(strangers: &[usize], seen: &[&Embedding], limit: f32) -> Vec<Vec<usize>>
 
     let mut clusters: Vec<Option<Cluster>> = strangers
         .iter()
-        .zip(&scales)
-        .map(|(&i, scale)| {
+        .zip(faces)
+        .map(|(&i, face)| {
             Some(Cluster {
                 members: vec![i],
-                sum: seen[i]
-                    .values()
+                sum: face
+                    .values
                     .iter()
-                    .map(|&v| f32::from(v) * scale)
+                    .map(|&v| f32::from(v) * face.scale)
                     .collect(),
             })
         })
@@ -226,6 +315,47 @@ mod tests {
 
     fn grouped(seen: &[Embedding], known: &[Known]) -> Grouping {
         group(&seen.iter().collect::<Vec<_>>(), known, LIMITS)
+    }
+
+    #[test]
+    fn each_face_keeps_the_same_neighbours_as_a_full_search_in_its_own_direction() {
+        let vectors: Vec<_> = (0..BLOCK * 2 + 17)
+            .map(|i| {
+                if i % 7 == 0 {
+                    return Embedding::new(&[1.0, 0.2]).unwrap();
+                }
+                let angle = (i % 139) as f32 * 0.13;
+                toward(&[
+                    (0, angle.sin()),
+                    (1, angle.cos()),
+                    (2, (i % 17) as f32 / 19.0),
+                ])
+            })
+            .collect();
+        let seen: Vec<_> = vectors.iter().collect();
+        let strangers: Vec<_> = (0..seen.len()).filter(|i| i % 13 != 1).collect();
+        let scales: Vec<_> = strangers.iter().map(|&i| seen[i].scale()).collect();
+        for limit in [0.45, 0.999, -0.5] {
+            let found = nearest(&strangers, &seen, &scales, limit);
+            for (a, face) in found.iter().enumerate() {
+                let one = seen[strangers[a]];
+                let mut all: Vec<_> = strangers
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(b, &i)| {
+                        let other = seen[i];
+                        if a == b || one.len() != other.len() {
+                            return None;
+                        }
+                        let score = one.similarity(other);
+                        (score >= limit).then_some((score, b))
+                    })
+                    .collect();
+                all.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+                all.truncate(NEIGHBOURS);
+                assert_eq!(face.near, all, "sighting {a}, limit {limit}");
+            }
+        }
     }
 
     #[test]

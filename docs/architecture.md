@@ -52,7 +52,7 @@ Decoders run on files nobody checked, on threads the user is waiting on. Three l
 
 - `contain` turns a panic inside a decoder into a `DecodeError` naming the file.
 - `tiff_damage` and `heic::plan` read a file's structure before a decoder trusts it.
-- `GATE` is a byte budget shared by all decodes, so several large pictures cannot run at once.
+- `GATE` shares 2 GiB between decodes and export rendering and encoding. A job priced above the budget runs alone. A separate 256 MiB budget limits JPEG and HEIC input buffers while workers read headers and wait to decode. An input larger than this allowance reads alone. Workers acquire the input reservation first and release the decode reservation before taking an export reservation.
 
 The HEIC path shows why the third layer needs the second. A file's boxes can claim any size, so `sps.rs` reads the size from the HEVC parameter sets, which is what the decoder really allocates. An early version priced the claimed size, and a 146 KB file reached 8 GB.
 
@@ -170,7 +170,7 @@ A name points at places in photos, not at a model's numbers. Switching models, o
 
 Whether two frames belong to one burst, and which is sharpest, depends on the other frames. So `crema-library` keeps only what is true of one photo alone: when it was taken and by which camera, a small sketch of how it looks, and a 24 by 24 grid of how sharp each cell is. They are keyed by the photo's content like sightings are, and kept in their own append-only log under `cache/cull`, apart from the recognizer's logs because two writers must not share a file. A rename or a move keeps them, a changed file is measured again, and deleting them loses nothing.
 
-`crema_core::cull` turns those numbers into bursts and a ranking with no I/O, in time linear in the number of photos. The culler thread in `crema-app` measures in chunks, and after each chunk it groups what is known and tells the reducer, so bursts appear while a pass runs. A pass belongs to the page that asked for it: leaving the page stops it, and `turn` numbers hide what an older pass still says. Faces come from the People & Pets sightings, read without opening them for writing, so culling never starts a recognition run and works with the models off.
+`crema_core::cull` sorts the measured photos by capture time, groups them into bursts and ranks each burst without I/O. The culler thread in `crema-app` measures in chunks. At intervals and once at the end, it reports bursts from the photos validated in the current pass. It reads only newly completed sightings on each update unless the log was replaced or shortened. A pass belongs to the page that asked for it: leaving the page stops it, and `turn` numbers hide what an older pass still says. Faces come from the People & Pets sightings, read without opening them for writing, so culling never starts a recognition run and works with the models off.
 
 The Bursts page is a route of its own over the same selection, flags, and Undo steps as the grid. Rating and flagging go through the same function the grid uses, which also says what each photo was before. The page adds those steps to the history that Undo in the grid takes pastes back from, so one Undo takes back the suggested pick and the rejects together, there or here. Taking a suggestion asks the disk first, so the question has its place in that history from the key press on. Undo can take it back there, the answer fills the same place, and a quit waits for it.
 

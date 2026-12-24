@@ -616,7 +616,10 @@ impl App {
         let list = &viewer.history().current().masks.params.list;
         let selected = viewer.selected_mask();
         let room = editable && list.len() < Masks::MOST && viewer.source_size().is_some();
-        let finding = viewer.mask.and_then(|tool| tool.finding).map(Kind::Area);
+        let finding = viewer
+            .mask
+            .and_then(|tool| tool.finding)
+            .map(|(of, _)| Kind::Area(of));
         let add = |kind: Kind| {
             let busy = finding == Some(kind);
             let waits = finding.is_some() && matches!(kind, Kind::Area(_));

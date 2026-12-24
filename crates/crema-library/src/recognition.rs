@@ -61,6 +61,7 @@ pub fn photos(roots: &[Root], cancel: &AtomicBool) -> Vec<Asset> {
 /// Those of `photos` that `index` lacks something of. A file that cannot be read is among
 /// them, so that a look counts it. This opens every file not known yet.
 pub fn unseen(index: &mut Index, photos: Vec<Asset>, cancel: &AtomicBool) -> Vec<Asset> {
+    index.keys.start_pass();
     let lacking = |photo: &Asset| {
         let Ok(key) = index.keys.key(photo.primary().path()) else {
             return true;
@@ -127,6 +128,7 @@ pub fn look_through(
             break;
         }
         if !look(index, eyes, photo)? {
+            index.keys.invalidate(photo.primary().path());
             at.failed += 1;
         }
         at.done += 1;
@@ -157,6 +159,9 @@ fn look(index: &mut Index, eyes: &[(Subject, Eyes)], asset: &Asset) -> io::Resul
     let Ok(picture) = unedited(asset, LOOK_EDGE) else {
         return Ok(false);
     };
+    if index.keys.unchanged(path) != Some(key) {
+        return Ok(false);
+    }
     for (eyes, seen) in &mut lacking {
         // The models run on whatever a file holds, and one bad photo must not end the scan.
         let Ok(Ok(found)) = catch_unwind(AssertUnwindSafe(|| eyes.look(&picture))) else {
@@ -240,7 +245,7 @@ impl Cast {
     pub fn of(index: &Index, people: &People, paths: &[PathBuf]) -> Cast {
         let mut cast = Cast::default();
         for path in paths {
-            if let Some(key) = index.keys.known(path) {
+            if let Some(key) = index.keys.checked(path) {
                 cast.paths.entry(key).or_default().push(path.clone());
             }
         }
@@ -496,6 +501,42 @@ mod tests {
             cast.strangers.is_empty(),
             "seen in one photo of the library"
         );
+    }
+
+    #[test]
+    fn an_unreadable_photo_is_absent_from_every_cast_even_with_warm_sightings() {
+        let folder = Folder::new("missing");
+        let (warm, paths) = index(
+            &folder,
+            &[
+                ("1.jpg", vec![face(0.1, &ANA)]),
+                ("2.jpg", vec![face(0.1, &ANA)]),
+            ],
+        );
+        drop(warm);
+        let mut index = Index::open(&folder.0.join("data"), &wanted()).unwrap();
+        let go = AtomicBool::new(false);
+        let photos = group_into_assets(paths.clone());
+        let cast = |index: &Index| Cast::of(index, &People::default(), &paths);
+        assert!(unseen(&mut index, photos.clone(), &go).is_empty());
+        assert_eq!(cast(&index).strangers.len(), 1);
+        std::fs::remove_file(&paths[0]).unwrap();
+        let todo = unseen(&mut index, photos.clone(), &go);
+        assert_eq!(todo.len(), 1);
+        let check = |index: &Index| {
+            let found = cast(index);
+            assert!(found.strangers.is_empty());
+            assert_eq!(
+                found.paths.into_values().flatten().collect::<Vec<_>>(),
+                paths[1..]
+            );
+        };
+        check(&index);
+        let end = look_through(&mut index, &[], &todo, &go, |_, current| check(current)).unwrap();
+        assert_eq!(end.failed, 1);
+        folder.photo("1.jpg", b"1.jpg");
+        assert!(unseen(&mut index, photos, &go).is_empty());
+        assert_eq!(cast(&index).strangers.len(), 1);
     }
 
     #[test]

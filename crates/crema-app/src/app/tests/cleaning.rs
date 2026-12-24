@@ -339,3 +339,46 @@ fn a_pan_to_the_rim_of_a_part_read_still_shows_what_the_whole_picture_does() {
         "{read:?} has too little around {shown:?} to clean it as an export does"
     );
 }
+
+#[test]
+fn a_failed_move_keeps_the_finished_noise_reduction() {
+    let mut h = Harness::generated(&["a.jpg"]);
+    h.view("a.jpg");
+    h.send(Message::ToggleSection(Section::Noise));
+    h.flush_writes();
+    h.key("cmd+Backspace");
+    h.key("Enter");
+    assert_eq!(h.trash.len(), 1);
+    h.clean();
+    let id = h.id("a.jpg");
+    h.send(Message::Trashed(vec![(
+        id,
+        Err(TrashFailure {
+            reason: "a.jpg is locked".into(),
+            rescan: false,
+        }),
+    )]));
+    h.render_all();
+    assert!(matches!(h.viewer().cleaned, Cleaned::Ready(_)));
+    assert!(h.viewer().settled());
+}
+
+#[test]
+fn cancelling_trash_preserves_finished_noise_reduction() {
+    let mut h = Harness::generated(&["a.jpg"]);
+    h.view("a.jpg");
+    h.send(Message::ToggleSection(Section::Noise));
+    assert_eq!(h.cleans.len(), 1);
+    h.key("cmd+Backspace");
+    h.key("Enter");
+    assert!(h.app.can_cancel_trash());
+    h.clean();
+    h.key("Escape");
+    assert!(h.app.trashing.is_none());
+    h.render_all();
+    assert!(
+        matches!(h.viewer().cleaned, Cleaned::Ready(_)),
+        "{}",
+        h.viewer().cleaned.line()
+    );
+}

@@ -32,8 +32,8 @@ pub use config::{
 pub use crema_vision::{Cutter, Species};
 pub use culling::{Burst, Culler, Faces};
 pub use export::{
-    ExportItem, ExportSettings, NameFields, NamePattern, PatternError, contained, develop,
-    export_batch, extension, write_new,
+    Developed, ExportItem, ExportSettings, NameFields, NamePattern, PatternError, contained,
+    develop, develop_for_export, export_batch, extension, write_new,
 };
 pub use journal::{Current, Journal, Kept, Note, OpenedJournal, Verdict, check_kept};
 pub use keybook::{Chosen, KeyBook, Membership};
@@ -49,8 +49,8 @@ pub use recognition::{
 };
 pub use relocate::{Bounds, LARGEST_HASHED, Left, Repair, Report, Request, Searched, look};
 pub use scan::{
-    BATCH_ASSETS, DirBatch, Listing, Problem, Root, ScanWarning, Scanned, Walk, asset_of, scan,
-    scan_photos, walk,
+    BATCH_ASSETS, DirBatch, Listing, Problem, Root, ScanWarning, Scanned, Walk, asset_of,
+    assets_in, scan, scan_photos, walk,
 };
 pub use sightings::{PhotoKey, PhotoKeys, Sightings, Subject};
 pub use thumbs::{THUMB_EDGE, ThumbCache, ThumbError, ThumbSource, Thumbnail, image_orientation};

@@ -477,7 +477,7 @@ impl App {
     fn show_at(&mut self, id: AssetId, arrival: &Arrival, origins: &Origins) {
         let asset = &arrival.scanned.asset;
         self.forget_warnings(&[id]);
-        self.library.moved(asset.clone(), &arrival.scanned.meta);
+        self.library.moved(&arrival.scanned);
         let now = |path: &PathBuf| {
             let to = self.file_now(&File::new(path.clone())?, asset, origins)?;
             Some((path.clone(), to.path().to_path_buf()))

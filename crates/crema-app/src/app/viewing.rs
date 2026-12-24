@@ -197,11 +197,16 @@ impl App {
             }
             Message::Sampled {
                 session,
+                request,
                 white_balance,
             } => {
-                if self.session_mut(session).is_none() {
+                let Some(viewer) = self
+                    .viewer_mut()
+                    .filter(|v| v.session == session && v.sample_request == Some(request))
+                else {
                     return Vec::new();
-                }
+                };
+                viewer.sample_request = None;
                 self.change(|e| {
                     e.white_balance.enabled = true;
                     e.white_balance.params = white_balance;
@@ -244,7 +249,12 @@ impl App {
             }
             Message::Crop(edit) => self.update_crop(edit),
             Message::Mask(edit) => self.update_mask(edit),
-            Message::AreaFound { session, of, found } => self.area_found(session, of, found),
+            Message::AreaFound {
+                session,
+                request,
+                of,
+                found,
+            } => self.area_found(session, request, of, found),
             Message::Spot(edit) => self.update_spot(edit),
             Message::AutoWhiteBalance => self.sample_white(None),
             Message::Auto => self.auto_adjust(),
@@ -545,6 +555,7 @@ impl App {
             if !viewer.lens.is_due(wanted) {
                 continue;
             }
+            viewer.cancel_analysis();
             viewer.lens.asked = Some(wanted);
             // A session has one request waiting at a time, so this one takes the place of a
             // detail nobody has started on.
@@ -798,7 +809,11 @@ impl App {
             geometry: viewer.shown_edits().geometry,
             ..EditParams::default()
         };
+        let request = viewer.next_request();
+        viewer.auto_request = None;
+        viewer.sample_request = Some(request);
         vec![Effect::SampleWhite {
+            request,
             session: viewer.session,
             source,
             edits: Box::new(edits),

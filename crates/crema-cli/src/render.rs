@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use crema_core::{Asset, EditParams};
 use crema_io::{Copyright, Dpi, ExportFormat, JpegQuality, Tags, export, xmp};
-use crema_library::{Border, contained, develop};
+use crema_library::{Border, contained, develop_for_export};
 
 /// How `crema render` writes its file, matching the export sheet's fields.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -23,6 +23,7 @@ pub struct Options {
 /// Edits that cannot be read or applied whole stop it, unless `options` ignores them.
 pub fn run(file: &Path, out: &Path, options: &Options) -> Result<(), String> {
     let format = format_for(out)?;
+    crema_io::ensure_destination_free(out).map_err(|e| e.to_string())?;
     let started = Instant::now();
     let asset = crate::tag::asset(file)?;
     let edits = if options.ignore_edits {
@@ -38,10 +39,12 @@ pub fn run(file: &Path, out: &Path, options: &Options) -> Result<(), String> {
     let read = started.elapsed();
 
     let t = Instant::now();
-    let image = contained(file, || {
-        develop(file, &edits, options.long_edge, options.border).map_err(|e| e.to_string())
+    let developed = contained(file, || {
+        develop_for_export(file, &edits, options.long_edge, options.border, format)
+            .map_err(|e| e.to_string())
     })?;
     let develop_time = t.elapsed();
+    let image = &developed.image;
 
     let t = Instant::now();
     let tags = Tags {
@@ -50,7 +53,7 @@ pub fn run(file: &Path, out: &Path, options: &Options) -> Result<(), String> {
         kept: None,
     };
     contained(file, || {
-        export(&image, format, &tags, out).map_err(|e| e.to_string())
+        export(image, format, &tags, out).map_err(|e| e.to_string())
     })?;
     let export_time = t.elapsed();
 

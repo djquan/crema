@@ -31,7 +31,7 @@ catalog and make real-file save, recovery, and navigation tests practical. Keep
 the non-dropping writer. A save acknowledgement must mean the ordered disk
 operation completed, rather than merely entering a queue.
 
-Use format version 2 for source ownership. Every changed Crema write records the
+Source ownership starts at format version 2. Edit writes use version 3. Every changed Crema write records the
 normalized primary filename. A stem sidecar can no longer migrate silently from
 a JPEG to a RAW, or from a removed RAW to its sibling. Earlier builds see the
 new version as read-only for edits.
@@ -51,7 +51,7 @@ flowchart TD
     match -->|Yes| use[Use metadata]
     match -->|No or absent| refuse[Refuse and preserve bytes]
     owned -->|No| convention[Use existing RAW and Lightroom convention]
-    explicit --> write[Next changed write binds source and version 2]
+    explicit --> write[Next changed write binds source at version 2 or later]
     use --> write
 ```
 

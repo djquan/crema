@@ -116,6 +116,7 @@ impl Cleaner {
 
 /// A part of the picture to look for, for a mask of it.
 pub struct Search {
+    pub request: u64,
     pub of: AreaKind,
     pub source: Arc<Pyramid>,
     pub edits: Box<EditParams>,
@@ -136,11 +137,21 @@ impl Finder {
         thread::spawn(move || {
             loop {
                 let (session, search): (u64, Search) = waiting.take();
-                let Search { of, source, edits } = search;
+                let Search {
+                    request,
+                    of,
+                    source,
+                    edits,
+                } = search;
                 let find = || disk::find_area(of, &models, &source, &edits);
                 let found = panic::catch_unwind(AssertUnwindSafe(find))
                     .unwrap_or_else(|_| Err("image analysis failed".to_string()));
-                send(Message::AreaFound { session, of, found });
+                send(Message::AreaFound {
+                    session,
+                    request,
+                    of,
+                    found,
+                });
             }
         });
         finder
@@ -555,6 +566,7 @@ mod tests {
         let picture = LinearImage::new(8, 8, vec![[0.2; 3]; 64]).unwrap();
         let picture = Arc::new(Pyramid::build(picture));
         let search = |of| Search {
+            request: 42,
             of,
             source: picture.clone(),
             edits: Box::default(),
@@ -571,7 +583,13 @@ mod tests {
         finder.watch(&[1, 3]);
         finder.find(3, search(AreaKind::Sky));
         held.release();
-        let Message::AreaFound { session, of, found } = held.next() else {
+        let Message::AreaFound {
+            session,
+            request: 42,
+            of,
+            found,
+        } = held.next()
+        else {
             panic!("no search");
         };
         assert_eq!((session, of), (1, AreaKind::Subject));

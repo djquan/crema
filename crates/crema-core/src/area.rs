@@ -1,3 +1,5 @@
+use std::sync::{Arc, Mutex, Weak};
+
 use serde::{Deserialize, Serialize};
 
 /// A part of the picture that was found by looking at it, as a map of how much each place
@@ -9,7 +11,7 @@ pub struct Area {
     pub width: u32,
     pub height: u32,
     /// Rows from the top, each place 0 to 255. See `pack`.
-    data: String,
+    data: Arc<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -29,13 +31,50 @@ impl Area {
             of,
             width,
             height,
-            data: base64(&pack(alpha)),
+            data: Arc::new(base64(&pack(alpha))),
         })
     }
 
     /// The map, or `None` when what is stored is not one.
     pub fn alpha(&self) -> Option<Vec<u8>> {
-        unpack(&unbase64(&self.data)?, places(self.width, self.height)?)
+        let size = places(self.width, self.height)?;
+        unpack(&unbase64(&self.data)?, size)
+    }
+
+    /// Reuse the last few unpacked maps while rendering successive edits. Each is
+    /// at most 4 MiB. A weak key leaves the packed string free to go with its history.
+    pub fn shared_alpha(&self) -> Option<Arc<[u8]>> {
+        struct Map {
+            data: Weak<String>,
+            alpha: Arc<[u8]>,
+        }
+        static MAPS: Mutex<Vec<Map>> = Mutex::new(Vec::new());
+        const KEPT: usize = 4;
+        let size = places(self.width, self.height)?;
+        let data = Arc::downgrade(&self.data);
+        let lock = || MAPS.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut maps = lock();
+            if let Some(i) = maps
+                .iter()
+                .position(|m| m.data.ptr_eq(&data) && m.alpha.len() == size)
+            {
+                let alpha = maps[i].alpha.clone();
+                maps[..=i].rotate_right(1);
+                return Some(alpha);
+            }
+        }
+        let alpha: Arc<[u8]> = self.alpha()?.into();
+        let mut maps = lock();
+        maps.truncate(KEPT - 1);
+        maps.insert(
+            0,
+            Map {
+                data,
+                alpha: alpha.clone(),
+            },
+        );
+        Some(alpha)
     }
 }
 
@@ -133,6 +172,19 @@ mod tests {
     }
 
     #[test]
+    fn cloned_maps_share_storage_and_round_trip_as_text() {
+        let map = sky(2, 2, &[0, 80, 128, 255]).unwrap();
+        let mut copy = map.clone();
+        assert!(Arc::ptr_eq(&map.data, &copy.data));
+        assert_eq!(&*copy.shared_alpha().unwrap(), &[0, 80, 128, 255]);
+        let text = toml::to_string(&map).unwrap();
+        assert!(text.contains(&format!("data = \"{}\"", map.data)));
+        assert_eq!(toml::from_str::<Area>(&text).unwrap(), map);
+        copy.width = 1;
+        assert!(copy.shared_alpha().is_none());
+    }
+
+    #[test]
     fn a_map_comes_back_as_it_was_stored() {
         let mut seed = 7_u32;
         let mut random = move || {
@@ -172,7 +224,7 @@ mod tests {
             of: AreaKind::Sky,
             width,
             height,
-            data: base64(packed),
+            data: Arc::new(base64(packed)),
         };
         assert_eq!(stored(2, 2, &[0, 3]).alpha(), Some(vec![0; 4]));
         let huge = [255, 255, 255, 255, 255, 255, 255, 255, 127];
@@ -192,7 +244,7 @@ mod tests {
         assert_eq!(stored(u32::MAX, u32::MAX, &[0, 0]).alpha(), None);
         for text in ["é", "A", "AAA=", "A A", "AA\n"] {
             let mut area = stored(1, 1, &[7]);
-            area.data = text.into();
+            area.data = Arc::new(text.into());
             assert_eq!(area.alpha(), None, "{text:?}");
         }
     }

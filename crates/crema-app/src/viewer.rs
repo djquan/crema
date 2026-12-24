@@ -730,7 +730,8 @@ pub struct Viewer {
     pub unread: bool,
     history: History,
     pub auto_request: Option<u64>,
-    next_auto: u64,
+    pub sample_request: Option<u64>,
+    next_request: u64,
     drag: Option<Drag>,
     pub frame: Option<Frame>,
     pub zoom: Zoom,
@@ -786,7 +787,8 @@ impl Viewer {
             unread: false,
             history,
             auto_request: None,
-            next_auto: 0,
+            sample_request: None,
+            next_request: 0,
             drag: None,
             frame: None,
             zoom: Zoom::Fit,
@@ -825,10 +827,28 @@ impl Viewer {
         &self.history
     }
 
+    pub fn next_request(&mut self) -> u64 {
+        self.next_request += 1;
+        self.next_request
+    }
+
     pub fn begin_auto(&mut self) -> u64 {
-        self.next_auto += 1;
-        self.auto_request = Some(self.next_auto);
-        self.next_auto
+        let request = self.next_request();
+        self.sample_request = None;
+        self.auto_request = Some(request);
+        request
+    }
+
+    fn cancel_adjustments(&mut self) {
+        self.auto_request = None;
+        self.sample_request = None;
+    }
+
+    pub fn cancel_analysis(&mut self) {
+        self.cancel_adjustments();
+        if let Some(tool) = &mut self.mask {
+            tool.finding = None;
+        }
     }
 
     /// Puts `frame` on screen.
@@ -843,21 +863,21 @@ impl Viewer {
 
     /// Shows `edits` as the state of `drag`, recording nothing yet.
     pub fn preview(&mut self, drag: Drag, edits: EditParams) {
-        self.auto_request = None;
+        self.cancel_adjustments();
         self.history.preview(edits);
         self.drag = Some(drag);
     }
 
     /// Ends the drag in progress, recording what it shows as one entry.
     pub fn release(&mut self) {
-        self.auto_request = None;
+        self.cancel_adjustments();
         self.history.commit();
         self.drag = None;
     }
 
     /// Records `edits` as one entry. A drag in progress is over: its preview is dropped.
     pub fn record(&mut self, edits: EditParams) {
-        self.auto_request = None;
+        self.cancel_adjustments();
         self.keeping_the_selection(|history| history.push(edits));
         self.drag = None;
     }
@@ -880,7 +900,7 @@ impl Viewer {
 
     /// Steps back, dropping a drag in progress. Returns whether the edits changed.
     pub fn undo(&mut self) -> bool {
-        self.auto_request = None;
+        self.cancel_adjustments();
         self.drag = None;
         self.keeping_the_selection(History::undo)
     }
@@ -888,7 +908,7 @@ impl Viewer {
     /// Steps forward. Never during a drag, whose preview would discard the redo tail.
     /// Returns whether the edits changed.
     pub fn redo(&mut self) -> bool {
-        self.auto_request = None;
+        self.cancel_adjustments();
         self.keeping_the_selection(History::redo)
     }
 
@@ -970,6 +990,7 @@ impl Viewer {
 
     /// A picture was decoded: it takes the place of the one shown, and of all made from it.
     pub fn put_source(&mut self, source: Source) {
+        self.cancel_analysis();
         self.source = source;
         self.cleaned = Cleaned::Missing;
         self.detail = None;
@@ -980,12 +1001,22 @@ impl Viewer {
     /// The edited image's size at full resolution, once decoded.
     pub fn full(&self) -> Option<(u32, u32)> {
         let (width, height) = self.pyramid()?.size();
-        Some(frame_size(
-            width,
-            height,
-            &self.shown_edits(),
-            OutputSpec::Full,
-        ))
+        let edits = if let Some(crop) = &self.crop {
+            let mut edits = EditParams::default();
+            edits.geometry.enabled = true;
+            edits.geometry.params = crop.view_geometry();
+            edits
+        } else if self.before || self.side == Side::Jpeg {
+            return Some((width, height));
+        } else {
+            return Some(frame_size(
+                width,
+                height,
+                self.history.current(),
+                OutputSpec::Full,
+            ));
+        };
+        Some(frame_size(width, height, &edits, OutputSpec::Full))
     }
 
     pub fn view(&self, viewport: (f32, f32)) -> Option<View> {
@@ -1007,8 +1038,13 @@ impl Viewer {
     pub fn render(&mut self, quality: Quality, viewport: (f32, f32)) -> Option<Asked> {
         let source = Arc::clone(self.pyramid()?);
         self.choose_sources();
-        let view = self.view(viewport)?;
         let edits = self.shown_edits();
+        let (width, height) = source.size();
+        let view = view(
+            self.zoom,
+            frame_size(width, height, &edits, OutputSpec::Full),
+            viewport,
+        );
         let levels: Vec<(u32, u32)> = source
             .levels()
             .iter()
@@ -1086,6 +1122,7 @@ impl Viewer {
     /// The decoded image is on screen at full quality and nothing more is coming.
     pub fn settled(&self) -> bool {
         self.auto_request.is_none()
+            && self.sample_request.is_none()
             && self.mask.is_none_or(|m| m.finding.is_none())
             && (matches!(self.source, Source::Failed(_))
                 || (self.renders.idle()

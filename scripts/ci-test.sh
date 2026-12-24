@@ -42,6 +42,7 @@ unreported=$(awk '
     END { if (name != "") print name }
 ' "$log")
 passed=$(awk '/^test result:/ { sum += $4 } END { print sum + 0 }' "$log")
+failed=$(awk '/^test result:/ { sum += $6 } END { print sum + 0 }' "$log")
 skipped=$(awk '/^---- .* stdout ----$/ { n++ } END { print n + 0 }' "$log")
 
 echo "ci-test: $passed passed; $skipped stopped or failed; cargo exit $status"
@@ -53,6 +54,10 @@ fi
 if [ -n "$real_failures" ]; then
     echo "ci-test: real failures:" >&2
     echo "$real_failures" >&2
+    exit 1
+fi
+if [ "$failed" -ne "$skipped" ]; then
+    echo "ci-test: $failed failures but only $skipped reports to check for missing fixtures" >&2
     exit 1
 fi
 if [ "$status" -ne 0 ] && [ "$skipped" -eq 0 ]; then

@@ -5,6 +5,7 @@ mod decode;
 mod embedded;
 mod exif;
 mod export;
+mod export_temp;
 mod heic;
 mod icc;
 mod lens;
@@ -17,8 +18,9 @@ mod untrusted;
 pub mod xmp;
 
 pub use decode::{
-    DecodeError, Decoded, Extent, LensCorrection, Parts, Preview, Region, decode, decode_extent,
-    decode_lens, embedded_preview, encoded_preview, raw_cut_short, silence_contained_panics,
+    DecodeError, Decoded, Extent, LensCorrection, Parts, Permit as ExportPermit, Preview, Region,
+    decode, decode_extent, decode_lens, embedded_preview, encoded_preview, raw_cut_short,
+    reserve_export, silence_contained_panics,
 };
 pub use embedded::embedded_xmp;
 pub use exif::{
@@ -27,8 +29,9 @@ pub use exif::{
 };
 pub use export::{
     Copyright, CopyrightError, Dpi, ExportError, ExportFormat, JpegQuality, KeptMetadata,
-    Rgb16Image, Tags, encode, encode_to, export, publish_new,
+    Rgb16Image, Tags, encode, encode_to, ensure_destination_free, export, publish_new,
 };
+pub use export_temp::ExportTemp;
 pub use image::RgbImage;
 pub use stamp::FileStamp;
 pub use untrusted::{open_regular, read_regular};
