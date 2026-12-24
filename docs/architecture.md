@@ -133,9 +133,9 @@ Unknown settings and album fields survive a save. An unsupported or invalid orga
 
 The native folder picker runs as a shell effect through `rfd` 0.15.4. Its Linux XDG portal backend keeps the dependency tree free of C libraries.
 
-## Why albums find their photos again
+Presets are in `config.toml` too, in `crema-library/src/presets.rs`. Each entry keeps the text it was read from next to what this version makes of it, and a save writes the text back. A preset with a section, module, or setting that this version does not know is therefore never applied in part and never lost.
 
-Presets are in `config.toml` too, in `crema-library/src/presets.rs`. Each entry keeps the text it was read from next to what this version makes of it, and a save writes the text back. A preset with a section or module that this version does not know is therefore never applied in part and never lost.
+## Why albums find their photos again
 
 Manual membership is a path, and a path stops meaning a photo when a folder is renamed outside Crema. Crema could have stored a content identity in `config.toml`, but `AlbumKind::Manual` denies unknown fields, so an older Crema would refuse the file. The identities live in their own file, `album-keys.log` in the data folder, and the albums stay paths.
 

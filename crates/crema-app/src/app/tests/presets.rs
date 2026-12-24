@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 use crema_core::Module;
+use crema_io::xmp;
 use crema_library::Config;
 
 use super::*;
@@ -247,15 +248,50 @@ fn brightness(path: &Path) -> f64 {
     sum / pixels.len() as f64
 }
 
+/// Three photos drawn here, for what has to be tested without the private ones too.
+fn drawn() -> Harness {
+    let dir = TempDir::new("drawn");
+    for name in ["a.png", "b.png", "c.png"] {
+        image::RgbImage::from_fn(90, 60, |x, y| image::Rgb([60 + x as u8, 60 + y as u8, 90]))
+            .save(dir.path().join(name))
+            .unwrap();
+    }
+    Harness::open(dir)
+}
+
+#[test]
+fn a_preset_goes_onto_drawn_photos_and_one_undo_takes_it_off_them() {
+    let mut h = drawn();
+    edit(&mut h, "a.png");
+    save(&mut h, "Bright");
+    h.key("Escape");
+    let look = h.meta("a.png").edits.clone();
+    select(&mut h, &["b.png", "c.png"]);
+    open(&mut h);
+    preset(&mut h, PresetEdit::Apply("Bright".into()));
+    h.flush_writes();
+    for name in ["b.png", "c.png"] {
+        let saved = xmp::read(h.app.library.asset(h.id(name)).unwrap()).unwrap();
+        let edits = saved.edits.unwrap();
+        assert_eq!(edits.tone, look.tone);
+        assert_eq!(edits.white_balance, look.white_balance);
+        assert_eq!(edits.geometry, Module::default(), "no crop");
+    }
+    h.key("cmd+z");
+    for name in ["b.png", "c.png"] {
+        assert_eq!(h.meta(name).edits, EditParams::default());
+    }
+}
+
 #[test]
 fn an_export_can_carry_a_preset_that_no_sidecar_gets() {
-    let mut h = Harness::fixtures();
-    edit(&mut h, RAW);
+    let mut h = drawn();
+    edit(&mut h, "a.png");
     save(&mut h, "Bright");
     h.key("Escape");
     h.flush_writes();
-    select(&mut h, &[JPEG]);
-    let before = h.meta(JPEG).edits.clone();
+    select(&mut h, &["b.png"]);
+    let before = h.meta("b.png").edits.clone();
     let out = TempDir::new("preset-export");
     let mut written: Vec<PathBuf> = Vec::new();
     for (name, choice) in [("plain", None), ("bright", Some("Bright".to_owned()))] {
@@ -277,8 +313,8 @@ fn an_export_can_carry_a_preset_that_no_sidecar_gets() {
         h.key("Escape");
     }
     assert!(brightness(&written[1]) > brightness(&written[0]) * 1.2);
-    assert_eq!(h.meta(JPEG).edits, before);
+    assert_eq!(h.meta("b.png").edits, before);
     h.flush_writes();
-    let asset = h.app.library.asset(h.id(JPEG)).unwrap();
+    let asset = h.app.library.asset(h.id("b.png")).unwrap();
     assert!(!asset.sidecar_path().exists());
 }

@@ -49,6 +49,7 @@ pub enum PresetError {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Stored {
     name: String,
     /// Names from `MODULE_KEYS`.
@@ -69,14 +70,34 @@ fn read(stored: &toml::Value) -> Option<Preset> {
     for name in &names {
         sections[EditParams::MODULE_KEYS.iter().position(|key| key == name)?] = true;
     }
-    let known = |key: &String| EditParams::MODULE_KEYS.contains(&key.as_str());
-    let usable = !name.trim().is_empty() && sections.contains(&true) && edits.keys().all(known);
+    let stored = toml::Value::Table(edits);
+    let edits: EditParams = stored.clone().try_into().ok()?;
+    let understood = toml::Value::try_from(&edits).ok()?;
+    let usable =
+        !name.trim().is_empty() && sections.contains(&true) && holds_all_of(&understood, &stored);
     usable.then_some(Preset {
         name,
         sections,
-        edits: edits.try_into().ok()?,
+        edits,
         raw,
     })
+}
+
+/// Whether `understood` has every key of `stored`, at every level. One that it lacks is a
+/// setting this version does not know.
+fn holds_all_of(understood: &toml::Value, stored: &toml::Value) -> bool {
+    use toml::Value::{Array, Table};
+    match (understood, stored) {
+        (Table(understood), Table(stored)) => stored.iter().all(|(key, stored)| {
+            let known = understood.get(key);
+            known.is_some_and(|known| holds_all_of(known, stored))
+        }),
+        (Array(understood), Array(stored)) => {
+            let mut pairs = understood.iter().zip(stored);
+            understood.len() == stored.len() && pairs.all(|(u, s)| holds_all_of(u, s))
+        }
+        _ => true,
+    }
 }
 
 impl Entry {

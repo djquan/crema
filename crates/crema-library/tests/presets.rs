@@ -6,7 +6,7 @@ mod common;
 use std::fs;
 
 use common::TempDir;
-use crema_core::{CurvePoint, EditParams};
+use crema_core::{CurvePoint, EditParams, Spot};
 use crema_library::{Config, Preset, PresetError, PresetSections, Presets};
 
 fn sections(names: &[&str]) -> PresetSections {
@@ -148,6 +148,32 @@ raw = true
 enabled = true
 
 [[presets]]
+name = "New setting"
+sections = ["tone"]
+raw = true
+[presets.edits.tone]
+enabled = true
+[presets.edits.tone.params]
+contrast = 0.2
+haze = 0.4
+
+[[presets]]
+name = "New setting in a list"
+sections = ["masks"]
+raw = true
+[presets.edits.masks]
+enabled = true
+[[presets.edits.masks.params.list]]
+glow = 0.4
+shape = { kind = "brush" }
+
+[[presets]]
+name = "New setting of its own"
+sections = ["tone"]
+raw = true
+strength = 0.5
+
+[[presets]]
 name = 7
 
 [[presets]]
@@ -160,7 +186,7 @@ tone = "loud"
     let (mut config, _dir, path) = loaded(text);
     let before: toml::Table = toml::from_str(text).unwrap();
     assert_eq!(names(&config.presets), ["Mine"]);
-    assert_eq!(config.presets.unreadable(), 4);
+    assert_eq!(config.presets.unreadable(), 7);
     let taken = config.presets.save(look("From next year", 0.1));
     assert_eq!(taken, Err(PresetError::Taken));
     config.presets.remove("Broken");
@@ -171,11 +197,29 @@ tone = "loud"
     let after = saved(&config, &path);
     let list = |table: &toml::Table| table["presets"].as_array().unwrap().clone();
     let (before, after) = (list(&before), list(&after));
-    assert_eq!(after.len(), 5);
-    for at in [0, 2, 3, 4] {
+    assert_eq!(after.len(), 8);
+    for at in [0, 2, 3, 4, 5, 6, 7] {
         let now = if at == 0 { 0 } else { at - 1 };
         assert_eq!(after[now], before[at]);
     }
+}
+
+#[test]
+fn a_preset_with_every_section_and_a_spot_without_a_source_is_read_back() {
+    let mut full = look("Everything", 0.3);
+    full.sections = [true; EditParams::MODULE_KEYS.len()];
+    full.edits.spots.params.list = [None, Some([0.3, 0.4])]
+        .map(|from| Spot {
+            at: [0.1, 0.2],
+            from,
+            radius: 0.01,
+        })
+        .to_vec();
+    let (mut config, _dir, path) = loaded("");
+    config.presets.save(full.clone()).unwrap();
+    saved(&config, &path);
+    let read = Config::load(&path).config;
+    assert_eq!(read.presets.get("Everything"), Some(&full));
 }
 
 #[test]
