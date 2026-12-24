@@ -200,6 +200,24 @@ fn a_sky_found_after_the_tool_or_the_picture_closed_is_dropped() {
 }
 
 #[test]
+fn the_sky_of_the_picture_left_does_not_land_on_the_one_looked_at_next() {
+    let mut h = opened(JPEG);
+    add(&mut h, SKY);
+    h.send(Message::FilmPressed(h.id(RAW)));
+    h.load();
+    h.key("m");
+    add(&mut h, SKY);
+    let own = h.skies.pop().unwrap();
+    assert_eq!(h.skies.len(), 1);
+    h.find_skies();
+    assert!(masks(&h).is_empty(), "that was the sky of the other one");
+    assert!(!h.app.settled(), "its own is still looked for");
+    h.skies.push(own);
+    h.find_skies();
+    assert!(h.app.viewer().unwrap().mask.unwrap().finding.eq(&false));
+}
+
+#[test]
 fn a_mask_added_while_the_sky_is_looked_for_stays_beside_it() {
     let mut h = opened(JPEG);
     add(&mut h, SKY);
@@ -230,7 +248,7 @@ fn a_picture_without_a_sky_says_so_and_changes_nothing() {
     h.find_skies();
     assert!(masks(&h).is_empty() && h.writes.is_empty());
     let words = h.app.notice_words().unwrap();
-    assert!(words.contains("No sky was found"), "{words}");
+    assert!(words.contains("No daytime sky was found"), "{words}");
     add(&mut h, SKY);
     assert_eq!(h.skies.len(), 1, "it can be asked again");
 }

@@ -148,7 +148,7 @@ impl App {
             None => {
                 self.tell(
                     Severity::Info,
-                    "No sky was found at the top of this picture",
+                    "No daytime sky was found at the top of this picture",
                 );
                 Vec::new()
             }

@@ -64,32 +64,97 @@ fn the_sky_is_found_down_to_the_hills_and_not_in_the_lake() {
     assert!(wrong < 0.01, "{wrong}");
 }
 
+/// Hills with bare trees on them under clouds from edge to edge.
+fn overcast() -> LinearImage {
+    let mut rng = Rng::new(4);
+    let pixels = (0..WIDTH * HEIGHT).map(|at| {
+        let (x, y) = (at % WIDTH, at / WIDTH);
+        if above_the_trees(x, y) {
+            let cloud = ((x as f32 / 90.0).sin() * (y as f32 / 40.0).cos()) * 0.05;
+            let light = 0.82 + cloud + rng.unit() * 0.01;
+            linear([light, light, light + 0.01])
+        } else {
+            linear([0.2, 0.18, 0.14].map(|v| v + rng.unit() * 0.1))
+        }
+    });
+    LinearImage::new(WIDTH as u32, HEIGHT as u32, pixels.collect()).unwrap()
+}
+
+/// Trunks 3 pixels wide stand 60 pixels over the hills.
+fn above_the_trees(x: usize, y: usize) -> bool {
+    y < ridge(x) - if x % 40 < 3 { 60 } else { 0 }
+}
+
+#[test]
+fn an_overcast_sky_is_found_and_the_trees_before_it_are_left_out() {
+    let picture = overcast();
+    let area = find_sky(&picture, &EditParams::default()).unwrap();
+    let at = |v: f32, side: usize| (v * side as f32) as usize;
+    let off = wrong(&area, |x, y| above_the_trees(at(x, WIDTH), at(y, HEIGHT)));
+    assert!(off < 0.004, "{off}");
+    let (w, h) = (area.width as usize, area.height as usize);
+    let alpha = area.alpha().unwrap();
+    // The middle of each trunk, halfway up.
+    let trunks: Vec<u8> = (0..WIDTH / 40)
+        .map(|i| (i * 40 + 1, ridge(i * 40 + 1) - 30))
+        .map(|(x, y)| alpha[(y * h / HEIGHT) * w + (2 * x + 1) * w / WIDTH / 2])
+        .collect();
+    let mean = trunks.iter().map(|a| f64::from(*a)).sum::<f64>() / trunks.len() as f64;
+    assert!(mean < 90.0, "the trunks are sky by {trunks:?}");
+}
+
+/// `picture` as it lies before `rotation` puts it upright.
+fn lying(picture: &LinearImage, rotation: Rotation) -> LinearImage {
+    let (w, h) = (picture.width as usize, picture.height as usize);
+    let (lw, lh) = match rotation {
+        Rotation::Deg0 | Rotation::Deg180 => (w, h),
+        Rotation::Deg90 | Rotation::Deg270 => (h, w),
+    };
+    let pixels = (0..w * h).map(|at| {
+        let (x, y) = upright(rotation, at % lw, at / lw, (lw, lh));
+        picture.pixels[y * w + x]
+    });
+    LinearImage::new(lw as u32, lh as u32, pixels.collect()).unwrap()
+}
+
+/// Where a place of a lying picture of `lw` by `lh` comes to once `rotation` turned it.
+fn upright(rotation: Rotation, x: usize, y: usize, (lw, lh): (usize, usize)) -> (usize, usize) {
+    match rotation {
+        Rotation::Deg0 => (x, y),
+        Rotation::Deg90 => (lh - 1 - y, x),
+        Rotation::Deg180 => (lw - 1 - x, lh - 1 - y),
+        Rotation::Deg270 => (y, lw - 1 - x),
+    }
+}
+
 #[test]
 fn a_picture_the_user_turned_upright_has_its_sky_at_the_top_too() {
-    let upright = landscape();
-    // As it lies before a clockwise quarter turn puts it right.
-    let lying = (0..WIDTH * HEIGHT)
-        .map(|at| {
-            let (x, y) = (at % HEIGHT, at / HEIGHT);
-            upright.pixels[x * WIDTH + (WIDTH - 1 - y)]
-        })
-        .collect();
-    let lying = LinearImage::new(HEIGHT as u32, WIDTH as u32, lying).unwrap();
-    // Clockwise, the left edge becomes the top, so the picture's top is on the left here.
-    let edits = EditParams {
-        geometry: Module {
-            enabled: true,
-            params: Geometry {
-                rotation: Rotation::Deg90,
-                ..Geometry::default()
+    for rotation in [Rotation::Deg90, Rotation::Deg180, Rotation::Deg270] {
+        let picture = lying(&landscape(), rotation);
+        let edits = EditParams {
+            geometry: Module {
+                enabled: true,
+                params: Geometry {
+                    rotation,
+                    ..Geometry::default()
+                },
             },
-        },
-        ..EditParams::default()
-    };
-    let area = find_sky(&lying, &edits).unwrap();
-    assert!(area.width < area.height, "stored the way the picture lies");
-    let wrong = wrong(&area, |x, y| over_the_hills(1.0 - y, x));
-    assert!(wrong < 0.01, "{wrong}");
+            ..EditParams::default()
+        };
+        let size = (picture.width as usize, picture.height as usize);
+        let area = find_sky(&picture, &edits).unwrap();
+        assert_eq!(
+            area.width < area.height,
+            size.0 < size.1,
+            "stored the way the picture lies"
+        );
+        let wrong = wrong(&area, |x, y| {
+            let at = ((x * size.0 as f32) as usize, (y * size.1 as f32) as usize);
+            let (x, y) = upright(rotation, at.0, at.1, size);
+            y < ridge(x)
+        });
+        assert!(wrong < 0.01, "{rotation:?}: {wrong}");
+    }
 }
 
 #[test]

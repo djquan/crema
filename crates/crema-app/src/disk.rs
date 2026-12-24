@@ -477,7 +477,7 @@ fn portal_or_zenity(data: &[PathBuf], programs: &[PathBuf]) -> bool {
 mod tests {
     use super::*;
     use crate::testing::{TempDir, asset_at, file_of};
-    use crema_core::{Flag, Rating};
+    use crema_core::{Flag, Rating, Rotation};
     use crema_io::xmp::SidecarChange;
 
     #[test]
@@ -492,6 +492,27 @@ mod tests {
             answers.sort();
             assert_eq!(answers, [(here.clone(), true), (gone.clone(), false)]);
         }
+    }
+
+    #[test]
+    fn the_sky_is_looked_for_in_the_picture_as_it_was_turned_and_exposed() {
+        // Too dark to be a sky, and on the left until a quarter turn puts it on top.
+        let pixels = (0..300 * 200).map(|at| match at % 300 {
+            0..90 => [0.002, 0.005, 0.012],
+            _ => [0.0003, 0.0002, 0.0001],
+        });
+        let image = LinearImage::new(300, 200, pixels.collect()).unwrap();
+        let source = Pyramid::build(image);
+        let mut edits = EditParams::default();
+        assert_eq!(find_sky(&source, &edits), None);
+        edits.tone.enabled = true;
+        edits.tone.params.exposure_ev = 5.0;
+        assert_eq!(find_sky(&source, &edits), None);
+        edits.geometry.enabled = true;
+        edits.geometry.params.rotation = Rotation::Deg90;
+        let alpha = find_sky(&source, &edits).unwrap().alpha().unwrap();
+        let share = alpha.iter().filter(|a| **a > 127).count() as f64 / alpha.len() as f64;
+        assert!((share - 0.3).abs() < 0.02, "{share}");
     }
 
     #[test]

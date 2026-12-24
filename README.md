@@ -168,7 +168,7 @@ A mask limits an adjustment to part of the picture. Press `M`, or click **Masksâ
 - **Linear** fades from full to nothing between two lines, for skies and foregrounds.
 - **Radial** covers an ellipse with a soft edge, for a face or a pool of light. Invert it to change everything around it.
 - **Brush** covers what you paint.
-- **Sky** covers the sky, down to the edges of what stands in front of it. Crema works it out on this machine with no model to download. It finds a sky that reaches the top of the picture as you turned and exposed it. A plain bright wall there can pass for one; press Undo when it does. Invert the mask to change everything but the sky.
+- **Sky** covers the sky, down to the edges of what stands in front of it. Crema works it out on this machine with no model to download. It finds a daytime sky, blue or overcast, that reaches the top of the picture as you turned and exposed it. For a sunset or a night, use a linear mask or a brush. A plain bright wall there can pass for one; press Undo when it does. Invert the mask to change everything but the sky.
 
 Each mask has its own exposure, highlights, shadows, midtones, contrast, saturation, vibrancy, temperature, and tint. The covered part shows in red until you move a slider, and whenever **Show where it applies** is on. A mask stays on its part of the picture when you crop, turn, or straighten afterward.
 
