@@ -8,10 +8,10 @@ mod scan;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -758,7 +758,7 @@ pub fn check_write(asset: &Asset, change: &SidecarChange) -> Result<(), XmpError
     let refused = stage(0, &job, path, &mut staged);
     for s in staged {
         remove_temp(&s.tmp, &s.lock).map_err(|source| XmpError::Io {
-            path: s.tmp,
+            path: s.tmp.clone(),
             source,
         })?;
     }
@@ -819,16 +819,28 @@ pub fn write_batch(jobs: &[Job]) -> Vec<Result<Sidecar, XmpError>> {
             let job = &jobs[index];
             let path = follow_links(&job.asset.sidecar_path());
             let old = job.asset.old_sidecar_path().map(|old| follow_links(&old));
-            if staged.len() >= 64
+            if STAGED_FILES.load(Ordering::Relaxed) >= 32
                 || bytes >= 8 << 20
                 || destinations.contains(&path)
                 || old.is_some_and(|old| destinations.contains(&old))
             {
-                written |= commit(&dir, &mut staged, jobs, &mut results);
+                written |= commit(&turn, &mut staged, jobs, &mut results);
                 destinations.clear();
                 bytes = 0;
             }
-            results[index] = stage(index, job, path, &mut staged);
+            // ENFILE and EMFILE are 23 and 24 on Linux and macOS.
+            let result = stage(index, job, path.clone(), &mut staged);
+            results[index] = if !staged.is_empty()
+                && let Some(Err(XmpError::Io { source, .. })) = &result
+                && matches!(source.raw_os_error(), Some(23 | 24))
+            {
+                written |= commit(&turn, &mut staged, jobs, &mut results);
+                destinations.clear();
+                bytes = 0;
+                stage(index, job, path, &mut staged)
+            } else {
+                result
+            };
             if results[index].is_none() {
                 let saved = staged.last().expect("staged job");
                 destinations.insert(saved.path.clone());
@@ -836,8 +848,8 @@ pub fn write_batch(jobs: &[Job]) -> Vec<Result<Sidecar, XmpError>> {
                     saved.doc.len() + saved.original.as_ref().map_or(0, |(_, text)| text.len());
             }
         }
-        written |= commit(&dir, &mut staged, jobs, &mut results);
-        if written && let Err(error) = flush_drive(&dir) {
+        written |= commit(&turn, &mut staged, jobs, &mut results);
+        if written && let Err(error) = turn.sync_all() {
             for index in indices {
                 if results[index].as_ref().is_some_and(Result::is_ok) {
                     results[index] = Some(Err(XmpError::Io {
@@ -881,6 +893,10 @@ impl<'a> Job<'a> {
     }
 }
 
+// Folder writers share this limit so validation and other workers can still open files.
+// A writer can finish staging its current job before it sees another writer hit the limit.
+static STAGED_FILES: AtomicUsize = AtomicUsize::new(0);
+
 /// A job's patched document in a temporary file beside its sidecar, waiting for [`commit`].
 struct Staged {
     index: usize,
@@ -891,9 +907,15 @@ struct Staged {
     doc: String,
 }
 
+impl Drop for Staged {
+    fn drop(&mut self) {
+        STAGED_FILES.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 fn check_photo(asset: &Asset, file: Option<FileStamp>) -> Result<(), XmpError> {
     let photo = asset.primary().path();
-    let now = FileStamp::read(photo).map_err(|source| XmpError::Io {
+    let now = FileStamp::opened(photo).map_err(|source| XmpError::Io {
         path: photo.to_path_buf(),
         source,
     })?;
@@ -956,6 +978,7 @@ fn stage(
     };
     match write_temp(&path, patched.as_bytes()) {
         Ok((tmp, lock)) => {
+            STAGED_FILES.fetch_add(1, Ordering::Relaxed);
             staged.push(Staged {
                 original,
                 lock,
@@ -978,7 +1001,7 @@ fn stage(
 /// made, and the flush empties the drive's cache. Flushing each one on its own costs about
 /// 5 ms a file on Apple storage.
 fn commit(
-    dir: &Path,
+    dir: &fs::File,
     staged: &mut Vec<Staged>,
     jobs: &[Job],
     results: &mut [Option<Result<Sidecar, XmpError>>],
@@ -986,7 +1009,7 @@ fn commit(
     if staged.is_empty() {
         return false;
     }
-    let flushed = flush_drive(dir);
+    let flushed = dir.sync_all();
     let mut written = false;
     for s in staged.drain(..) {
         let job = &jobs[s.index];
@@ -1003,8 +1026,11 @@ fn commit(
             {
                 return Err(XmpError::Outdated(s.path.clone()));
             }
-            verify_temp(&s.tmp, &s.lock).map_err(error)?;
             check_photo(job.asset, job.file)?;
+            if !contents_match(&s.lock, s.doc.as_bytes()).map_err(error)? {
+                return Err(XmpError::Outdated(s.path.clone()));
+            }
+            verify_temp(&s.tmp, &s.lock).map_err(error)?;
             fs::rename(&s.tmp, &s.path).map_err(error)
         };
         results[s.index] = Some(match publish() {
@@ -1148,7 +1174,8 @@ fn owned_document(asset: &Asset, path: &Path, doc: String) -> Result<String, Xmp
     let mut canonical = asset.primary().name().to_os_string();
     canonical.push(".xmp");
     let assigned = fold_name(path.file_name().unwrap_or_default()) == fold_name(&canonical);
-    if assigned {
+    // A full name assigns a regular file. A link can point to someone else's document.
+    if assigned && follow_links(path) == path {
         return Ok(doc);
     }
     let scan = scan::scan(&doc)?;
@@ -1177,10 +1204,11 @@ fn owned_document(asset: &Asset, path: &Path, doc: String) -> Result<String, Xmp
         if *owner != source_file(asset) {
             return Err(XmpError::SourceMismatch(path.to_path_buf()));
         }
-    } else if scan
-        .found
-        .iter()
-        .any(|found| matches!(found.prop, Prop::Edits | Prop::Flag | Prop::Version))
+    } else if !assigned
+        && scan
+            .found
+            .iter()
+            .any(|found| matches!(found.prop, Prop::Edits | Prop::Flag | Prop::Version))
     {
         return Err(XmpError::AmbiguousOwner(path.to_path_buf()));
     }
@@ -1191,10 +1219,45 @@ fn owned_document(asset: &Asset, path: &Path, doc: String) -> Result<String, Xmp
 /// apart can hold two spellings of it, and reading either would lose the other's work.
 fn one_sidecar_path(asset: &Asset) -> Result<PathBuf, XmpError> {
     let path = asset.sidecar_path();
+    let target = follow_links(&path);
+    if target != path
+        && link_has_other_owner(asset, &target).map_err(|source| XmpError::Io {
+            path: path.clone(),
+            source,
+        })?
+    {
+        return Err(XmpError::SourceMismatch(path));
+    }
     if asset.ambiguous_sidecar_path().as_ref() == Some(&path) {
         return Err(XmpError::AmbiguousOwner(path));
     }
     Ok(path)
+}
+
+/// A linked document may belong to a live photo before Crema has written an owner tag.
+/// Check both naming conventions, including different spellings on case-sensitive disks.
+fn link_has_other_owner(asset: &Asset, target: &Path) -> io::Result<bool> {
+    let Some(ext) = target.extension() else {
+        return Ok(false);
+    };
+    if !ext.eq_ignore_ascii_case("xmp") {
+        return Ok(crema_core::Format::from_extension(ext).is_some());
+    }
+    let name = fold_name(target.file_stem().unwrap_or_default());
+    for entry in fs::read_dir(parent_dir(target))? {
+        let photo = entry?.path();
+        if photo
+            .extension()
+            .and_then(crema_core::Format::from_extension)
+            .is_some()
+            && (fold_name(photo.file_name().unwrap_or_default()) == name
+                || fold_name(photo.file_stem().unwrap_or_default()) == name)
+            && fs::canonicalize(&photo)? != fs::canonicalize(asset.primary().path())?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn refuse_ambiguous_sidecar(asset: &Asset) -> Result<(), XmpError> {
@@ -1274,7 +1337,13 @@ pub fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
     sweep_stale_temps(dir);
     let (tmp, lock) = write_temp(path, bytes)?;
     let renamed = flush_drive(dir)
-        .and_then(|()| verify_temp(&tmp, &lock))
+        .and_then(|()| {
+            if contents_match(&lock, bytes)? {
+                verify_temp(&tmp, &lock)
+            } else {
+                Err(io::Error::other("the temporary contents changed"))
+            }
+        })
         .and_then(|()| fs::rename(&tmp, path));
     if renamed.is_err() {
         let _ = remove_temp(&tmp, &lock);
@@ -1336,6 +1405,7 @@ fn write_temp(path: &Path, bytes: &[u8]) -> io::Result<(PathBuf, fs::File)> {
         let tmp = dir.join(format!(".{}{suffix}", &name[..keep]));
         match fs::OpenOptions::new()
             .write(true)
+            .read(true)
             .create_new(true)
             .custom_flags(O_SYNC)
             .open(&tmp)
@@ -1359,6 +1429,23 @@ fn write_temp(path: &Path, bytes: &[u8]) -> io::Result<(PathBuf, fs::File)> {
             Err(e)
         }
     }
+}
+
+// Advisory locks do not stop another program writing through the same inode.
+fn contents_match(file: &fs::File, bytes: &[u8]) -> io::Result<bool> {
+    if file.metadata()?.len() != bytes.len() as u64 {
+        return Ok(false);
+    }
+    const CHUNK: usize = 16 << 10;
+    let mut buffer = [0; CHUNK];
+    for (i, chunk) in bytes.chunks(buffer.len()).enumerate() {
+        let part = &mut buffer[..chunk.len()];
+        file.read_exact_at(part, (i * CHUNK) as u64)?;
+        if part != chunk {
+            return Ok(false);
+        }
+    }
+    Ok(file.metadata()?.len() == bytes.len() as u64)
 }
 
 /// A file manager can replace even a locked temporary by renaming over it.

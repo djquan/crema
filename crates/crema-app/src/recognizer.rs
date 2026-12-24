@@ -52,7 +52,7 @@ pub enum Order {
     /// Delete the models and everything seen with them. Names stay.
     DeleteData,
     /// Cut these faces out of their photos.
-    Faces(Vec<(Spot, PathBuf)>),
+    Faces(Vec<(Spot, Vec<PathBuf>)>),
     /// The faces asked for and not here yet are no longer wanted.
     DropFaces,
     SaveNames(Box<People>),
@@ -216,19 +216,26 @@ impl Recognizer {
         });
     }
 
-    fn cut(&self, wanted: Vec<(Spot, PathBuf)>) {
+    fn cut(&self, wanted: Vec<(Spot, Vec<PathBuf>)>) {
         let wanted = Arc::new(Mutex::new(wanted.into_iter()));
         for _ in 0..FACE_THREADS {
             let (tell, cancel, wanted) = (self.tell.clone(), self.faces.clone(), wanted.clone());
             thread::spawn(move || {
                 let next = || wanted.lock().unwrap_or_else(PoisonError::into_inner).next();
                 while !cancel.load(Ordering::Relaxed)
-                    && let Some((spot, path)) = next()
+                    && let Some((spot, paths)) = next()
                 {
-                    let cut = catch_unwind(AssertUnwindSafe(|| cut_out(&path, &spot, FACE_EDGE)));
+                    let cut = paths.iter().find_map(|path| {
+                        if cancel.load(Ordering::Relaxed) {
+                            return None;
+                        }
+                        catch_unwind(AssertUnwindSafe(|| cut_out(path, &spot, FACE_EDGE)))
+                            .ok()?
+                            .ok()
+                    });
                     tell(Heard::Face {
                         spot,
-                        picture: cut.ok().and_then(Result::ok).map(|cut| rgba_handle(&cut)),
+                        picture: cut.map(|cut| rgba_handle(&cut)),
                     });
                 }
             });

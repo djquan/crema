@@ -129,6 +129,7 @@ fn attributes(reader: &NsReader<&[u8]>, description: &BytesStart, out: &mut Desc
         let (resolved, local) = reader.resolver().resolve_attribute(attribute.key);
         if is_ns(&resolved, DC_NS)
             && let Ok(value) = quick_xml::escape::unescape(&attribute.value)
+            && !value.trim().is_empty()
         {
             out.set(local.as_ref(), vec![(true, value.into_owned())]);
         }
@@ -178,6 +179,18 @@ mod tests {
   </rdf:Description>
  </rdf:RDF>
 </x:xmpmeta>"#;
+
+    #[test]
+    fn blank_attributes_do_not_hide_later_descriptions() {
+        let packet = r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+            xmlns:dc="http://purl.org/dc/elements/1.1/">
+            <rdf:Description dc:title="" dc:creator=" &#32;"/>
+            <rdf:Description><dc:title>Lake</dc:title><dc:creator>Ada</dc:creator></rdf:Description>
+        </rdf:RDF>"#;
+        let fields = descriptive(packet);
+        assert_eq!(fields.title.as_deref(), Some("Lake"));
+        assert_eq!(fields.creators, ["Ada"]);
+    }
 
     #[test]
     fn empty_fields_do_not_hide_later_values_or_cdata() {

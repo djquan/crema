@@ -466,3 +466,39 @@ fn auto_is_cancelled_when_compare_keeps_the_same_viewer_session() {
     assert!(edits(&h).tone.enabled);
     assert_eq!(h.writes.len(), 1);
 }
+
+#[test]
+fn a_white_balance_sample_stays_cancelled_after_cancelling_trash() {
+    let mut h = harness();
+    h.key("4");
+    assert_eq!(h.writes.len(), 1);
+    let old = h.app.update(Message::AutoWhiteBalance);
+    h.key("cmd+Backspace");
+    h.key("Enter");
+    assert!(h.app.can_cancel_trash());
+    h.key("Escape");
+    h.flush_writes();
+    h.perform(old);
+    h.render_all();
+    assert_eq!(edits(&h), EditParams::default());
+    assert!(h.app.settled());
+    assert!(h.writes.is_empty());
+}
+
+#[test]
+fn a_white_balance_sample_stays_cancelled_after_comparing() {
+    let mut h = harness();
+    let first = h.id("first.jpg");
+    let second = h.id("second.jpg");
+    h.app.selection.select_only(second);
+    h.app.selection.toggle(first);
+    let old = h.app.update(Message::AutoWhiteBalance);
+    h.key("k");
+    h.load();
+    h.send(Message::Action(Action::SelectLeft));
+    h.perform(old);
+    h.render_all();
+    assert_eq!(edits(&h), EditParams::default());
+    assert!(h.app.settled());
+    assert!(h.writes.is_empty());
+}

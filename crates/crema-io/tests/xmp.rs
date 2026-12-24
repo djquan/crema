@@ -3244,3 +3244,163 @@ fn a_surviving_raw_leaves_its_former_siblings_sidecar_alone() {
     assert_eq!(fs::read_to_string(&stem).unwrap(), conflict);
     assert_eq!(fs::read(path).unwrap(), raw);
 }
+
+#[test]
+fn a_save_refuses_a_temporary_overwritten_in_place() {
+    let dir = TempDir::new("overwrite");
+    let photo = |name: &str| {
+        let path = dir.path().join(name);
+        image::RgbImage::new(8, 8).save(&path).unwrap();
+        single(path)
+    };
+    let (a, b) = (photo("a.jpg"), photo("b.jpg"));
+    fs::write(b.sidecar_path(), bound_to_source(ELEMENT_FORM, &b)).unwrap();
+    let change = SidecarChange {
+        rating: Some(rating(4)),
+        ..Default::default()
+    };
+    let overwrite = |_: &xmp::Sidecar, _: Option<SystemTime>| {
+        let name = dir
+            .entries()
+            .into_iter()
+            .find(|name| name.starts_with(".a.xmp.crema-"))
+            .unwrap();
+        let path = dir.path().join(name);
+        let len = fs::metadata(&path).unwrap().len() as usize;
+        assert!(len > 0);
+        fs::write(path, vec![b'x'; len]).unwrap();
+        true
+    };
+    let result = xmp::write_batch(&[
+        Job::unbound(&a, &change),
+        Job {
+            expects: Some(&overwrite),
+            ..Job::unbound(&b, &change)
+        },
+    ]);
+    assert!(
+        matches!(&result[0], Err(XmpError::Outdated(path)) if path == &a.sidecar_path()),
+        "{result:?}"
+    );
+    assert!(!a.sidecar_path().exists());
+    assert!(result[1].is_ok());
+    assert_eq!(xmp::read(&b).unwrap().rating, rating(4));
+}
+
+#[test]
+fn a_link_cannot_redirect_an_edit_to_another_photos_sidecar() {
+    let dir = TempDir::new("foreign-link");
+    let src = dir.path().join("src.jpg");
+    let dst = dir.path().join("dst.jpg");
+    for path in [&src, &dst] {
+        image::RgbImage::new(8, 8).save(path).unwrap();
+    }
+    let mut assets = crema_core::group_into_assets(vec![src, dst]);
+    let a = assets.remove(0);
+    let b = assets.remove(0);
+    std::os::unix::fs::symlink(a.sidecar_path(), b.sidecar_path()).unwrap();
+    assert!(matches!(
+        xmp::write(&b, &full_change()),
+        Err(XmpError::SourceMismatch(_))
+    ));
+    assert!(!a.sidecar_path().exists());
+    fs::write(a.sidecar_path(), ELEMENT_FORM).unwrap();
+    assert!(matches!(xmp::read(&b), Err(XmpError::SourceMismatch(_))));
+    xmp::write(&a, &full_change()).unwrap();
+    let original = fs::read(a.sidecar_path()).unwrap();
+    let result = xmp::write(
+        &b,
+        &SidecarChange {
+            rating: Some(rating(2)),
+            ..Default::default()
+        },
+    );
+    assert!(matches!(result, Err(XmpError::SourceMismatch(_))));
+    assert_eq!(fs::read(a.sidecar_path()).unwrap(), original);
+}
+
+#[test]
+fn a_full_name_link_can_still_save_to_a_private_sync_folder() {
+    let dir = TempDir::new("private-link");
+    let path = dir.path().join("photo.jpg");
+    image::RgbImage::new(8, 8).save(&path).unwrap();
+    let asset = crema_core::group_into_assets(vec![path]).remove(0);
+    let sync = dir.path().join("sync");
+    fs::create_dir(&sync).unwrap();
+    let target = sync.join("photo.jpg.xmp");
+    fs::write(&target, ELEMENT_FORM).unwrap();
+    std::os::unix::fs::symlink(&target, asset.sidecar_path()).unwrap();
+    xmp::write(&asset, &full_change()).unwrap();
+    assert!(asset.sidecar_path().is_symlink());
+    assert_eq!(xmp::read(&asset).unwrap().rating, rating(4));
+    assert!(
+        fs::read_to_string(target)
+            .unwrap()
+            .contains("name:photo.jpg")
+    );
+}
+
+#[test]
+fn a_save_refuses_replacement_and_in_place_edits_even_with_the_same_size_and_mtime() {
+    for replace in [true, false] {
+        let dir = TempDir::new("stamp-collision");
+        let photo = dir.path().join("a.jpg");
+        let next = dir.path().join("other.jpg");
+        image::RgbImage::new(8, 8).save(&photo).unwrap();
+        image::RgbImage::from_pixel(8, 8, image::Rgb([255, 255, 255]))
+            .save(&next)
+            .unwrap();
+        let asset = crema_core::group_into_assets([photo.clone()]).remove(0);
+        let mut first = fs::read(&photo).unwrap();
+        let mut second = fs::read(&next).unwrap();
+        assert_ne!(first, second);
+        let size = first.len().max(second.len());
+        first.resize(size, 0);
+        second.resize(size, 0);
+        fs::write(&photo, first).unwrap();
+        let expected = FileStamp::read(&photo).unwrap();
+        if replace {
+            fs::write(&next, &second).unwrap();
+            fs::rename(&next, &photo).unwrap();
+        } else {
+            thread::sleep(Duration::from_millis(25));
+            fs::write(&photo, &second).unwrap();
+        }
+        fs::File::open(&photo)
+            .unwrap()
+            .set_modified(expected.modified)
+            .unwrap();
+        let now = FileStamp::read(&photo).unwrap();
+        assert_eq!((now.size, now.modified), (expected.size, expected.modified));
+        assert_eq!(now.inode != expected.inode, replace);
+        let change = SidecarChange {
+            rating: Some(rating(5)),
+            ..Default::default()
+        };
+        let result = xmp::write_batch(&[Job {
+            file: Some(expected),
+            ..Job::unbound(&asset, &change)
+        }]);
+        assert!(result[0].is_err());
+        assert!(!asset.sidecar_path().exists());
+        assert_eq!(fs::read(&photo).unwrap(), second);
+    }
+}
+
+#[test]
+fn a_link_cannot_claim_a_live_raws_stem_sidecar_without_an_owner_tag() {
+    let dir = TempDir::new("foreign-stem");
+    let photo = dir.path().join("photo.jpg");
+    image::RgbImage::new(8, 8).save(&photo).unwrap();
+    let asset = crema_core::group_into_assets([photo]).remove(0);
+    let raw = dir.path().join("other.orf");
+    fs::write(&raw, b"raw").unwrap();
+    let sidecar = raw.with_extension("xmp");
+    fs::write(&sidecar, ELEMENT_FORM).unwrap();
+    std::os::unix::fs::symlink(&sidecar, asset.sidecar_path()).unwrap();
+    assert!(matches!(
+        xmp::write(&asset, &full_change()),
+        Err(XmpError::SourceMismatch(_))
+    ));
+    assert_eq!(fs::read_to_string(sidecar).unwrap(), ELEMENT_FORM);
+}

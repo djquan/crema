@@ -730,3 +730,82 @@ fn partial_results_only_show_verified_pairs_and_keep_the_original_positions() {
     assert_eq!(last.failed, 1);
     assert_eq!(frames(&culler), [0, 2, 4]);
 }
+
+#[test]
+fn a_changed_path_does_not_supply_someone_elses_face() {
+    use crema_library::{PhotoKey, Spot, cut_out};
+    let dir = TempDir::new("photo-changed");
+    let path = dir.path().join("a.png");
+    RgbImage::from_pixel(80, 80, image::Rgb([200, 0, 0]))
+        .save(&path)
+        .unwrap();
+    let spot = Spot {
+        photo: PhotoKey::of(&path).unwrap(),
+        rect: Rect {
+            x: 0.25,
+            y: 0.25,
+            width: 0.5,
+            height: 0.5,
+        },
+    };
+    assert_eq!(
+        cut_out(&path, &spot, 40).unwrap().get_pixel(20, 20).0,
+        [200, 0, 0]
+    );
+    RgbImage::from_pixel(90, 90, image::Rgb([0, 0, 200]))
+        .save(&path)
+        .unwrap();
+    assert_ne!(spot.photo, PhotoKey::of(&path).unwrap());
+    assert!(cut_out(&path, &spot, 40).is_err());
+}
+
+#[test]
+fn a_winner_removed_between_chunks_leaves_the_final_burst() {
+    let roll = Roll::new("late");
+    burst_of_five(&roll, 1, "a", CANON, "2026:10:04 08:04:58");
+    let photos = roll.photos();
+    let mut culler = Culler::open(&roll.cache).unwrap();
+    let go = AtomicBool::new(false);
+    culler.measure_chunk(&photos[..3], 2, &go, |_| {}).unwrap();
+    fs::remove_file(photos[2].primary().path()).unwrap();
+    culler.measure_chunk(&photos[3..], 2, &go, |_| {}).unwrap();
+    let bursts = culler.bursts(&photos, &Faces::default());
+    assert_eq!(
+        bursts[0].frames,
+        [0, 1, 3, 4],
+        "winner {:?}",
+        bursts[0].ranking.verdict
+    );
+}
+
+#[test]
+fn bad_copies_are_both_counted_as_failures() {
+    let roll = Roll::new("twice");
+    roll.dir.write("photos/a.jpg", b"invalid jpeg");
+    roll.dir.write("photos/b.jpg", b"invalid jpeg");
+    let stats = roll.measured();
+    assert_eq!((stats.done, stats.failed), (2, 2));
+}
+
+#[test]
+fn a_copy_that_survives_supplies_the_measure_when_the_first_disappears() {
+    let roll = Roll::new("survivor");
+    burst_of_five(&roll, 1, "a", CANON, "2026:10:04 08:04:58");
+    let winner = roll.photos()[2].primary().path().to_owned();
+    fs::copy(&winner, roll.dir.path().join("photos/b.jpg")).unwrap();
+    let photos = roll.photos();
+    let mut culler = Culler::open(&roll.cache).unwrap();
+    let mut calls = 0;
+    let stats = culler
+        .measure(&photos, 1, &AtomicBool::new(false), |_| {
+            calls += 1;
+            if calls == 2 {
+                fs::remove_file(&winner).unwrap();
+            }
+        })
+        .unwrap();
+    assert_eq!((stats.done, stats.failed), (6, 1));
+    let bursts = culler.bursts(&photos, &Faces::default());
+    assert_eq!(bursts[0].frames, [0, 1, 5, 3, 4]);
+    assert_eq!(bursts[0].ranking.verdict, Verdict::Suggest(2));
+}

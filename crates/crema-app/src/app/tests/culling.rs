@@ -22,6 +22,7 @@ pub(super) fn burst(frames: &[usize], verdict: Verdict) -> Burst {
         })
         .collect();
     Burst {
+        sources: Vec::new(),
         frames: frames.to_vec(),
         ranking: Ranking {
             basis: Basis::Regions,
@@ -1632,4 +1633,49 @@ fn a_step_waits_for_its_folder_to_be_undone() {
     assert_eq!(flags(&h)[1], Flag::Picked);
     h.key("cmd+z");
     assert_eq!(flags(&h), [Flag::None; 6]);
+}
+
+fn paired_shoot() -> Shoot {
+    let dir = TempDir::new("changed-burst");
+    let sharp = shoot::scene(3);
+    for (i, picture) in [imageops::blur(&sharp, 3.0), sharp.clone()]
+        .iter()
+        .enumerate()
+    {
+        let name = i + 1;
+        fs::write(
+            dir.path().join(format!("{name}.jpg")),
+            shoot::jpeg(picture, "2026:10:04 08:04:58", &name.to_string()),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join(format!("{name}.dng")),
+            dng::with_preview(dng::Photometric::Linear, 1),
+        )
+        .unwrap();
+    }
+    let mut s = Shoot::over(Harness::open(dir));
+    s.h.key("g");
+    s.measure();
+    assert_eq!(s.suggested(), [Some("2.dng")]);
+    s
+}
+
+#[test]
+fn a_suggestion_is_refused_when_the_jpeg_that_won_has_changed() {
+    let mut s = paired_shoot();
+    let jpeg = s.h.path("2.jpg");
+    shoot::scene(12).save(&jpeg).unwrap();
+    s.h.key("a");
+    assert_eq!(flags_in(&s.h), [Flag::None; 2]);
+    assert!(s.h.writes.is_empty());
+}
+
+#[test]
+fn a_jpeg_separated_from_its_raw_can_no_longer_decide_the_pick() {
+    let mut s = paired_shoot();
+    fs::write(s.h.path("2.jpg.xmp"), b"<x:xmpmeta/>").unwrap();
+    s.h.key("a");
+    assert_eq!(flags_in(&s.h), [Flag::None; 2]);
+    assert!(s.h.writes.is_empty());
 }

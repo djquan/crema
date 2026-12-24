@@ -86,6 +86,9 @@ mod tests {
     /// The file of the `n`th photo.
     fn file(n: usize) -> FileStamp {
         FileStamp {
+            device: 0,
+            inode: 0,
+            changed: (0, 0),
             modified: SystemTime::UNIX_EPOCH + Duration::from_secs(n as u64),
             size: 1,
         }

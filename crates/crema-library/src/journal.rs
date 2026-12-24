@@ -46,6 +46,11 @@ pub struct Kept {
     /// The [`FileStamp`] of the photo's file, with the time in microseconds.
     modified: u64,
     size: u64,
+    /// Older records have only size and mtime and need confirmation before replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity: Option<(i64, i64, i64, i64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<crate::PhotoKey>,
     /// When the change was last noted, in microseconds.
     noted: u64,
     /// The photo's edits were changed again after the session that made this one, so these
@@ -139,6 +144,8 @@ impl Kept {
             photo,
             modified: 0,
             size: 0,
+            identity: None,
+            key: None,
             noted: 0,
             overtaken: false,
             past: Past::default(),
@@ -149,11 +156,31 @@ impl Kept {
     /// Says which file the photo is.
     pub fn set_file(&mut self, file: FileStamp) {
         (self.modified, self.size) = (micros(file.modified), file.size);
+        self.identity = Some((
+            file.device as i64,
+            file.inode as i64,
+            file.changed.0,
+            file.changed.1,
+        ));
     }
 
     /// Whether `file` is the photo this is for, as it was then.
     pub fn is_of(&self, file: FileStamp) -> bool {
         (self.modified, self.size) == (micros(file.modified), file.size)
+            && self.identity.is_some_and(|(device, inode, _, _)| {
+                (file.device == 0 || device == file.device as i64) && inode == file.inode as i64
+            })
+    }
+
+    fn verified(&self, file: FileStamp) -> bool {
+        self.is_of(file)
+            && (self
+                .identity
+                .is_some_and(|(_, _, sec, ns)| (sec, ns) == file.changed)
+                || self.key.is_some_and(|key| {
+                    crate::PhotoKey::of(&self.photo).ok() == Some(key)
+                        && FileStamp::opened(&self.photo).ok() == Some(file)
+                }))
     }
 
     /// Takes in that `change` was made now to properties that held `was`.
@@ -700,8 +727,12 @@ fn look(kept: &Kept, assets: &[Asset]) -> Result<Verdict, String> {
             "a RAW with its name joined it, and edits of the one do not fit the other".into(),
         );
     }
-    let one_file = FileStamp::read(&kept.photo).is_ok_and(|now| kept.is_of(now));
-    let file = FileStamp::read(asset.primary().path()).map_err(|e| e.to_string())?;
+    let file = FileStamp::opened(asset.primary().path()).map_err(|e| e.to_string())?;
+    let one_file = if joined {
+        FileStamp::opened(&kept.photo).is_ok_and(|now| kept.verified(now))
+    } else {
+        kept.verified(file)
+    };
     // Taken before the sidecar is read, so a write in between makes the next reread see it.
     let sidecar_mtime = fs::metadata(asset.sidecar_path())
         .and_then(|meta| meta.modified())

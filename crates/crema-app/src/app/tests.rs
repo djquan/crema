@@ -111,8 +111,10 @@ impl Harness {
     fn generated(names: &[&str]) -> Harness {
         let dir = TempDir::new("generated");
         for name in names {
+            let path = dir.path().join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
             image::RgbImage::from_pixel(8, 8, image::Rgb([80, 90, 100]))
-                .save(dir.path().join(name))
+                .save(path)
                 .unwrap();
         }
         Harness::open(dir)
@@ -355,9 +357,14 @@ impl Harness {
                     None => self.send(Message::KeptChecked(crema_library::check_kept(&kept))),
                 },
                 Effect::Relocate(order) => self.relocations.push(order),
-                Effect::CheckPick { id, asset, file } => self.send(Message::PickChecked {
+                Effect::CheckPick {
                     id,
-                    result: disk::check_pick(&asset, file),
+                    asset,
+                    file,
+                    sources,
+                } => self.send(Message::PickChecked {
+                    id,
+                    result: disk::check_pick(&asset, file, &sources),
                 }),
                 Effect::Focus(id) => self.focuses.push(id),
                 Effect::Unfocus => self.unfocuses += 1,
@@ -860,6 +867,24 @@ fn rating_without_a_matching_filter_keeps_thumbnail_requests_alive() {
     h.key("3");
     assert_eq!(h.focused().as_deref(), Some("c.jpg"));
     assert_eq!(h.names(), ["c.jpg"]);
+}
+
+#[test]
+fn a_rating_that_stays_above_the_filter_keeps_thumbnail_requests_alive() {
+    let mut h = Harness::generated(&["a.jpg", "b.jpg"]);
+    h.click(0, Mods::NONE);
+    h.key("4");
+    h.click(1, Mods::NONE);
+    h.key("4");
+    h.send(Message::Filter(FilterItem::AtLeast(4)));
+    h.click(0, Mods::NONE);
+    let ticket = h.ticket(h.id("b.jpg"));
+    h.key("5");
+    assert_eq!(h.ticket(h.id("b.jpg")), ticket);
+    assert_eq!(h.names(), ["a.jpg", "b.jpg"]);
+    h.key("3");
+    assert_eq!(h.names(), ["b.jpg"]);
+    assert_eq!(h.focused().as_deref(), Some("b.jpg"));
 }
 
 #[test]
@@ -1699,6 +1724,14 @@ fn big_library(count: usize) -> App {
         .into_iter()
         .map(|asset| Arrival {
             scanned: Scanned {
+                key: None,
+                file: FileStamp {
+                    modified: SystemTime::UNIX_EPOCH,
+                    size: 0,
+                    device: 0,
+                    inode: 0,
+                    changed: (0, 0),
+                },
                 companion: None,
                 sidecar_mtime: None,
                 metadata_readable: true,
@@ -2898,6 +2931,8 @@ mod cleaning;
 mod comparing;
 mod cropping;
 mod culling;
+#[path = "../../../crema-io/tests/common/dng.rs"]
+mod dng;
 mod editing;
 mod exporting;
 mod heic;

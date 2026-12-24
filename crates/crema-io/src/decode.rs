@@ -192,7 +192,15 @@ pub fn decode_lens(
     extent: Extent,
     lens: LensCorrection,
 ) -> Result<Decoded, DecodeError> {
-    let mut decoded = match classify(path)? {
+    decode_reserved(path, extent, lens).map(|(decoded, _)| decoded)
+}
+
+fn decode_reserved(
+    path: &Path,
+    extent: Extent,
+    lens: LensCorrection,
+) -> Result<(Decoded, Permit), DecodeError> {
+    let (mut decoded, permit) = match classify(path)? {
         Format::Raw(_) => contain(path, || decode_raw(path, extent, lens)),
         Format::Jpeg | Format::Png | Format::Tiff => contain(path, || decode_encoded(path, extent)),
         Format::Heic => contain(path, || decode_heic(path, extent)),
@@ -213,7 +221,7 @@ pub fn decode_lens(
     if factor > 1 {
         decoded.image = box_downsample(&decoded.image, factor);
     }
-    Ok(decoded)
+    Ok((decoded, permit))
 }
 
 /// Decodes hold their working sets under this many bytes between them, so the thumbnail
@@ -238,9 +246,20 @@ struct Queue {
 
 static GATE: std::sync::LazyLock<Gate> = std::sync::LazyLock::new(Gate::default);
 
-/// Share the decode budget with a render and its encoder. Reserve only after decoding.
-pub fn reserve_export(bytes: u64) -> Permit {
-    GATE.admit(bytes, DECODE_BUDGET)
+/// Keep the source charged while the export sizes its render.
+pub fn decode_for_export<T>(
+    path: &Path,
+    lens: LensCorrection,
+    render_cost: impl FnOnce(&Decoded) -> Result<(u64, T), DecodeError>,
+) -> Result<(Decoded, Permit, T), DecodeError> {
+    // Only one job can grow its permit. Two upgrades could each wait for the other's bytes.
+    static UPGRADING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _upgrade = UPGRADING.lock().unwrap_or_else(|e| e.into_inner());
+    let (decoded, mut permit) = decode_reserved(path, Extent::Full, lens)?;
+    let decoded = decoded.complete(path)?;
+    let (cost, plan) = render_cost(&decoded)?;
+    permit.resize(cost, DECODE_BUDGET);
+    Ok((decoded, permit, plan))
 }
 
 /// Holds `cost` bytes of a gate's budget until dropped.
@@ -262,6 +281,29 @@ impl Gate {
         queue.used += cost;
         self.freed.notify_all();
         Permit { gate: self, cost }
+    }
+}
+
+impl Permit {
+    /// Release render scratch while retaining the pixels and encoder buffers.
+    pub fn shrink_to(&mut self, bytes: u64) {
+        self.resize(bytes.min(self.cost), DECODE_BUDGET);
+    }
+
+    fn resize(&mut self, bytes: u64, budget: u64) {
+        let cost = bytes.clamp(1, budget);
+        let mut queue = self.gate.queue.lock().unwrap_or_else(|e| e.into_inner());
+        // A queued decode may itself need these pixels released before it can start.
+        while queue.used - self.cost + cost > budget {
+            queue = self
+                .gate
+                .freed
+                .wait(queue)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        queue.used = queue.used - self.cost + cost;
+        self.cost = cost;
+        self.gate.freed.notify_all();
     }
 }
 
@@ -464,10 +506,10 @@ fn ifd0_preview(path: &Path) -> Result<Option<Preview>, DecodeError> {
     let Some((jpeg, orientation)) = embedded::ifd0_jpeg(path).map_err(io_error)? else {
         return Ok(None);
     };
-    let reader = ImageReader::with_format(io::Cursor::new(jpeg), ImageFormat::Jpeg);
+    let reader = ImageReader::with_format(io::Cursor::new(&jpeg), ImageFormat::Jpeg);
     let mut decoder = sized_decoder(path, reader)?;
     let colour = conversion(own_profile(&mut decoder));
-    let image = DynamicImage::from_decoder(decoder).map_err(|e| image_error(path, e))?;
+    let image = strict_jpeg(path, &jpeg, decoder)?;
     Ok(Some(Preview {
         image: to_srgb8(image, &colour),
         orientation: Orientation::from_exif(orientation),
@@ -914,7 +956,11 @@ const SENSOR_COLORS: &[ProcessingStep] = &[
 /// linear sRGB primaries.
 const TRUE_COLORS: &[ProcessingStep] = &[ProcessingStep::WhiteBalance, ProcessingStep::Calibrate];
 
-fn decode_raw(path: &Path, extent: Extent, lens: LensCorrection) -> Result<Decoded, DecodeError> {
+fn decode_raw(
+    path: &Path,
+    extent: Extent,
+    lens: LensCorrection,
+) -> Result<(Decoded, Permit), DecodeError> {
     let source = open_raw(path)?;
     if let Some(reason) = picture_cut_short(source.reader()) {
         return Err(DecodeError::Damaged {
@@ -933,7 +979,7 @@ fn decode_raw(path: &Path, extent: Extent, lens: LensCorrection) -> Result<Decod
     let profile = lens_profile(decoder.as_ref(), &source);
     let correcting = profile.as_ref().filter(|_| lens == LensCorrection::On);
     let cost = sensor.cost(extent, correcting) + source.buf().len() as u64;
-    let _permit = GATE.admit(cost, DECODE_BUDGET);
+    let permit = GATE.admit(cost, DECODE_BUDGET);
     let params = RawDecodeParams::default();
     let mut raw = decoder
         .raw_image(&source, &params, false)
@@ -1003,15 +1049,18 @@ fn decode_raw(path: &Path, extent: Extent, lens: LensCorrection) -> Result<Decod
         Extent::Full => Some((image.width, image.height)),
         _ => summary.dimensions,
     };
-    Ok(Decoded {
-        exif: ExifSummary {
-            dimensions,
-            ..summary
+    Ok((
+        Decoded {
+            exif: ExifSummary {
+                dimensions,
+                ..summary
+            },
+            image,
+            damage: None,
+            lens: lens_parts,
         },
-        image,
-        damage: None,
-        lens: lens_parts,
-    })
+        permit,
+    ))
 }
 
 /// The profile in a RAW's own data, when its maker's format is one Crema reads.
@@ -1587,10 +1636,10 @@ fn dim_u32(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
 
-fn decode_encoded(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
+fn decode_encoded(path: &Path, extent: Extent) -> Result<(Decoded, Permit), DecodeError> {
     let file = Encoded::open(path)?;
     let damage = file.damage();
-    with_encoded(path, &file, |decoded, colour| {
+    with_encoded(path, &file, damage, |decoded, colour| {
         let dimensions = (decoded.width(), decoded.height());
         let summary = file.exif(path);
         let decoded = match stored_extent(extent, summary.orientation, dimensions) {
@@ -1621,7 +1670,7 @@ pub fn encoded_preview(path: &Path, edge: u32) -> Result<Preview, DecodeError> {
                 reason,
             });
         }
-        with_encoded(path, &file, |decoded, colour| {
+        with_encoded(path, &file, None, |decoded, colour| {
             let edge = edge.max(1);
             let image = if decoded.width().max(decoded.height()) > edge {
                 decoded.thumbnail(edge, edge)
@@ -1633,6 +1682,7 @@ pub fn encoded_preview(path: &Path, edge: u32) -> Result<Preview, DecodeError> {
                 orientation: file.exif(path).orientation,
             })
         })
+        .map(|(preview, _)| preview)
     })
 }
 
@@ -1777,8 +1827,9 @@ const ENCODED_BYTES_PER_FILE_BYTE: u64 = 2;
 fn with_encoded<T>(
     path: &Path,
     file: &Encoded,
+    damage: Option<&'static str>,
     use_image: impl FnOnce(DynamicImage, Conversion) -> Result<T, DecodeError>,
-) -> Result<T, DecodeError> {
+) -> Result<(T, Permit), DecodeError> {
     let profile = file.profile().map_err(|source| DecodeError::Io {
         path: path.to_path_buf(),
         source,
@@ -1788,15 +1839,64 @@ fn with_encoded<T>(
     let cost = decoder.total_bytes()
         + u64::from(width) * u64::from(height) * ENCODED_BYTES_PER_PIXEL
         + file.len * ENCODED_BYTES_PER_FILE_BYTE;
-    let _permit = GATE.admit(cost, DECODE_BUDGET);
+    let permit = GATE.admit(cost, DECODE_BUDGET);
     let colour = conversion(profile.or_else(|| own_profile(&mut decoder)));
-    let mut image = DynamicImage::from_decoder(decoder).map_err(|e| image_error(path, e))?;
+    let mut image = match &file.contents {
+        // A missing end marker already carries a damage report for partial recovery.
+        Contents::Whole(input) if damage.is_none() => strict_jpeg(path, &input.bytes, decoder)?,
+        _ => DynamicImage::from_decoder(decoder).map_err(|e| image_error(path, e))?,
+    };
     match &mut image {
         DynamicImage::ImageRgb32F(floats) => make_finite(floats),
         DynamicImage::ImageRgba32F(floats) => make_finite(floats),
         _ => {}
     }
-    use_image(image, colour)
+    use_image(image, colour).map(|result| (result, permit))
+}
+
+/// The image wrapper permits missing scan data and fills it with gray, even before an
+/// intact end marker. Keep its size checks and colour handling, but require a full scan.
+fn strict_jpeg(
+    path: &Path,
+    bytes: &[u8],
+    checked: impl ImageDecoder,
+) -> Result<DynamicImage, DecodeError> {
+    use zune_jpeg::zune_core::{
+        bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions,
+    };
+
+    let (width, height) = checked.dimensions();
+    let space = match checked.color_type() {
+        image::ColorType::L8 => ColorSpace::Luma,
+        image::ColorType::La8 => ColorSpace::LumaA,
+        image::ColorType::Rgba8 => ColorSpace::RGBA,
+        _ => ColorSpace::RGB,
+    };
+    drop(checked);
+    let options = DecoderOptions::default()
+        .set_strict_mode(true)
+        .set_max_width(width as usize)
+        .set_max_height(height as usize)
+        .jpeg_set_out_colorspace(space);
+    let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+    let damaged = || DecodeError::Damaged {
+        path: path.to_path_buf(),
+        reason: "the JPEG scan is incomplete or invalid",
+    };
+    let pixels = decoder.decode().map_err(|_| damaged())?;
+    match space {
+        ColorSpace::Luma => {
+            image::GrayImage::from_raw(width, height, pixels).map(DynamicImage::ImageLuma8)
+        }
+        ColorSpace::LumaA => {
+            image::GrayAlphaImage::from_raw(width, height, pixels).map(DynamicImage::ImageLumaA8)
+        }
+        ColorSpace::RGBA => {
+            image::RgbaImage::from_raw(width, height, pixels).map(DynamicImage::ImageRgba8)
+        }
+        _ => RgbImage::from_raw(width, height, pixels).map(DynamicImage::ImageRgb8),
+    }
+    .ok_or_else(damaged)
 }
 
 /// `reader`'s decoder with room for its picture, unless that is larger than Crema opens.
@@ -1935,7 +2035,7 @@ pub(crate) fn heic_error(path: &Path, source: heic_rs::Error) -> DecodeError {
     }
 }
 
-fn decode_heic(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
+fn decode_heic(path: &Path, extent: Extent) -> Result<(Decoded, Permit), DecodeError> {
     let input = read_whole(path)?;
     let bytes = input.bytes.as_slice();
     let plan = heic::plan(bytes).map_err(|e| heic_error(path, e))?;
@@ -1943,7 +2043,7 @@ fn decode_heic(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
         .coded_pixels
         .saturating_mul(HEIC_BYTES_PER_PIXEL)
         .saturating_add(bytes.len() as u64 * HEIC_BYTES_PER_FILE_BYTE);
-    let _permit = GATE.admit(cost, DECODE_BUDGET);
+    let permit = GATE.admit(cost, DECODE_BUDGET);
     let picture = heic::decode(bytes, &plan).map_err(|e| heic_error(path, e))?;
     let dimensions = (picture.image.width(), picture.image.height());
     let summary = exif::from_container(path, io::Cursor::new(bytes)).unwrap_or_default();
@@ -1952,15 +2052,18 @@ fn decode_heic(path: &Path, extent: Extent) -> Result<Decoded, DecodeError> {
         _ => picture.image,
     };
     let image = to_linear_image(cropped, &picture.colour);
-    Ok(Decoded {
-        exif: ExifSummary {
-            dimensions: Some(dimensions),
-            ..summary
+    Ok((
+        Decoded {
+            exif: ExifSummary {
+                dimensions: Some(dimensions),
+                ..summary
+            },
+            image,
+            damage: None,
+            lens: Parts::default(),
         },
-        image,
-        damage: None,
-        lens: Parts::default(),
-    })
+        permit,
+    ))
 }
 
 /// `image` in linear Rec.709, from the space its file says it is in.
@@ -2675,6 +2778,20 @@ mod tests {
         assert_eq!(alone.cost, 10, "one decode over the budget runs alone");
         drop(alone);
         assert_eq!(LOCAL.queue.lock().unwrap().used, 0);
+    }
+
+    #[test]
+    fn render_scratch_is_returned_while_the_encoder_keeps_its_pixels() {
+        static LOCAL: std::sync::LazyLock<Gate> = std::sync::LazyLock::new(Gate::default);
+        let mut permit = LOCAL.admit(4, 10);
+        permit.resize(9, 10);
+        assert_eq!(LOCAL.queue.lock().unwrap().used, 9);
+        permit.shrink_to(3);
+        let next = LOCAL.admit(7, 10);
+        assert_eq!(LOCAL.queue.lock().unwrap().used, 10);
+        drop(permit);
+        assert_eq!(LOCAL.queue.lock().unwrap().used, 7);
+        drop(next);
     }
 
     #[test]

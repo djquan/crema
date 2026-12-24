@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use crate::{open_regular, publish_new};
+use crate::export::publish_synced;
+use crate::open_regular;
 
 const PREFIX: &str = ".crema-export.";
 const STALE: Duration = Duration::from_secs(10 * 60);
@@ -49,8 +50,21 @@ impl ExportTemp {
     }
 
     pub fn publish(&self, dest: &Path) -> io::Result<()> {
-        self.check_path()?;
-        publish_new(&self.path, dest)
+        self.publish_first([dest.to_owned()]).map(drop)
+    }
+
+    /// Sync the bytes once, then try names exclusively until one succeeds.
+    pub fn publish_first(&self, names: impl IntoIterator<Item = PathBuf>) -> io::Result<PathBuf> {
+        self.file.sync_all()?;
+        for dest in names {
+            self.check_path()?;
+            match publish_synced(&self.path, &self.file, &dest) {
+                Ok(()) => return Ok(dest),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::ErrorKind::AlreadyExists.into())
     }
 
     fn check_path(&self) -> io::Result<()> {

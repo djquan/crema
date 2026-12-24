@@ -137,3 +137,24 @@ fn a_forty_five_megapixel_sixteen_bit_tiff_opens_and_gets_a_preview() {
     let preview = encoded_preview(&path, 512).unwrap();
     assert_eq!(preview.image.width(), 512);
 }
+
+#[test]
+fn a_jpeg_missing_half_its_scan_is_refused_even_with_an_end_marker() {
+    let temp = common::TempDir::new("short-scan");
+    let path = temp.path().join("input.jpg");
+    image::RgbImage::from_fn(512, 512, |x, y| image::Rgb([(x * y) as u8, 240, 30]))
+        .save(&path)
+        .unwrap();
+    let mut data = fs::read(&path).unwrap();
+    data.truncate(data.len() / 2);
+    data.extend([0xff, 0xd9]);
+    fs::write(&path, &data).unwrap();
+    for error in [
+        decode(&path).unwrap_err(),
+        encoded_preview(&path, 128).unwrap_err(),
+    ] {
+        assert!(matches!(error, DecodeError::Damaged { .. }), "{error}");
+        assert!(error.to_string().contains("input.jpg"), "{error}");
+    }
+    assert_eq!(fs::read(path).unwrap(), data);
+}

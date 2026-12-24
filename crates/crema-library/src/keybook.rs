@@ -266,9 +266,13 @@ impl KeyBook {
     pub fn choose(&mut self, chosen: &[Chosen]) -> io::Result<()> {
         let albums: BTreeSet<AlbumId> = self.known.keys().map(|member| member.album).collect();
         for Chosen { member, seen } in chosen {
-            let seen = seen.map(|seen| Stamp::new(seen.size, Some(seen.modified)));
+            let seen = seen.map(|seen| State {
+                stamp: Stamp::new(seen.size, Some(seen.modified)),
+                inode: seen.inode,
+                changed: seen.changed,
+            });
             let there = State::of(&member.path).ok();
-            let is_there = there.is_some_and(|there| seen.is_none_or(|seen| seen == there.stamp));
+            let is_there = there.is_some_and(|there| seen.is_none_or(|seen| seen == there));
             let meant = if is_there {
                 let own = self.known.get(member);
                 own.filter(|own| own.follow == Follow::Yes && Some(own.state) == there)
@@ -277,7 +281,7 @@ impl KeyBook {
                 let mut recorded = albums
                     .iter()
                     .filter_map(|&album| self.known.get(&Membership::new(album, &member.path)))
-                    .filter(|known| Some(known.state.stamp) == seen);
+                    .filter(|known| Some(known.state) == seen);
                 let first = recorded.next();
                 first
                     .filter(|first| recorded.all(|other| other.fingerprint == first.fingerprint))

@@ -5,7 +5,7 @@
 //! file that was read, the JPEG of a RAW+JPEG pair. So moving or renaming one, or opening the
 //! folder again, costs nothing, and a pass that was stopped carries on where it was.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -16,7 +16,7 @@ use crema_core::Asset;
 use crema_core::cull::{
     self, Acuity, Contender, GRID, LOOK_LEN, Look, Measure, Ranking, Region, Shot,
 };
-use crema_io::read_shot_info;
+use crema_io::{FileStamp, read_shot_info};
 use crema_pipeline::focus;
 use crema_vision::Rect;
 
@@ -67,10 +67,20 @@ impl Faces {
     }
 }
 
+/// The files a frame was ranked by. Faces come from the primary, focus from the camera JPEG.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BurstSource {
+    pub asset: Asset,
+    pub primary: FileStamp,
+    pub jpeg: Option<FileStamp>,
+}
+
 /// Frames of one burst, as positions in the photos given, in the order they were shot.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Burst {
     pub frames: Vec<usize>,
+    /// Every file used for this ranking, including both halves of a pair.
+    pub sources: Vec<BurstSource>,
     /// One mark for each of `frames`.
     pub ranking: Ranking,
 }
@@ -140,8 +150,7 @@ impl Culler {
             ..Progress::default()
         };
         progress(at);
-        let mut queued = HashSet::new();
-        let mut wanted = Vec::new();
+        let mut queued = HashMap::<PhotoKey, Vec<&Asset>>::new();
         for photo in photos {
             if cancel.load(Ordering::Relaxed) {
                 return Ok(at);
@@ -160,79 +169,76 @@ impl Culler {
                     at.failed += 1;
                     at.done += 1;
                 }
-                Ok(key) if self.measures.contains_key(&key) || !queued.insert(key) => at.done += 1,
-                Ok(key) => wanted.push((key, photo)),
+                Ok(key) if self.measures.contains_key(&key) => at.done += 1,
+                Ok(key) => queued.entry(key).or_default().push(photo),
             }
         }
         progress(at);
+        let wanted: Vec<_> = queued.into_iter().collect();
         let next = AtomicUsize::new(0);
         let (sender, receiver) = mpsc::channel();
+        let current = |photo: &Asset| {
+            photo
+                .files()
+                .all(|file| self.keys.current(file.path(), true).is_some())
+        };
         thread::scope(|scope| {
             for _ in 0..workers.clamp(1, wanted.len().max(1)) {
                 let (sender, next, wanted, look) = (sender.clone(), &next, &wanted, &look);
                 scope.spawn(move || {
                     while !cancel.load(Ordering::Relaxed)
-                        && let Some(&(key, photo)) =
+                        && let Some((key, copies)) =
                             wanted.get(next.fetch_add(1, Ordering::Relaxed))
                     {
-                        let measured = caught(|| look(photo));
-                        if sender.send((key, photo, measured.ok().flatten())).is_err() {
+                        let measured = copies.iter().find_map(|photo| {
+                            if cancel.load(Ordering::Relaxed) {
+                                return None;
+                            }
+                            let measure = caught(|| look(photo)).ok().flatten()?;
+                            current(photo).then_some(measure)
+                        });
+                        if sender.send((*key, copies, measured)).is_err() {
                             break;
                         }
                     }
                 });
             }
             drop(sender);
-            for (key, photo, measured) in receiver {
-                let same = |file: &crema_core::File| {
-                    self.keys
-                        .checked(file.path())
-                        .is_some_and(|key| self.keys.unchanged(file.path()) == Some(key))
-                };
-                if let Some(measure) = measured
-                    && photo.files().all(same)
-                {
-                    self.insert(key, measure)?;
+            for (key, copies, measured) in receiver {
+                if let Some(measure) = measured {
+                    self.log.append(&write_measure(key, &measure))?;
+                    self.measures.insert(key, measure);
+                    at.failed += copies.iter().filter(|photo| !current(photo)).count();
                 } else {
-                    self.keys.invalidate(photo.primary().path());
-                    at.failed += 1;
+                    at.failed += copies.len();
                 }
-                at.done += 1;
+                at.done += copies.len();
                 progress(at);
             }
             Ok(at)
         })
     }
 
-    fn insert(&mut self, key: PhotoKey, measure: Measure) -> io::Result<()> {
-        self.log.append(&write_measure(key, &measure))?;
-        self.measures.insert(key, measure);
-        Ok(())
-    }
-
     /// The bursts among `photos`, from what is measured of them. A photo not measured, with
     /// no capture time, or without a look-alike shot close to it is in none.
     pub fn bursts(&self, photos: &[Asset], faces: &Faces) -> Vec<Burst> {
-        let current = |path: &Path| {
-            if self.measuring {
-                self.keys.checked(path)
-            } else {
-                self.keys.unchanged(path)
-            }
-        };
+        let current = |path: &Path| self.keys.current(path, self.measuring);
         let known: Vec<_> = photos
             .iter()
             .enumerate()
             .filter_map(|(at, photo)| {
-                let primary = current(photo.primary().path())?;
-                let key = match photo {
-                    Asset::Single { .. } => primary,
-                    Asset::Pair { jpeg, .. } => current(jpeg.path())?,
+                let (primary, stamp) = current(photo.primary().path())?;
+                let (key, jpeg) = match photo {
+                    Asset::Single { .. } => (primary, None),
+                    Asset::Pair { jpeg, .. } => {
+                        let (key, file) = current(jpeg.path())?;
+                        (key, Some(file))
+                    }
                 };
-                Some((at, self.measures.get(&key)?, primary))
+                Some((at, self.measures.get(&key)?, primary, stamp, jpeg))
             })
             .collect();
-        let measures: Vec<&Measure> = known.iter().map(|&(_, measure, _)| measure).collect();
+        let measures: Vec<&Measure> = known.iter().map(|entry| entry.1).collect();
         cull::bursts(&measures)
             .into_iter()
             .map(|group| {
@@ -248,6 +254,17 @@ impl Culler {
                     .collect();
                 Burst {
                     frames: group.iter().map(|&at| known[at].0).collect(),
+                    sources: group
+                        .iter()
+                        .map(|&at| {
+                            let (index, _, _, primary, jpeg) = known[at];
+                            BurstSource {
+                                asset: photos[index].clone(),
+                                primary,
+                                jpeg,
+                            }
+                        })
+                        .collect(),
                     ranking: cull::rank(&contenders),
                 }
             })

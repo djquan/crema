@@ -506,12 +506,15 @@ impl Shell {
                 thread::sleep(after);
                 Some(Event::App(Message::LooksTimed))
             }),
-            Effect::CheckPick { id, asset, file } => {
-                background("checking the suggested frame", move || {
-                    let result = disk::check_pick(&asset, file);
-                    Some(Event::App(Message::PickChecked { id, result }))
-                })
-            }
+            Effect::CheckPick {
+                id,
+                asset,
+                file,
+                sources,
+            } => background("checking the suggested frame", move || {
+                let result = disk::check_pick(&asset, file, &sources);
+                Some(Event::App(Message::PickChecked { id, result }))
+            }),
             Effect::ExpireNotice { serial, after } => background("the notice timer", move || {
                 thread::sleep(after);
                 Some(Event::App(Message::NoticeExpired(serial)))

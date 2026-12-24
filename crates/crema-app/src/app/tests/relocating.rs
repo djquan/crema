@@ -2843,7 +2843,12 @@ fn moving_story(seed: u64) -> (usize, usize) {
                 }
                 let id = shown[dice.pick(shown.len())];
                 let file = h.app.library.file(id).unwrap();
-                let bytes = whose.iter().find(|(f, _)| *f == file).unwrap().1.clone();
+                let bytes = whose
+                    .iter()
+                    .find(|(f, _)| f.same_file(file))
+                    .unwrap()
+                    .1
+                    .clone();
                 let stars = 1 + dice.pick(5) as u8;
                 told.get_mut(&bytes).unwrap().push(stars);
                 h.send(Message::CellPressed(id));

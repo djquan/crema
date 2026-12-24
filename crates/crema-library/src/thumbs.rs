@@ -1,3 +1,4 @@
+#[cfg(test)]
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -24,7 +25,7 @@ const JPEG_QUALITY: u8 = 85;
 /// photo takes.
 const BUDGET_BYTES: u64 = 4 << 30;
 /// Bumped whenever thumbnail rendering changes, so old cache entries stop matching.
-const KEY_VERSION: &str = "crema-thumb-8";
+const KEY_VERSION: &str = "crema-thumb-9";
 
 /// Where a thumbnail's pixels came from, cheapest first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -171,7 +172,7 @@ impl ThumbCache {
             .spawn(move || thumb_files::sweep(&dir, BUDGET_BYTES));
     }
 
-    /// `dir/<blake3 of every file's path, size, and mtime, plus the edits>.jpg`.
+    /// `dir/<blake3 of every file's path and identity, plus the edits>.jpg`.
     pub fn path_for(&self, asset: &Asset, edits: &EditParams) -> Result<PathBuf, ThumbError> {
         let mut hasher = blake3::Hasher::new();
         hasher.update(KEY_VERSION.as_bytes());
@@ -181,16 +182,19 @@ impl ThumbCache {
                 path: file.path().to_path_buf(),
                 source,
             };
-            let meta = fs::metadata(file.path()).map_err(io_error)?;
-            let mtime = meta
-                .modified()
-                .map_err(io_error)?
+            let stamp = crema_io::FileStamp::read(file.path()).map_err(io_error)?;
+            let mtime = stamp
+                .modified
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default();
+            hasher.update(&stamp.device.to_le_bytes());
+            hasher.update(&stamp.inode.to_le_bytes());
+            hasher.update(&stamp.changed.0.to_le_bytes());
+            hasher.update(&stamp.changed.1.to_le_bytes());
             let path = file.path().as_os_str().as_encoded_bytes();
             hasher.update(&(path.len() as u64).to_le_bytes());
             hasher.update(path);
-            hasher.update(&meta.len().to_le_bytes());
+            hasher.update(&stamp.size.to_le_bytes());
             hasher.update(&mtime.as_nanos().to_le_bytes());
         }
         // Debug output is exact for f32 and deterministic within a build, which is all a

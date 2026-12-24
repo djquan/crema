@@ -1,3 +1,4 @@
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::SystemTime;
 use std::{fs, io};
@@ -9,11 +10,36 @@ pub struct FileStamp {
     /// When it was last written.
     pub modified: SystemTime,
     pub size: u64,
+    pub device: u64,
+    pub inode: u64,
+    /// Status change time also catches edits that restore the modification time.
+    pub changed: (i64, i64),
 }
 
 impl FileStamp {
     pub fn read(photo: &Path) -> io::Result<FileStamp> {
-        let file = fs::metadata(photo)?;
+        Self::from_metadata(fs::metadata(photo)?)
+    }
+
+    /// Check the file behind the name before acting on a scanned photo.
+    pub fn opened(photo: &Path) -> io::Result<FileStamp> {
+        Self::from_metadata(crate::open_regular(photo)?.metadata()?)
+    }
+
+    /// A rename can change the status time. Use only with evidence of a move.
+    pub fn same_file(self, other: Self) -> bool {
+        Self {
+            changed: other.changed,
+            ..self
+        } == other
+    }
+
+    /// Album records predate device numbers. Use only for matching a verified move.
+    pub fn recorded(self) -> Self {
+        Self { device: 0, ..self }
+    }
+
+    fn from_metadata(file: fs::Metadata) -> io::Result<FileStamp> {
         if !file.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -23,6 +49,9 @@ impl FileStamp {
         Ok(FileStamp {
             modified: file.modified()?,
             size: file.len(),
+            device: file.dev(),
+            inode: file.ino(),
+            changed: (file.ctime(), file.ctime_nsec()),
         })
     }
 }

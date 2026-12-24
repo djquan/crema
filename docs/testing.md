@@ -37,6 +37,20 @@ cargo test --workspace
 
 Five tests are ignored by default. Two measure render or Auto timing, two compare partial and whole-file reads across a library, and one compares subject masks with the full model. Locate them with `rg -n '#\[ignore' crates` before running the relevant test explicitly.
 
+### Check batches with few open files
+
+Build the two test binaries before lowering the open file limit.
+
+```bash
+cargo test --locked -p crema-io --test sidecar_handles --no-run
+cargo test --locked -p crema-library --test export_handles --no-run
+```
+
+Run each executable Cargo prints in a subshell with `ulimit -n 64`. The sidecar test
+reads back 96 ratings in one folder, then repeats with four concurrent folders.
+The export test pauses the first callback while the encoders work and checks that
+all 128 outputs arrive. Both tests generate their own photos.
+
 ## What CI runs
 
 GitHub Actions runs `.github/workflows/ci.yml` on pushes to main, on pull requests, and by hand, unless a commit uses GitHub's skip-CI instruction.

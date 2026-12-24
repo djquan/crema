@@ -773,6 +773,7 @@ pub enum Effect {
     Relocate(relocator::Order),
     /// Send `Message::PickChecked` saying whether `asset` can take a pick.
     CheckPick {
+        sources: Vec<crema_library::BurstSource>,
         id: AssetId,
         asset: Asset,
         file: FileStamp,
@@ -2767,6 +2768,13 @@ impl App {
     ) -> (Vec<Effect>, Vec<Tagged>) {
         let mut effects = Vec::new();
         let mut was = Vec::new();
+        let query = &self.config.last_query;
+        let smart = match self.config.organization.kind_for(self.source.as_ref()) {
+            Some(AlbumKind::Smart { rules }) => Some((rules.rating, rules.flag)),
+            _ => None,
+        };
+        let filters = [Some((query.rating, query.flag)), smart];
+        let mut requery = false;
         for &id in ids {
             let Some(asset) = self.library.asset(id).cloned() else {
                 continue;
@@ -2782,6 +2790,13 @@ impl App {
                 effects.extend(self.confirm(id, asset, change.clone()));
                 continue;
             }
+            // The album count and the visible grid can change independently.
+            requery |= filters.iter().flatten().any(|&(stars, wanted)| {
+                let matches = |(rating, flag)| {
+                    stars.matches(rating) && wanted.is_none_or(|value| value == flag)
+                };
+                matches(before) != matches(after)
+            });
             self.library.set_tags(id, after);
             let ratings = (Tag::Rating(before.0), Tag::Rating(after.0));
             let flags = (Tag::Flag(before.1), Tag::Flag(after.1));
@@ -2795,15 +2810,7 @@ impl App {
             effects.extend(self.write(id, asset, was, change.clone()));
         }
         if !was.is_empty() {
-            let depends = |rating, flag: Option<Flag>| {
-                (change.rating.is_some() && rating != RatingFilter::default())
-                    || (change.flag.is_some() && flag.is_some())
-            };
-            let query = &self.config.last_query;
-            if depends(query.rating, query.flag)
-                || matches!(self.config.organization.kind_for(self.source.as_ref()), Some(AlbumKind::Smart { rules })
-                    if depends(rules.rating, rules.flag))
-            {
+            if requery {
                 effects.extend(self.requery());
             } else {
                 self.dismiss_photo_context();

@@ -237,6 +237,7 @@ impl Saves {
         id: AssetId,
         asset: Asset,
         file: FileStamp,
+        key: Option<crema_library::PhotoKey>,
         was: &SidecarChange,
         change: SidecarChange,
     ) -> Option<Effect> {
@@ -248,6 +249,7 @@ impl Saves {
             None => (Kept::new(self.next_change(), PathBuf::new()), None),
         };
         let mut unsaved = Unsaved::new(asset, file, kept);
+        unsaved.kept.key = key;
         unsaved.waited = waited;
         unsaved.add(was, change);
         self.unsaved.insert(id, unsaved);
@@ -674,7 +676,9 @@ impl App {
             return Vec::new();
         };
         let overtaken = self.recovering.overtake(&asset, file, &change);
-        let write = self.saves.change(id, asset, file, &was, change);
+        let write = self
+            .saves
+            .change(id, asset, file, self.library.photo_key(id), &was, change);
         self.saves.notes.extend(overtaken);
         write.into_iter().collect()
     }

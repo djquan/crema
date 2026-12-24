@@ -23,7 +23,8 @@ impl Default for RatingFilter {
 }
 
 impl RatingFilter {
-    fn matches(self, rating: Rating) -> bool {
+    /// Whether a star change leaves a photo in this filter.
+    pub fn matches(self, rating: Rating) -> bool {
         match self {
             RatingFilter::Unrated => rating == Rating::UNRATED,
             RatingFilter::AtLeast(min) => rating >= min,

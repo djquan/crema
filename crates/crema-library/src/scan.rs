@@ -62,6 +62,9 @@ pub struct ScanWarning {
 pub struct Scanned {
     pub asset: Asset,
     pub meta: AssetMeta,
+    pub file: FileStamp,
+    /// Corroborates an original that comes back after a rename.
+    pub key: Option<crate::PhotoKey>,
     /// Missing for a single file or when the JPEG could not be stat'ed.
     pub companion: Option<FileStamp>,
     /// Sampled before reading, so stale contents cannot carry a later write's timestamp.
@@ -276,7 +279,7 @@ fn read_assets(dir: &Path, assets: Vec<Asset>) -> DirBatch {
 fn read_asset(asset: Asset) -> (Option<Scanned>, Vec<ScanWarning>) {
     let mut warnings = Vec::new();
     let primary = asset.primary().path();
-    let FileStamp { modified, size } = match FileStamp::read(primary) {
+    let file = match FileStamp::read(primary) {
         Ok(read) => read,
         Err(e) => {
             let warning = ScanWarning {
@@ -332,14 +335,17 @@ fn read_asset(asset: Asset) -> (Option<Scanned>, Vec<ScanWarning>) {
         }
     };
 
+    let key = crate::PhotoKey::of(primary)
+        .ok()
+        .filter(|_| FileStamp::read(primary).ok() == Some(file));
     let meta = AssetMeta {
         rating: sidecar.rating,
         flag: sidecar.flag,
         keywords: sidecar.keywords,
         edits,
         captured: exif.captured,
-        modified,
-        size,
+        modified: file.modified,
+        size: file.size,
         camera: exif.camera,
         exposure: exif.exposure,
     };
@@ -347,6 +353,8 @@ fn read_asset(asset: Asset) -> (Option<Scanned>, Vec<ScanWarning>) {
         Some(Scanned {
             asset,
             meta,
+            file,
+            key,
             companion,
             sidecar_mtime,
             metadata_readable,

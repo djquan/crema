@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crema_core::{Asset, group_into_assets};
+use crema_io::FileStamp;
 use crema_vision::{
     Cutter, Embedding, Eyes, Kind, LOOK_EDGE, Rect, Species, Thresholds, VisionError, group,
 };
@@ -181,7 +182,24 @@ pub fn cut_out(path: &Path, spot: &Spot, edge: u32) -> Result<RgbImage, ThumbErr
     let asset = asset_of(path)
         .and_then(|asset| asset.ok_or_else(|| io::ErrorKind::NotFound.into()))
         .map_err(io_error)?;
+    let stamps = || {
+        asset
+            .files()
+            .map(|file| FileStamp::read(file.path()).map_err(io_error))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let before = stamps()?;
+    let verify = || {
+        if PhotoKey::of(path).map_err(io_error)? != spot.photo || stamps()? != before {
+            return Err(io_error(io::Error::other(
+                "photo changed since recognition",
+            )));
+        }
+        Ok(())
+    };
+    verify()?;
     let picture = unedited(&asset, LOOK_EDGE)?;
+    verify()?;
     let (x, y, side) = around(spot.rect, picture.width(), picture.height());
     let part = imageops::crop_imm(&picture, x, y, side, side).to_image();
     Ok(if side > edge {

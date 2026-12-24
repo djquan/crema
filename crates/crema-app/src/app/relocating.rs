@@ -332,7 +332,11 @@ impl App {
             before.retain(|&(old, from)| {
                 let shown = self.library.file(old);
                 let mut files = shown.into_iter().chain(self.saves.file(old));
-                files.all(|file| known[from].contains(&file))
+                files.all(|file| {
+                    known[from]
+                        .iter()
+                        .any(|&stamp| file.same_file(stamp) || file.recorded() == stamp)
+                })
             });
             let came: Vec<(AssetId, &Path)> = (before.iter().copied())
                 .filter(|&(old, from)| self.came_whole(old, from, &arrival, &origins))

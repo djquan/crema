@@ -1483,9 +1483,6 @@ fn an_album_photo_whose_folder_is_a_link_by_now_can_go_to_the_trash() {
     assert!(disk::can_trash(&doomed));
 }
 
-#[path = "../../../../crema-io/tests/common/dng.rs"]
-mod dng;
-
 #[test]
 fn a_changed_missing_or_split_pair_stays_whole_and_refreshes() {
     for change in ["changed", "missing", "split"] {
@@ -1542,4 +1539,40 @@ fn a_link_to_the_same_folder_does_not_block_a_move() {
     fs::rename(&folder, &moved).unwrap();
     std::os::unix::fs::symlink(&moved, &folder).unwrap();
     assert!(disk::can_trash(&photo));
+}
+
+#[test]
+fn trash_refuses_a_replacement_with_the_same_size_and_modification_time() {
+    let mut h = Harness::generated(&["a.jpg"]);
+    let path = h.path("a.jpg");
+    let saved = doomed(&mut h, "a.jpg");
+    let original = fs::read(&path).unwrap();
+    let next = h.path("replacement.jpg");
+    let decoded = image::load_from_memory(&original).unwrap().to_rgb8();
+    let mut changed = decoded.clone();
+    for pixel in changed.pixels_mut() {
+        for c in &mut pixel.0 {
+            *c = 255 - *c;
+        }
+    }
+    changed.save(&next).unwrap();
+    let mut bytes = fs::read(&next).unwrap();
+    assert!(
+        bytes.len() <= original.len(),
+        "replacement too large {} {}",
+        bytes.len(),
+        original.len()
+    );
+    bytes.resize(original.len(), 0);
+    fs::write(&next, bytes).unwrap();
+    fs::File::open(&next)
+        .unwrap()
+        .set_modified(saved.file.modified)
+        .unwrap();
+    fs::rename(&next, &path).unwrap();
+    assert_ne!(image::open(&path).unwrap().to_rgb8(), decoded);
+    assert!(
+        !disk::can_trash(&saved),
+        "preflight allowed a different photo"
+    );
 }

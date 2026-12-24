@@ -425,6 +425,9 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let writer = SidecarWriter::new(Duration::from_secs(60), move |w| tx.send(w).unwrap());
         let gone = FileStamp {
+            device: 0,
+            inode: 0,
+            changed: (0, 0),
             modified: SystemTime::UNIX_EPOCH,
             size: 1,
         };

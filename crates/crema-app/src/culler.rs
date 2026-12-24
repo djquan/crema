@@ -148,6 +148,7 @@ fn pass(
         ..Progress::default()
     };
     let mut told = Instant::now();
+    let mut interval = every;
     let mut faces: Option<Faces> = None;
     let mut tell_bursts = |culler: &Culler, measured: &[Asset]| {
         if !cancel.load(Ordering::Relaxed) {
@@ -180,8 +181,11 @@ fn pass(
             .map_err(io)?;
         end.done += done.done;
         end.failed += done.failed;
-        if end.done < total && told.elapsed() >= every {
+        if end.done < total && told.elapsed() >= interval {
+            let started = Instant::now();
             tell_bursts(&culler, &photos[..end.done]);
+            // Spend at most a tenth of a long pass on intermediate rankings.
+            interval = every.max(started.elapsed().saturating_mul(9));
             told = Instant::now();
         }
     }

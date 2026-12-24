@@ -14,7 +14,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crema_io::open_regular;
+use crema_io::{FileStamp, open_regular};
 use crema_vision::{Embedding, Kind, Rect, Sighting, Species};
 use serde::{Deserialize, Serialize};
 
@@ -209,6 +209,7 @@ pub(crate) struct Stamp {
 }
 
 impl Stamp {
+    #[cfg(test)]
     pub(crate) fn of(path: &Path) -> io::Result<Stamp> {
         let meta = fs::metadata(path)?;
         if !meta.is_file() {
@@ -234,7 +235,7 @@ pub struct PhotoKeys {
 }
 
 struct Entry {
-    stamp: Stamp,
+    file: Option<FileStamp>,
     key: PhotoKey,
     checked: bool,
 }
@@ -244,16 +245,30 @@ impl PhotoKeys {
         let mut paths = HashMap::new();
         let log = Log::open(&dir.join("photos.log"), MAGIC, |record| {
             let mut record = Record(record);
-            let stamp = Stamp {
-                len: u64::from_le_bytes(record.take()?),
-                modified: u64::from_le_bytes(record.take()?),
-            };
+            let len = u64::from_le_bytes(record.take()?);
+            let modified = u64::from_le_bytes(record.take()?);
             let key = PhotoKey(record.take()?);
+            // A NUL cannot begin an old path. Earlier records need one fresh hash.
+            let file = if record.0.first() == Some(&0) {
+                record.take::<1>()?;
+                Some(FileStamp {
+                    size: len,
+                    modified: UNIX_EPOCH.checked_add(std::time::Duration::from_nanos(modified))?,
+                    changed: (
+                        i64::from_le_bytes(record.take()?),
+                        i64::from_le_bytes(record.take()?),
+                    ),
+                    device: u64::from_le_bytes(record.take()?),
+                    inode: u64::from_le_bytes(record.take()?),
+                })
+            } else {
+                None
+            };
             let path = OsString::from_vec(record.0.to_vec()).into();
             paths.insert(
                 path,
                 Entry {
-                    stamp,
+                    file,
                     key,
                     checked: false,
                 },
@@ -282,9 +297,17 @@ impl PhotoKeys {
             .map(|entry| entry.key)
     }
 
-    pub(crate) fn unchanged(&self, path: &Path) -> Option<PhotoKey> {
+    pub(crate) fn current(&self, path: &Path, this_pass: bool) -> Option<(PhotoKey, FileStamp)> {
         let entry = self.paths.get(path)?;
-        (Stamp::of(path).ok()? == entry.stamp).then_some(entry.key)
+        if this_pass && !entry.checked {
+            return None;
+        }
+        let file = FileStamp::read(path).ok()?;
+        (entry.file == Some(file)).then_some((entry.key, file))
+    }
+
+    pub(crate) fn unchanged(&self, path: &Path) -> Option<PhotoKey> {
+        self.current(path, false).map(|(key, _)| key)
     }
 
     pub(crate) fn invalidate(&mut self, path: &Path) {
@@ -296,29 +319,33 @@ impl PhotoKeys {
     /// The photo `path` holds now.
     pub fn key(&mut self, path: &Path) -> io::Result<PhotoKey> {
         self.invalidate(path);
-        let stamp = Stamp::of(path)?;
+        let file = FileStamp::opened(path)?;
         if let Some(entry) = self.paths.get_mut(path)
-            && entry.stamp == stamp
+            && entry.file == Some(file)
         {
-            // Permission can change without changing the stamp.
-            open_regular(path)?;
             entry.checked = true;
             return Ok(entry.key);
         }
         let key = PhotoKey::of(path)?;
-        if Stamp::of(path)? != stamp {
+        if FileStamp::read(path)? != file {
             return Err(io::Error::other("photo changed while reading"));
         }
+        let stamp = Stamp::new(file.size, Some(file.modified));
         let mut record = Vec::new();
         record.extend(stamp.len.to_le_bytes());
         record.extend(stamp.modified.to_le_bytes());
         record.extend(key.0);
+        record.push(0);
+        record.extend(file.changed.0.to_le_bytes());
+        record.extend(file.changed.1.to_le_bytes());
+        record.extend(file.device.to_le_bytes());
+        record.extend(file.inode.to_le_bytes());
         record.extend(path.as_os_str().as_bytes());
         self.log.append(&record)?;
         self.paths.insert(
             path.to_path_buf(),
             Entry {
-                stamp,
+                file: Some(file),
                 key,
                 checked: true,
             },

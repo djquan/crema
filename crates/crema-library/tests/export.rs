@@ -616,6 +616,46 @@ fn tiny_jpeg(path: &std::path::Path) -> PathBuf {
     path.to_path_buf()
 }
 
+#[test]
+fn cancelling_a_long_batch_with_repeated_names_leaves_only_published_files() {
+    let dir = TempDir::new("batch-window");
+    let path = tiny_jpeg(&dir.path().join("tiny.jpg"));
+    let settings = ExportSettings {
+        format: ExportFormat::Jpeg(JpegQuality::new(90).unwrap()),
+        long_edge: None,
+        border: None,
+        dpi: Dpi::default(),
+        copyright: None,
+        folder: dir.path().join("out"),
+    };
+    let item = ExportItem {
+        asset: asset(&path),
+        expected: crema_io::FileStamp::read(&path).unwrap(),
+        companion: None,
+        edits: EditParams::default(),
+        stem: "shared".into(),
+        metadata: None,
+    };
+    let cancel = AtomicBool::new(false);
+    let mut paths = Vec::new();
+    let taken = settings.folder.join("shared-1.jpg");
+    let stopped = export_batch(&vec![item; 128], &settings, &cancel, |index, result| {
+        paths.push(result.unwrap());
+        if index == 0 {
+            fs::write(&taken, b"another export").unwrap();
+        }
+        if index == 63 {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    });
+    assert!(stopped);
+    assert_eq!(paths.len(), 64);
+    assert_eq!(paths[0], settings.folder.join("shared.jpg"));
+    assert_eq!(paths[63], settings.folder.join("shared-64.jpg"));
+    assert_eq!(fs::read(taken).unwrap(), b"another export");
+    assert_eq!(names(&settings.folder).len(), 65);
+}
+
 /// A tiny item starts encoding after a big one and finishes first, yet names go in item
 /// order: the big one keeps the name both want, and `done` hears of it first.
 #[test]
@@ -1051,5 +1091,46 @@ fn keeping_metadata_refuses_a_replaced_companion_before_reading_its_packet() {
     ));
     assert_eq!(failures.len(), 1);
     assert!(failures[0].contains("pair.jpg"), "{failures:?}");
+    assert!(!settings.folder.exists());
+}
+
+#[test]
+fn a_replacement_with_the_same_size_and_time_is_not_exported() {
+    let dir = TempDir::new("export-replaced");
+    let path = tiny_jpeg(&dir.path().join("source.jpg"));
+    let expected = crema_io::FileStamp::read(&path).unwrap();
+    let item = ExportItem {
+        asset: asset(&path),
+        expected,
+        companion: None,
+        edits: EditParams::default(),
+        stem: "photo".into(),
+        metadata: None,
+    };
+    let next = tiny_jpeg(&dir.path().join("next.jpg"));
+    fs::File::open(&next)
+        .unwrap()
+        .set_modified(expected.modified)
+        .unwrap();
+    fs::rename(next, &path).unwrap();
+    let settings = ExportSettings {
+        format: ExportFormat::Png,
+        long_edge: None,
+        border: None,
+        dpi: Dpi::default(),
+        copyright: None,
+        folder: dir.path().join("out"),
+    };
+    let mut failures = Vec::new();
+    assert!(!export_batch(
+        &[item],
+        &settings,
+        &AtomicBool::new(false),
+        |_, result| {
+            failures.push(result.unwrap_err());
+        }
+    ));
+    assert_eq!(failures.len(), 1);
+    assert!(failures[0].contains("source.jpg"), "{failures:?}");
     assert!(!settings.folder.exists());
 }

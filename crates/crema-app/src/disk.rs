@@ -36,9 +36,45 @@ pub fn canonical_folder(path: &Path) -> Result<PathBuf, String> {
 
 /// Why the photo cannot be flagged as picked now, if it cannot: it is gone or not `file` any
 /// more, or its sidecar would refuse the flag. Nothing is changed.
-pub fn check_pick(asset: &Asset, file: FileStamp) -> Result<(), String> {
+pub fn check_pick(
+    asset: &Asset,
+    file: FileStamp,
+    sources: &[crema_library::BurstSource],
+) -> Result<(), String> {
+    // A file-specific sidecar can split a pair without touching either picture.
+    let mut folders = HashSet::new();
+    let mut current = HashMap::new();
+    for source in sources {
+        let primary = source.asset.primary().path();
+        let folder = primary.parent().unwrap_or(Path::new("."));
+        if folders.insert(folder) {
+            let listed = crema_library::assets_in(folder).map_err(|error| error.to_string())?;
+            current.extend(listed.into_iter().map(|asset| (asset.id(), asset)));
+        }
+        let same = current.get(&AssetId::of_path(primary)).is_some_and(|now| {
+            now.files()
+                .map(|file| file.path())
+                .eq(source.asset.files().map(|file| file.path()))
+        });
+        if !same {
+            return Err(format!("{} changed on disk meanwhile", primary.display()));
+        }
+        for (file, stamp) in source
+            .asset
+            .files()
+            .zip(iter::once(source.primary).chain(source.jpeg))
+        {
+            if FileStamp::opened(file.path()).ok() != Some(stamp) {
+                return Err(format!(
+                    "{} changed on disk meanwhile",
+                    file.path().display()
+                ));
+            }
+        }
+    }
+
     let photo = asset.primary().path();
-    let now = FileStamp::read(photo).map_err(|e| format!("{}: {e}", photo.display()))?;
+    let now = FileStamp::opened(photo).map_err(|e| format!("{}: {e}", photo.display()))?;
     if now != file {
         return Err(format!("{} changed on disk meanwhile", photo.display()));
     }
@@ -461,7 +497,7 @@ fn preflight(photo: &Doomed, current: Option<&Asset>) -> Result<Vec<PathBuf>, St
     for (file, expected) in current.files().zip([Some(photo.file), photo.companion]) {
         let path = file.path();
         let stamp =
-            FileStamp::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+            FileStamp::opened(path).map_err(|error| format!("{}: {error}", path.display()))?;
         if Some(stamp) != expected {
             return Err(changed(path));
         }

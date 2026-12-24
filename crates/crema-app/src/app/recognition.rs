@@ -708,11 +708,11 @@ impl App {
             }
         };
         spots.retain(|spot| !recognition.faces.contains_key(&spot.key()));
-        let wanted: Vec<(Spot, PathBuf)> = spots
+        let wanted: Vec<(Spot, Vec<PathBuf>)> = spots
             .into_iter()
             .filter_map(|spot| {
-                let path = recognition.cast.paths.get(&spot.photo)?.first()?;
-                Some((spot, path.clone()))
+                let paths = recognition.cast.paths.get(&spot.photo)?;
+                Some((spot, paths.clone()))
             })
             .collect();
         if wanted.is_empty() {

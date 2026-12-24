@@ -37,6 +37,7 @@ pub enum Pass {
 pub struct Group {
     pub frames: Vec<AssetId>,
     pub ranking: Ranking,
+    sources: Vec<crema_library::BurstSource>,
 }
 
 /// A suggestion taken: the frame to pick, and the others of its burst as they were on the
@@ -302,6 +303,7 @@ impl App {
                 .filter(|&at| here(&group.frames[at]))
                 .collect();
             if kept.len() < group.frames.len() {
+                group.sources.retain(|source| here(&source.asset.id()));
                 group.ranking.keep(&kept);
                 group.frames.retain(here);
             }
@@ -381,6 +383,7 @@ impl App {
                             Group {
                                 frames: frames?,
                                 ranking: burst.ranking,
+                                sources: burst.sources,
                             },
                         ))
                     })
@@ -589,12 +592,13 @@ impl App {
         let Some(file) = self.library.file(id) else {
             return Vec::new();
         };
+        let group = &self.culling.groups[group];
         let check = Effect::CheckPick {
             id,
             asset: asset.clone(),
             file,
+            sources: group.sources.clone(),
         };
-        let group = &self.culling.groups[group];
         let others = group.frames.iter().zip(&group.ranking.marks);
         let others = others
             .filter(|&(&frame, _)| frame != id)

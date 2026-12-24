@@ -267,20 +267,24 @@ impl ExportSheet {
 /// Each asset as the batch writes it: its primary file (the RAW of a pair) rendered with
 /// its edits and `preset` over them, named by the pattern.
 pub fn items<'a>(
-    assets: impl ExactSizeIterator<Item = (&'a Asset, &'a AssetMeta, Option<crema_io::FileStamp>)>,
+    assets: impl ExactSizeIterator<
+        Item = (
+            &'a Asset,
+            &'a AssetMeta,
+            crema_io::FileStamp,
+            Option<crema_io::FileStamp>,
+        ),
+    >,
     defaults: &ExportDefaults,
     preset: Option<&Preset>,
 ) -> Vec<ExportItem> {
     let count = assets.len();
     assets
         .enumerate()
-        .map(|(i, (asset, meta, companion))| ExportItem {
+        .map(|(i, (asset, meta, expected, companion))| ExportItem {
             companion,
             asset: asset.clone(),
-            expected: crema_io::FileStamp {
-                modified: meta.modified,
-                size: meta.size,
-            },
+            expected,
             edits: match preset {
                 Some(preset) => with_preset(preset, &meta.edits, asset.primary().format().is_raw()),
                 None => meta.edits.clone(),
@@ -437,7 +441,11 @@ mod tests {
             folder: Some(PathBuf::from("/exports")),
             ..ExportDefaults::default()
         };
-        let items = items(vec![(&asset, &meta, None); 12].into_iter(), &defaults, None);
+        let items = items(
+            vec![(&asset, &meta, crate::testing::file_of(&asset), None); 12].into_iter(),
+            &defaults,
+            None,
+        );
         let first = format!("{}.jpg", items[0].stem);
         assert_eq!(first, "IMG_4002-01.jpg");
         assert_eq!(preview_name(&asset, &meta, 12, &defaults), first);

@@ -3,14 +3,21 @@
 
 use super::*;
 
+type Check = (AssetId, Asset, FileStamp, Vec<crema_library::BurstSource>);
+
 /// Presses `chord`, and gives the questions to the disk back instead of answering them.
-fn held(h: &mut Harness, chord: &str) -> Vec<(AssetId, Asset, FileStamp)> {
+fn held(h: &mut Harness, chord: &str) -> Vec<Check> {
     let (key, mods) = keymap::parse_chord(chord).unwrap();
     let mut asked = Vec::new();
     let mut rest = Vec::new();
     for effect in h.app.update(Message::Key(key, mods)) {
         match effect {
-            Effect::CheckPick { id, asset, file } => asked.push((id, asset, file)),
+            Effect::CheckPick {
+                id,
+                asset,
+                file,
+                sources,
+            } => asked.push((id, asset, file, sources)),
             effect => rest.push(effect),
         }
     }
@@ -18,11 +25,11 @@ fn held(h: &mut Harness, chord: &str) -> Vec<(AssetId, Asset, FileStamp)> {
     asked
 }
 
-fn answer(h: &mut Harness, asked: &[(AssetId, Asset, FileStamp)]) {
-    for (id, asset, file) in asked {
+fn answer(h: &mut Harness, asked: &[Check]) {
+    for (id, asset, file, sources) in asked {
         h.send(Message::PickChecked {
             id: *id,
-            result: disk::check_pick(asset, *file),
+            result: disk::check_pick(asset, *file, sources),
         });
     }
 }
@@ -216,7 +223,7 @@ fn no_order_of_keys_and_answers_changes_a_mark_given_by_hand() {
     let mut answered = 0;
     for _ in 0..400 {
         let mut h = bursting(two_bursts());
-        let mut asked: Vec<(AssetId, Asset, FileStamp)> = Vec::new();
+        let mut asked: Vec<Check> = Vec::new();
         for _ in 0..40 {
             match next(16) {
                 0 => h.key("p"),

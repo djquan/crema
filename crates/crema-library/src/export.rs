@@ -14,10 +14,10 @@ use std::thread;
 
 use crema_core::{Asset, CaptureTime, EditParams, LinearImage, Orientation, Rating};
 use crema_io::{
-    Copyright, DecodeError, Dpi, ExportError, ExportFormat, ExportTemp, Extent, FileStamp, Gps,
-    KeptMetadata, LensCorrection, Rgb16Image, Tags, decode_lens, encode_to, xmp,
+    Copyright, DecodeError, Dpi, ExportError, ExportFormat, ExportTemp, FileStamp, Gps,
+    KeptMetadata, LensCorrection, Rgb16Image, Tags, decode_for_export, encode_to, xmp,
 };
-use crema_pipeline::{OutputSpec, export_pixels16, export_size, orient};
+use crema_pipeline::{OutputSpec, clean_bytes, export_pixels16, export_size, orient, wanted_noise};
 
 use crate::border::{Border, add_border};
 
@@ -43,11 +43,10 @@ pub(crate) const MAX_OUTPUT_BYTES: usize = 2 << 30;
 
 /// The largest simultaneous pixel buffers during rendering, framing, or encoding.
 fn export_cost(
-    source: (u32, u32),
     frame: (u32, u32),
     border: Option<Border>,
     format: ExportFormat,
-) -> Option<u64> {
+) -> Option<(u64, u64)> {
     let area = |(w, h): (u32, u32)| u64::from(w) * u64::from(h);
     let (w, h) = match border {
         Some(b) => b.dimensions(frame.0, frame.1)?,
@@ -76,8 +75,7 @@ fn export_cost(
     if output > MAX_OUTPUT_BYTES as u64 {
         return None;
     }
-    let working = area(source).max(area(frame)).checked_mul(24)?;
-    Some(output.max(working))
+    Some((output, encoded))
 }
 
 /// Develop for a specific encoder, keeping the output reservation until the caller is done.
@@ -88,14 +86,7 @@ pub fn develop_for_export(
     border: Option<Border>,
     format: ExportFormat,
 ) -> Result<Developed, DecodeError> {
-    let decoded = decode_lens(file, Extent::Full, LensCorrection::when(edits.lens.enabled))?
-        .complete(file)?;
-    let mut size = (decoded.image.width, decoded.image.height);
-    if decoded.exif.orientation.transposes() {
-        size = (size.1, size.0);
-    }
     let spec = long_edge.map_or(OutputSpec::Full, |edge| OutputSpec::LongEdge(edge.get()));
-    let frame = export_size(size.0, size.1, edits, spec);
     let too_large = || DecodeError::Io {
         path: file.to_owned(),
         source: io::Error::new(
@@ -103,8 +94,21 @@ pub fn develop_for_export(
             "the output is too large for this format or the export memory budget. Reduce the long edge or border",
         ),
     };
-    let bytes = export_cost(size, frame, border, format).ok_or_else(too_large)?;
-    let permit = crema_io::reserve_export(bytes);
+    let (decoded, mut permit, (frame, encoded)) =
+        decode_for_export(file, LensCorrection::when(edits.lens.enabled), |decoded| {
+            let mut size = (decoded.image.width, decoded.image.height);
+            if decoded.exif.orientation.transposes() {
+                size = (size.1, size.0);
+            }
+            let frame = export_size(size.0, size.1, edits, spec);
+            let (output, encoded) = export_cost(frame, border, format).ok_or_else(too_large)?;
+            let area = |(w, h): (u32, u32)| u64::from(w) * u64::from(h);
+            let mut peak = output.max(area(size).max(area(frame)) * 24);
+            if wanted_noise(edits).is_some() {
+                peak = peak.max(clean_bytes(size));
+            }
+            Ok((peak, (frame, encoded)))
+        })?;
     let upright = upright(decoded.image, decoded.exif.orientation);
     let rendered = export_pixels16(upright, edits, spec);
     let image = Rgb16Image::new(frame.0, frame.1, rendered)
@@ -113,6 +117,7 @@ pub fn develop_for_export(
         Some(border) => add_border(image, border).ok_or_else(too_large)?,
         None => image,
     };
+    permit.shrink_to(encoded);
     Ok(Developed {
         image,
         gps: decoded.exif.gps.map(|gps| *gps),
@@ -275,18 +280,25 @@ pub fn write_new(dir: &Path, stem: &str, ext: &str, bytes: &[u8]) -> io::Result<
     ExportTemp::cleanup(dir);
     let mut temp = ExportTemp::new(dir)?;
     temp.file().write_all(bytes)?;
-    place_new(&temp, dir, stem, ext)
+    place_new(&temp, dir, stem, ext, &mut 0)
 }
 
 /// The longest file name, in bytes, that APFS, HFS+, and exFAT all take.
 const NAME_MAX: usize = 255;
 
-fn place_new(temp: &ExportTemp, dir: &Path, stem: &str, ext: &str) -> io::Result<PathBuf> {
+fn place_new(
+    temp: &ExportTemp,
+    dir: &Path,
+    stem: &str,
+    ext: &str,
+    next: &mut u64,
+) -> io::Result<PathBuf> {
     let stem = match stem.trim_start_matches('.') {
         "" => "export",
         stem => stem,
     };
-    for n in 0u32.. {
+    temp.publish_first((*next..=u64::from(u32::MAX)).map(|n| {
+        *next = n + 1;
         let suffix = match n {
             0 => format!(".{ext}"),
             n => format!("-{n}.{ext}"),
@@ -295,14 +307,8 @@ fn place_new(temp: &ExportTemp, dir: &Path, stem: &str, ext: &str) -> io::Result
         while !stem.is_char_boundary(end) {
             end -= 1;
         }
-        let dest = dir.join(format!("{}{suffix}", &stem[..end]));
-        match temp.publish(&dest) {
-            Ok(()) => return Ok(dest),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    unreachable!("u32 names run out only after four billion collisions")
+        dir.join(format!("{}{suffix}", &stem[..end]))
+    }))
 }
 
 /// One file of a batch: the source to render, its edits, the output name without extension,
@@ -323,7 +329,7 @@ impl ExportItem {
     }
 
     fn check_source(&self) -> Result<(), String> {
-        let check = |path: &Path, expected| match FileStamp::read(path) {
+        let check = |path: &Path, expected| match FileStamp::opened(path) {
             Ok(stamp) if Some(stamp) == expected => Ok(()),
             Ok(_) => Err(format!(
                 "{}: the photo changed since it was selected",
@@ -390,12 +396,18 @@ fn run_batch(
     finished: &mut usize,
 ) {
     let (rendered, renders) = mpsc::sync_channel(0);
-    let renders = Mutex::new(renders);
+    let renders = std::sync::Arc::new(Mutex::new(renders));
     thread::scope(|scope| {
         let (encoded, outcomes) = mpsc::channel();
+        // Each slot covers the entire trip through the ordered results map.
+        let (release, slots) = mpsc::channel();
+        for _ in 0..=ENCODERS {
+            release.send(()).unwrap();
+        }
         scope.spawn(move || {
             for (index, item) in items.iter().enumerate() {
-                if cancel.load(Ordering::Relaxed)
+                if slots.recv().is_err()
+                    || cancel.load(Ordering::Relaxed)
                     || rendered.send((index, render(item, settings))).is_err()
                 {
                     return;
@@ -403,7 +415,7 @@ fn run_batch(
             }
         });
         for _ in 0..ENCODERS {
-            let (renders, encoded) = (&renders, encoded.clone());
+            let (renders, encoded) = (renders.clone(), encoded.clone());
             scope.spawn(move || {
                 loop {
                     let next = renders.lock().unwrap_or_else(|e| e.into_inner()).recv();
@@ -411,7 +423,7 @@ fn run_batch(
                         return;
                     };
                     if cancel.load(Ordering::Relaxed) {
-                        continue;
+                        return;
                     }
                     let item = &items[index];
                     let outcome: Result<ExportTemp, String> = image.and_then(|image| {
@@ -421,8 +433,10 @@ fn run_batch(
                 }
             });
         }
+        drop(renders);
         drop(encoded);
         let mut early = BTreeMap::new();
+        let mut suffixes = BTreeMap::new();
         for (index, item) in items.iter().enumerate() {
             let outcome = loop {
                 if let Some(outcome) = early.remove(&index) {
@@ -437,10 +451,12 @@ fn run_batch(
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
-            let placed =
-                outcome.and_then(|temp| contained(item.source(), || place(item, settings, temp)));
+            let placed = outcome.and_then(|temp| {
+                contained(item.source(), || place(item, settings, temp, &mut suffixes))
+            });
             done(index, placed);
             *finished += 1;
+            let _ = release.send(());
         }
     });
 }
@@ -497,6 +513,7 @@ fn place(
     item: &ExportItem,
     settings: &ExportSettings,
     temp: ExportTemp,
+    suffixes: &mut BTreeMap<String, u64>,
 ) -> Result<PathBuf, String> {
     item.check_source()?;
     place_new(
@@ -504,6 +521,7 @@ fn place(
         &settings.folder,
         &item.stem,
         extension(settings.format),
+        suffixes.entry(item.stem.clone()).or_default(),
     )
     .map_err(|e| format!("{}: {e}", settings.folder.display()))
 }
@@ -533,13 +551,13 @@ mod tests {
             (u32::MAX, u32::MAX),
         ] {
             for format in [jpeg, ExportFormat::Png, ExportFormat::Tiff16] {
-                assert_eq!(export_cost(frame, frame, border, format), None);
+                assert_eq!(export_cost(frame, border, format), None);
             }
         }
         let narrow = (65_536, 1);
-        assert_eq!(export_cost(narrow, narrow, None, jpeg), None);
-        assert!(export_cost(narrow, narrow, None, ExportFormat::Png).is_some());
-        assert!(export_cost((9504, 6336), (9504, 6336), border, jpeg).is_some());
+        assert_eq!(export_cost(narrow, None, jpeg), None);
+        assert!(export_cost(narrow, None, ExportFormat::Png).is_some());
+        assert!(export_cost((9504, 6336), border, jpeg).is_some());
     }
 
     fn fields(stem: &str, index: usize, count: usize) -> NameFields<'_> {

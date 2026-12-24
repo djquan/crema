@@ -20,6 +20,8 @@ If several images could own an old `STEM.xmp`, Crema reports ambiguous ownership
 refuses to create replacement metadata for an image without a file-specific sidecar.
 The old sidecar stays untouched. To assign it, rename it to its owner's `NAME.EXT.xmp`.
 An existing file-specific sidecar takes precedence over the ambiguous stem sidecar.
+A symbolic link can point to a private copy elsewhere. Crema refuses a link to another
+photo's full-name or stem sidecar, or a document that names a different owner.
 
 ## Properties
 

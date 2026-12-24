@@ -76,3 +76,14 @@ pub fn asset_at(path: &Path) -> Asset {
         .unwrap()
         .expect("a file Crema lists")
 }
+
+/// Iced only implements its unit renderer in debug builds.
+pub fn renderer() -> iced::Renderer {
+    use iced::advanced::renderer::Headless;
+    iced::futures::executor::block_on(iced::Renderer::new(
+        iced::Font::DEFAULT,
+        iced::Pixels(16.0),
+        Some("tiny-skia"),
+    ))
+    .expect("Iced's software renderer")
+}

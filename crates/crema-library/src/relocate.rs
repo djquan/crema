@@ -299,6 +299,9 @@ fn seen(known: &Known) -> FileStamp {
     FileStamp {
         modified: UNIX_EPOCH + Duration::from_nanos(modified),
         size: len,
+        changed: known.state.changed,
+        inode: known.state.inode,
+        device: 0,
     }
 }
 
@@ -1871,7 +1874,7 @@ mod tests {
         w.book.choose(&[Chosen { member, seen: None }]).unwrap();
         w.reopen();
         assert_eq!(w.look(&request).recorded, 1);
-        let was = FileStamp::read(&one).ok();
+        let was = FileStamp::read(&one).ok().map(FileStamp::recorded);
         fs::rename(&one, w.at("a/second.arw")).unwrap();
         let report = w.look(&request);
         let to = w.at("a/second.arw");
@@ -2149,7 +2152,7 @@ mod tests {
         request.albums.insert(second, [two.clone()].into());
         w.look(&request);
         let to = w.at("c.arw");
-        let were = [&one, &two].map(|at| FileStamp::read(at).ok());
+        let were = [&one, &two].map(|at| FileStamp::read(at).ok().map(FileStamp::recorded));
         fs::rename(&one, &to).unwrap();
         fs::remove_file(&two).unwrap();
         let repair = |album, from: &PathBuf, was| Repair {

@@ -595,11 +595,12 @@ mod tests {
         Dismissed,
     }
 
-    type Root = Element<'static, Msg, Theme, ()>;
+    type Root = Element<'static, Msg, Theme>;
 
     /// A widget laid out in a 200 by 40 box, taking events the way iced delivers them.
     struct Harness {
         root: Root,
+        renderer: iced::Renderer,
         tree: Tree,
         node: layout::Node,
     }
@@ -608,8 +609,14 @@ mod tests {
         fn new(mut root: Root) -> Harness {
             let mut tree = Tree::new(&root);
             let limits = layout::Limits::new(Size::ZERO, Size::new(200.0, 40.0));
-            let node = root.as_widget_mut().layout(&mut tree, &(), &limits);
-            Harness { root, tree, node }
+            let renderer = crate::testing::renderer();
+            let node = root.as_widget_mut().layout(&mut tree, &renderer, &limits);
+            Harness {
+                root,
+                renderer,
+                tree,
+                node,
+            }
         }
 
         fn send(&mut self, event: Event, at: Point) -> Vec<Msg> {
@@ -624,7 +631,7 @@ mod tests {
                 &event,
                 Layout::new(&self.node),
                 cursor,
-                &(),
+                &self.renderer,
                 &mut clipboard::Null,
                 &mut shell,
                 &Rectangle::with_size(Size::new(200.0, 40.0)),
@@ -701,7 +708,9 @@ mod tests {
         let mut without: Root = watched(iced::widget::Space::new().height(20).into());
         h.tree.diff(&without);
         let limits = layout::Limits::new(Size::ZERO, Size::new(200.0, 40.0));
-        h.node = without.as_widget_mut().layout(&mut h.tree, &(), &limits);
+        h.node = without
+            .as_widget_mut()
+            .layout(&mut h.tree, &h.renderer, &limits);
         h.root = without;
         let moved = Event::Mouse(mouse::Event::CursorMoved { position: BELOW });
         assert_eq!(h.send(moved, BELOW), [Msg::Focus(false)]);
@@ -1179,7 +1188,7 @@ mod tests {
             &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
             Layout::new(&h.node),
             mouse::Cursor::Available(FIELD),
-            &(),
+            &h.renderer,
             &mut clipboard::Null,
             &mut shell,
             &Rectangle::with_size(Size::new(200.0, 40.0)),
@@ -1241,7 +1250,7 @@ mod tests {
             &key(Named::Enter),
             Layout::new(&h.node),
             mouse::Cursor::Available(FIELD),
-            &(),
+            &h.renderer,
             &mut clipboard::Null,
             &mut shell,
             &Rectangle::with_size(Size::new(200.0, 40.0)),
@@ -1297,7 +1306,7 @@ mod tests {
             &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)),
             Layout::new(&h.node),
             mouse::Cursor::Available(at),
-            &(),
+            &h.renderer,
             &mut clipboard::Null,
             &mut shell,
             &Rectangle::with_size(Size::new(200.0, 40.0)),
@@ -1433,7 +1442,7 @@ mod tests {
         h.root.as_widget_mut().operate(
             &mut h.tree,
             Layout::new(&h.node),
-            &(),
+            &h.renderer,
             &mut operation::focusable::unfocus::<()>(),
         );
         let mut messages = Vec::new();
@@ -1443,7 +1452,7 @@ mod tests {
             &key(Named::Enter),
             Layout::new(&h.node),
             mouse::Cursor::Available(BELOW),
-            &(),
+            &h.renderer,
             &mut clipboard::Null,
             &mut shell,
             &Rectangle::with_size(Size::new(200.0, 40.0)),
@@ -1502,9 +1511,12 @@ mod tests {
         }
         fn translation(h: &mut Harness) -> Vector {
             let mut read = Translation(None);
-            h.root
-                .as_widget_mut()
-                .operate(&mut h.tree, Layout::new(&h.node), &(), &mut read);
+            h.root.as_widget_mut().operate(
+                &mut h.tree,
+                Layout::new(&h.node),
+                &h.renderer,
+                &mut read,
+            );
             read.0.unwrap()
         }
         let mut h = Harness::new(page(false));
@@ -1521,7 +1533,7 @@ mod tests {
             h.tree.diff(&next);
             h.node = next.as_widget_mut().layout(
                 &mut h.tree,
-                &(),
+                &h.renderer,
                 &layout::Limits::new(Size::ZERO, Size::new(200.0, 40.0)),
             );
             h.root = next;

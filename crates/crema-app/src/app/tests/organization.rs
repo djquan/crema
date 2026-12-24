@@ -3,13 +3,7 @@ use crema_core::KeywordPath;
 use crema_library::{ActiveSource, AlbumId, AlbumKind, SmartRules};
 
 fn photos() -> Harness {
-    let dir = TempDir::new("organization");
-    for name in ["a/one.jpg", "b/two.jpg"] {
-        let dest = dir.path().join(name);
-        fs::create_dir_all(dest.parent().unwrap()).unwrap();
-        fs::copy(crate::testing::fixture("IMG_4002.JPG"), dest).unwrap();
-    }
-    Harness::open(dir)
+    Harness::generated(&["a/one.jpg", "b/two.jpg"])
 }
 
 fn create(h: &mut Harness, name: &str, smart: bool, selection: bool) -> AlbumId {
@@ -594,7 +588,8 @@ fn dragging_a_selected_group_copies_membership_and_persists_without_changing_fil
             iced::widget::Space::new().width(100).height(40),
             Message::AlbumTargetCandidate(id),
         );
-        let mut root: Element<'_, Message, Theme, ()> = crate::widget::album_pointer(
+        let renderer = crate::testing::renderer();
+        let mut root: Element<'_, Message, Theme> = crate::widget::album_pointer(
             iced::widget::row![target, source],
             Message::AlbumPointer,
             |message| match message {
@@ -607,9 +602,11 @@ fn dragging_a_selected_group_copies_membership_and_persists_without_changing_fil
         .into();
         let mut tree = Tree::new(&root);
         let size = Size::new(200.0, 40.0);
-        let node =
-            root.as_widget_mut()
-                .layout(&mut tree, &(), &layout::Limits::new(Size::ZERO, size));
+        let node = root.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, size),
+        );
         let destination = Point::new(50.0, 20.0);
         let mut messages = Vec::new();
         for event in [
@@ -627,7 +624,7 @@ fn dragging_a_selected_group_copies_membership_and_persists_without_changing_fil
                 &Event::Mouse(event),
                 Layout::new(&node),
                 mouse::Cursor::Available(destination),
-                &(),
+                &renderer,
                 &mut clipboard::Null,
                 &mut Shell::new(&mut messages),
                 &Rectangle::with_size(size),
@@ -1106,9 +1103,14 @@ fn restoring_an_unavailable_directory_keeps_its_membership_until_the_photos_retu
 fn pair_recovery_restores_exactly_the_members_that_were_removed() {
     for both_members in [false, true] {
         let dir = TempDir::new("album-pair-recovery");
-        for name in ["P8050110.ORF", "P8050110.JPG"] {
-            fs::copy(crate::testing::fixture(name), dir.path().join(name)).unwrap();
-        }
+        fs::write(
+            dir.path().join("pair.dng"),
+            dng::with_preview(dng::Photometric::Linear, 1),
+        )
+        .unwrap();
+        image::RgbImage::new(8, 8)
+            .save(dir.path().join("pair.jpg"))
+            .unwrap();
         let mut h = Harness::open(dir);
         assert_eq!(h.app.library.shown().len(), 1);
         h.click(0, Mods::NONE);
@@ -1118,7 +1120,7 @@ fn pair_recovery_restores_exactly_the_members_that_were_removed() {
             else {
                 panic!()
             };
-            members.insert(h.dir.path().join("P8050110.JPG"));
+            members.insert(h.dir.path().join("pair.jpg"));
         }
         let before = members(&h, id);
         h.click(0, Mods::NONE);

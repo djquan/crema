@@ -3,7 +3,7 @@ use std::time::SystemTime;
 
 use crema_core::{Asset, AssetId, AssetMeta, Flag, KeywordPath, Metadata, Query, Rating, arrange};
 use crema_io::FileStamp;
-use crema_library::Scanned;
+use crema_library::{PhotoKey, Scanned};
 
 /// One scanned asset and the sidecar mtime its metadata was read at (`None` when it had no
 /// sidecar), so a later check can tell whether another app rewrote it.
@@ -16,14 +16,24 @@ pub struct Arrival {
 impl Arrival {
     /// The photo's file as it was read.
     pub fn file(&self) -> FileStamp {
-        stamp_of(&self.scanned.meta)
+        self.scanned.file
     }
 }
 
-fn stamp_of(meta: &AssetMeta) -> FileStamp {
-    FileStamp {
-        modified: meta.modified,
-        size: meta.size,
+#[derive(Debug)]
+struct Files {
+    primary: FileStamp,
+    key: Option<PhotoKey>,
+    companion: Option<FileStamp>,
+}
+
+impl From<&Scanned> for Files {
+    fn from(scan: &Scanned) -> Self {
+        Self {
+            primary: scan.file,
+            key: scan.key,
+            companion: scan.companion,
+        }
     }
 }
 
@@ -33,7 +43,7 @@ fn stamp_of(meta: &AssetMeta) -> FileStamp {
 pub struct Library {
     assets: Vec<Asset>,
     meta: Metadata,
-    companions: HashMap<AssetId, FileStamp>,
+    files: HashMap<AssetId, Files>,
     sidecar_mtimes: HashMap<AssetId, Option<SystemTime>>,
     revisions: HashMap<AssetId, u64>,
     next_revision: u64,
@@ -59,11 +69,11 @@ impl Library {
         {
             let id = scanned.asset.id();
             self.revise(id);
+            self.files.insert(id, Files::from(&scanned));
             count(&mut self.keywords, &scanned.meta.keywords);
             if let Some(old) = self.meta.insert(id, scanned.meta) {
                 uncount(&mut self.keywords, &old.keywords);
             }
-            self.record_companion(id, scanned.companion);
             self.sidecar_mtimes.insert(id, sidecar_mtime);
             match self.by_id.get(&id) {
                 Some(&i) => self.assets[i] = scanned.asset,
@@ -80,7 +90,7 @@ impl Library {
         let id = scanned.asset.id();
         if let Some(&at) = self.by_id.get(&id) {
             self.assets[at] = scanned.asset.clone();
-            self.record_companion(id, scanned.companion);
+            self.files.insert(id, Files::from(scanned));
             self.revise(id);
         }
         if let Some(meta) = self.meta.get_mut(&id) {
@@ -88,16 +98,12 @@ impl Library {
         }
     }
 
-    fn record_companion(&mut self, id: AssetId, stamp: Option<FileStamp>) {
-        if let Some(stamp) = stamp {
-            self.companions.insert(id, stamp);
-        } else {
-            self.companions.remove(&id);
-        }
+    pub fn companion(&self, id: AssetId) -> Option<FileStamp> {
+        self.files.get(&id)?.companion
     }
 
-    pub fn companion(&self, id: AssetId) -> Option<FileStamp> {
-        self.companions.get(&id).copied()
+    pub fn photo_key(&self, id: AssetId) -> Option<PhotoKey> {
+        self.files.get(&id)?.key
     }
 
     pub fn remove(&mut self, ids: &[AssetId]) {
@@ -107,7 +113,7 @@ impl Library {
                 uncount(&mut self.keywords, &old.keywords);
             }
             self.revisions.remove(id);
-            self.companions.remove(id);
+            self.files.remove(id);
             self.sidecar_mtimes.remove(id);
         }
         let ids: HashSet<&AssetId> = ids.iter().collect();
@@ -200,7 +206,7 @@ impl Library {
 
     /// The file of the photo that is shown as `id`. Another one may have its name by now.
     pub fn file(&self, id: AssetId) -> Option<FileStamp> {
-        self.meta.get(&id).map(stamp_of)
+        Some(self.files.get(&id)?.primary)
     }
 
     pub fn set_tags(&mut self, id: AssetId, tags: (Rating, Flag)) {
@@ -279,6 +285,14 @@ mod tests {
         let path = PathBuf::from("/p").join(name);
         Arrival {
             scanned: Scanned {
+                key: None,
+                file: FileStamp {
+                    modified: SystemTime::UNIX_EPOCH,
+                    size: 0,
+                    device: 0,
+                    inode: 0,
+                    changed: (0, 0),
+                },
                 companion: None,
                 asset: group_into_assets([path]).remove(0),
                 meta: AssetMeta {

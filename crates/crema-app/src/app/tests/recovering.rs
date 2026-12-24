@@ -957,6 +957,9 @@ fn many_changes_of_one_folder_come_back_in_one_go() {
         let current = crema_library::Current {
             asset,
             file: FileStamp {
+                device: 0,
+                inode: 0,
+                changed: (0, 0),
                 modified: SystemTime::UNIX_EPOCH,
                 size: 0,
             },
@@ -2145,7 +2148,12 @@ impl Turns {
         let id = self.h.app.library.assets().first()?.id();
         let file = self.h.app.library.file(id)?;
         self.h.send(Message::CellPressed(id));
-        let n = self.files.iter().find(|(f, _)| *f == file).unwrap().1;
+        let n = self
+            .files
+            .iter()
+            .find(|(f, _)| f.same_file(file))
+            .unwrap()
+            .1;
         self.behind += usize::from(n != self.here);
         Some(n)
     }

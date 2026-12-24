@@ -30,7 +30,7 @@ pub use config::{
     MetadataPolicy, UnknownSettings, WindowPlacement, default_export_folder,
 };
 pub use crema_vision::{Cutter, Species};
-pub use culling::{Burst, Culler, Faces};
+pub use culling::{Burst, BurstSource, Culler, Faces};
 pub use export::{
     Developed, ExportItem, ExportSettings, NameFields, NamePattern, PatternError, contained,
     develop, develop_for_export, export_batch, extension, write_new,

@@ -33,7 +33,7 @@ pub use kernel::Kernel;
 pub use look::apply as base_look;
 pub use lut::{BAND_CENTERS, hue_saturation};
 pub use mask::{MOST_POINTS, Place, show_mask, takes_paint};
-pub use noise::{CLEAN_REACH, NoiseProfile, clean, clean_part};
+pub use noise::{CLEAN_REACH, NoiseProfile, clean, clean_bytes, clean_part};
 pub use output::{ClipMask, Histogram};
 pub use pyramid::Pyramid;
 

@@ -17,6 +17,9 @@ mod common;
 use common::{Change, Session, TempDir, Told};
 
 const NOWHERE: FileStamp = FileStamp {
+    device: 0,
+    inode: 0,
+    changed: (0, 0),
     modified: SystemTime::UNIX_EPOCH,
     size: 0,
 };
@@ -154,9 +157,15 @@ fn what_the_first_notes_a_full_disk_refuses_call_saved_does_not_come_back() {
     journal.note(vec![keep(0, 0, 3)]).unwrap();
     assert!(fs::write(filler(&dir), vec![0; 1 << 20]).is_err());
     let next = |n: usize| vec![keep(n, 0, 3), Told::Saved(path(n - 1))];
-    assert!((1..400).any(|n| journal.note(next(n)).is_err()));
+    let last = (1..400).find(|&n| journal.note(next(n)).is_err()).unwrap();
     drop(journal);
-    assert_eq!(left(&dir).len(), 0);
+    // The disk may fill between the new change and settlement of the previous one.
+    let remaining = left(&dir);
+    assert!(remaining.len() <= 1);
+    if let Some(kept) = remaining.first() {
+        assert_eq!(kept.photo, path(last));
+        assert_eq!(kept.change, rate(3));
+    }
 }
 
 #[test]

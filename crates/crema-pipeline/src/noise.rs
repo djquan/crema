@@ -154,6 +154,24 @@ fn rows_in(pixels: usize, width: u32) -> usize {
     (pixels / (width as usize).max(1)).max(CLEAN_REACH as usize)
 }
 
+/// Peak pixel storage during noise reduction, including the source.
+pub fn clean_bytes((width, height): (u32, u32)) -> u64 {
+    let pixels = u64::from(width) * u64::from(height);
+    let rows = rows_in(STRIP, width) + 2 * CLEAN_REACH as usize;
+    let strip = u64::from(width) * (height as usize).min(rows) as u64;
+    // Source and result, plus three planes each of signal, kept detail, detail and
+    // gain, a second pass, its scratch and a row buffer for each parallel band.
+    let cleaning = 24 * pixels + 60 * strip;
+
+    let sample = NoiseProfile::sample((width, height));
+    let block = BLOCK << (MEASURED - 1);
+    let rows = rows_in(STRIP, sample.width).next_multiple_of(block) + 4 * ((1 << MEASURED) - 1);
+    let strip = u64::from(sample.width) * (sample.height as usize).min(rows) as u64;
+    // Eight float planes, still pixels and the retained block statistics.
+    let measuring = 12 * pixels + 36 * strip + u64::from(sample.width) * u64::from(sample.height);
+    cleaning.max(measuring)
+}
+
 fn clean_by(image: &LinearImage, profile: &NoiseProfile, strip: usize) -> LinearImage {
     let (w, h) = (image.width as usize, image.height as usize);
     let mut pixels = Vec::with_capacity(w * h);
@@ -233,6 +251,7 @@ impl Spare {
     /// A buffer of `len` numbers left over from anything.
     fn take(&mut self, len: usize) -> Vec<f32> {
         let mut buffer = self.0.pop().unwrap_or_default();
+        buffer.reserve_exact(len.saturating_sub(buffer.len()));
         buffer.resize(len, 0.0);
         buffer
     }
@@ -544,6 +563,17 @@ mod tests {
             })
             .collect();
         LinearImage::new(w, h, pixels).unwrap()
+    }
+
+    #[test]
+    fn noise_reduction_prices_the_whole_source_and_only_the_active_strip() {
+        let square = clean_bytes((1024, 1024));
+        assert!(square >= 80 << 20);
+        let camera = clean_bytes((9504, 6336));
+        let pictures = 24 * 9504 * 6336;
+        assert!(camera > pictures + 56 * STRIP as u64);
+        assert!(camera < pictures + 60 * 9504 * 1000);
+        assert!(clean_bytes((6336, 9504)) < camera);
     }
 
     #[test]

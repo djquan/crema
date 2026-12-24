@@ -71,13 +71,13 @@ fn modified(photo: &Path) -> SystemTime {
 
 fn keep(photo: &Path, was: SidecarChange, change: SidecarChange) -> Told {
     let nowhere = FileStamp {
+        device: 0,
+        inode: 0,
+        changed: (0, 0),
         modified: SystemTime::UNIX_EPOCH,
         size: 0,
     };
-    let file = fs::metadata(photo).map_or(nowhere, |meta| FileStamp {
-        modified: meta.modified().unwrap(),
-        size: meta.len(),
-    });
+    let file = FileStamp::read(photo).unwrap_or(nowhere);
     Told::Change(Box::new(Change {
         photo: photo.to_path_buf(),
         file,
@@ -996,4 +996,45 @@ fn one_photo_that_cannot_be_looked_at_does_not_keep_the_others_waiting() {
     let checked = check_kept(&[kept(&a, rate(0), rate(4)), kept(&b, rate(0), rate(4))]);
     assert!(matches!(checked[0].1, Verdict::Waiting(_)));
     assert!(matches!(checked[1].1, Verdict::Ready(_)));
+}
+
+#[test]
+fn recovery_asks_before_rating_a_same_size_replacement_with_a_restored_time() {
+    let dir = TempDir::new("journal-stamp");
+    let a = photo(&dir, "a.png");
+    let original = modified(&a);
+    let change = kept(&a, rate(0), rate(4));
+    let b = photo(&dir, "b.png");
+    fs::File::open(&b).unwrap().set_modified(original).unwrap();
+    fs::rename(b, &a).unwrap();
+    assert!(matches!(verdict(change), Verdict::Changed(_)));
+}
+
+#[test]
+fn a_restored_timestamp_does_not_hide_an_in_place_edit_from_recovery() {
+    let dir = TempDir::new("journal-content");
+    let a = photo(&dir, "a.png");
+    let original = modified(&a);
+    let mut change = kept(&a, rate(0), rate(4));
+    change.key = Some(crema_library::PhotoKey::of(&a).unwrap());
+    let mut bytes = fs::read(&a).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    std::thread::sleep(Duration::from_millis(25));
+    fs::write(&a, &bytes).unwrap();
+    fs::File::open(&a).unwrap().set_modified(original).unwrap();
+    assert!(matches!(verdict(change), Verdict::Changed(_)));
+    assert_eq!(fs::read(a).unwrap(), bytes);
+}
+
+#[test]
+fn a_journal_from_before_file_identity_checks_needs_confirmation() {
+    let dir = TempDir::new("journal-older");
+    let a = photo(&dir, "a.png");
+    let change = kept(&a, rate(0), rate(4));
+    let mut old = toml::Value::try_from(&change).unwrap();
+    old.as_table_mut().unwrap().remove("identity").unwrap();
+    let recovered: Kept = old.try_into().unwrap();
+    assert_eq!(recovered.change, change.change);
+    assert!(matches!(verdict(recovered), Verdict::Changed(_)));
 }

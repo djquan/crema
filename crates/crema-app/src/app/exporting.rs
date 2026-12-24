@@ -47,7 +47,12 @@ impl App {
                     .ids
                     .iter()
                     .filter_map(|&id| {
-                        Some((library.asset(id)?, library.meta(id)?, library.companion(id)))
+                        Some((
+                            library.asset(id)?,
+                            library.meta(id)?,
+                            library.file(id)?,
+                            library.companion(id),
+                        ))
                     })
                     .collect();
                 let preset = sheet.preset.as_deref();

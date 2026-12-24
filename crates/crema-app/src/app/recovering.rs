@@ -317,6 +317,9 @@ impl Recovering {
                 continue;
             };
             entry.kept.photo = to.to_path_buf();
+            if let Some(&now) = known.last() {
+                entry.kept.set_file(now);
+            }
             match &mut entry.look {
                 Look::Under { stale, .. } => *stale = true,
                 look => *look = Look::Due,
