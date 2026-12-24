@@ -104,6 +104,12 @@ fn single(path: &Path) -> Asset {
 
 /// A bare file name has an empty parent, which must mean the working folder.
 #[test]
+fn the_version_is_told() {
+    let told = ok(&["--version"]);
+    assert_eq!(told.trim(), concat!("crema ", env!("CARGO_PKG_VERSION")));
+}
+
+#[test]
 fn a_bare_file_name_is_found_in_the_working_folder() {
     let dir = TempDir::new("bare-name");
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/synthetic/sane.HEIC");

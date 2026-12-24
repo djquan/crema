@@ -19,6 +19,7 @@ Run these from the repository root.
 | Run the CLI | `cargo run --release -p crema-cli -- scan <folder>` |
 | Check organization in a real window, after building | `scripts/organization-check.sh target/debug/crema-app` |
 | Package an existing macOS build | `scripts/bundle-macos.sh target/release/crema-app target/Crema.app` |
+| Build the Linux archive, then check that it installs and goes away again | `scripts/release-linux.sh`, `scripts/release-check.sh target/dist/crema-VERSION-linux-x86_64.tar.gz` |
 
 `cargo test` fails with a message naming the script if `fixtures/raw/` is empty. Most tests need those photos, which are not in git. See [docs/testing.md](docs/testing.md).
 
@@ -75,6 +76,8 @@ Run these from the repository root.
 | Export encoding | `crates/crema-io/src/export.rs`, `crates/crema-library/src/export.rs` |
 | Thumbnails | `crates/crema-library/src/thumbs.rs`, `pool.rs` |
 | macOS app bundle and icon | `scripts/bundle-macos.sh`, `assets/crema.png`, `assets/crema.icns` |
+| Linux archive and installer | `scripts/release-linux.sh`, `assets/linux/install.sh`, `CHANGELOG.md` |
+| Licenses that go with the binaries | `scripts/third-party-licenses.py`, `assets/licenses/` |
 
 ## Mistakes to avoid
 

@@ -21,10 +21,12 @@ const USAGE: &str = "usage:
   crema rate <file> <0-5>
   crema flag <file> <picked|rejected|none>
   crema thumbs <dir> [--cache <dir>]
-  crema lookcheck <dir> [--limit N] [--cache <dir>] [--look none|ev,contrast,skew,white]";
+  crema lookcheck <dir> [--limit N] [--cache <dir>] [--look none|ev,contrast,skew,white]
+  crema --version";
 
 #[derive(Debug, PartialEq)]
 enum Command {
+    Version,
     Scan(PathBuf),
     Render {
         file: PathBuf,
@@ -50,6 +52,7 @@ enum Command {
 fn parse(args: &[OsString]) -> Result<Command, String> {
     let (name, args) = args.split_first().ok_or("no command")?;
     match (name.to_str(), args) {
+        (Some("--version"), []) => Ok(Command::Version),
         (Some("scan"), [dir]) => Ok(Command::Scan(dir.into())),
         (Some("render"), [file, rest @ ..]) => {
             let mut out = None;
@@ -183,6 +186,10 @@ fn main() -> ExitCode {
         }
     };
     let result = match command {
+        Command::Version => {
+            println!("crema {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         Command::Scan(dir) => scan::scan(&dir)
             .map(|report| print!("{report}"))
             .map_err(|e| e.to_string()),

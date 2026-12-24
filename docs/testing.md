@@ -71,6 +71,7 @@ These scripts drive the real window on copies of the fixtures and fail on a bad 
 | --- | --- |
 | `scripts/sidecar-check.sh` | Culling and keywords change only their own sidecar fields, and exiftool's changes read back |
 | `scripts/viewer-check.sh` | Slider drags hold 30 fps, crop and compare hold 60 renders a second, and edits reach the thumbnail |
+| `scripts/release-check.sh ARCHIVE` | An archive from `release-linux.sh` installs, runs, updates, and goes away again, and leaves files of others alone |
 | `scripts/export-check.sh` | App exports match `crema render` byte for byte, and exiftool reads the metadata |
 | `python3 scripts/auto-check.py` | Auto changes real RAW and JPEG pixels and thumbnails; undo, redo, reopen, stable repeat, preserved XMP, and exports match the CLI |
 | `scripts/organization-check.sh [binary]` | Cross-folder albums, smart membership after rating changes, removal recovery, rename and restart persistence, unchanged photo bytes, and no sidecars from organization-only actions |

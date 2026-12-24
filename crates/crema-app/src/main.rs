@@ -12,6 +12,7 @@ const MIN: Size = Size::new(640.0, 400.0);
 const ICON: &[u8] = include_bytes!("../../../assets/crema-256.png");
 
 const USAGE: &str = "usage: crema-app [folder...]
+       crema-app --version
 
 environment:
   CREMA_CONFIG_DIR   use this config directory instead of the platform one
@@ -60,6 +61,10 @@ fn run() -> Result<(), String> {
     for arg in std::env::args_os().skip(1) {
         if arg == "-h" || arg == "--help" {
             println!("{USAGE}");
+            return Ok(());
+        }
+        if arg == "--version" {
+            println!("crema-app {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
         let path = PathBuf::from(&arg);

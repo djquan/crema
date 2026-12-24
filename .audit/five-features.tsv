@@ -18,3 +18,4 @@ ts	phase	decision	why	evidence	result
 2026-12-24T04:14	sky	Clicking Sky on a picture without one may mask a plain wall	Missing a real sky is the worse mistake, since the user asked for one. Undo takes it back	129 of 1195 portraits before the last change; 27 of 40 of those checked still do after it	accepted
 2026-12-24T04:14	sky	Favor sky above the horizon line	A lake with the colors of the sky ate 7.7% of the sky in the drawn landscape	the_sky_is_found_down_to_the_hills_and_not_in_the_lake went from 7.7% to under 1% wrong	fixed
 2026-12-24T04:14	sky	Real window		Mask found on the lake photo, 49 fps while dragging with the machine at load 60	checked
+2026-12-24T04:14	release	Installer keeps its own files in lib/crema	share/crema is where Crema keeps names and the recovery log	release-check.sh starts from a home with user data and compares it after removal	fixed
