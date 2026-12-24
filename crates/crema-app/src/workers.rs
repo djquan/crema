@@ -1,5 +1,5 @@
-//! The viewer's worker threads: one decodes, one renders, one takes out noise. Each is one long-lived thread
-//! behind a mailbox with one slot per session on screen, so each session's newest request
+//! The viewer's worker threads: one decodes, one renders, one takes out
+//! noise, and one finds the sky or the subject. Each is one long-lived thread behind a mailbox with one slot per session on screen, so each session's newest request
 //! wins and nothing queues up. Compare shows two sessions; neither cancels the other.
 //!
 //! A flick through ten files must not run ten decodes. The decoder takes the request that
@@ -26,7 +26,9 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 use std::{fs, thread};
 
+use crema_core::{AreaKind, EditParams};
 use crema_io::{LensCorrection, Parts};
+use crema_library::ModelStore;
 use crema_pipeline::{NoiseProfile, Pyramid, Window, clean, clean_part};
 
 use crate::app::Message;
@@ -107,6 +109,49 @@ impl Cleaner {
     }
 
     /// Drops the waiting pictures of sessions no longer on screen.
+    pub fn watch(&self, live: &[u64]) {
+        self.waiting.retain(live);
+    }
+}
+
+/// A part of the picture to look for, for a mask of it.
+pub struct Search {
+    pub of: AreaKind,
+    pub source: Arc<Pyramid>,
+    pub edits: Box<EditParams>,
+}
+
+/// Looks for skies and subjects, one at a time: a subject takes 2 GB while it is looked for.
+pub struct Finder {
+    waiting: Arc<Mailbox<Search>>,
+}
+
+impl Finder {
+    /// Starts the worker; it reports through `send`.
+    pub fn new(models: ModelStore, send: impl Fn(Message) + Send + 'static) -> Finder {
+        let waiting = Arc::new(Mailbox::default());
+        let finder = Finder {
+            waiting: Arc::clone(&waiting),
+        };
+        thread::spawn(move || {
+            loop {
+                let (session, search): (u64, Search) = waiting.take();
+                let Search { of, source, edits } = search;
+                let find = || disk::find_area(of, &models, &source, &edits);
+                let found = panic::catch_unwind(AssertUnwindSafe(find))
+                    .unwrap_or_else(|_| Err("image analysis failed".to_string()));
+                send(Message::AreaFound { session, of, found });
+            }
+        });
+        finder
+    }
+
+    /// Asks for `search`, in place of any its session still has waiting.
+    pub fn find(&self, session: u64, search: Search) {
+        self.waiting.put(session, search);
+    }
+
+    /// Drops the waiting searches of sessions no longer on screen.
     pub fn watch(&self, live: &[u64]) {
         self.waiting.retain(live);
     }
@@ -499,9 +544,40 @@ mod tests {
             Message::Previewed { session, .. }
             | Message::Info { session, .. }
             | Message::Decoded { session, .. }
-            | Message::Rendered { session, .. } => *session,
+            | Message::Rendered { session, .. }
+            | Message::AreaFound { session, .. } => *session,
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn one_search_runs_at_a_time_and_only_the_newest_of_each_picture_on_screen_waits() {
+        let picture = LinearImage::new(8, 8, vec![[0.2; 3]; 64]).unwrap();
+        let picture = Arc::new(Pyramid::build(picture));
+        let search = |of| Search {
+            of,
+            source: picture.clone(),
+            edits: Box::default(),
+        };
+        let (mut held, send) = Held::new();
+        let finder = Finder::new(ModelStore::new(PathBuf::from("no models")), send);
+        finder.find(1, search(AreaKind::Sky));
+        assert_eq!(session_of(&held.next()), 1);
+        for _ in 0..5 {
+            finder.find(1, search(AreaKind::Sky));
+        }
+        finder.find(2, search(AreaKind::Sky));
+        finder.find(1, search(AreaKind::Subject));
+        finder.watch(&[1, 3]);
+        finder.find(3, search(AreaKind::Sky));
+        held.release();
+        let Message::AreaFound { session, of, found } = held.next() else {
+            panic!("no search");
+        };
+        assert_eq!((session, of), (1, AreaKind::Subject));
+        assert!(found.is_err(), "the model is not there");
+        assert_eq!(session_of(&held.next()), 3);
+        assert!(held.reports.try_recv().is_err());
     }
 
     fn decoded_sessions(messages: &[Message]) -> Vec<u64> {

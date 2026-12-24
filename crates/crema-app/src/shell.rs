@@ -35,7 +35,7 @@ use crate::relocator::Relocator;
 use crate::script::{Op, Script};
 use crate::style;
 use crate::view::GRID;
-use crate::workers::{Cleaner, Decoder, Renderer};
+use crate::workers::{Cleaner, Decoder, Finder, Renderer, Search};
 use crate::writer::SidecarWriter;
 
 /// Ratings typed in quick succession on one asset become one sidecar write.
@@ -118,11 +118,11 @@ pub struct Shell {
     decoder: Decoder,
     renderer: Renderer,
     cleaner: Cleaner,
+    finder: Finder,
     writer: Option<SidecarWriter>,
     journaler: Journaler,
     config_writer: Option<LatestWriter<Config>>,
     recognizer: Recognizer,
-    models: ModelStore,
     culler: culler::Cull,
     relocator: Relocator,
     window: Option<window::Id>,
@@ -178,6 +178,12 @@ impl Shell {
                 let _ = tx.unbounded_send(message);
             })
         };
+        let finder = {
+            let tx = worker_tx.clone();
+            Finder::new(ModelStore::new(options.dirs.models()), move |message| {
+                let _ = tx.unbounded_send(message);
+            })
+        };
         let renderer = Renderer::new(move |message| {
             let _ = worker_tx.unbounded_send(message);
         });
@@ -230,11 +236,11 @@ impl Shell {
             decoder,
             renderer,
             cleaner,
+            finder,
             writer: Some(writer),
             journaler,
             config_writer,
             recognizer,
-            models,
             culler,
             relocator,
             window: None,
@@ -360,6 +366,7 @@ impl Shell {
         self.decoder.watch(&live);
         self.renderer.watch(&live);
         self.cleaner.watch(&live);
+        self.finder.watch(&live);
         Task::batch(effects.into_iter().map(|e| self.run(e)))
     }
 
@@ -583,13 +590,8 @@ impl Shell {
                 source,
                 edits,
             } => {
-                let models = self.models.clone();
-                background("finding a part of the picture", move || {
-                    let find = || disk::find_area(of, &models, &source, &edits);
-                    let found = panic::catch_unwind(AssertUnwindSafe(find))
-                        .unwrap_or_else(|_| Err("image analysis failed".to_string()));
-                    Some(Event::App(Message::AreaFound { session, of, found }))
-                })
+                self.finder.find(session, Search { of, source, edits });
+                Task::none()
             }
             Effect::SampleWhite {
                 session,

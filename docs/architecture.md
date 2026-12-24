@@ -75,7 +75,7 @@ Each kind of work has its own policy, because each has a different idea of what 
 | Recognition | One thread owns what was seen. It looks at photos on a third of the cores, saves as it goes, and stops for a newer order | `recognizer.rs`, `crema-library/src/recognition.rs` |
 | Album repair | One thread owns `album-keys.log`. It records what new members hold, then looks for the ones that are missing. A newer order cancels the look under way, but what the person decided is always written down | `relocator.rs`, `crema-library/src/relocate.rs`, `crema-library/src/keybook.rs` |
 | Sky for a mask | Background analysis of a proxy, about half a second; dropped when the mask tool or the picture closed since | `shell.rs`, `disk.rs`, `crema-pipeline/src/area.rs` |
-| Subject for a mask | The same, on up to 8 threads, about 5 seconds and 2 GB; loads the model for the one picture | `shell.rs`, `disk.rs`, `crema-vision/src/subject.rs`, `crema-pipeline/src/area.rs` |
+| Subject for a mask | The same worker, on up to 8 threads, about 5 seconds and 2 GB; loads the model for the one picture | `shell.rs`, `disk.rs`, `crema-vision/src/subject.rs`, `crema-pipeline/src/area.rs` |
 | Auto adjustment | Background analysis with bounded image statistics and trial renders; results apply only to the matching viewer session and request | `shell.rs`, `disk.rs`, `crema-pipeline/src/auto.rs` |
 | Export | A cancellable batch that publishes completed temps without replacing files, with exclusive streaming on filesystems without hard links | `crema-library/src/export.rs` |
 
