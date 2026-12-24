@@ -27,7 +27,7 @@ The first release.
 **Keep**
 
 - Unsaved changes come back after a crash or a power cut.
-- Sidecars written by a newer Crema are shown but not changed.
+- Edits that a newer Crema wrote are shown but not changed.
 
 **Know before you start**
 

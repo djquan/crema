@@ -25,7 +25,7 @@ for arg in "$@"; do
     esac
 done
 
-# What an install puts under the prefix. The last ones let it be taken away later.
+# What an install puts under the prefix. The last one lets it be taken away later.
 files='bin/crema-app
 bin/crema
 share/applications/photo.crema.app.desktop
@@ -33,8 +33,10 @@ share/icons/hicolor/256x256/apps/photo.crema.app.png
 share/doc/crema/CHANGELOG.md
 share/doc/crema/LICENSE
 share/doc/crema/THIRD-PARTY-LICENSES.txt
-lib/crema/install.sh
-lib/crema/version'
+lib/crema/install.sh'
+# Names the prefix. It goes in before the rest and out after it, so that what a broken-off
+# install left can be installed over and taken away.
+record=lib/crema/prefix
 
 refresh_menu() {
     if command -v update-desktop-database >/dev/null 2>&1; then
@@ -46,10 +48,29 @@ refresh_menu() {
     fi
 }
 
+# Whether an install to $prefix put the record there. A link can make one folder seen from two.
+ours() { [ -f "$prefix/$record" ] && [ "$(cat -- "$prefix/$record")" = "$prefix" ]; }
+
+if [ -z "$prefix" ]; then
+    if [ -n "$uninstall" ] && [ -f "$here/prefix" ]; then
+        prefix=$(cat -- "$here/prefix")
+        [ "$prefix/$record" -ef "$here/prefix" ] ||
+            fail "this was installed as $prefix/lib/crema and moved since. Install it here again first"
+    else
+        [ -n "${HOME:-}" ] || fail 'there is no HOME; name the folder'
+        prefix=$HOME/.local
+    fi
+fi
+[ -n "$uninstall" ] || mkdir -p -- "$prefix"
+[ -d "$prefix" ] || fail "there is no folder $prefix"
+prefix=$(CDPATH='' cd -- "$prefix" && pwd -P)
+
 if [ -n "$uninstall" ]; then
-    [ -n "$prefix" ] || prefix=$(CDPATH='' cd -- "$here/../.." && pwd -P)
-    [ -f "$prefix/lib/crema/version" ] || fail "Crema is not installed in $prefix"
-    say "$files" | while IFS= read -r file; do rm -f -- "$prefix/$file"; done
+    ours || fail "Crema is not installed in $prefix"
+    say "$files" | while IFS= read -r file; do
+        [ -d "$prefix/$file" ] || rm -f -- "$prefix/$file"
+    done
+    rm -f -- "$prefix/$record"
     rmdir -- "$prefix/lib/crema" "$prefix/share/doc/crema" 2>/dev/null || :
     refresh_menu
     say "Removed Crema from $prefix. Your photos, sidecars, and settings are as they were."
@@ -57,12 +78,6 @@ if [ -n "$uninstall" ]; then
 fi
 
 [ -f "$here/crema-app" ] || fail 'run it from the folder the archive unpacked to'
-if [ -z "$prefix" ]; then
-    [ -n "${HOME:-}" ] || fail 'there is no HOME; name a folder to install to'
-    prefix=$HOME/.local
-fi
-mkdir -p -- "$prefix"
-prefix=$(CDPATH='' cd -- "$prefix" && pwd -P)
 # The menu entry names the program by its path, where these have a meaning of their own.
 case $prefix in
     *[\"\`\$\\%]*|*"
@@ -73,23 +88,30 @@ esac
 version=$("$here/crema-app" --version) ||
     fail 'this build does not run on this system. It needs the glibc named in README.txt or newer'
 
-if [ -z "$force" ] && [ ! -f "$prefix/lib/crema/version" ]; then
-    say "$files" | while IFS= read -r file; do
-        if [ -e "$prefix/$file" ] || [ -L "$prefix/$file" ]; then
-            fail "$prefix/$file is there and was not put there by this script. --force replaces it"
-        fi
-    done
-fi
+own=$force
+if ours; then own=1; fi
+say "$files" | while IFS= read -r file; do
+    [ ! -d "$prefix/$file" ] || fail "$prefix/$file is a folder, where a file has to go"
+    if [ -z "$own" ] && { [ -e "$prefix/$file" ] || [ -L "$prefix/$file" ]; }; then
+        fail "$prefix/$file is there and was not put there by this script. --force replaces it"
+    fi
+done
 
 # Beside its place first and then moved, so a running Crema keeps the program it started from.
+beside=
 put() {
     mkdir -p -- "$(dirname -- "$prefix/$3")"
-    cp -- "$2" "$prefix/$3.new"
-    chmod "$1" "$prefix/$3.new"
-    mv -f -- "$prefix/$3.new" "$prefix/$3"
+    beside=$(mktemp "$prefix/$3.XXXXXX")
+    cat -- "$2" > "$beside"
+    chmod "$1" "$beside"
+    mv -f -- "$beside" "$prefix/$3"
+    beside=
 }
 entry=$(mktemp)
-trap 'rm -f -- "$entry"' EXIT
+trap 'rm -f -- "$entry" ${beside:+"$beside"}' EXIT
+trap 'exit 1' HUP INT TERM
+say "$prefix" > "$entry"
+put 644 "$entry" "$record"
 sed "s|^Exec=.*|Exec=\"$(printf '%s' "$prefix" | sed 's/[&|]/\\&/g')/bin/crema-app\"|" \
     "$here/photo.crema.app.desktop" > "$entry"
 put 755 "$here/crema-app" bin/crema-app
@@ -100,13 +122,23 @@ for file in CHANGELOG.md LICENSE THIRD-PARTY-LICENSES.txt; do
     put 644 "$here/$file" "share/doc/crema/$file"
 done
 put 755 "$here/install.sh" lib/crema/install.sh
-say "$version" > "$entry"
-put 644 "$entry" lib/crema/version
 refresh_menu
 
-say "Installed $version in $prefix. Open Crema from the application menu."
-case ":${PATH:-}:" in
-    *":$prefix/bin:"*) ;;
-    *) say "To run crema and crema-app in a terminal, add $prefix/bin to your PATH." ;;
-esac
+data=${XDG_DATA_HOME:-${HOME:-}/.local/share}:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}
+# Whether the folder $1 is among those that $2 names, whichever way they are written.
+among() (
+    IFS=:
+    set -f
+    for folder in $2; do
+        if [ "$folder" -ef "$1" ]; then exit 0; fi
+    done
+    exit 1
+)
+if among "$prefix/share" "$data"; then
+    say "Installed $version in $prefix. Open Crema from the application menu."
+else
+    say "Installed $version in $prefix. No application menu looks there, so start $prefix/bin/crema-app."
+fi
+among "$prefix/bin" "${PATH:-}" ||
+    say "To run crema and crema-app in a terminal, add $prefix/bin to your PATH."
 say "To remove it: $prefix/lib/crema/install.sh --uninstall"

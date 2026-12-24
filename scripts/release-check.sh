@@ -24,6 +24,10 @@ done
 for title in 'GNU LESSER GENERAL PUBLIC LICENSE' 'SIL OPEN FONT LICENSE' 'Mozilla Public License Version 2.0'; do
     grep -q "^ *$title" "$from/THIRD-PARTY-LICENSES.txt" || fail "the $title is missing"
 done
+# Notices that packages keep beside code and fonts they took over.
+for notice in 'iced_core .*DRUID_LICENSE' 'Mathijs van de Nes' 'The Mozilla Foundation and Telefonica' 'Understanding Limited'; do
+    grep -q "$notice" "$from/THIRD-PARTY-LICENSES.txt" || fail "the notice '$notice' is missing"
+done
 
 # Every file and folder under $1 with what is in it.
 state() { (cd "$1" && find . -type d -print -o -type f -exec sha256sum {} + | sort); }
@@ -54,8 +58,10 @@ fi
 grep -qF "$installed/bin to your PATH" "$work/said" || fail 'it does not mention the PATH'
 
 once=$(state "$home")
+ln "$installed/bin/crema" "$work/running"
 as_user "$from/install.sh" >/dev/null
 [ "$(state "$home")" = "$once" ] || fail 'installing again changed something'
+[ ! "$installed/bin/crema" -ef "$work/running" ] || fail 'an update writes into a program that may be running'
 
 as_user "$installed/lib/crema/install.sh" --uninstall >/dev/null
 [ "$(state "$home" | grep -v mimeinfo.cache)" = "$before" ] || fail 'removing it left or took something else'
@@ -70,8 +76,59 @@ if as_user "$from/install.sh" 2>/dev/null; then fail 'it replaced a program of a
 as_user "$from/install.sh" --force >/dev/null
 as_user "$installed/bin/crema" --version >/dev/null || fail '--force does not replace'
 
+# A home of its own for each way things go wrong.
+new_home() { home=$work/$1; mkdir -p "$home/.local/bin"; installed=$home/.local; }
+
+new_home links
+mkdir -p "$home/disk/lib" "$home/disk/bin"
+ln -s "$home/disk/lib" "$installed/lib"
+echo another > "$home/disk/bin/crema"
+as_user "$from/install.sh" >/dev/null
+as_user "$installed/lib/crema/install.sh" --uninstall >/dev/null
+[ "$(cat "$home/disk/bin/crema")" = another ] || fail 'removing it took a program beside the linked folder'
+[ -z "$(find "$installed/" "$home/disk/lib" -type f ! -name mimeinfo.cache)" ] ||
+    fail 'files are left where a folder is a link'
+
+new_home partway
+mkdir -p "$installed/share/applications"
+chmod a-w "$installed/share/applications"
+if as_user "$from/install.sh" >/dev/null 2>&1; then fail 'it installed into a folder it cannot write'; fi
+chmod u+w "$installed/share/applications"
+as_user "$from/install.sh" >/dev/null || fail 'an install that broke off cannot be repeated'
+as_user "$installed/lib/crema/install.sh" --uninstall >/dev/null
+chmod a-w "$installed/share/applications"
+if as_user "$from/install.sh" >/dev/null 2>&1; then fail 'it installed into a folder it cannot write'; fi
+chmod u+w "$installed/share/applications"
+as_user "$from/install.sh" --uninstall >/dev/null || fail 'an install that broke off cannot be removed'
+[ -z "$(find "$installed" -type f ! -name mimeinfo.cache)" ] || fail 'a broken-off install left files'
+
+new_home others
+echo precious > "$home/precious"
+ln -s "$home/precious" "$installed/bin/crema.new"
+as_user "$from/install.sh" >/dev/null
+[ "$(cat "$home/precious")" = precious ] || fail 'it wrote through a link'
+as_user "$from/install.sh" --uninstall >/dev/null
+ln -s "$home/nowhere" "$installed/bin/crema"
+if as_user "$from/install.sh" 2>/dev/null; then fail 'it replaced a link of another origin'; fi
+rm "$installed/bin/crema"
+mkdir "$installed/bin/crema"
+if as_user "$from/install.sh" --force 2>/dev/null; then fail 'it took a folder for a program'; fi
+
+new_home words
+ln -s "$home" "$work/linked"
+home=$work/linked
+as_user PATH="/usr/bin:/bin:$home/.local/bin" "$from/install.sh" > "$work/said"
+if grep -q 'your PATH' "$work/said"; then fail 'it names a PATH that is set'; fi
+grep -q 'from the application menu' "$work/said" || fail 'it does not name the application menu'
+cp -R "$home/.local" "$home/copy"
+if as_user "$home/copy/lib/crema/install.sh" --uninstall 2>/dev/null; then
+    fail 'the uninstaller of a copy removed the original'
+fi
+[ -x "$home/.local/bin/crema" ] || fail 'the uninstaller of a copy removed the original'
+
 odd="$work/a folder & more|"
-as_user "$from/install.sh" "$odd" >/dev/null
+as_user "$from/install.sh" "$odd" > "$work/said"
+if grep -q 'from the application menu' "$work/said"; then fail 'it names a menu that does not look there'; fi
 grep -qxF "Exec=\"$odd/bin/crema-app\"" "$odd/share/applications/photo.crema.app.desktop" ||
     fail 'a folder with a space in its name breaks the menu entry'
 as_user "$odd/lib/crema/install.sh" --uninstall >/dev/null
