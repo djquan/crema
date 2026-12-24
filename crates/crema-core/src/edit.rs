@@ -20,6 +20,8 @@ pub struct EditParams {
     #[serde(skip_serializing_if = "is_default")]
     pub enhance: Module<Enhance>,
     #[serde(skip_serializing_if = "is_default")]
+    pub noise: Module<Noise>,
+    #[serde(skip_serializing_if = "is_default")]
     pub detail: Module<Detail>,
     #[serde(skip_serializing_if = "is_default")]
     pub levels: Module<Levels>,
@@ -41,12 +43,13 @@ impl EditParams {
     /// The stored name of each module, in panel order. A stored edit holds one table per
     /// module under these keys; anything else in it belongs to a newer Crema and is kept as
     /// it is when a module is rewritten.
-    pub const MODULE_KEYS: [&str; 13] = [
+    pub const MODULE_KEYS: [&str; 14] = [
         "geometry",
         "lens",
         "white_balance",
         "tone",
         "enhance",
+        "noise",
         "detail",
         "levels",
         "curves",
@@ -58,13 +61,14 @@ impl EditParams {
     ];
 
     /// Each module's enable checkbox, in panel order.
-    pub fn enabled(&self) -> [bool; 13] {
+    pub fn enabled(&self) -> [bool; 14] {
         [
             self.geometry.enabled,
             self.lens.enabled,
             self.white_balance.enabled,
             self.tone.enabled,
             self.enhance.enabled,
+            self.noise.enabled,
             self.detail.enabled,
             self.levels.enabled,
             self.curves.enabled,
@@ -209,6 +213,25 @@ pub struct Enhance {
     pub contrast: f32,
     pub saturation: f32,
     pub vibrancy: f32,
+}
+
+/// How much of the noise found in the picture is taken out, 0 to 1 each. The default is what
+/// switching noise reduction on starts with: all of the color speckle, which nobody wants,
+/// and half of the grain, which keeps skin and fur from looking like plastic.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Noise {
+    pub grain: f32,
+    pub color: f32,
+}
+
+impl Default for Noise {
+    fn default() -> Noise {
+        Noise {
+            grain: 0.5,
+            color: 1.0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -424,7 +447,7 @@ mod tests {
 
     #[test]
     fn default_disables_every_module() {
-        let mut every_module_but_the_lens = [false; 13];
+        let mut every_module_but_the_lens = [false; 14];
         every_module_but_the_lens[1] = true;
         assert_eq!(EditParams::default().enabled(), every_module_but_the_lens);
         assert!(!EditParams::default().any_enabled());
@@ -472,7 +495,7 @@ mod tests {
         edits.vignette.enabled = true;
         assert!(edits.any_enabled());
         assert_eq!(edits.enabled().iter().filter(|e| **e).count(), 2);
-        assert!(edits.enabled()[11]);
+        assert!(edits.enabled()[12]);
     }
 
     #[test]
@@ -521,6 +544,7 @@ mod tests {
         every_module.white_balance.enabled = true;
         every_module.tone.enabled = true;
         every_module.enhance.enabled = true;
+        every_module.noise.enabled = true;
         every_module.detail.enabled = true;
         every_module.levels.enabled = true;
         every_module.curves.enabled = true;
@@ -529,7 +553,7 @@ mod tests {
         every_module.split_toning.enabled = true;
         every_module.vignette.enabled = true;
         every_module.masks.enabled = true;
-        assert_eq!(every_module.enabled(), [true; 13]);
+        assert_eq!(every_module.enabled(), [true; 14]);
         every_module.lens.enabled = false;
         let table = toml::Table::try_from(&every_module).unwrap();
         let mut keys: Vec<&str> = table.keys().map(String::as_str).collect();

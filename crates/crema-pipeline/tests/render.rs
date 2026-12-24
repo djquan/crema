@@ -4,12 +4,13 @@ use common::{Rng, exact_srgb, noise_image};
 use crema_core::{
     BaseLook, BlackWhite, Brush, CropRect, Curve, CurvePoint, Curves, Detail, EditParams, Enhance,
     Geometry, Hsl, HslBand, Lens, Levels, LinearGradient, LinearImage, Mask, MaskShape, Masks,
-    Module, RadialGradient, Referred, Rotation, SplitToning, Stroke, Tone, Vignette, WhiteBalance,
+    Module, Noise, RadialGradient, Referred, Rotation, SplitToning, Stroke, Tone, Vignette,
+    WhiteBalance,
 };
 use crema_pipeline::{
-    Kernel, OutputSpec, Part, Window, auto_white_balance, base_look, curve_values, export16,
-    frame_size, neutral_white_balance, render, render_linear, render_part, render_window, render16,
-    source_window,
+    CLEAN_REACH, Kernel, NoiseProfile, OutputSpec, Part, RenderOutput, Window, auto_white_balance,
+    base_look, clean, clean_part, curve_values, export16, frame_size, neutral_white_balance,
+    render, render_linear, render_part, render16, source_window,
 };
 
 fn on<T>(params: T) -> Module<T> {
@@ -17,6 +18,21 @@ fn on<T>(params: T) -> Module<T> {
         enabled: true,
         params,
     }
+}
+
+/// `window` of `src` as the viewer renders it, from a cleaned copy it already holds.
+fn render_window(
+    src: &LinearImage,
+    edits: &EditParams,
+    frame: (u32, u32),
+    window: Window,
+    mark_clipping: bool,
+) -> RenderOutput {
+    let part = Part {
+        cleaned: Some(&clean(src)),
+        ..Part::whole(src)
+    };
+    render_part(part, edits, frame, window, mark_clipping)
 }
 
 fn flat(width: u32, height: u32, p: [f32; 3]) -> LinearImage {
@@ -106,6 +122,10 @@ fn random_edits(rng: &mut Rng) -> EditParams {
             contrast: wild(rng, -1.2, 1.2),
             saturation: wild(rng, -1.2, 1.2),
             vibrancy: wild(rng, -1.2, 1.2),
+        }),
+        noise: on(Noise {
+            grain: wild(rng, -0.2, 1.2),
+            color: wild(rng, -0.2, 1.2),
         }),
         detail: on(Detail {
             clarity: wild(rng, -1.2, 1.2),
@@ -913,13 +933,14 @@ fn disabled_modules_are_bit_identical_to_omitting_them() {
     }
 }
 
-fn enabled_flags(e: &mut EditParams) -> [&mut bool; 13] {
+fn enabled_flags(e: &mut EditParams) -> [&mut bool; 14] {
     [
         &mut e.geometry.enabled,
         &mut e.lens.enabled,
         &mut e.white_balance.enabled,
         &mut e.tone.enabled,
         &mut e.enhance.enabled,
+        &mut e.noise.enabled,
         &mut e.detail.enabled,
         &mut e.levels.enabled,
         &mut e.curves.enabled,
@@ -939,18 +960,19 @@ fn reset_module(e: &mut EditParams, module: usize) {
         2 => e.white_balance = d.white_balance,
         3 => e.tone = d.tone,
         4 => e.enhance = d.enhance,
-        5 => e.detail = d.detail,
-        6 => e.levels = d.levels,
-        7 => e.curves = d.curves,
-        8 => e.hsl = d.hsl,
-        9 => e.black_white = d.black_white,
-        10 => e.split_toning = d.split_toning,
-        11 => e.vignette = d.vignette,
+        5 => e.noise = d.noise,
+        6 => e.detail = d.detail,
+        7 => e.levels = d.levels,
+        8 => e.curves = d.curves,
+        9 => e.hsl = d.hsl,
+        10 => e.black_white = d.black_white,
+        11 => e.split_toning = d.split_toning,
+        12 => e.vignette = d.vignette,
         _ => e.masks = d.masks,
     }
 }
 
-fn assert_same(a: &crema_pipeline::RenderOutput, b: &crema_pipeline::RenderOutput) {
+fn assert_same(a: &RenderOutput, b: &RenderOutput) {
     assert_eq!((a.width, a.height), (b.width, b.height));
     assert!(a.rgba8 == b.rgba8, "pixels differ");
     assert_eq!(a.histogram, b.histogram);
@@ -1243,9 +1265,11 @@ fn a_part_holding_the_source_window_renders_exactly_what_the_whole_source_does()
             smaller += 1;
         }
         let part = cut(&src, rect);
+        let cleaned = cut(&clean(&src), rect);
         let got = render_part(
             Part {
                 image: &part,
+                cleaned: Some(&cleaned),
                 rect,
                 size: (w, h),
             },
@@ -1728,5 +1752,190 @@ fn giving_up_the_source_exports_the_same_picture() {
         assert_eq!((got.width, got.height), (want.width, want.height));
         assert!(got.rgb16 == want.rgb16, "case {case}: {spec:?} {edits:?}");
         assert_eq!(got.histogram, want.histogram);
+    }
+}
+
+/// A picture with something in it: a slope, a hard edge, and thin lines.
+fn scene(width: u32, height: u32) -> LinearImage {
+    let pixels = (0..height)
+        .flat_map(|y| (0..width).map(move |x| (x, y)))
+        .map(|(x, y)| {
+            let slope = 0.05 + 0.3 * x as f32 / width as f32;
+            let side = if y > height / 2 { 0.25 } else { 0.0 };
+            let line = if y > 3 * height / 4 && x % 32 < 2 {
+                0.3
+            } else {
+                0.0
+            };
+            let v = slope + side + line;
+            [v, v, 0.6 * v]
+        })
+        .collect();
+    LinearImage::new(width, height, pixels).unwrap()
+}
+
+/// `image` with the noise a sensor adds: a floor, and more where there is more light.
+fn speckled(image: &LinearImage, rng: &mut Rng, strength: f32) -> LinearImage {
+    let mut bell = || (0..12).map(|_| rng.unit()).sum::<f32>() - 6.0;
+    let pixels = image
+        .pixels
+        .iter()
+        .map(|p| p.map(|v| v + strength * (0.0004 + 0.004 * v).sqrt() * bell()))
+        .collect();
+    image
+        .with_pixels(image.width, image.height, pixels)
+        .unwrap()
+}
+
+/// The root mean square of brightness and of color (red and blue against green) between two
+/// pictures.
+fn apart(a: &LinearImage, b: &LinearImage) -> (f64, f64) {
+    let (mut light, mut color) = (0.0, 0.0);
+    for (a, b) in a.pixels.iter().zip(&b.pixels) {
+        let [r, g, b] = std::array::from_fn(|c| f64::from(a[c]) - f64::from(b[c]));
+        light += (0.25 * (r + 2.0 * g + b)).powi(2);
+        color += 0.5 * ((r - g).powi(2) + (b - g).powi(2));
+    }
+    let n = a.pixels.len() as f64;
+    ((light / n).sqrt(), (color / n).sqrt())
+}
+
+fn reduced(src: &LinearImage, grain: f32, color: f32) -> LinearImage {
+    let edits = EditParams {
+        noise: on(Noise { grain, color }),
+        ..EditParams::default()
+    };
+    render_linear(src, &edits, OutputSpec::Full)
+}
+
+#[test]
+fn noise_reduction_brings_a_noisy_picture_nearer_the_one_without_noise() {
+    let mut rng = Rng::new(71);
+    let still = scene(640, 512);
+    for strength in [0.3, 1.0, 3.0] {
+        let noisy = speckled(&still, &mut rng, strength);
+        let before = apart(&noisy, &still);
+        let after = apart(&reduced(&noisy, 1.0, 1.0), &still);
+        assert!(
+            after.0 < 0.45 * before.0 && after.1 < 0.35 * before.1,
+            "at {strength}: {before:?} became {after:?}"
+        );
+    }
+}
+
+#[test]
+fn noise_reduction_leaves_a_picture_without_noise_alone() {
+    let still = scene(640, 512);
+    let (light, color) = apart(&reduced(&still, 1.0, 1.0), &still);
+    assert!(light < 2e-4 && color < 2e-4, "{light} {color}");
+}
+
+#[test]
+fn a_thin_line_keeps_its_contrast_through_noise_reduction() {
+    let mut rng = Rng::new(72);
+    let still = scene(640, 512);
+    let quiet = reduced(&speckled(&still, &mut rng, 1.0), 1.0, 1.0);
+    let contrast = |image: &LinearImage| {
+        let mean = |from: u32| {
+            let at = |x: u32, y: u32| image.pixels[(y * 640 + x) as usize][0];
+            let sum: f32 = (400..500)
+                .flat_map(|y| (0..20).map(move |i| at(i * 32 + from, y)))
+                .sum();
+            sum / 2000.0
+        };
+        mean(0) - mean(16)
+    };
+    let (kept, was) = (contrast(&quiet), contrast(&still));
+    assert!(kept > 0.85 * was, "{kept} of {was}");
+}
+
+#[test]
+fn the_grain_slider_leaves_color_alone_and_the_color_slider_brightness() {
+    let mut rng = Rng::new(73);
+    let noisy = speckled(&scene(300, 200), &mut rng, 1.0);
+    let (light, color) = apart(&reduced(&noisy, 1.0, 0.0), &noisy);
+    assert!(light > 1e-2 && color < 1e-6, "{light} {color}");
+    let (light, color) = apart(&reduced(&noisy, 0.0, 1.0), &noisy);
+    assert!(light < 1e-6 && color > 1e-2, "{light} {color}");
+}
+
+#[test]
+fn half_a_slider_takes_out_half_as_much() {
+    let mut rng = Rng::new(74);
+    let noisy = speckled(&scene(300, 200), &mut rng, 1.0);
+    let whole = apart(&reduced(&noisy, 1.0, 1.0), &noisy);
+    let half = apart(&reduced(&noisy, 0.5, 0.5), &noisy);
+    assert!((half.0 / whole.0 - 0.5).abs() < 1e-3, "{half:?} {whole:?}");
+    assert!((half.1 / whole.1 - 0.5).abs() < 1e-3, "{half:?} {whole:?}");
+}
+
+#[test]
+fn a_part_cleans_the_same_as_the_whole_picture_away_from_its_edges() {
+    let mut rng = Rng::new(75);
+    let noisy = speckled(&scene(900, 700), &mut rng, 1.0);
+    let whole = clean(&noisy);
+    let sample = NoiseProfile::sample((900, 700));
+    let profile = NoiseProfile::measure(&cut(&noisy, sample));
+    let rect = Window {
+        x: 300,
+        y: 250,
+        width: 600,
+        height: 450,
+    };
+    let part = clean_part(&cut(&noisy, rect), &profile);
+    let expected = cut(&whole, rect);
+    let (mut worst, mut beyond) = (0.0f32, 0.0f32);
+    for (i, (a, b)) in part.pixels.iter().zip(&expected.pixels).enumerate() {
+        let (x, y) = (i as u32 % rect.width, i as u32 / rect.width);
+        let off = (0..3).map(|c| (a[c] - b[c]).abs()).fold(0.0, f32::max);
+        // The right and bottom edges are the picture's own.
+        if x >= CLEAN_REACH && y >= CLEAN_REACH {
+            worst = worst.max(off);
+        } else {
+            beyond = beyond.max(off);
+        }
+    }
+    assert!(worst < 1e-5, "{worst}");
+    assert!(
+        beyond > 1e-5,
+        "the edges agree too, so the reach is untested"
+    );
+}
+
+#[test]
+fn a_picture_wider_than_the_sample_is_measured_in_its_middle() {
+    assert_eq!(NoiseProfile::sample((900, 700)), Window::whole(900, 700));
+    assert_eq!(
+        NoiseProfile::sample((10_000, 3000)),
+        Window {
+            x: 2952,
+            y: 0,
+            width: 4096,
+            height: 3000,
+        }
+    );
+}
+
+#[test]
+fn a_picture_of_any_size_or_of_broken_floats_can_be_cleaned() {
+    let mut rng = Rng::new(76);
+    for (w, h) in [(1, 1), (1, 300), (300, 1), (2, 3), (17, 40), (127, 5)] {
+        let out = clean(&noise_image(&mut rng, w, h));
+        assert_eq!((out.width, out.height), (w, h));
+        assert!(out.pixels.iter().flatten().all(|v| v.is_finite()));
+    }
+    let mut broken = speckled(&scene(200, 200), &mut rng, 1.0);
+    let far = 150 * 200 + 190;
+    let whole = clean(&broken).pixels[far];
+    for (i, v) in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX]
+        .into_iter()
+        .enumerate()
+    {
+        broken.pixels[20 * 200 + 5 + i] = [v; 3];
+    }
+    let out = clean(&broken);
+    assert!(out.pixels.iter().flatten().all(|v| v.is_finite()));
+    for (a, b) in out.pixels[far].iter().zip(whole) {
+        assert!((a - b).abs() < 0.02, "{a} {b}");
     }
 }

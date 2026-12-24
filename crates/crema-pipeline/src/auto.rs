@@ -125,6 +125,7 @@ impl<'a> Evaluator<'a> {
         let mut context = context.clone();
         context.geometry.enabled = false;
         context.masks.enabled = false;
+        context.noise.enabled = false;
         Self {
             image,
             context,

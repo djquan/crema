@@ -12,6 +12,7 @@ mod local;
 mod look;
 mod lut;
 mod mask;
+mod noise;
 mod output;
 mod param;
 mod pyramid;
@@ -19,7 +20,7 @@ mod resample;
 
 use std::borrow::Cow;
 
-use crema_core::{Curve, EditParams, Geometry, LinearImage};
+use crema_core::{Curve, EditParams, Geometry, LinearImage, Noise};
 use rayon::prelude::*;
 
 pub use auto::{AutoAdjustments, auto_adjust};
@@ -29,6 +30,7 @@ pub use kernel::Kernel;
 pub use look::apply as base_look;
 pub use lut::{BAND_CENTERS, hue_saturation};
 pub use mask::{MOST_POINTS, Place, show_mask, takes_paint};
+pub use noise::{CLEAN_REACH, NoiseProfile, clean, clean_part};
 pub use output::{ClipMask, Histogram};
 pub use pyramid::Pyramid;
 
@@ -130,6 +132,8 @@ impl Window {
 #[derive(Clone, Copy, Debug)]
 pub struct Part<'a> {
     pub image: &'a LinearImage,
+    /// `image` as [`clean`] makes it. Without it a render leaves the noise in.
+    pub cleaned: Option<&'a LinearImage>,
     pub rect: Window,
     pub size: (u32, u32),
 }
@@ -138,6 +142,7 @@ impl<'a> Part<'a> {
     pub fn whole(image: &'a LinearImage) -> Part<'a> {
         Part {
             image,
+            cleaned: None,
             rect: Window::whole(image.width, image.height),
             size: (image.width, image.height),
         }
@@ -154,6 +159,48 @@ pub fn frame_size(width: u32, height: u32, edits: &EditParams, spec: OutputSpec)
         (width, height)
     };
     spec.size(w, h)
+}
+
+/// The noise reduction `edits` asks for, if it changes anything.
+pub fn wanted_noise(edits: &EditParams) -> Option<&Noise> {
+    (edits.noise.enabled && noise::has_effect(&edits.noise.params)).then_some(&edits.noise.params)
+}
+
+/// `src` with the noise reduction `edits` asks for, or `None` when it asks for none.
+fn quieted(src: &LinearImage, edits: &EditParams) -> Option<LinearImage> {
+    let blend = noise::blend(wanted_noise(edits)?);
+    let mut image = clean(src);
+    image
+        .pixels
+        .par_iter_mut()
+        .zip(&src.pixels)
+        .for_each(|(cleaned, pixel)| *cleaned = blend(*pixel, *cleaned));
+    Some(image)
+}
+
+/// The pixels of `rect` of the picture `part` belongs to, with `noise` reduced.
+fn quieted_part(part: Part, cleaned: &LinearImage, noise: &Noise, rect: Window) -> LinearImage {
+    let blend = noise::blend(noise);
+    let (from, across) = (part.rect.width as usize, rect.width as usize);
+    let (left, top) = (
+        (rect.x - part.rect.x) as usize,
+        (rect.y - part.rect.y) as usize,
+    );
+    let mut pixels = vec![[0.0; 3]; across * rect.height as usize];
+    pixels
+        .par_chunks_mut(across.max(1))
+        .enumerate()
+        .for_each(|(y, row)| {
+            let start = (top + y) * from + left;
+            let held = start..start + across;
+            let pairs = part.image.pixels[held.clone()].iter();
+            for (out, (pixel, cleaned)) in row.iter_mut().zip(pairs.zip(&cleaned.pixels[held])) {
+                *out = blend(*pixel, *cleaned);
+            }
+        });
+    part.image
+        .with_pixels(rect.width, rect.height, pixels)
+        .expect("sized to match")
 }
 
 /// Geometry, resize, the fused kernel, masks, then clarity, sharpen, and vignette, computed only for
@@ -330,7 +377,11 @@ fn bounded<'e>((width, height): (u32, u32), edits: &'e EditParams) -> Cow<'e, Ed
 fn whole<'a>(src: &'a LinearImage, edits: &EditParams, spec: OutputSpec) -> Cow<'a, LinearImage> {
     let edits = bounded((src.width, src.height), edits);
     let (w, h) = frame_size(src.width, src.height, &edits, spec);
-    linear(Part::whole(src), &edits, (w, h), Window::whole(w, h))
+    let all = Window::whole(w, h);
+    match quieted(src, &edits) {
+        Some(quiet) => Cow::Owned(linear(Part::whole(&quiet), &edits, (w, h), all).into_owned()),
+        None => linear(Part::whole(src), &edits, (w, h), all),
+    }
 }
 
 /// The curve as the Curves module applies it, sampled at `samples` evenly spaced inputs
@@ -358,22 +409,13 @@ pub fn render(src: &LinearImage, edits: &EditParams, spec: OutputSpec) -> Render
     encode8(&whole(src, edits, spec), false)
 }
 
-/// `window` of the frame `render(src, edits, OutputSpec::Exact { width, height })` makes,
-/// where `frame` is `(width, height)`: the same pixels, computed only where asked. The
-/// histogram and clip mask cover the window. With `mark_clipping`, clipped highlights are
-/// painted red and crushed shadows blue in the pixels, over what the histogram counted.
-pub fn render_window(
-    src: &LinearImage,
-    edits: &EditParams,
-    frame: (u32, u32),
-    window: Window,
-    mark_clipping: bool,
-) -> RenderOutput {
-    render_part(Part::whole(src), edits, frame, window, mark_clipping)
-}
-
-/// `render_window` of the picture `part` belongs to, reading only `part`, which must hold
-/// `source_window(part.size, edits, frame, window)`.
+/// `window` of the frame `render(src, edits, OutputSpec::Exact { width, height })` makes of the
+/// picture `part` belongs to, where `frame` is `(width, height)`: the same pixels, computed
+/// only where asked. It reads only `part`, which must hold
+/// `source_window(part.size, edits, frame, window)`, and reduces the noise only if `part`
+/// brings its cleaned pixels. The histogram and clip mask cover the window. With
+/// `mark_clipping`, clipped highlights are painted red and crushed shadows blue in the
+/// pixels, over what the histogram counted.
 pub fn render_part(
     part: Part,
     edits: &EditParams,
@@ -381,6 +423,17 @@ pub fn render_part(
     window: Window,
     mark_clipping: bool,
 ) -> RenderOutput {
+    let Some((noise, cleaned)) = wanted_noise(edits).zip(part.cleaned) else {
+        return encode8(&linear(part, edits, frame, window), mark_clipping);
+    };
+    let rect = source_window(part.size, edits, frame, window);
+    let quiet = quieted_part(part, cleaned, noise, rect);
+    let part = Part {
+        image: &quiet,
+        cleaned: None,
+        rect,
+        size: part.size,
+    };
     encode8(&linear(part, edits, frame, window), mark_clipping)
 }
 
@@ -405,6 +458,7 @@ pub fn render16(src: &LinearImage, edits: &EditParams, spec: OutputSpec) -> Rend
 pub fn export16(src: LinearImage, edits: &EditParams, spec: OutputSpec) -> Render16Output {
     let size = (src.width, src.height);
     let edits = bounded(size, edits);
+    let src = quieted(&src, &edits).unwrap_or(src);
     let frame = frame_size(size.0, size.1, &edits, spec);
     let all = Window::whole(frame.0, frame.1);
     let (geometry, shaped) = shape(size, &edits);

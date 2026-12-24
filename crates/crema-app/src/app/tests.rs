@@ -15,6 +15,7 @@ use crate::relocator;
 use crate::shell::{ThumbJob, thumb_messages};
 use crate::testing::TempDir;
 use crate::viewer::LensState;
+use crate::workers::DetailReader;
 use crate::writer::SidecarWriter;
 
 const WINDOW: Size = Size::new(1280.0, 860.0);
@@ -37,7 +38,9 @@ struct Harness {
     renders: Vec<RenderJob>,
     auto: Vec<Effect>,
     /// The full-resolution parts the viewer asked for, each decoded at once.
-    details: Vec<Window>,
+    details: Vec<DetailAsk>,
+    /// Pictures to take the noise out of wait here until a test does it.
+    cleans: Vec<(u64, Arc<Pyramid>)>,
     /// The most pixels `load` holds of a picture, as the decoder's `HELD_PIXELS`.
     hold: u64,
     /// Export batches wait here until a test runs them; cancels and reveals are recorded.
@@ -188,6 +191,7 @@ impl Harness {
             renders: Vec::new(),
             auto: Vec::new(),
             details: Vec::new(),
+            cleans: Vec::new(),
             hold: disk::HELD_PIXELS,
             exports: Vec::new(),
             cancels: Vec::new(),
@@ -294,17 +298,19 @@ impl Harness {
                 Effect::Detail {
                     session,
                     path,
-                    rect,
+                    ask,
                     lens,
                 } => {
-                    self.details.push(rect);
+                    self.details.push(ask);
+                    let read = DetailReader::default().read(&path, ask, lens);
                     self.send(Message::Detailed {
                         session,
-                        rect,
+                        ask,
                         lens,
-                        result: disk::decode_detail(&path, rect, lens),
+                        result: read.map(Arc::new),
                     });
                 }
+                Effect::Clean { session, source } => self.cleans.push((session, source)),
                 Effect::Present { session, frame } => {
                     self.send(Message::Presented { session, frame })
                 }
@@ -2619,7 +2625,7 @@ mod viewing {
 
         h.send(Message::Zoom(ZoomTo::Scale(1.0)));
         assert_eq!(h.details.len(), 1, "1:1 asks for one detail");
-        let rect = h.details[0];
+        let rect = h.details[0].rect;
         h.render_all();
         assert!(h.viewer().settled());
         let shown = on_screen(&h);
@@ -2841,6 +2847,7 @@ mod viewing {
     }
 }
 
+mod cleaning;
 mod comparing;
 mod cropping;
 mod culling;

@@ -38,6 +38,8 @@ A RAW's own lens data is applied inside `decode`, not in the pipeline, which kno
 
 Everything meets in linear Rec.709. A RAW arrives scene-referred, marked `Referred::Scene`, and a JPEG or HEIC arrives display-referred. The base look is applied once, at output, because RAW files need a contrast curve that an already finished JPEG must not get twice. `crema lookcheck` is the tool for tuning that curve: it compares each develop with the camera's own preview.
 
+Noise is taken out of the decoded picture, before geometry and tone. That is slow, so it does not follow the sliders: `noise.rs` makes one copy of the picture without its noise, and a render blends the two by the sliders' shares, brightness and color apart. A blend is linear, so shrinking and cropping before or after it give the same pixels, and every zoom shows what an export holds. The strength of the noise is measured in the middle 4096 by 4096 pixels, which a picture held whole and one read by region both have. A shrunk picture, such as a thumbnail or the fit view of a panorama, is cleaned as it is, with the noise that shrinking left. The viewer holds the clean copy beside the pyramid, so a picture takes twice the memory while noise reduction is on.
+
 ## Why decoding is defended so heavily
 
 Decoders run on files nobody checked, on threads the user is waiting on. Three layers keep a bad file from taking the app down:
@@ -59,6 +61,7 @@ Each kind of work has its own policy, because each has a different idea of what 
 | Work | Policy | Where |
 | --- | --- | --- |
 | Viewer decode and render | Newest wins, older requests are dropped. The decoder also holds the picture last left and, read while nothing waits, the one likely to come next. It serves either only if the file's size and date still match | `mailbox.rs`, `workers.rs` |
+| Noise reduction | One picture at a time, once per decoded picture, when its edits first ask. The picture stays up with its noise meanwhile | `workers.rs`, `crema-pipeline/src/noise.rs` |
 | Thumbnails | Priority pool, visible cells first, with light and heavy classes | `crema-library/src/pool.rs` |
 | Sidecar writes | Never dropped, batched by folder, retried on failure | `writer.rs` |
 | Recovery journal | One thread appends what is unsaved and syncs it to disk, then notes what was saved | `journaler.rs`, `crema-library/src/journal.rs` |

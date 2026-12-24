@@ -14,7 +14,7 @@ Use Crema on a library whose originals, sidecars, and settings are backed up. Cr
 - **Organize.** Add folders through the native folder picker. Collect photos across folders in manual albums, or create smart albums with saved rules. Albums survive restarts without copying photos.
 - **Cull.** Rate 0 to 5 stars, flag, reject, and move to Trash. Every action applies to the whole selection. In compare, ratings, flags, keywords, copying edits, and Trash apply to the focused side.
 - **Find the best of a burst.** The Bursts page shows photos shot in a run as one group each, suggests the sharpest frame, and marks the soft ones. Crema only suggests; you pick. See [Pick the best of a burst](docs/culling.md).
-- **Edit.** One-click Auto adjusts tone, contrast, and vibrancy. Crop and rotate, white balance, tone, enhance, detail, levels, curves, HSL, black and white, split toning, and vignette remain available. [Masks](#masks) adjust one part of a picture. Undo works per picture, and you can copy and paste edits across a selection. Undo in the grid takes back the last paste.
+- **Edit.** One-click Auto adjusts tone, contrast, and vibrancy. Crop and rotate, white balance, tone, enhance, [noise reduction](#noise-reduction), detail, levels, curves, HSL, black and white, split toning, and vignette remain available. [Masks](#masks) adjust one part of a picture. Undo works per picture, and you can copy and paste edits across a selection. Undo in the grid takes back the last paste.
 - **Compare.** Shows two pictures side by side with synchronized zoom and pan.
 - **Find people and pets.** Optional, and off by default. Models you choose to download run on your computer and group photos by who is in them. Photos never leave it. See [Find people and pets](docs/recognition.md).
 - **Keyword.** Hierarchical keywords, written the way Lightroom reads them.
@@ -137,6 +137,15 @@ Press `?` in the app for the full list. `Cmd` means Ctrl outside macOS.
 Click **Auto** above the edit sections for a starting edit of the current photo. Auto replaces the Tone and Enhance settings and leaves their sliders editable. It uses the current crop and white balance, preserving all other edits. Use **Auto WB** separately to take out a color cast. It judges the light by the edges in the photo, so a large lawn or sky does not mislead it, but it cannot tell a sunset from a cast. Undo reverses Auto in one step. Applying Auto again with the same crop, white balance, and other edits gives the same result.
 
 Auto runs locally. It looks at how the photo's tones are spread, works out where a professional retoucher would put them, and tries slider settings until the result comes close. The targets were fitted to 141 photos and a professional's edit of each. Night scenes stay dark, snow stays bright, and a photo that already looks finished changes little. It does not detect faces or subjects, and it cannot reconstruct detail missing from a clipped original.
+
+## Noise reduction
+
+Switch on **Noise Reduction** for a photo taken in little light. It starts with all of the color speckle and half of the grain taken out:
+
+- **Grain** is the uneven brightness. At 100 the picture is as smooth as Crema can make it. Some grain left in keeps skin and fur looking real.
+- **Color Speckle** is the red, green, and blue dots. They are seldom worth keeping. Thin, strongly colored lines lose some color at 100.
+
+Crema measures how strong the noise is in the photo itself, so the same setting does little to a clean photo and much to a noisy one. That makes it safe to paste onto a whole shoot. The first time takes a few seconds for a large photo, while the noise is found; the sliders are immediate after that.
 
 ## Masks
 

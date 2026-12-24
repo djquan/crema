@@ -2,9 +2,11 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crema_core::{Asset, AssetId, CurvePoint, EditParams, History};
 use crema_io::xmp::SidecarChange;
+use crema_pipeline::wanted_noise;
 
 use super::cropping::{set_knob, shown_geometry};
 use super::{
@@ -13,8 +15,8 @@ use super::{
 use crate::compare::Pane;
 use crate::panel::Section;
 use crate::viewer::{
-    Channel, Drag, Frame, Picker, Placement, Pointer, Quality, Side, Source, Viewer, WHEEL_STEP,
-    ZoomTo, pan, zoom_at, zoom_to,
+    Channel, Cleaned, Drag, Frame, Picker, Placement, Pointer, Quality, Side, Source, Viewer,
+    WHEEL_STEP, ZoomTo, pan, zoom_at, zoom_to,
 };
 
 /// Pictures whose undo history outlives the viewer leaving them.
@@ -112,9 +114,7 @@ impl App {
                         viewer.lens.failed = None;
                         viewer.lens.applied = Some(opened.lens);
                         viewer.lens.parts = Some(opened.parts);
-                        viewer.detail = None;
-                        viewer.asked = None;
-                        viewer.source = Source::Ready(opened.pyramid);
+                        viewer.put_source(Source::Ready(opened.pyramid));
                     }
                     Err(reason) if held => {
                         viewer.lens.failed = asked;
@@ -126,7 +126,7 @@ impl App {
             }
             Message::Detailed {
                 session,
-                rect,
+                ask,
                 lens,
                 result,
             } => {
@@ -136,8 +136,28 @@ impl App {
                 if viewer.lens.applied != Some(lens) {
                     return Vec::new();
                 }
-                if let Err(reason) = viewer.detailed(rect, result) {
+                if let Err(reason) = viewer.detailed(ask, result) {
                     self.tell(Severity::Error, reason);
+                }
+                self.render(Quality::Full)
+            }
+            Message::Cleaned {
+                session,
+                source,
+                result,
+            } => {
+                let Some(viewer) = self.session_mut(session) else {
+                    return Vec::new();
+                };
+                if !viewer.pyramid().is_some_and(|p| Arc::ptr_eq(p, &source)) {
+                    return Vec::new();
+                }
+                match result {
+                    Ok(cleaned) => viewer.cleaned = Cleaned::Ready(cleaned),
+                    Err(reason) => {
+                        viewer.cleaned = Cleaned::Failed;
+                        self.tell(Severity::Error, reason);
+                    }
                 }
                 self.render(Quality::Full)
             }
@@ -531,6 +551,26 @@ impl App {
         effects
     }
 
+    /// Asks for each picture on screen without its noise, once its edits want that.
+    pub(super) fn sync_cleaning(&mut self) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        for viewer in self.sessions_mut() {
+            let wanted = wanted_noise(viewer.history().current()).is_some();
+            match (&viewer.cleaned, viewer.pyramid().cloned()) {
+                (Cleaned::Missing, Some(source)) if wanted => {
+                    viewer.cleaned = Cleaned::Asked;
+                    effects.push(Effect::Clean {
+                        session: viewer.session,
+                        source,
+                    });
+                }
+                (Cleaned::Failed, _) if !wanted => viewer.cleaned = Cleaned::Missing,
+                _ => {}
+            }
+        }
+        effects
+    }
+
     /// The file a step in the direction the viewer last moved would open.
     fn likely_next(&mut self, id: AssetId) -> Option<PathBuf> {
         let at = self.library.position(id)?;
@@ -618,7 +658,7 @@ impl App {
             return Vec::new();
         }
         let viewer = self.editor().unwrap();
-        let source = std::sync::Arc::clone(viewer.pyramid().unwrap());
+        let source = Arc::clone(viewer.pyramid().unwrap());
         let edits = Box::new(viewer.history().current().clone());
         let request = viewer.begin_auto();
         vec![Effect::AutoAdjust {
@@ -973,11 +1013,11 @@ pub(super) fn render_effects(
         return Vec::new();
     };
     let mut effects = vec![Effect::Render(Box::new(asked.job))];
-    if let Some(rect) = asked.detail {
+    if let Some(ask) = asked.detail {
         effects.extend(viewer.lens.applied.map(|lens| Effect::Detail {
             session: viewer.session,
             path: viewer.path.clone(),
-            rect,
+            ask,
             lens,
         }));
     }

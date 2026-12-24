@@ -55,6 +55,10 @@ exposure_ev = -0.7
 
 A Crema from before masks shows the picture without them and keeps them when it saves. A kind of mask this Crema does not know locks the picture's edits instead of dropping the mask.
 
+## Noise reduction
+
+The `noise` module holds two shares from 0 to 1 of the noise found in the picture, `grain` and `color`. They default to 0.5 and 1, and the module is off until it is switched on. What counts as noise is measured when the picture is rendered and is not stored. A Crema from before noise reduction shows the picture with its noise and keeps the module when it saves.
+
 ## Write behavior
 
 - A write changes only the properties above. Every other byte of the document stays as it was.

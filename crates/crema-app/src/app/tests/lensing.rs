@@ -171,16 +171,20 @@ fn a_detail_decoded_before_the_switch_never_lands_on_the_picture_after_it() {
         "the part shown is the picture without the correction, like the rest"
     );
 
+    let image = LinearImage::new(
+        rect.width,
+        rect.height,
+        vec![[7.0; 3]; rect.width as usize * rect.height as usize],
+    );
     h.send(Message::Detailed {
         session,
-        rect,
+        ask: DetailAsk { rect, noise: None },
         lens: LensCorrection::On,
-        result: Ok(LinearImage::new(
-            rect.width,
-            rect.height,
-            vec![[7.0; 3]; rect.width as usize * rect.height as usize],
-        )
-        .unwrap()),
+        result: Ok(Arc::new(Detail {
+            rect,
+            image: image.unwrap(),
+            cleaned: None,
+        })),
     });
     assert_eq!(
         h.viewer().detail.as_ref().unwrap().image.pixels[0],

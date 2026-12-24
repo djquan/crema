@@ -1,4 +1,4 @@
-//! The viewer's worker threads: one decodes, one renders. Each is one long-lived thread
+//! The viewer's worker threads: one decodes, one renders, one takes out noise. Each is one long-lived thread
 //! behind a mailbox with one slot per session on screen, so each session's newest request
 //! wins and nothing queues up. Compare shows two sessions; neither cancels the other.
 //!
@@ -27,12 +27,12 @@ use std::time::SystemTime;
 use std::{fs, thread};
 
 use crema_io::{LensCorrection, Parts};
-use crema_pipeline::{Pyramid, Window};
+use crema_pipeline::{NoiseProfile, Pyramid, Window, clean, clean_part};
 
 use crate::app::Message;
 use crate::disk;
 use crate::mailbox::Mailbox;
-use crate::viewer::{Opened, RenderJob};
+use crate::viewer::{Detail, DetailAsk, Opened, RenderJob};
 
 pub struct Renderer {
     waiting: Arc<Mailbox<Box<RenderJob>>>,
@@ -72,13 +72,99 @@ impl Renderer {
     }
 }
 
+/// Takes the noise out of pictures, one at a time: each keeps every core busy for seconds.
+pub struct Cleaner {
+    waiting: Arc<Mailbox<Arc<Pyramid>>>,
+}
+
+impl Cleaner {
+    /// Starts the worker; it reports through `send`.
+    pub fn new(send: impl Fn(Message) + Send + 'static) -> Cleaner {
+        let waiting = Arc::new(Mailbox::default());
+        let cleaner = Cleaner {
+            waiting: Arc::clone(&waiting),
+        };
+        thread::spawn(move || {
+            loop {
+                let (session, source): (u64, Arc<Pyramid>) = waiting.take();
+                let cleaned = || Pyramid::shrunk(clean(source.top()), source.size());
+                let result = panic::catch_unwind(AssertUnwindSafe(cleaned))
+                    .map(Arc::new)
+                    .map_err(|_| "reducing the noise crashed".to_string());
+                send(Message::Cleaned {
+                    session,
+                    source,
+                    result,
+                });
+            }
+        });
+        cleaner
+    }
+
+    /// Asks for `source`, the picture `session` shows, without its noise.
+    pub fn clean(&self, session: u64, source: Arc<Pyramid>) {
+        self.waiting.put(session, source);
+    }
+
+    /// Drops the waiting pictures of sessions no longer on screen.
+    pub fn watch(&self, live: &[u64]) {
+        self.waiting.retain(live);
+    }
+}
+
+/// Decodes details, and remembers the noise of the last picture it cleaned one of: that is
+/// measured in a part of the picture all of them share.
+#[derive(Default)]
+pub struct DetailReader {
+    noise: Option<(PathBuf, Option<Stamp>, LensCorrection, NoiseProfile)>,
+}
+
+impl DetailReader {
+    pub fn read(
+        &mut self,
+        path: &Path,
+        ask: DetailAsk,
+        lens: LensCorrection,
+    ) -> Result<Detail, String> {
+        let profile = ask
+            .noise
+            .map(|sample| self.profile(path, sample, lens))
+            .transpose()?;
+        let image = disk::decode_detail(path, ask.rect, lens)?;
+        Ok(Detail {
+            rect: ask.rect,
+            cleaned: profile.map(|profile| clean_part(&image, &profile)),
+            image,
+        })
+    }
+
+    fn profile(
+        &mut self,
+        path: &Path,
+        sample: Window,
+        lens: LensCorrection,
+    ) -> Result<NoiseProfile, String> {
+        let now = stamp(path);
+        let known = self
+            .noise
+            .as_ref()
+            .filter(|(p, stamp, l, _)| p == path && stamp.is_some() && *stamp == now && *l == lens);
+        if let Some((.., profile)) = known {
+            return Ok(*profile);
+        }
+        let profile = NoiseProfile::measure(&disk::decode_detail(path, sample, lens)?);
+        self.noise = Some((path.to_path_buf(), now, lens, profile));
+        Ok(profile)
+    }
+}
+
 /// What a session asks the decoder for.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Request {
     /// The picture, with its preview and info meanwhile, and the one likely to follow it.
     Open(PathBuf, Option<PathBuf>, LensCorrection),
     /// A part of the upright picture at full resolution.
-    Detail(PathBuf, Window, LensCorrection),
+    Detail(PathBuf, DetailAsk, LensCorrection),
 }
 
 pub struct Decoder {
@@ -224,6 +310,7 @@ impl Decoder {
         thread::spawn(move || {
             let sessions = live;
             let mut wanted: Option<PathBuf> = None;
+            let mut details = DetailReader::default();
             loop {
                 if let Some(path) = wanted.take()
                     && waiting.is_empty()
@@ -295,12 +382,12 @@ impl Decoder {
                         });
                         send(Message::Decoded { session, result });
                     }
-                    Request::Detail(path, rect, lens) => {
-                        let result = disk::decode_detail(&path, rect, lens);
+                    Request::Detail(path, ask, lens) => {
+                        let result = details.read(&path, ask, lens).map(Arc::new);
                         if live() {
                             send(Message::Detailed {
                                 session,
-                                rect,
+                                ask,
                                 lens,
                                 result,
                             });
@@ -317,10 +404,10 @@ impl Decoder {
         self.waiting.put(session, Request::Open(path, next, lens));
     }
 
-    /// Asks for `rect` of `session`'s upright picture at full resolution, in place of any
+    /// Asks for a part of `session`'s upright picture at full resolution, in place of any
     /// request the session still has waiting.
-    pub fn detail(&self, session: u64, path: PathBuf, rect: Window, lens: LensCorrection) {
-        self.waiting.put(session, Request::Detail(path, rect, lens));
+    pub fn detail(&self, session: u64, path: PathBuf, ask: DetailAsk, lens: LensCorrection) {
+        self.waiting.put(session, Request::Detail(path, ask, lens));
     }
 
     /// Tells the worker which sessions are on screen now, dropping the others' requests.
@@ -486,7 +573,11 @@ mod tests {
                 panic!("the RAW decodes");
             };
             assert_eq!(opened.lens, lens);
-            decoder.detail(1, raw.clone(), corner, lens);
+            let ask = DetailAsk {
+                rect: corner,
+                noise: None,
+            };
+            decoder.detail(1, raw.clone(), ask, lens);
             let part = loop {
                 if let Message::Detailed { result, .. } = held.next() {
                     break result.unwrap();
@@ -496,7 +587,7 @@ mod tests {
             let worst = (0..64 * 64)
                 .flat_map(|i| {
                     let same = whole.pixels[i / 64 * whole.width as usize + i % 64];
-                    std::array::from_fn::<f32, 3, _>(|c| (part.pixels[i][c] - same[c]).abs())
+                    std::array::from_fn::<f32, 3, _>(|c| (part.image.pixels[i][c] - same[c]).abs())
                 })
                 .fold(0.0, f32::max);
             assert!(worst < 1e-3, "{lens:?}: the part is off by {worst}");
@@ -895,6 +986,7 @@ mod tests {
             generation,
             plan: plan(&[(size, size)], &edits, &v, Quality::Full),
             source,
+            cleaned: None,
             detail: None,
             edits,
             quality: Quality::Full,
@@ -962,6 +1054,40 @@ mod tests {
             "each session's newest, in the order the sessions first asked"
         );
         no_render_was_left_waiting(&renderer, &held);
+    }
+
+    #[test]
+    fn the_cleaner_hands_back_the_picture_it_was_given_without_its_noise() {
+        let (mut held, send) = Held::new();
+        let cleaner = Cleaner::new(send);
+        let speckled = |i: u32| [0.4 + 0.05 * ((i * 7919) % 97) as f32 / 97.0; 3];
+        let image = LinearImage::new(300, 200, (0..60_000).map(speckled).collect()).unwrap();
+        let source = Arc::new(Pyramid::shrunk(image, (900, 600)));
+        cleaner.clean(1, Arc::clone(&source));
+        let Message::Cleaned {
+            session,
+            source: of,
+            result,
+        } = held.next()
+        else {
+            panic!("a clean picture");
+        };
+        assert_eq!(session, 1);
+        assert!(Arc::ptr_eq(&of, &source));
+        let cleaned = result.unwrap();
+        assert_eq!(cleaned.size(), (900, 600));
+        let sizes = |p: &Pyramid| -> Vec<u32> { p.levels().iter().map(|l| l.width).collect() };
+        assert_eq!(sizes(&cleaned), sizes(&source));
+        assert_ne!(cleaned.top().pixels, source.top().pixels);
+
+        cleaner.clean(2, Arc::clone(&source));
+        cleaner.clean(3, Arc::clone(&source));
+        cleaner.watch(&[3]);
+        held.release();
+        let Message::Cleaned { session, .. } = held.next() else {
+            panic!("a clean picture");
+        };
+        assert_eq!(session, 3, "2 left the screen before its turn");
     }
 
     #[test]

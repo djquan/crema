@@ -25,7 +25,7 @@ fn band_rows(r: usize) -> usize {
 
 /// One horizontal and one vertical running-sum box pass over `plane` with clamped edges.
 /// `wide` is scratch of the same size.
-fn box_pass(plane: &mut [f32], wide: &mut [f32], w: usize, h: usize, r: usize) {
+pub(crate) fn box_pass(plane: &mut [f32], wide: &mut [f32], w: usize, h: usize, r: usize) {
     let n = (2 * r + 1) as f32;
     wide.par_chunks_mut(w)
         .zip(plane.par_chunks(w))

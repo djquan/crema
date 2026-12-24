@@ -35,7 +35,7 @@ use crate::relocator::Relocator;
 use crate::script::{Op, Script};
 use crate::style;
 use crate::view::GRID;
-use crate::workers::{Decoder, Renderer};
+use crate::workers::{Cleaner, Decoder, Renderer};
 use crate::writer::SidecarWriter;
 
 /// Ratings typed in quick succession on one asset become one sidecar write.
@@ -117,6 +117,7 @@ pub struct Shell {
     pool: PriorityPool<ThumbJob>,
     decoder: Decoder,
     renderer: Renderer,
+    cleaner: Cleaner,
     writer: Option<SidecarWriter>,
     journaler: Journaler,
     config_writer: Option<LatestWriter<Config>>,
@@ -170,6 +171,12 @@ impl Shell {
                 let _ = tx.unbounded_send(message);
             })
         };
+        let cleaner = {
+            let tx = worker_tx.clone();
+            Cleaner::new(move |message| {
+                let _ = tx.unbounded_send(message);
+            })
+        };
         let renderer = Renderer::new(move |message| {
             let _ = worker_tx.unbounded_send(message);
         });
@@ -220,6 +227,7 @@ impl Shell {
             pool,
             decoder,
             renderer,
+            cleaner,
             writer: Some(writer),
             journaler,
             config_writer,
@@ -348,6 +356,7 @@ impl Shell {
         let live = self.app.live_sessions();
         self.decoder.watch(&live);
         self.renderer.watch(&live);
+        self.cleaner.watch(&live);
         Task::batch(effects.into_iter().map(|e| self.run(e)))
     }
 
@@ -528,10 +537,14 @@ impl Shell {
             Effect::Detail {
                 session,
                 path,
-                rect,
+                ask,
                 lens,
             } => {
-                self.decoder.detail(session, path, rect, lens);
+                self.decoder.detail(session, path, ask, lens);
+                Task::none()
+            }
+            Effect::Clean { session, source } => {
+                self.cleaner.clean(session, source);
                 Task::none()
             }
             Effect::Present { session, frame } => {

@@ -28,6 +28,10 @@ macro_rules! section_module {
                 let $m = $($borrow)+ $e.enhance;
                 $body
             }
+            Section::Noise => {
+                let $m = $($borrow)+ $e.noise;
+                $body
+            }
             Section::Detail => {
                 let $m = $($borrow)+ $e.detail;
                 $body
@@ -72,6 +76,7 @@ pub enum Section {
     WhiteBalance,
     Tone,
     Enhance,
+    Noise,
     Detail,
     Levels,
     Curves,
@@ -83,12 +88,13 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Section; 13] = [
+    pub const ALL: [Section; 14] = [
         Section::Crop,
         Section::Lens,
         Section::WhiteBalance,
         Section::Tone,
         Section::Enhance,
+        Section::Noise,
         Section::Detail,
         Section::Levels,
         Section::Curves,
@@ -110,6 +116,7 @@ impl Section {
             Section::WhiteBalance => "White Balance",
             Section::Tone => "Tone",
             Section::Enhance => "Enhance",
+            Section::Noise => "Noise Reduction",
             Section::Detail => "Detail",
             Section::Levels => "Levels",
             Section::Curves => "Curves",
@@ -129,6 +136,7 @@ impl Section {
             Section::WhiteBalance => "wb",
             Section::Tone => "tone",
             Section::Enhance => "enhance",
+            Section::Noise => "noise",
             Section::Detail => "detail",
             Section::Levels => "levels",
             Section::Curves => "curves",
@@ -156,6 +164,7 @@ impl Section {
             Section::WhiteBalance => to.white_balance = from.white_balance.clone(),
             Section::Tone => to.tone = from.tone.clone(),
             Section::Enhance => to.enhance = from.enhance.clone(),
+            Section::Noise => to.noise = from.noise.clone(),
             Section::Detail => to.detail = from.detail.clone(),
             Section::Levels => to.levels = from.levels.clone(),
             Section::Curves => to.curves = from.curves.clone(),
@@ -185,6 +194,7 @@ impl Section {
             Section::WhiteBalance => vec![Temperature, Tint],
             Section::Tone => vec![Exposure, Highlights, Shadows, Midtones, Recovery],
             Section::Enhance => vec![Deepen, Lighten, Contrast, Saturation, Vibrancy],
+            Section::Noise => vec![Grain, ColorSpeckle],
             Section::Detail => vec![Clarity, Sharpen],
             Section::Levels => vec![Black, White, Gamma],
             Section::Curves | Section::Masks => Vec::new(),
@@ -363,6 +373,8 @@ pub enum Knob {
     Contrast,
     Saturation,
     Vibrancy,
+    Grain,
+    ColorSpeckle,
     Clarity,
     Sharpen,
     Black,
@@ -444,6 +456,8 @@ macro_rules! knob_field {
             Contrast => $($borrow)+ $e.enhance.params.contrast,
             Saturation => $($borrow)+ $e.enhance.params.saturation,
             Vibrancy => $($borrow)+ $e.enhance.params.vibrancy,
+            Grain => $($borrow)+ $e.noise.params.grain,
+            ColorSpeckle => $($borrow)+ $e.noise.params.color,
             Clarity => $($borrow)+ $e.detail.params.clarity,
             Sharpen => $($borrow)+ $e.detail.params.sharpen,
             Black => $($borrow)+ $e.levels.params.black,
@@ -491,6 +505,7 @@ impl Knob {
             Temperature | Tint => Section::WhiteBalance,
             Exposure | Highlights | Shadows | Midtones | Recovery => Section::Tone,
             Deepen | Lighten | Contrast | Saturation | Vibrancy => Section::Enhance,
+            Grain | ColorSpeckle => Section::Noise,
             Clarity | Sharpen => Section::Detail,
             Black | White | Gamma => Section::Levels,
             Hsl(..) => Section::Hsl,
@@ -525,6 +540,8 @@ impl Knob {
             Contrast => spec("Contrast", lo, hi, 0.01, Percent),
             Saturation => spec("Saturation", lo, hi, 0.01, Percent),
             Vibrancy => spec("Vibrancy", lo, hi, 0.01, Percent),
+            Grain => spec("Grain", 0.0, 1.0, 0.01, Percent),
+            ColorSpeckle => spec("Color Speckle", 0.0, 1.0, 0.01, Percent),
             Clarity => spec("Clarity", lo, hi, 0.01, Percent),
             Sharpen => spec("Sharpen", 0.0, 1.0, 0.01, Percent),
             Black => spec("Black", 0.0, 1.0, 0.01, Plain),
@@ -719,7 +736,7 @@ mod tests {
     #[test]
     fn names_are_unique_and_parse_back() {
         let all = Knob::all();
-        assert_eq!(all.len(), 1 + 2 + 5 + 5 + 2 + 3 + 32 + 8 + 5 + 4);
+        assert_eq!(all.len(), 1 + 2 + 5 + 5 + 2 + 2 + 3 + 32 + 8 + 5 + 4);
         for knob in &all {
             assert_eq!(Knob::parse(&knob.name()), Some(*knob), "{}", knob.name());
         }

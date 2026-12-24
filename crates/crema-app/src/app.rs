@@ -7,8 +7,8 @@ use std::time::{Duration, SystemTime};
 
 use crema_core::{
     Asset, AssetId, Direction, EditParams, Flag, KeywordPath, Query, Rating, RatingFilter, SortKey,
+    WhiteBalance,
 };
-use crema_core::{LinearImage, WhiteBalance};
 use crema_io::xmp::{EditsLock, SidecarChange};
 use crema_io::{FileStamp, LensCorrection};
 use crema_library::{
@@ -16,7 +16,7 @@ use crema_library::{
     Verdict, WindowPlacement,
 };
 use crema_pipeline::crop::Field;
-use crema_pipeline::{AutoAdjustments, Pyramid, Window};
+use crema_pipeline::{AutoAdjustments, Pyramid};
 use iced::widget::image::Handle;
 use iced::{Point, Size};
 
@@ -36,7 +36,8 @@ use crate::recognizer::{Heard, Order};
 use crate::relocator;
 use crate::selection::Selection;
 use crate::viewer::{
-    Channel, Frame, Info, Opened, Panel, PanelLayout, Picker, Pointer, RenderJob, Viewer, ZoomTo,
+    Channel, Detail, DetailAsk, Frame, Info, Opened, Panel, PanelLayout, Picker, Pointer,
+    RenderJob, Viewer, ZoomTo,
 };
 use crate::writer::Written;
 
@@ -506,13 +507,19 @@ pub enum Message {
         session: u64,
         result: Result<Info, String>,
     },
-    /// The full-resolution part of a shrunk picture asked for as `rect`.
+    /// The full-resolution part of a shrunk picture that was asked for.
     Detailed {
         session: u64,
-        rect: Window,
+        ask: DetailAsk,
         /// What the part was decoded with, which must be what the picture was.
         lens: LensCorrection,
-        result: Result<LinearImage, String>,
+        result: Result<Arc<Detail>, String>,
+    },
+    /// `source` without its noise.
+    Cleaned {
+        session: u64,
+        source: Arc<Pyramid>,
+        result: Result<Arc<Pyramid>, String>,
     },
     Rendered {
         session: u64,
@@ -695,11 +702,16 @@ pub enum Effect {
         lens: LensCorrection,
     },
     Render(Box<RenderJob>),
-    /// Decode `rect` of the upright picture at full resolution for the viewer.
+    /// Take the noise out of `source`, the picture `session` shows.
+    Clean {
+        session: u64,
+        source: Arc<Pyramid>,
+    },
+    /// Decode a part of the upright picture at full resolution for the viewer.
     Detail {
         session: u64,
         path: PathBuf,
-        rect: Window,
+        ask: DetailAsk,
         lens: LensCorrection,
     },
     /// Have the renderer take `frame`'s image into memory, then hand it back to show.
@@ -940,6 +952,7 @@ impl App {
     pub fn update(&mut self, message: Message) -> Vec<Effect> {
         let mut effects = self.handle(message);
         effects.extend(self.sync_lens());
+        effects.extend(self.sync_cleaning());
         effects.extend(self.continue_trash());
         effects.extend(self.continue_recovery());
         effects.extend(self.settle_quit());
@@ -1552,6 +1565,7 @@ impl App {
             | Message::Previewed { .. }
             | Message::Decoded { .. }
             | Message::Detailed { .. }
+            | Message::Cleaned { .. }
             | Message::Info { .. }
             | Message::Rendered { .. }
             | Message::Presented { .. }

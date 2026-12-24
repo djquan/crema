@@ -26,8 +26,8 @@ use std::time::Duration;
 use crema_core::{AssetId, EditParams, History, LinearImage, Mask, Masks, Orientation};
 use crema_io::{ExifSummary, LensCorrection, Parts};
 use crema_pipeline::{
-    Histogram, OutputSpec, Part, Place, Pyramid, Window, frame_size, hue_saturation, render_part,
-    render_window, show_mask, source_window, takes_paint,
+    CLEAN_REACH, Histogram, NoiseProfile, OutputSpec, Part, Place, Pyramid, Window, frame_size,
+    hue_saturation, render_part, show_mask, source_window, takes_paint, wanted_noise,
 };
 use iced::Rectangle;
 use iced::widget::canvas;
@@ -143,6 +143,30 @@ impl LensState {
         match self.failed {
             Some(_) => format!("{shown} The file could not be read again to change this."),
             None => shown,
+        }
+    }
+}
+
+/// The picture on screen without its noise. It takes seconds to make, so it is made once,
+/// when the edits first ask for it, and the sliders blend it with the picture.
+#[derive(Clone, Debug, Default)]
+pub enum Cleaned {
+    #[default]
+    Missing,
+    /// On its way; the picture shows its noise meanwhile.
+    Asked,
+    Ready(Arc<Pyramid>),
+    /// It is not tried again until noise reduction is switched off and on.
+    Failed,
+}
+
+impl Cleaned {
+    /// The line the panel shows under the sliders.
+    pub fn line(&self) -> &'static str {
+        match self {
+            Cleaned::Missing | Cleaned::Ready(_) => "",
+            Cleaned::Asked => "Finding the noise…",
+            Cleaned::Failed => "The noise could not be reduced here.",
         }
     }
 }
@@ -449,6 +473,8 @@ pub struct RenderJob {
     pub session: u64,
     pub generation: u64,
     pub source: Arc<Pyramid>,
+    /// The source without its noise, once there is one.
+    pub cleaned: Option<Arc<Pyramid>>,
     /// A full-resolution part of a shrunk picture holding what the plan reads, rendered
     /// from in place of the pyramid.
     pub detail: Option<Arc<Detail>>,
@@ -466,21 +492,22 @@ impl RenderJob {
     pub fn run(&self) -> Frame {
         let started = std::time::Instant::now();
         let (frame, window) = (self.plan.frame, self.plan.window);
-        let mut out = match &self.detail {
-            Some(detail) => {
-                let part = Part {
-                    image: &detail.image,
-                    rect: detail.rect,
-                    size: self.source.size(),
-                };
-                render_part(part, &self.edits, frame, window, self.clipping)
-            }
+        let part = match &self.detail {
+            Some(detail) => Part {
+                image: &detail.image,
+                cleaned: detail.cleaned.as_ref(),
+                rect: detail.rect,
+                size: self.source.size(),
+            },
             None => {
-                let levels = self.source.levels();
-                let level = &levels[self.plan.level.min(levels.len() - 1)];
-                render_window(level, &self.edits, frame, window, self.clipping)
+                let level = self.plan.level.min(self.source.levels().len() - 1);
+                Part {
+                    cleaned: self.cleaned.as_ref().map(|c| &c.levels()[level]),
+                    ..Part::whole(&self.source.levels()[level])
+                }
             }
         };
+        let mut out = render_part(part, &self.edits, frame, window, self.clipping);
         if let Some(index) = self.show_mask {
             show_mask(
                 &mut out,
@@ -510,6 +537,16 @@ impl RenderJob {
 pub struct Detail {
     pub rect: Window,
     pub image: LinearImage,
+    /// `image` without its noise, when that was asked for.
+    pub cleaned: Option<LinearImage>,
+}
+
+/// A detail to decode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DetailAsk {
+    pub rect: Window,
+    /// The part of the picture to measure the noise in, when the detail is to be cleaned.
+    pub noise: Option<Window>,
 }
 
 /// A render to run, and the part of the picture to decode at full resolution for a
@@ -517,7 +554,7 @@ pub struct Detail {
 #[derive(Debug)]
 pub struct Asked {
     pub job: RenderJob,
-    pub detail: Option<Window>,
+    pub detail: Option<DetailAsk>,
 }
 
 /// Whether `outer` holds all of `inner`.
@@ -531,7 +568,11 @@ fn holds(outer: Window, inner: Window) -> bool {
 /// `rect` grown by half its size on each side, inside a `size` picture, so a pan within
 /// the view's own width or height needs no new detail.
 fn widen(rect: Window, size: (u32, u32)) -> Window {
-    let (dx, dy) = (rect.width / 2, rect.height / 2);
+    grow(rect, (rect.width / 2, rect.height / 2), size)
+}
+
+/// `rect` grown by `(dx, dy)` on each side, inside a `size` picture.
+fn grow(rect: Window, (dx, dy): (u32, u32), size: (u32, u32)) -> Window {
     let x = rect.x.saturating_sub(dx);
     let y = rect.y.saturating_sub(dy);
     Window {
@@ -661,10 +702,11 @@ pub struct Viewer {
     pub side: Side,
     pub source: Source,
     pub lens: LensState,
+    pub cleaned: Cleaned,
     /// A full-resolution part of a shrunk picture, for zooms the pyramid falls short of.
     pub detail: Option<Arc<Detail>>,
     /// The part asked for and not decoded yet.
-    pub asked: Option<Window>,
+    pub asked: Option<DetailAsk>,
     history: History,
     pub auto_request: Option<u64>,
     next_auto: u64,
@@ -714,6 +756,7 @@ impl Viewer {
             side,
             source: Source::Loading,
             lens: LensState::default(),
+            cleaned: Cleaned::default(),
             detail: None,
             asked: None,
             history,
@@ -892,6 +935,14 @@ impl Viewer {
         LensCorrection::when(self.history.current().lens.enabled)
     }
 
+    /// A picture was decoded: it takes the place of the one shown, and of all made from it.
+    pub fn put_source(&mut self, source: Source) {
+        self.source = source;
+        self.cleaned = Cleaned::Missing;
+        self.detail = None;
+        self.asked = None;
+    }
+
     /// The edited image's size at full resolution, once decoded.
     pub fn full(&self) -> Option<(u32, u32)> {
         let (width, height) = self.pyramid()?.size();
@@ -926,18 +977,22 @@ impl Viewer {
         let mut wanted = None;
         let detail = if short {
             let needed = source_window(source.size(), &edits, plan.frame, plan.window);
-            match &self.detail {
-                Some(d) if holds(d.rect, needed) => Some(Arc::clone(d)),
-                _ => {
-                    let asked = self.asked.is_some_and(|a| holds(a, needed));
-                    if quality == Quality::Full && !asked && self.lens.asked.is_none() {
-                        let rect = widen(needed, source.size());
-                        self.asked = Some(rect);
-                        wanted = Some(rect);
-                    }
-                    None
-                }
+            let noise = wanted_noise(&edits).map(|_| NoiseProfile::sample(source.size()));
+            let reads = match noise {
+                Some(_) => grow(needed, (CLEAN_REACH, CLEAN_REACH), source.size()),
+                None => needed,
+            };
+            let serves = |rect, cleaned| holds(rect, reads) && (cleaned || noise.is_none());
+            let held = (self.detail.as_ref()).is_some_and(|d| serves(d.rect, d.cleaned.is_some()));
+            let asked = self
+                .asked
+                .is_some_and(|a| serves(a.rect, a.noise.is_some()));
+            if !held && !asked && quality == Quality::Full && self.lens.asked.is_none() {
+                let rect = widen(reads, source.size());
+                self.asked = Some(DetailAsk { rect, noise });
+                wanted = self.asked;
             }
+            self.detail.clone().filter(|d| holds(d.rect, needed))
         } else {
             if quality == Quality::Full {
                 self.detail = None;
@@ -950,6 +1005,10 @@ impl Viewer {
             generation: 0,
             plan,
             source,
+            cleaned: match &self.cleaned {
+                Cleaned::Ready(cleaned) => Some(Arc::clone(cleaned)),
+                _ => None,
+            },
             detail,
             edits,
             quality,
@@ -965,14 +1024,13 @@ impl Viewer {
     /// A detail decode finished: show it if it is what the viewer still wants.
     pub fn detailed(
         &mut self,
-        rect: Window,
-        result: Result<LinearImage, String>,
+        ask: DetailAsk,
+        result: Result<Arc<Detail>, String>,
     ) -> Result<(), String> {
-        if self.asked == Some(rect) {
+        if self.asked == Some(ask) {
             self.asked = None;
         }
-        let image = result?;
-        self.detail = Some(Arc::new(Detail { rect, image }));
+        self.detail = Some(result?);
         Ok(())
     }
 
@@ -983,6 +1041,7 @@ impl Viewer {
                 || (self.renders.idle()
                     && self.asked.is_none()
                     && self.lens.asked.is_none()
+                    && !matches!(self.cleaned, Cleaned::Asked)
                     && self.frame.as_ref().is_some_and(|f| {
                         f.generation == self.renders.latest() && f.quality == Quality::Full
                     })))
@@ -1431,6 +1490,7 @@ mod tests {
             source: Arc::new(Pyramid::build(
                 LinearImage::new(2, 2, vec![[0.5; 3]; 4]).unwrap(),
             )),
+            cleaned: None,
             detail: None,
             edits: EditParams::default(),
             plan: plan(

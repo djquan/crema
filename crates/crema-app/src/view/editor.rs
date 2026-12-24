@@ -477,6 +477,12 @@ impl App {
                     parts.push(text(line).size(11).color(style::MUTED).into());
                 }
             }
+            Section::Noise => {
+                let line = viewer.cleaned.line();
+                if !line.is_empty() {
+                    parts.push(text(line).size(11).color(style::MUTED).into());
+                }
+            }
             Section::Masks => {
                 let ready = editable && viewer.source_size().is_some();
                 let held = edits.masks.params.list.len();
