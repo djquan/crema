@@ -8,6 +8,7 @@ mod group;
 mod net;
 mod pets;
 mod rect;
+mod subject;
 mod warp;
 
 use std::sync::Arc;
@@ -168,5 +169,31 @@ impl Eyes {
             }
         }
         Ok(seen)
+    }
+}
+
+/// The loaded model that cuts out what a picture is of. A cut takes up to 2 GB for a few
+/// seconds.
+pub struct Cutter {
+    finder: subject::Finder,
+    pool: Arc<ThreadPool>,
+}
+
+impl Cutter {
+    /// Loads the model. Runs use at most `threads` threads.
+    pub fn open(model: Vec<u8>, threads: usize) -> Result<Cutter, VisionError> {
+        Ok(Cutter {
+            finder: subject::Finder::load(model)?,
+            pool: Arc::new(ThreadPool::with_num_threads(threads.max(1))),
+        })
+    }
+
+    /// The sides of the map that `cut` makes.
+    pub const SIDE: u32 = subject::SIDE;
+
+    /// How much each place of `picture`, which must be upright, belongs to its subject, 0 to
+    /// 1, as the rows of a square map stretched over it.
+    pub fn cut(&self, picture: &RgbImage) -> Result<Vec<f32>, VisionError> {
+        self.finder.find(picture, &self.pool)
     }
 }
