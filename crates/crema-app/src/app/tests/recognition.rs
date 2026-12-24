@@ -230,11 +230,14 @@ fn a_failed_download_says_why_and_can_be_started_again() {
         "no route to host".into(),
     )))));
     assert_eq!(r.recognition().download, None);
-    assert_eq!(r.recognition().failed.as_deref(), Some("no route to host"));
+    assert_eq!(
+        r.recognition().not_downloaded.as_deref(),
+        Some("no route to host")
+    );
     r.h.orders.clear();
     r.h.send(Message::Recognize(Ask::Download));
     assert!(matches!(r.h.orders.as_slice(), [Order::Download(_)]));
-    assert_eq!(r.recognition().failed, None);
+    assert_eq!(r.recognition().not_downloaded, None);
 }
 
 #[test]
@@ -520,6 +523,46 @@ fn selecting_subjects_downloads_its_own_model_and_looks_at_no_photo() {
     assert!(matches!(r.h.orders.as_slice(), [Order::CancelDownload]));
     assert_eq!(r.recognition().download, None);
     assert!(settled(&r), "no look is waited for");
+}
+
+#[test]
+fn switching_subjects_leaves_a_failed_look_its_reason_and_its_way_to_try_again() {
+    let mut r = stopped_look();
+    let reason = r.recognition().failed.clone();
+    assert!(reason.is_some());
+    for on in [true, false] {
+        r.ask(Ask::Subjects(on));
+        assert_eq!(r.recognition().failed, reason);
+    }
+    r.ask(Ask::Subjects(true));
+    r.h.send(Message::Recognize(Ask::Download));
+    assert_eq!(r.recognition().failed, reason, "that is for other models");
+}
+
+#[test]
+fn a_look_that_lacked_its_model_starts_again_once_that_is_downloaded() {
+    let mut r = stopped_look();
+    r.h.orders.clear();
+    r.h.send(Message::Recognize(Ask::Download));
+    r.h.send(Message::Heard(Heard::Downloaded(Ok(()))));
+    r.h.orders.clear();
+    r.has_models();
+    assert!(
+        matches!(r.h.orders.as_slice(), [Order::Look { .. }]),
+        "{:?}",
+        r.h.orders
+    );
+    assert_eq!(r.recognition().failed, None);
+}
+
+/// A look that ended because the model of cats and dogs is gone.
+fn stopped_look() -> Recognized {
+    let mut r = family();
+    image::RgbImage::from_pixel(9, 9, image::Rgb([1, 2, 3]))
+        .save(r.h.dir.path().join("new.png"))
+        .unwrap();
+    r.ask(Ask::Pets(true));
+    r
 }
 
 #[test]

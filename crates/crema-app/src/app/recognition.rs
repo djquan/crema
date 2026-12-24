@@ -91,8 +91,10 @@ pub struct Recognizing {
     /// Counts the changes to the names.
     revision: u64,
     pub progress: Option<Progress>,
-    /// Why the last look or download ended early.
+    /// Why the last look ended early.
     pub failed: Option<String>,
+    /// Why the last download did.
+    pub not_downloaded: Option<String>,
     pub cast: Cast,
     /// A newer cast, which waits so that nothing moves under a name being typed.
     held_back: Option<Box<Cast>>,
@@ -147,7 +149,8 @@ impl Recognizing {
     /// Nothing is downloading, and the last look for what is `wanted` is over.
     pub fn settled(&self, wanted: &Recognition) -> bool {
         let looked = self.progress.is_some() || !wanted.any();
-        self.failed.is_some() || (self.download.is_none() && self.looking.is_none() && looked)
+        let ended = self.failed.is_some() || self.not_downloaded.is_some();
+        self.download.is_none() && (ended || (self.looking.is_none() && looked))
     }
 
     /// The faces asked for have arrived.
@@ -309,7 +312,7 @@ impl App {
                 if files.is_empty() || self.recognition.download.is_some() {
                     return Vec::new();
                 }
-                self.recognition.failed = None;
+                self.recognition.not_downloaded = None;
                 let total = files.iter().map(|file| file.bytes).sum();
                 self.recognition.download = Some((0, total));
                 vec![Effect::Recognize(Order::Download(files))]
@@ -402,8 +405,11 @@ impl App {
     pub(super) fn heard(&mut self, heard: Heard) -> Vec<Effect> {
         match heard {
             Heard::Models(here) => {
+                let wanted = self.config.recognition.files();
+                let lacked = !self.recognition.missing(wanted.clone()).is_empty();
                 self.recognition.here = here;
-                if self.recognition.due {
+                let complete = self.recognition.missing(wanted).is_empty();
+                if self.recognition.due || (lacked && complete) {
                     return self.look();
                 }
             }
@@ -418,7 +424,7 @@ impl App {
                     self.recognition.download = None;
                 }
                 if let Err(Some(reason)) = result {
-                    self.recognition.failed = Some(reason.clone());
+                    self.recognition.not_downloaded = Some(reason.clone());
                     self.tell(Severity::Error, format!("No models yet: {reason}"));
                 }
             }
@@ -479,6 +485,7 @@ impl App {
     fn recognition_changed(&mut self) -> Vec<Effect> {
         let mut effects = vec![self.save()];
         effects.extend(self.drop_download());
+        self.recognition.failed = None;
         if !self.config.recognition.any() && self.people_page().is_some() {
             effects.extend(self.close_viewer());
         }
@@ -488,7 +495,7 @@ impl App {
 
     /// Ends the download under way, as other models are wanted now.
     fn drop_download(&mut self) -> Option<Effect> {
-        self.recognition.failed = None;
+        self.recognition.not_downloaded = None;
         let download = self.recognition.download.take();
         download.map(|_| Effect::Recognize(Order::CancelDownload))
     }

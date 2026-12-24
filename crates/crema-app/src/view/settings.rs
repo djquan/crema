@@ -187,10 +187,16 @@ impl App {
         if let Some((here, total)) = recognition.download {
             card = card.push(progress_bar(0.0..=total as f32, here as f32).girth(6));
         }
-        if let Some(reason) = &recognition.failed {
-            let mut failed = row![text(reason).size(12).color(style::REJECT).width(Fill)]
+        let wrong = |reason| {
+            row![text(reason).size(12).color(style::REJECT).width(Fill)]
                 .spacing(10)
-                .align_y(Alignment::Center);
+                .align_y(Alignment::Center)
+        };
+        if let Some(reason) = &recognition.not_downloaded {
+            card = card.push(wrong(reason));
+        }
+        if let Some(reason) = &recognition.failed {
+            let mut failed = wrong(reason);
             if missing.is_empty() && wanted.any() {
                 failed = failed.push(small_button("Try Again", Some(ask(Ask::TryAgain))));
             }
