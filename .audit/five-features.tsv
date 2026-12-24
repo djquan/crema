@@ -35,3 +35,9 @@ ts	phase	decision	why	evidence	result
 2026-12-24T05:20	subject	Compared every replaced layer with the model's own, not only the final map	The final map looked right while the two one-point layers were wrong at the picture's edges	worst layer 0.97 off before the fix, 0.00015 after	fixed
 2026-12-24T05:20	subject	Fit the answer to the picture's edges, as for a sky, within 4 pixels	A drawn leaf with a known edge, answered at 512 by 512	mean error 0.0024 as given, 0.0007 fitted	kept
 2026-12-24T05:20	subject	A switch apart from recognition, off until asked for	Turning it on must not start a look at every photo	tests selecting_subjects_*, a_missing_subject_model_*	kept
+2026-12-24T06:10	subject review	One worker looks for skies and subjects, the newest request of each picture winning, like the one that takes out noise	Reopening the tool and asking again started another search of 2 GB each time	six requests in the window peak at 2.6 GB, one at 2.5; test one_search_runs_at_a_time_*	fixed
+2026-12-24T06:10	subject review	A failed look and a failed download have a reason each	Switching Subject on or off wiped why recognition had stopped and its Try Again	tests switching_subjects_leaves_*	fixed
+2026-12-24T06:10	subject review	Recognition looks again once the model it lacked is here	It stopped for good after the download; found while fixing the above, and older than this feature	test a_look_that_lacked_its_model_*	fixed
+2026-12-24T06:10	subject review	An answer too faint to show is no subject	It became a mask that covers nothing	test an_answer_too_faint_*	fixed
+2026-12-24T06:10	subject review	A download waits for the cancelled one before it	The cancelled one deleted the part the next was writing	test a_cancelled_download_does_not_take_*	fixed
+2026-12-24T06:10	subject review	23 faults planted in all	Two were missed at first: a search with the switch off, and one shift for the whole kernel	both caught after the tests were extended	fixed

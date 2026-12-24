@@ -289,6 +289,12 @@ fn asking_for_the_subject_without_its_model_opens_the_settings() {
     assert_eq!(h.app.dialog, Some(Dialog::Settings), "not downloaded yet");
     h.key("Escape");
     h.send(Message::Heard(Heard::Models(vec![crema_library::SUBJECT])));
+    h.send(Message::Recognize(Ask::Subjects(false)));
+    add(&mut h, SUBJECT);
+    assert_eq!(h.app.dialog, Some(Dialog::Settings), "switched off");
+    h.key("Escape");
+    assert!(h.searches.is_empty());
+    h.send(Message::Recognize(Ask::Subjects(true)));
     add(&mut h, SUBJECT);
     assert_eq!(h.app.dialog, None);
     assert_eq!(h.searches.len(), 1);

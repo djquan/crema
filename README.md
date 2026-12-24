@@ -168,7 +168,7 @@ A mask limits an adjustment to part of the picture. Press `M`, or click **Masksâ
 - **Linear** fades from full to nothing between two lines, for skies and foregrounds.
 - **Radial** covers an ellipse with a soft edge, for a face or a pool of light. Invert it to change everything around it.
 - **Brush** covers what you paint.
-- **Subject** covers what the picture is of: a person, an animal, or a thing that stands out, down to hair and fur. It needs a model of 115 MB: turn on **Select the subject for a mask** in **Settings** and click **Download**. The model runs on your computer, which takes a few seconds and up to 2 GB of memory for each picture. A picture without a clear subject gives a patchy mask or none.
+- **Subject** covers what the picture is of: a person, an animal, or a thing that stands out, down to hair and fur. It needs a model of 115 MB: turn on **Select the subject for a mask** in **Settings** and click **Download**. The model runs on your computer, which takes a few seconds and up to 2 GB of memory for each picture. It looks at the whole picture, also when you cropped it. A picture without a clear subject can give a patchy mask, one that covers everything, or none; press Undo when it is no use.
 - **Sky** covers the sky, down to the edges of what stands in front of it. Crema works it out on this machine with no model to download. It finds a daytime sky, blue or overcast, that reaches the top of the picture as you turned and exposed it. For a sunset or a night, use a linear mask or a brush. A plain bright wall there can pass for one; press Undo when it does. Invert the mask to change everything but the sky.
 
 A mask of the subject or the sky is stored with the edits, so exports and other computers need no model to show it. It is not looked for again when you change the picture; delete the mask and add another for that.
@@ -237,7 +237,7 @@ The workspace has seven crates:
 - **Albums.** Membership is stored by absolute path. Crema [follows photos that move](docs/organization.md#albums-follow-photos-that-move) when the content proves which photo it is. It cannot follow a photo that another program rewrote on the way, one that is only kept online, or one over 2 GiB.
 - **Crashes.** Changes that could not be saved yet, such as to an unavailable drive, are kept and [recovered at the next start](docs/sidecars.md#recover-changes-after-a-crash). A slider, crop, or brush stroke still in progress is lost.
 - **Lens correction.** Crema reads the correction data a camera wrote into the file: Sony ARW distortion, dark corner, and color fringing tables, and the WarpRectilinear opcode of a DNG. Olympus ORF is left out, and so is a DNG whose warp has tangential terms. It is on for every picture and switches off per picture in the Lens Correction section. The picture is zoomed in by up to about 2.5% so no corner is left empty, which moves content under masks (see [sidecars](docs/sidecars.md)).
-- **Not built.** Selecting a subject for a mask, LUTs, a native menu bar, and compare beyond two pictures.
+- **Not built.** LUTs, a native menu bar, and compare beyond two pictures.
 
 ## Documentation
 

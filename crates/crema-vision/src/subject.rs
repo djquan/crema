@@ -306,6 +306,36 @@ mod tests {
     }
 
     #[test]
+    fn each_place_and_point_has_a_shift_and_a_weight_of_its_own() {
+        // Whole steps, so that what is read is one place of the picture.
+        let step = |i: usize, y: usize, x: usize| ((i * 2 + y * 3 + x) % 5) as f32 - 2.0;
+        let scale = |point: usize, y: usize, x: usize| (1 + point + 10 * y + 100 * x) as f32;
+        for kernel in [1, 3, 7] {
+            let points = kernel * kernel;
+            let shifts =
+                NdTensor::from_fn([1, 2 * points, HEIGHT, WIDTH], |[_, i, y, x]| step(i, y, x));
+            let weights =
+                NdTensor::from_fn([1, points, HEIGHT, WIDTH], |[_, i, y, x]| scale(i, y, x));
+            let read = Reading::new(&features(), kernel, &shifts, &weights).points();
+            let half = (kernel / 2) as f32;
+            for (y, x, point) in (0..HEIGHT)
+                .flat_map(|y| (0..WIDTH).map(move |x| (y, x)))
+                .flat_map(|(y, x)| (0..points).map(move |point| (y, x, point)))
+            {
+                let (down, across) = (point / kernel, point % kernel);
+                let from_y = (y + down) as f32 - half + step(2 * point, y, x);
+                let from_x = (x + across) as f32 - half + step(2 * point + 1, y, x);
+                let expected = value(3, from_y as isize, from_x as isize) * scale(point, y, x);
+                let found = read[[0, 3, y * kernel + down, x * kernel + across]];
+                assert!(
+                    (found - expected).abs() < 1e-2 * expected.abs().max(1.0),
+                    "kernel {kernel}, place {y} {x}, point {point}: {found}, not {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_shift_far_outside_reads_nothing_and_stays_in_bounds() {
         for shift in [-1e9, -40.0, 40.0, 1e9, f32::NAN] {
             for kernel in [1, 3, 7] {
