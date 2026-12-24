@@ -25,7 +25,7 @@ const SUBJECT_SIDE: u32 = 1536;
 /// or two of its own map.
 const SUBJECT_RADIUS: usize = 4;
 /// The least share of the picture that is worth calling its subject.
-const LEAST_SUBJECT: f64 = 0.001;
+const LEAST_AREA: f64 = 0.001;
 /// The long side the sky is looked for at. Clouds and leaves are small there.
 const LOOK_SIDE: u32 = 256;
 /// The least share of the picture that is worth calling a sky.
@@ -261,10 +261,6 @@ pub fn find_subject<E>(
         height: height as u32,
         rgb,
     })?;
-    let held: f32 = found.share.iter().sum();
-    if f64::from(held) < LEAST_SUBJECT * found.share.len() as f64 {
-        return Ok(None);
-    }
     let (share, w, h) = turned(&found.share, found.width, found.height, back);
     Ok(fitted(
         AreaKind::Subject,
@@ -351,6 +347,10 @@ fn fitted(
         .iter()
         .map(|v| (((v - 0.15) / 0.7).clamp(0.0, 1.0) * 255.0).round() as u8)
         .collect();
+    let held: u64 = alpha.iter().map(|v| u64::from(*v)).sum();
+    if (held as f64) < LEAST_AREA * 255.0 * alpha.len() as f64 {
+        return None;
+    }
     Area::new(of, gw as u32, gh as u32, &alpha)
 }
 

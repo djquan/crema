@@ -163,6 +163,18 @@ fn an_answer_of_next_to_nothing_is_no_subject() {
 }
 
 #[test]
+fn an_answer_too_faint_to_show_anywhere_is_no_subject() {
+    for faint in [0.002, 0.05, 0.14, f32::NAN] {
+        let answer = Found {
+            width: SIDE,
+            height: SIDE,
+            share: vec![faint; SIDE * SIDE],
+        };
+        assert_eq!(found(&EditParams::default(), |_| answer), None, "{faint}");
+    }
+}
+
+#[test]
 fn a_model_that_fails_is_told_apart_from_one_that_finds_nothing() {
     let failed = find_subject(&leaf(), &EditParams::default(), |_| Err("no memory"));
     assert_eq!(failed, Err("no memory"));
