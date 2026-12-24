@@ -5,8 +5,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crema_vision::{FaceModel, PeopleModels, PetModels};
@@ -155,11 +155,17 @@ const BLOCK: usize = 64 << 10;
 #[derive(Clone, Debug)]
 pub struct ModelStore {
     dir: PathBuf,
+    /// Held by the download under way: one that was cancelled may take a while to notice,
+    /// and deletes its part, which the next one would be writing.
+    downloading: Arc<Mutex<()>>,
 }
 
 impl ModelStore {
     pub fn new(dir: PathBuf) -> ModelStore {
-        ModelStore { dir }
+        ModelStore {
+            dir,
+            downloading: Arc::default(),
+        }
     }
 
     pub fn dir(&self) -> &Path {
@@ -242,6 +248,7 @@ impl ModelStore {
         cancel: &AtomicBool,
         mut progress: impl FnMut(u64),
     ) -> Result<(), ModelError> {
+        let _alone = self.downloading.lock();
         let part = self.part(file);
         let io_error = |source| ModelError::Io {
             path: part.clone(),
@@ -393,10 +400,10 @@ mod tests {
 
     /// Serves `body` over real HTTP, one connection for each of `plan`, the last of which
     /// repeats. Returns the address and the ranges asked for so far.
-    fn serve(body: Vec<u8>, plan: Vec<Serve>) -> (String, Arc<std::sync::Mutex<Vec<usize>>>) {
+    fn serve(body: Vec<u8>, plan: Vec<Serve>) -> (String, Arc<Mutex<Vec<usize>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/model", listener.local_addr().unwrap());
-        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let asked = Arc::new(Mutex::new(Vec::new()));
         let log = asked.clone();
         thread::spawn(move || {
             for (i, stream) in listener.incoming().enumerate() {
@@ -408,7 +415,7 @@ mod tests {
         (url, asked)
     }
 
-    fn answer(mut stream: TcpStream, body: &[u8], how: Serve, log: &std::sync::Mutex<Vec<usize>>) {
+    fn answer(mut stream: TcpStream, body: &[u8], how: Serve, log: &Mutex<Vec<usize>>) {
         let mut from = 0;
         for line in BufReader::new(stream.try_clone().unwrap()).lines() {
             let line = line.unwrap_or_default().to_lowercase();
@@ -585,6 +592,45 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, ModelError::Cancelled), "{error}");
         assert!(folder.files().is_empty(), "{:?}", folder.files());
+    }
+
+    #[test]
+    fn a_cancelled_download_does_not_take_the_next_one_along() {
+        let folder = Folder::new("overlap");
+        let (url, _) = serve(body(), vec![Serve::Range]);
+        let file = model(url, &body());
+        let store = folder.store();
+        let (cancel, begun) = (AtomicBool::new(false), std::sync::mpsc::channel());
+        let (next, over) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+        thread::scope(|s| {
+            let (store, file, cancel) = (&store, &file, &cancel);
+            s.spawn(move || {
+                let error = store
+                    .download(file, cancel, |bytes| {
+                        if bytes > 0 && !cancel.load(Ordering::Relaxed) {
+                            begun.0.send(()).unwrap();
+                            // The next one is given time to get into its way.
+                            let _ = next.1.recv_timeout(Duration::from_millis(500));
+                            cancel.store(true, Ordering::Relaxed);
+                        }
+                    })
+                    .unwrap_err();
+                assert!(matches!(error, ModelError::Cancelled), "{error}");
+                over.0.send(()).unwrap();
+            });
+            begun.1.recv().unwrap();
+            let mut ended = false;
+            let result = store.download(file, &GO, |_| {
+                if !ended {
+                    let _ = next.0.send(());
+                    over.1.recv().unwrap();
+                    ended = true;
+                }
+            });
+            result.unwrap();
+        });
+        assert_eq!(store.read(&file).unwrap(), body());
+        assert_eq!(folder.files(), ["test.onnx"]);
     }
 
     #[test]
