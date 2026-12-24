@@ -143,7 +143,7 @@ Run `crema-app --help` for the general steps. Organization steps are listed belo
 | `smart-prefix:TEXT`, `smart-keyword:PATH` | Set the filename prefix or add a keyword rule |
 | `organization-dump:PATH` | Write the active source, roots, album definitions, and scan warnings |
 
-| `settings`, `recognize:people=small\|large\|off`, `recognize:pets=on\|off` | Open Settings, or turn recognition on or off |
+| `settings`, `recognize:people=small\|large\|off`, `recognize:pets=on\|off`, `recognize:subjects=on\|off` | Open Settings, or turn recognition or the Subject mask on or off |
 | `recognize:download`, `recognize:delete` | Download the models from the network, or delete them and what was seen |
 | `people`, `people-open:NAME`, `people-show:NAME` | Open the page, open someone, or show their photos |
 | `people-name:N=NAME`, `people-type:N=NAME` | Name the Nth stranger from zero, or only type the name |
@@ -152,7 +152,7 @@ Run `crema-app --help` for the general steps. Organization steps are listed belo
 
 | Steps | Purpose |
 | --- | --- |
-| `mask:open`, `mask:close`, `mask:add=linear\|radial\|brush\|sky` | Open or close the mask tool, or add a mask. `wait-render` waits for the sky too |
+| `mask:open`, `mask:close`, `mask:add=linear\|radial\|brush\|subject\|sky` | Open or close the mask tool, or add a mask. `wait-render` waits for the subject and the sky too |
 | `mask:select=N`, `mask:toggle=N`, `mask:invert=N`, `mask:remove=N` | Act on the Nth mask from zero |
 | `mask:show=on\|off` | Show where the selected mask applies |
 | `mask-drag:X:Y=X:Y/FRAMES` | Drag from one fraction of the picture on screen to another: a handle, or a brush stroke |
@@ -169,6 +169,16 @@ Follow recognition with `wait-recognize`, and use `wait-faces` before a screensh
 ## Check a change to recognition
 
 The tests run without the models, on made-up networks and recorded sightings, so they do not show whether a face is recognized. After changing `crema-vision`, a model, or a threshold in `crema-library/src/recognition.rs`, also run the app on a folder with several photos each of a few people, using the steps above, and look at the groups. The figures in [Find people and pets](recognition.md) must be measured again when a model or a threshold changes.
+
+## Check a change to the Subject mask
+
+The tests run without the model. After changing `crates/crema-vision/src/subject.rs`, the model, or the version of `rten`, compare the answer with that of the model as published, which needs 8 GB of memory:
+
+```sh
+CREMA_SUBJECT_MODEL=<file> cargo test --release -p crema-vision subject -- --ignored
+```
+
+Then add a Subject mask to a few photos of people, animals, and things in the app, and look at the edges at 1:1.
 
 ## Check a change to culling
 

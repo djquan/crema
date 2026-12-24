@@ -168,7 +168,10 @@ A mask limits an adjustment to part of the picture. Press `M`, or click **Masksâ
 - **Linear** fades from full to nothing between two lines, for skies and foregrounds.
 - **Radial** covers an ellipse with a soft edge, for a face or a pool of light. Invert it to change everything around it.
 - **Brush** covers what you paint.
+- **Subject** covers what the picture is of: a person, an animal, or a thing that stands out, down to hair and fur. It needs a model of 115 MB: turn on **Select the subject for a mask** in **Settings** and click **Download**. The model runs on your computer, which takes a few seconds and up to 2 GB of memory for each picture. A picture without a clear subject gives a patchy mask or none.
 - **Sky** covers the sky, down to the edges of what stands in front of it. Crema works it out on this machine with no model to download. It finds a daytime sky, blue or overcast, that reaches the top of the picture as you turned and exposed it. For a sunset or a night, use a linear mask or a brush. A plain bright wall there can pass for one; press Undo when it does. Invert the mask to change everything but the sky.
+
+A mask of the subject or the sky is stored with the edits, so exports and other computers need no model to show it. It is not looked for again when you change the picture; delete the mask and add another for that.
 
 Each mask has its own exposure, highlights, shadows, midtones, contrast, saturation, vibrancy, temperature, and tint. The covered part shows in red until you move a slider, and whenever **Show where it applies** is on. A mask stays on its part of the picture when you crop, turn, or straighten afterward.
 
@@ -221,8 +224,8 @@ The workspace has seven crates:
 | `crema-core` | Assets, ratings, flags, keywords, edits, and queries, with no other crema dependency |
 | `crema-pipeline` | The image math, with no I/O |
 | `crema-io` | Decoders, sidecars, metadata, and export encoding |
-| `crema-vision` | Face and animal recognition, without files or network |
-| `crema-library` | Folder scans, thumbnails, organization, settings, batch export, and recognition models |
+| `crema-vision` | Face and animal recognition, and cutting out a subject, without files or network |
+| `crema-library` | Folder scans, thumbnails, organization, settings, batch export, and models |
 | `crema-app` | The Iced desktop app |
 | `crema-cli` | The `crema` command |
 

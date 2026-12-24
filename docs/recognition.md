@@ -1,6 +1,6 @@
 # Find people and pets
 
-Crema can group your photos by who is in them. It is off until you turn it on. Everything runs on your computer, and your photos never leave it. The only thing Crema uses the network for is downloading the models, from huggingface.co, after you click **Download**.
+Crema can group your photos by who is in them. It is off until you turn it on. Everything runs on your computer, and your photos never leave it. The only thing Crema uses the network for is downloading models, from huggingface.co, after you click **Download**.
 
 ## Turn it on
 
@@ -15,6 +15,8 @@ Crema then looks through every folder under **My Folders** in the background, an
 | Small | 39 MB | People. Recommended |
 | Large | 261 MB | People. Slower, names fewer faces, and is wrong a little less often |
 | Cats and dogs | 104 MB | Telling pets apart, and finding birds, horses, sheep, cows, elephants, bears, zebras, and giraffes by kind |
+
+The model behind the **Subject** mask is a separate 115 MB, with its own switch in Settings. It looks at a photo only when you click **+ Subject**.
 
 Without a network on that computer, put the files in the `models` folder yourself, under the names in `crates/crema-library/src/models.rs`. The same checksums apply.
 
@@ -49,4 +51,4 @@ These figures come from public test photos: 9,164 press photos of 1,680 adults, 
 
 All three are in `~/Library/Application Support/crema/` on macOS and `$XDG_DATA_HOME/crema/` on Linux, usually `~/.local/share/crema/`. `CREMA_DATA_DIR` overrides the folder. Nothing is written beside your photos, into sidecars, or into exports.
 
-`sightings/` holds numbers computed from faces, which can identify a person. **Delete Models and Data** in Settings turns recognition off and removes `sightings/` and `models/`. The names stay; delete `people.toml` to remove those too. Back that file up if naming everyone again would hurt.
+`sightings/` holds numbers computed from faces, which can identify a person. **Delete Models and Data** in Settings turns recognition and the **Subject** mask off, and removes `sightings/` and `models/`. Masks already made stay. The names stay; delete `people.toml` to remove those too. Back that file up if naming everyone again would hurt.

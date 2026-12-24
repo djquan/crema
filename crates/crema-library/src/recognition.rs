@@ -8,11 +8,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crema_core::{Asset, group_into_assets};
 use crema_vision::{
-    Embedding, Eyes, Kind, LOOK_EDGE, Rect, Species, Thresholds, VisionError, group,
+    Cutter, Embedding, Eyes, Kind, LOOK_EDGE, Rect, Species, Thresholds, VisionError, group,
 };
 use image::{RgbImage, imageops};
 
-use crate::models::{ModelError, ModelStore, PeopleModel, Recognition};
+use crate::models::{ModelError, ModelStore, PeopleModel, Recognition, SUBJECT};
 use crate::people::{Being, People, PersonId, Spot};
 use crate::scan::{Root, asset_of, walk};
 use crate::sightings::{PhotoKey, PhotoKeys, Sightings, Subject};
@@ -101,6 +101,11 @@ pub fn open_eyes(
         ));
     }
     Ok(eyes)
+}
+
+/// Loads the model that cuts out what a picture is of.
+pub fn open_cutter(models: &ModelStore, threads: usize) -> Result<Cutter, EyesError> {
+    Ok(Cutter::open(models.read(&SUBJECT)?, threads)?)
 }
 
 /// Looks at each of `photos` with the models in `eyes`, telling `progress` after each how far

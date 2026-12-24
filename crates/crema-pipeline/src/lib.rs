@@ -25,7 +25,7 @@ use std::borrow::Cow;
 use crema_core::{Curve, EditParams, Geometry, LinearImage, Noise, Spot, Spots};
 use rayon::prelude::*;
 
-pub use area::find_sky;
+pub use area::{Found, Shown, find_sky, find_subject};
 pub use auto::{AutoAdjustments, auto_adjust};
 pub use balance::{auto_white_balance, neutral_white_balance};
 pub use geometry::orient;

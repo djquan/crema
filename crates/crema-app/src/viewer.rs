@@ -1086,7 +1086,7 @@ impl Viewer {
     /// The decoded image is on screen at full quality and nothing more is coming.
     pub fn settled(&self) -> bool {
         self.auto_request.is_none()
-            && !self.mask.is_some_and(|m| m.finding)
+            && self.mask.is_none_or(|m| m.finding.is_none())
             && (matches!(self.source, Source::Failed(_))
                 || (self.renders.idle()
                     && self.asked.is_none()

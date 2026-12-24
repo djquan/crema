@@ -63,6 +63,15 @@ const PETS: ModelFile = ModelFile {
     credit: "DINOv2 for pets by AvitoTech, Apache 2.0",
 };
 
+/// Cuts out what a picture is of, for a mask.
+pub const SUBJECT: ModelFile = ModelFile {
+    name: "birefnet-lite-fp16.onnx",
+    url: "https://huggingface.co/onnx-community/BiRefNet_lite-ONNX/resolve/de15b22ba131738a16dff04aab8bdf8dc32e3ac1/onnx/model_fp16.onnx",
+    bytes: 114_538_221,
+    blake3: "55deb0256656b8c16e80cfc3bbc0f480922dae1278b390e4525f947047c7b70d",
+    credit: "BiRefNet lite, MIT",
+};
+
 /// The choice of model for people.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -90,7 +99,14 @@ impl PeopleModel {
 }
 
 pub const PET_FILES: [ModelFile; 2] = [ANIMAL_DETECTOR, PETS];
-const EVERY_FILE: [ModelFile; 5] = [FACE_DETECTOR, SFACE, AURAFACE, ANIMAL_DETECTOR, PETS];
+const EVERY_FILE: [ModelFile; 6] = [
+    FACE_DETECTOR,
+    SFACE,
+    AURAFACE,
+    ANIMAL_DETECTOR,
+    PETS,
+    SUBJECT,
+];
 
 /// What the user turned on. Everything is off until they do.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -592,7 +608,7 @@ mod tests {
         let folder = Folder::new("remove");
         let store = folder.store();
         fs::create_dir_all(store.dir()).unwrap();
-        for file in [FACE_DETECTOR, SFACE, AURAFACE, PETS] {
+        for file in [FACE_DETECTOR, SFACE, AURAFACE, PETS, SUBJECT] {
             fs::write(store.path(&file), b"x").unwrap();
         }
         fs::write(store.part(&ANIMAL_DETECTOR), b"x").unwrap();
@@ -612,7 +628,7 @@ mod tests {
         assert_eq!(chosen.files(), PET_FILES);
         chosen.people = Some(PeopleModel::Small);
         assert_eq!(chosen.files().len(), 4);
-        for file in chosen.files() {
+        for file in EVERY_FILE {
             assert!(file.url.starts_with("https://huggingface.co/"));
             assert_eq!(file.blake3.len(), 64);
         }

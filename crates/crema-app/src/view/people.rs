@@ -128,7 +128,10 @@ impl App {
         if let Some(words) = self.recognition_words() {
             state = state.push(text(words).size(12).color(style::MUTED));
         }
-        if !recognition.missing(&self.config.recognition).is_empty() {
+        if !recognition
+            .missing(self.config.recognition.files())
+            .is_empty()
+        {
             state = state.push(small_button("Settings…", Some(ask(Ask::OpenSettings))));
         }
         body = body.push(state);
@@ -177,7 +180,9 @@ impl App {
             body = body.push(Row::with_children(buttons).spacing(8).wrap());
         }
         if known.is_empty() && strangers.is_empty() && !recognition.is_looking() {
-            let missing = !recognition.missing(&self.config.recognition).is_empty();
+            let missing = !recognition
+                .missing(self.config.recognition.files())
+                .is_empty();
             if !missing {
                 body = body.push(heading(
                     "Nobody to name yet",

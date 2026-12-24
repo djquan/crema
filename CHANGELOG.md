@@ -20,7 +20,7 @@ The first release.
 - Lens correction from what the camera wrote into a Sony RAW or a DNG.
 - Noise reduction, apart for grain and color speckle, measured from the picture.
 - Spot removal, with a source that Crema picks and you can move.
-- Masks: linear, radial, brush, and the sky.
+- Masks: linear, radial, brush, the sky, and the subject. The subject needs a model, which you download in Settings.
 - Presets, for a selection of photos or for an export only.
 - Undo for every step, compare two photos, and paste edits onto many.
 

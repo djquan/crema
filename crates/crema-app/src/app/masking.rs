@@ -1,13 +1,14 @@
-//! The mask tool's half of `App::update`: its panel, finding the sky, and dragging and
-//! painting on the
-//! picture. Each drag or stroke is one history entry.
+//! The mask tool's half of `App::update`: its panel, finding the sky or the subject, and
+//! dragging and painting on the picture. Each drag or stroke is one history entry.
 
 use std::sync::Arc;
 
 use crema_core::{Area, AreaKind, Mask, MaskShape, Masks};
+use crema_library::SUBJECT;
 
-use super::{App, Effect, Severity};
+use super::{App, Ask, Effect, Severity};
 use crate::mask::{self, Kind, MaskSession, Tip};
+use crate::recognizer::Order;
 use crate::viewer::{Drag, Panel, Pointer, Quality, Viewer};
 
 const NO_ROOM: &str = "This picture's masks hold all the paint they can";
@@ -39,7 +40,7 @@ impl App {
                 }
                 effects
             }
-            MaskEdit::Add(Kind::Area(AreaKind::Sky)) => self.find_sky(),
+            MaskEdit::Add(Kind::Area(of)) => self.find_area(of),
             MaskEdit::Add(kind) => {
                 let (viewport, k) = (self.viewport(), self.scale_factor);
                 self.viewer()
@@ -96,7 +97,7 @@ impl App {
         let held = viewer.history().current().masks.params.list.len();
         viewer.mask = Some(MaskSession {
             selected: held.min(Masks::MOST).checked_sub(1),
-            finding: false,
+            finding: None,
         });
         viewer.spotting = None;
         viewer.picker = None;
@@ -106,9 +107,12 @@ impl App {
         effects
     }
 
-    fn find_sky(&mut self) -> Vec<Effect> {
+    fn find_area(&mut self, of: AreaKind) -> Vec<Effect> {
         if !self.has_room_for_a_mask() {
             return Vec::new();
+        }
+        if of == AreaKind::Subject && !self.can_find_subjects() {
+            return self.ask(Ask::OpenSettings);
         }
         let Some(viewer) = self.editor() else {
             return Vec::new();
@@ -116,41 +120,60 @@ impl App {
         let Some(source) = viewer.pyramid().map(Arc::clone) else {
             return Vec::new();
         };
-        let Some(tool) = viewer.mask.as_mut().filter(|tool| !tool.finding) else {
+        let Some(tool) = viewer.mask.as_mut().filter(|tool| tool.finding.is_none()) else {
             return Vec::new();
         };
-        tool.finding = true;
-        vec![Effect::FindSky {
+        tool.finding = Some(of);
+        vec![Effect::FindArea {
+            of,
             session: viewer.session,
             source,
             edits: Box::new(viewer.history().current().clone()),
         }]
     }
 
-    /// Adds a mask of the sky that was looked for, unless the tool or the picture was closed
-    /// since.
-    pub(super) fn sky_found(&mut self, session: u64, sky: Option<Area>) -> Vec<Effect> {
+    fn can_find_subjects(&self) -> bool {
+        self.config.select_subject && self.recognition.missing(vec![SUBJECT]).is_empty()
+    }
+
+    /// Adds a mask of what was looked for, unless the tool or the picture was closed since.
+    pub(super) fn area_found(
+        &mut self,
+        session: u64,
+        of: AreaKind,
+        found: Result<Option<Area>, String>,
+    ) -> Vec<Effect> {
         let tool = self
             .viewer_mut()
             .filter(|v| v.session == session)
             .and_then(|v| v.mask.as_mut())
-            .filter(|tool| tool.finding);
+            .filter(|tool| tool.finding == Some(of));
         let Some(tool) = tool else {
             return Vec::new();
         };
-        tool.finding = false;
-        match sky {
-            Some(sky) => {
+        tool.finding = None;
+        match found {
+            Ok(Some(area)) => {
                 let mut effects = self.end_drag();
-                effects.extend(self.add_mask(MaskShape::Area(sky)));
+                effects.extend(self.add_mask(MaskShape::Area(area)));
                 effects
             }
-            None => {
-                self.tell(
-                    Severity::Info,
-                    "No daytime sky was found at the top of this picture",
-                );
+            Ok(None) => {
+                let words = match of {
+                    AreaKind::Sky => "No daytime sky was found at the top of this picture",
+                    AreaKind::Subject => "Nothing in this picture stands out as its subject",
+                };
+                self.tell(Severity::Info, words);
                 Vec::new()
+            }
+            Err(reason) => {
+                let title = Kind::Area(of).name();
+                self.tell(
+                    Severity::Error,
+                    format!("The {title} was not looked for: {reason}"),
+                );
+                // A model file that turned out damaged is gone now.
+                vec![Effect::Recognize(Order::CheckModels)]
             }
         }
     }
@@ -178,7 +201,7 @@ impl App {
         };
         viewer.mask = Some(MaskSession {
             selected: Some(viewer.history().current().masks.params.list.len()),
-            finding: viewer.mask.is_some_and(|tool| tool.finding),
+            finding: viewer.mask.and_then(|tool| tool.finding),
         });
         self.change(|e| {
             e.masks.params.list.push(Mask::new(shape));

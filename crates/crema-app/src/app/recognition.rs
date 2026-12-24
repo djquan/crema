@@ -32,6 +32,8 @@ pub enum Ask {
     OpenSettings,
     People(Option<PeopleModel>),
     Pets(bool),
+    /// Whether masks can find the subject.
+    Subjects(bool),
     Download,
     CancelDownload,
     TryAgain,
@@ -118,9 +120,8 @@ impl Recognizing {
         }
     }
 
-    /// The model files `wanted` needs that are not here.
-    pub fn missing(&self, wanted: &Recognition) -> Vec<ModelFile> {
-        let mut files = wanted.files();
+    /// Those of `files` that are not here.
+    pub fn missing(&self, mut files: Vec<ModelFile>) -> Vec<ModelFile> {
         files.retain(|file| !self.here.contains(file));
         files
     }
@@ -143,10 +144,10 @@ impl Recognizing {
         self.cast.known.iter().find(|known| known.id == id)
     }
 
-    /// The last look is over, and nothing else is about to start one.
-    pub fn settled(&self) -> bool {
-        self.failed.is_some()
-            || (self.download.is_none() && self.looking.is_none() && self.progress.is_some())
+    /// Nothing is downloading, and the last look for what is `wanted` is over.
+    pub fn settled(&self, wanted: &Recognition) -> bool {
+        let looked = self.progress.is_some() || !wanted.any();
+        self.failed.is_some() || (self.download.is_none() && self.looking.is_none() && looked)
     }
 
     /// The faces asked for have arrived.
@@ -297,8 +298,14 @@ impl App {
                 self.config.recognition.pets = on;
                 self.recognition_changed()
             }
+            Ask::Subjects(on) => {
+                self.config.select_subject = on;
+                let mut effects = vec![self.save()];
+                effects.extend(self.drop_download());
+                effects
+            }
             Ask::Download => {
-                let files = self.recognition.missing(&self.config.recognition);
+                let files = self.recognition.missing(self.config.models());
                 if files.is_empty() || self.recognition.download.is_some() {
                     return Vec::new();
                 }
@@ -315,6 +322,7 @@ impl App {
             Ask::DeleteData => {
                 self.config.recognition.people = None;
                 self.config.recognition.pets = false;
+                self.config.select_subject = false;
                 let mut effects = self.recognition_changed();
                 self.recognition.faces.clear();
                 effects.push(Effect::Recognize(Order::DeleteData));
@@ -470,15 +478,19 @@ impl App {
 
     fn recognition_changed(&mut self) -> Vec<Effect> {
         let mut effects = vec![self.save()];
-        self.recognition.failed = None;
-        if self.recognition.download.take().is_some() {
-            effects.push(Effect::Recognize(Order::CancelDownload));
-        }
+        effects.extend(self.drop_download());
         if !self.config.recognition.any() && self.people_page().is_some() {
             effects.extend(self.close_viewer());
         }
         effects.extend(self.look());
         effects
+    }
+
+    /// Ends the download under way, as other models are wanted now.
+    fn drop_download(&mut self) -> Option<Effect> {
+        self.recognition.failed = None;
+        let download = self.recognition.download.take();
+        download.map(|_| Effect::Recognize(Order::CancelDownload))
     }
 
     /// Looks at the photos of every folder that have not been looked at, when recognition is
@@ -487,7 +499,7 @@ impl App {
         let wanted = &self.config.recognition;
         let recognition = &mut self.recognition;
         recognition.again = false;
-        let ready = wanted.any() && recognition.missing(wanted).is_empty();
+        let ready = wanted.any() && recognition.missing(wanted.files()).is_empty();
         if !ready || self.config.roots.is_empty() {
             return self.stop_looking();
         }

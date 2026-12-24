@@ -1,6 +1,6 @@
 //! The one-up viewer: left rail, image stage, edit, info, or keywords panel, and filmstrip.
 
-use crema_core::{AreaKind, Asset, Flag, Format, MaskShape, Masks, Spots};
+use crema_core::{Asset, Flag, Format, MaskShape, Masks, Spots};
 use crema_pipeline::{BAND_CENTERS, curve_values};
 use iced::widget::text::Wrapping;
 use iced::widget::tooltip::Position;
@@ -616,24 +616,29 @@ impl App {
         let list = &viewer.history().current().masks.params.list;
         let selected = viewer.selected_mask();
         let room = editable && list.len() < Masks::MOST && viewer.source_size().is_some();
-        let add = Row::with_children(Kind::ALL.map(|kind| {
-            let busy = kind == Kind::Area(AreaKind::Sky) && viewer.mask.is_some_and(|m| m.finding);
+        let finding = viewer.mask.and_then(|tool| tool.finding).map(Kind::Area);
+        let add = |kind: Kind| {
+            let busy = finding == Some(kind);
+            let waits = finding.is_some() && matches!(kind, Kind::Area(_));
             let words = if busy {
                 "Looking…".to_owned()
             } else {
                 format!("+ {}", kind.title())
             };
             button(text(words).size(11).center())
-                .on_press_maybe((room && !busy).then_some(Message::Mask(MaskEdit::Add(kind))))
+                .on_press_maybe((room && !waits).then_some(Message::Mask(MaskEdit::Add(kind))))
                 .width(Fill)
                 .padding([5, 0])
                 .style(style::segment(false))
                 .into()
-        }))
-        .spacing(3);
-        let mut body = column![text("Masks").size(13), add]
-            .spacing(8)
-            .padding([4, 6]);
+        };
+        let mut body = column![
+            text("Masks").size(13),
+            Row::with_children(Kind::DRAWN.map(add)).spacing(3),
+            Row::with_children(Kind::FOUND.map(add)).spacing(3),
+        ]
+        .spacing(8)
+        .padding([4, 6]);
         if let Some(why) = blocked {
             body = body.push(text(why).size(11).color(style::PICK));
         }

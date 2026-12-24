@@ -2,7 +2,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::Instant;
 
 use crema_library::{
-    ActiveSource, Being, Dirs, People, PeopleModel, PhotoKeys, Sightings, Species, Subject,
+    ActiveSource, Being, Dirs, People, PeopleModel, PhotoKeys, SUBJECT, Sightings, Species, Subject,
 };
 use crema_vision::{Embedding, Kind, Rect, Sighting};
 
@@ -461,9 +461,7 @@ fn a_photo_the_models_must_see_reports_that_they_are_gone() {
     assert!(reason.contains("dfine"), "{reason}");
     assert!(!r.recognition().is_looking());
     assert!(
-        !r.recognition()
-            .missing(&r.h.app.config.recognition)
-            .is_empty(),
+        !r.recognition().missing(r.h.app.config.models()).is_empty(),
         "the settings offer the download"
     );
 }
@@ -490,15 +488,54 @@ fn deleting_the_data_turns_it_off_and_keeps_the_names() {
     fs::create_dir_all(r.dirs.models()).unwrap();
     let file = r.dirs.models().join(model.name);
     fs::write(&file, vec![0; model.bytes as usize]).unwrap();
-    let store = crema_library::ModelStore::new(r.dirs.models());
+    let store = ModelStore::new(r.dirs.models());
     assert_eq!(store.here(), [model]);
+    r.ask(Ask::Subjects(true));
 
     r.ask(Ask::DeleteData);
+    assert!(r.h.app.config.models().is_empty());
     assert!(!r.h.app.config.recognition.any());
     assert!(!r.dirs.sightings().exists());
     assert!(!file.exists());
     assert_eq!(r.saved_names(), ["Ana"]);
     assert!(!r.recognition().has_data());
+}
+
+#[test]
+fn selecting_subjects_downloads_its_own_model_and_looks_at_no_photo() {
+    let mut r = family();
+    r.h.send(Message::Recognize(Ask::Subjects(true)));
+    assert!(r.h.orders.is_empty(), "{:?}", r.h.orders);
+    assert!(r.h.saved.last().unwrap().select_subject);
+    r.h.send(Message::Recognize(Ask::Download));
+    let [Order::Download(files)] = r.h.orders.as_slice() else {
+        panic!("one download, not {:?}", r.h.orders);
+    };
+    assert_eq!(files, &[SUBJECT]);
+    let settled = |r: &Recognized| r.recognition().settled(&r.h.app.config.recognition);
+    assert!(!settled(&r), "it is still downloading");
+
+    r.h.orders.clear();
+    r.h.send(Message::Recognize(Ask::Subjects(false)));
+    assert!(matches!(r.h.orders.as_slice(), [Order::CancelDownload]));
+    assert_eq!(r.recognition().download, None);
+    assert!(settled(&r), "no look is waited for");
+}
+
+#[test]
+fn a_missing_subject_model_does_not_hold_recognition_back() {
+    let mut r = family();
+    r.h.send(Message::Recognize(Ask::Subjects(true)));
+    r.turn_on();
+    assert_eq!(r.recognition().cast.strangers.len(), 3);
+    let turn = r.recognition().progress;
+    r.ask(Ask::Subjects(false));
+    assert_eq!(
+        r.recognition().progress,
+        turn,
+        "nor does it start a new look"
+    );
+    assert_eq!(r.recognition().cast.strangers.len(), 3);
 }
 
 #[test]

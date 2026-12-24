@@ -29,7 +29,7 @@ Subject and sky
 
 - [x] A mask kind that holds a found part of the picture, stored so that it renders without what found it.
 - [x] Sky, with no model: found from color, smoothness, and place, and fitted to the edges in the picture.
-- [ ] Subject. Waits for the owner to choose a model. The mask kind can already hold one, and a build that cannot find subjects still shows those a later one stored.
+- [x] Subject, with BiRefNet_lite. The owner approved its download on 2026-12-24. It has a switch of its own in Settings, apart from recognition, and its map is stored like that of a sky.
 
 Release
 
@@ -58,15 +58,15 @@ Cleaning is the slow part and does not depend on the sliders, so it is done once
 
 ## Parked for the user
 
-Pushing. Publishing a release. Real high-ISO samples. A model for subject and sky.
+Pushing. Publishing a release. Real high-ISO samples.
 
 ## A model for the subject
 
-Finding a subject by color and place alone fails on ordinary photos, so it needs a model. The code that runs one depends on the names, sizes, and operators in the file, so it is written once the file is chosen and here.
+Finding a subject by color and place alone fails on ordinary photos, so it needs a model. The code that runs one depends on the names, sizes, and operators in the file, so it was written once the file was chosen and here.
 
 | Model | File | Size | License | Notes |
 | --- | --- | --- | --- | --- |
-| BiRefNet_lite | `model_fp16.onnx` from `onnx-community/BiRefNet_lite-ONNX` | 115 MB, or 224 MB in full precision | MIT | First choice. Takes 1024 by 1024. Newest and best at fine edges. Whether `rten` runs its operators shows only with the file |
+| BiRefNet_lite | `model_fp16.onnx` from `onnx-community/BiRefNet_lite-ONNX` | 115 MB, or 224 MB in full precision | MIT | First choice. Takes 1024 by 1024. Newest and best at fine edges. Chosen. `rten` runs it as published, in 8 GB and 5.6 s; `subject.rs` takes 2 GB and 3.1 s |
 | IS-Net general use | `isnet-general-use.onnx`, a conversion of the authors' weights | about 179 MB | Code Apache-2.0; no separate statement for the weights | Second choice, of plain convolutions that `rten` should run |
 | U2-Net small | `u2netp.onnx` | about 5 MB | Apache-2.0 | Takes 320 by 320, so its edges are rough. For a small download only |
 

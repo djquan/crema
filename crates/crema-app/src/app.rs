@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use crema_core::{
-    Area, Asset, AssetId, Direction, EditParams, Flag, KeywordPath, Query, Rating, RatingFilter,
-    SortKey, WhiteBalance,
+    Area, AreaKind, Asset, AssetId, Direction, EditParams, Flag, KeywordPath, Query, Rating,
+    RatingFilter, SortKey, WhiteBalance,
 };
 use crema_io::xmp::{EditsLock, SidecarChange};
 use crema_io::{FileStamp, LensCorrection};
@@ -556,10 +556,11 @@ pub enum Message {
     Crop(CropEdit),
     Mask(MaskEdit),
     Spot(SpotEdit),
-    /// What a search for the sky came to, `None` when the picture shows none.
-    SkyFound {
+    /// What a search for a part of the picture came to, `None` when it shows none.
+    AreaFound {
         session: u64,
-        sky: Option<Area>,
+        of: AreaKind,
+        found: Result<Option<Area>, String>,
     },
     AutoWhiteBalance,
     Auto,
@@ -747,8 +748,9 @@ pub enum Effect {
         source: Arc<Pyramid>,
         edits: Box<EditParams>,
     },
-    /// Look for the sky, for a mask of it.
-    FindSky {
+    /// Look for a part of the picture, for a mask of it.
+    FindArea {
+        of: AreaKind,
         session: u64,
         source: Arc<Pyramid>,
         edits: Box<EditParams>,
@@ -1603,7 +1605,7 @@ impl App {
             | Message::Crop(_)
             | Message::Mask(_)
             | Message::Spot(_)
-            | Message::SkyFound { .. }
+            | Message::AreaFound { .. }
             | Message::AutoWhiteBalance
             | Message::Auto
             | Message::AutoAdjusted { .. }

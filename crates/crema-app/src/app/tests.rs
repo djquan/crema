@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime};
 
 use crema_core::{AssetMeta, Flag, Rating, group_into_assets};
 use crema_io::{LensCorrection, xmp};
-use crema_library::{Config, JobPanicked, Journal, Kept, OpenedJournal, Root, Scanned};
+use crema_library::{Config, JobPanicked, Journal, Kept, ModelStore, OpenedJournal, Root, Scanned};
 use iced::keyboard::key::Named;
 
 use super::*;
@@ -37,7 +37,7 @@ struct Harness {
     next: Option<PathBuf>,
     renders: Vec<RenderJob>,
     auto: Vec<Effect>,
-    skies: Vec<Effect>,
+    searches: Vec<Effect>,
     /// The full-resolution parts the viewer asked for, each decoded at once.
     details: Vec<DetailAsk>,
     /// Pictures to take the noise out of wait here until a test does it.
@@ -191,7 +191,7 @@ impl Harness {
             next: None,
             renders: Vec::new(),
             auto: Vec::new(),
-            skies: Vec::new(),
+            searches: Vec::new(),
             details: Vec::new(),
             cleans: Vec::new(),
             hold: disk::HELD_PIXELS,
@@ -297,7 +297,7 @@ impl Harness {
                 }
                 Effect::Render(job) => self.renders.push(*job),
                 Effect::AutoAdjust { .. } => self.auto.push(effect),
-                Effect::FindSky { .. } => self.skies.push(effect),
+                Effect::FindArea { .. } => self.searches.push(effect),
                 Effect::Detail {
                     session,
                     path,
@@ -411,9 +411,10 @@ impl Harness {
         }
     }
 
-    fn find_skies(&mut self) {
-        for effect in std::mem::take(&mut self.skies) {
-            let Effect::FindSky {
+    fn find_areas(&mut self) {
+        for effect in std::mem::take(&mut self.searches) {
+            let Effect::FindArea {
+                of,
                 session,
                 source,
                 edits,
@@ -421,8 +422,9 @@ impl Harness {
             else {
                 unreachable!()
             };
-            let sky = disk::find_sky(&source, &edits);
-            self.send(Message::SkyFound { session, sky });
+            let models = ModelStore::new(PathBuf::from("no models"));
+            let found = disk::find_area(of, &models, &source, &edits);
+            self.send(Message::AreaFound { session, of, found });
         }
     }
 

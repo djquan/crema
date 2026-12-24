@@ -44,6 +44,8 @@ Spots are taken out in the same place, after the noise. `spot.rs` covers a disc 
 
 The sky of a mask is found once, when asked for, and stored in the sidecar as a map; a render only reads the map. `area.rs` floods down from the top of a small copy over smooth pixels that could be sky, learns the colors of what it reached and of what lies below, and floods again with those. The result is then fitted to the edges of a larger copy. It looks at the picture as the user turned and exposed it.
 
+The subject of a mask comes from BiRefNet, in `crema-vision`'s `subject.rs`, and takes the same way from there: shown upright, fitted to the edges, stored as a map. The model is loaded for one picture and dropped after. Its file spells out deformable convolutions as hundreds of steps with values of up to 784 MB each, so running it as published takes 8 GB and nearly twice the time. `subject.rs` runs it in parts and works out the eight largest itself, which gives the same map to within rounding. An ignored test there compares the two.
+
 ## Why decoding is defended so heavily
 
 Decoders run on files nobody checked, on threads the user is waiting on. Three layers keep a bad file from taking the app down:
@@ -73,6 +75,7 @@ Each kind of work has its own policy, because each has a different idea of what 
 | Recognition | One thread owns what was seen. It looks at photos on a third of the cores, saves as it goes, and stops for a newer order | `recognizer.rs`, `crema-library/src/recognition.rs` |
 | Album repair | One thread owns `album-keys.log`. It records what new members hold, then looks for the ones that are missing. A newer order cancels the look under way, but what the person decided is always written down | `relocator.rs`, `crema-library/src/relocate.rs`, `crema-library/src/keybook.rs` |
 | Sky for a mask | Background analysis of a proxy, about half a second; dropped when the mask tool or the picture closed since | `shell.rs`, `disk.rs`, `crema-pipeline/src/area.rs` |
+| Subject for a mask | The same, on up to 8 threads, about 5 seconds and 2 GB; loads the model for the one picture | `shell.rs`, `disk.rs`, `crema-vision/src/subject.rs`, `crema-pipeline/src/area.rs` |
 | Auto adjustment | Background analysis with bounded image statistics and trial renders; results apply only to the matching viewer session and request | `shell.rs`, `disk.rs`, `crema-pipeline/src/auto.rs` |
 | Export | A cancellable batch that publishes completed temps without replacing files, with exclusive streaming on filesystems without hard links | `crema-library/src/export.rs` |
 

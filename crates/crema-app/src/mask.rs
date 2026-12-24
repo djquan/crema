@@ -28,13 +28,10 @@ pub enum Kind {
 }
 
 impl Kind {
-    /// The kinds that can be added.
-    pub const ALL: [Kind; 4] = [
-        Kind::Linear,
-        Kind::Radial,
-        Kind::Brush,
-        Kind::Area(AreaKind::Sky),
-    ];
+    /// The kinds drawn by hand.
+    pub const DRAWN: [Kind; 3] = [Kind::Linear, Kind::Radial, Kind::Brush];
+    /// The kinds looked for in the picture.
+    pub const FOUND: [Kind; 2] = [Kind::Area(AreaKind::Subject), Kind::Area(AreaKind::Sky)];
 
     pub fn of(shape: &MaskShape) -> Kind {
         match shape {
@@ -67,7 +64,8 @@ impl Kind {
     }
 
     pub fn parse(name: &str) -> Option<Kind> {
-        Kind::ALL.into_iter().find(|kind| kind.name() == name)
+        let mut kinds = Kind::DRAWN.into_iter().chain(Kind::FOUND);
+        kinds.find(|kind| kind.name() == name)
     }
 }
 
@@ -123,8 +121,8 @@ impl Tip {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MaskSession {
     pub selected: Option<usize>,
-    /// The sky is being looked for, for a mask of it.
-    pub finding: bool,
+    /// What is being looked for, for a mask of it.
+    pub finding: Option<AreaKind>,
 }
 
 /// The place of `selected` once its list has gone from `before` to `after` by undo, redo, or

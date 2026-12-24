@@ -13,7 +13,7 @@ use crate::border::Border;
 use crate::export::NamePattern;
 use crate::presets::Presets;
 use crate::scan::Root;
-use crate::{Recognition, private_dir, stored_path};
+use crate::{ModelFile, Recognition, SUBJECT, private_dir, stored_path};
 
 /// Where Crema keeps its own files: `<config>/config.toml` and `<cache>/thumbs/`. Production
 /// uses the platform directories; tests pass their own.
@@ -159,6 +159,8 @@ pub struct Config {
     pub window: Option<WindowPlacement>,
     pub export: ExportDefaults,
     pub recognition: Recognition,
+    /// Whether masks offer the subject, which needs a model.
+    pub select_subject: bool,
     #[serde(skip_serializing_if = "Presets::is_empty")]
     pub presets: Presets,
     #[serde(flatten)]
@@ -182,9 +184,19 @@ impl Default for Config {
             window: None,
             export: ExportDefaults::default(),
             recognition: Recognition::default(),
+            select_subject: false,
             presets: Presets::default(),
             unknown: UnknownSettings::default(),
         }
+    }
+}
+
+impl Config {
+    /// The files of every model that is turned on.
+    pub fn models(&self) -> Vec<ModelFile> {
+        let mut files = self.recognition.files();
+        files.extend(self.select_subject.then_some(SUBJECT));
+        files
     }
 }
 

@@ -547,6 +547,33 @@ fn a_mask_no_picture_could_have_is_listed_and_drawn_around() {
 }
 
 #[test]
+fn the_subject_button_leads_to_the_switch_that_offers_its_download() {
+    let mut h = Harness::fixtures();
+    h.view("IMG_4002.JPG");
+    h.key("m");
+    let mut screen = Screen::new(h.app);
+    let drawn = ["+ Linear", "+ Radial", "+ Brush"].map(|kind| screen.find(kind).y);
+    let found = ["+ Subject", "+ Sky"].map(|kind| screen.find(kind).y);
+    assert!(drawn.iter().all(|y| *y == drawn[0]) && found[0] == found[1]);
+    assert!(found[0] > drawn[0], "found ones stand under the drawn ones");
+    screen.click("+ Subject");
+    assert_eq!(screen.app.dialog, Some(Dialog::Settings));
+    let words = screen.texts();
+    assert!(!words.iter().any(|w| w == "Download"), "{words:?}");
+    screen.send(Message::Recognize(Ask::Subjects(true)));
+    let words = screen.texts();
+    assert!(
+        words.iter().any(|w| w == "Needs 115 MB of models."),
+        "{words:?}"
+    );
+    assert!(
+        words.iter().any(|w| w.contains("BiRefNet lite, MIT")),
+        "{words:?}"
+    );
+    assert!(words.iter().any(|w| w == "Download"), "{words:?}");
+}
+
+#[test]
 fn the_mask_panel_says_what_is_off_or_unused() {
     let mask = masking::damaged().remove(0);
     let mut h = masking::stored(vec![mask; 300]);

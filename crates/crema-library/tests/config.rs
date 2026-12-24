@@ -26,6 +26,7 @@ fn dirs(base: &TempDir) -> Dirs {
 
 fn customized() -> Config {
     Config {
+        select_subject: true,
         organization: Default::default(),
         presets: Default::default(),
         roots: vec![
@@ -134,7 +135,7 @@ fn defaults_are_what_the_app_starts_with() {
     assert_eq!(config.export.after, AfterExport::Nothing);
     assert_eq!(config.last_folder, None);
     assert_eq!(config.window, None);
-    assert!(!config.recognition.any(), "recognition is asked for first");
+    assert!(config.models().is_empty(), "every model is asked for first");
     let folder = default_export_folder().expect("a home directory");
     assert!(
         folder.ends_with("Pictures/Crema Exports"),

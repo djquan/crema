@@ -29,7 +29,7 @@ pub use config::{
     AfterExport, Config, ConfigError, ConfigLease, Dirs, ExportDefaults, ExportKind, Loaded,
     MetadataPolicy, UnknownSettings, WindowPlacement, default_export_folder,
 };
-pub use crema_vision::Species;
+pub use crema_vision::{Cutter, Species};
 pub use culling::{Burst, Culler, Faces};
 pub use export::{
     ExportItem, ExportSettings, NameFields, NamePattern, PatternError, contained, develop,
@@ -37,15 +37,15 @@ pub use export::{
 };
 pub use journal::{Current, Journal, Kept, Note, OpenedJournal, Verdict, check_kept};
 pub use keybook::{Chosen, KeyBook, Membership};
-pub use models::{ModelError, ModelFile, ModelStore, PET_FILES, PeopleModel, Recognition};
+pub use models::{ModelError, ModelFile, ModelStore, PET_FILES, PeopleModel, Recognition, SUBJECT};
 pub use people::{Being, People, PeopleError, Person, PersonId, Spot};
 pub use pool::{
     JobPanicked, PoolResults, PriorityPool, Work, caught, panic_message, thumb_workers,
 };
 pub use presets::{Preset, PresetError, PresetSections, Presets};
 pub use recognition::{
-    Cast, EyesError, Index, Known, Progress, Stranger, cut_out, look_through, open_eyes, photos,
-    unseen,
+    Cast, EyesError, Index, Known, Progress, Stranger, cut_out, look_through, open_cutter,
+    open_eyes, photos, unseen,
 };
 pub use relocate::{Bounds, LARGEST_HASHED, Left, Repair, Report, Request, Searched, look};
 pub use scan::{

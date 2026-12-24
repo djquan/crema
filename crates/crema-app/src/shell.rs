@@ -122,6 +122,7 @@ pub struct Shell {
     journaler: Journaler,
     config_writer: Option<LatestWriter<Config>>,
     recognizer: Recognizer,
+    models: ModelStore,
     culler: culler::Cull,
     relocator: Relocator,
     window: Option<window::Id>,
@@ -214,9 +215,10 @@ impl Shell {
         });
 
         let (mut app, effects) = App::new(config, options.open, options.window);
+        let models = ModelStore::new(options.dirs.models());
         app.recognition = Recognizing::new(
             People::load(&options.dirs.people_file()).map_err(|e| e.to_string()),
-            ModelStore::new(options.dirs.models()).here(),
+            models.here(),
         );
         if let Some(notice) = options.notice {
             app.tell(Severity::Error, notice);
@@ -232,6 +234,7 @@ impl Shell {
             journaler,
             config_writer,
             recognizer,
+            models,
             culler,
             relocator,
             window: None,
@@ -574,17 +577,20 @@ impl Shell {
                     result,
                 }))
             }),
-            Effect::FindSky {
+            Effect::FindArea {
+                of,
                 session,
                 source,
                 edits,
-            } => background("finding the sky", move || {
-                let find = || disk::find_sky(&source, &edits);
-                Some(Event::App(Message::SkyFound {
-                    session,
-                    sky: panic::catch_unwind(AssertUnwindSafe(find)).unwrap_or(None),
-                }))
-            }),
+            } => {
+                let models = self.models.clone();
+                background("finding a part of the picture", move || {
+                    let find = || disk::find_area(of, &models, &source, &edits);
+                    let found = panic::catch_unwind(AssertUnwindSafe(find))
+                        .unwrap_or_else(|_| Err("image analysis failed".to_string()));
+                    Some(Event::App(Message::AreaFound { session, of, found }))
+                })
+            }
             Effect::SampleWhite {
                 session,
                 source,

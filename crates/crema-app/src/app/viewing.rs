@@ -244,7 +244,7 @@ impl App {
             }
             Message::Crop(edit) => self.update_crop(edit),
             Message::Mask(edit) => self.update_mask(edit),
-            Message::SkyFound { session, sky } => self.sky_found(session, sky),
+            Message::AreaFound { session, of, found } => self.area_found(session, of, found),
             Message::Spot(edit) => self.update_spot(edit),
             Message::AutoWhiteBalance => self.sample_white(None),
             Message::Auto => self.auto_adjust(),

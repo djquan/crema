@@ -38,7 +38,7 @@ pub enum Step {
     People(String, String),
     /// Writes everyone named, everyone not, and the animals, with how many photos each is in.
     PeopleDump(PathBuf),
-    /// Waits until every photo has been looked at.
+    /// Waits until a download has ended and every photo has been looked at.
     WaitRecognize,
     /// Waits until the faces on the People page have arrived.
     WaitFaces,
@@ -439,7 +439,7 @@ fn parse_step(word: &str) -> Result<Step, String> {
     })
 }
 
-/// `open`, `close`, `add=linear`, `add=radial`, `add=brush`, `add=sky`, `show=on`, `show=off`, or
+/// `open`, `close`, `add=linear`, `add=radial`, `add=brush`, `add=subject`, `add=sky`, `show=on`, `show=off`, or
 /// `select`, `toggle`, `invert`, or `remove` with a mask's number from 0.
 fn mask_edit(word: &str, arg: &str) -> Result<MaskEdit, String> {
     let bad = || format!("{word}: unknown mask step");
@@ -751,7 +751,7 @@ impl Script {
             Step::WaitExport => app
                 .export_sheet()
                 .is_some_and(|s| matches!(s.phase, Phase::Finished { .. })),
-            Step::WaitRecognize => app.recognition.settled(),
+            Step::WaitRecognize => app.recognition.settled(&app.config.recognition),
             Step::WaitFaces => app.recognition.faces_settled(),
             Step::WaitBursts => app.bursts_settled(),
             Step::WaitRelocate => app.relocation.settled(),
@@ -1513,6 +1513,8 @@ fn people_step(app: &App, command: &str, arg: &str) -> Vec<Op> {
             "people=off" => vec![Ask::People(None)],
             "pets=on" => vec![Ask::Pets(true)],
             "pets=off" => vec![Ask::Pets(false)],
+            "subjects=on" => vec![Ask::Subjects(true)],
+            "subjects=off" => vec![Ask::Subjects(false)],
             "download" => vec![Ask::Download],
             "delete" => vec![Ask::DeleteData],
             _ => return vec![Op::Fail(format!("unknown recognize:{arg}"))],

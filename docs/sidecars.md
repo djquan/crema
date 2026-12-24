@@ -53,7 +53,7 @@ none = [0.5, 0.45]
 exposure_ev = -0.7
 ```
 
-The mask of a sky holds a map of it, so showing it needs nothing that found it:
+The mask of a sky or a subject holds a map of it, so showing it needs nothing that found it. `of` is `"sky"` or `"subject"`:
 
 ```toml
 [masks.params.list.shape.area]

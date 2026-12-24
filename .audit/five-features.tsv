@@ -31,3 +31,7 @@ ts	phase	decision	why	evidence	result
 2026-12-24T05:06	review 2	A preset with any unknown key, at any level, is kept and not applied	It was applied without the setting this version did not know	presets test with 3 new unreadable kinds	fixed
 2026-12-24T05:06	review 2	Tests for overcast, turned, and dark skies, edge fitting, two searches at once, presets without private photos	Planted faults survived there	8 of 8 planted faults caught	fixed
 2026-12-24T05:06	review 2	A full-size part that cannot be read is asked for once per zoom	The viewer asked again without end	test a_full_size_part_that_cannot_be_read	fixed
+2026-12-24T05:20	subject	Ran the model as published before building on it, then worked out its eight largest deformable convolutions here	It took 8 GB, too much for many computers; one layer kind held nearly all of it	7.9 GB to 2.0 GB, 5.6 s to 3.1 s on 8 threads; the map differs by at most 0.000005	kept
+2026-12-24T05:20	subject	Compared every replaced layer with the model's own, not only the final map	The final map looked right while the two one-point layers were wrong at the picture's edges	worst layer 0.97 off before the fix, 0.00015 after	fixed
+2026-12-24T05:20	subject	Fit the answer to the picture's edges, as for a sky, within 4 pixels	A drawn leaf with a known edge, answered at 512 by 512	mean error 0.0024 as given, 0.0007 fitted	kept
+2026-12-24T05:20	subject	A switch apart from recognition, off until asked for	Turning it on must not start a look at every photo	tests selecting_subjects_*, a_missing_subject_model_*	kept

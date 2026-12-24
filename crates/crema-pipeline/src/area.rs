@@ -1,4 +1,5 @@
-//! Finding the sky in a picture.
+//! Finding the sky or the subject of a picture. A model finds the subject; this shows it the
+//! picture and fits its answer. The sky is found here:
 //!
 //! ```text
 //!   top rows --flood over smooth pixels--> a first guess
@@ -14,10 +15,17 @@ use std::collections::VecDeque;
 
 use crema_core::{Area, AreaKind, EditParams, LinearImage, Rotation};
 
-use crate::{OutputSpec, render};
+use crate::{OutputSpec, RenderOutput, render};
 
 /// The long side of the maps made here.
 const MAP_SIDE: u32 = 1024;
+/// The long side of a subject's map. Hair and fur are finer than the edge of a sky.
+const SUBJECT_SIDE: u32 = 1536;
+/// How far a subject's edge may move onto one of the picture. The model puts it within a pixel
+/// or two of its own map.
+const SUBJECT_RADIUS: usize = 4;
+/// The least share of the picture that is worth calling its subject.
+const LEAST_SUBJECT: f64 = 0.001;
 /// The long side the sky is looked for at. Clouds and leaves are small there.
 const LOOK_SIDE: u32 = 256;
 /// The least share of the picture that is worth calling a sky.
@@ -34,7 +42,10 @@ struct Look {
 
 impl Look {
     fn new(picture: &LinearImage, edits: &EditParams, side: u32) -> Look {
-        let shown = render(picture, edits, OutputSpec::LongEdge(side));
+        Look::of(&render(picture, edits, OutputSpec::LongEdge(side)))
+    }
+
+    fn of(shown: &RenderOutput) -> Look {
         let pixels = shown.rgba8.as_chunks::<4>().0.iter().map(|p| {
             let [r, g, b] = [p[0], p[1], p[2]].map(|v| f32::from(v) / 255.0);
             let y = 0.299 * r + 0.587 * g + 0.114 * b;
@@ -173,33 +184,95 @@ fn turned<T: Copy>(from: &[T], w: usize, h: usize, rotation: Rotation) -> (Vec<T
     (turned.collect(), tw, th)
 }
 
+/// The edits of `edits` that decide how a picture is looked at, apart from how it is turned.
+fn shown(edits: &EditParams) -> EditParams {
+    EditParams {
+        white_balance: edits.white_balance.clone(),
+        tone: edits.tone.clone(),
+        ..EditParams::default()
+    }
+}
+
+/// How `edits` turn a picture, and the turn that undoes it.
+fn turns(edits: &EditParams) -> (Rotation, Rotation) {
+    match edits.geometry.params.rotation {
+        _ if !edits.geometry.enabled => (Rotation::Deg0, Rotation::Deg0),
+        Rotation::Deg0 => (Rotation::Deg0, Rotation::Deg0),
+        Rotation::Deg90 => (Rotation::Deg90, Rotation::Deg270),
+        Rotation::Deg180 => (Rotation::Deg180, Rotation::Deg180),
+        Rotation::Deg270 => (Rotation::Deg270, Rotation::Deg90),
+    }
+}
+
 /// The sky of `picture` as `edits` turn and expose it, or `None` when it shows none that
 /// reaches its top. A plain bright wall can pass for one.
 pub fn find_sky(picture: &LinearImage, edits: &EditParams) -> Option<Area> {
     if picture.width == 0 || picture.height == 0 {
         return None;
     }
-    let seen = EditParams {
-        white_balance: edits.white_balance.clone(),
-        tone: edits.tone.clone(),
-        ..EditParams::default()
-    };
-    let (up, back) = match edits.geometry.params.rotation {
-        _ if !edits.geometry.enabled => (Rotation::Deg0, Rotation::Deg0),
-        Rotation::Deg0 => (Rotation::Deg0, Rotation::Deg0),
-        Rotation::Deg90 => (Rotation::Deg90, Rotation::Deg270),
-        Rotation::Deg180 => (Rotation::Deg180, Rotation::Deg180),
-        Rotation::Deg270 => (Rotation::Deg270, Rotation::Deg90),
-    };
+    let seen = shown(edits);
+    let (up, back) = turns(edits);
     let look = Look::new(picture, &seen, LOOK_SIDE).turned(up);
     let sky = sky_of(&look)?;
     let (sky, w, h) = turned(&sky, look.width, look.height, back);
-    fitted(
-        AreaKind::Sky,
-        &Look::new(picture, &seen, MAP_SIDE),
-        &sky,
+    let rough: Vec<f32> = sky.iter().map(|&on| f32::from(u8::from(on))).collect();
+    let guide = Look::new(picture, &seen, MAP_SIDE);
+    let radius = (guide.width.max(guide.height) / 85).max(2);
+    fitted(AreaKind::Sky, &guide, &rough, (w, h), radius)
+}
+
+/// A picture as its display shows it.
+pub struct Shown {
+    pub width: u32,
+    pub height: u32,
+    pub rgb: Vec<u8>,
+}
+
+/// A map of how much each place belongs to something, 0 to 1, as rows from the top.
+pub struct Found {
+    pub width: usize,
+    pub height: usize,
+    pub share: Vec<f32>,
+}
+
+/// What `picture` is of as `edits` turn and expose it, or `None` when nothing stands out.
+/// `cut` finds it in the picture as shown, upright, and its map may have any size.
+pub fn find_subject<E>(
+    picture: &LinearImage,
+    edits: &EditParams,
+    cut: impl FnOnce(Shown) -> Result<Found, E>,
+) -> Result<Option<Area>, E> {
+    if picture.width == 0 || picture.height == 0 {
+        return Ok(None);
+    }
+    let seen = shown(edits);
+    let (up, back) = turns(edits);
+    let shown = render(picture, &seen, OutputSpec::LongEdge(SUBJECT_SIDE));
+    let guide = Look::of(&shown);
+    let (rgb, width, height) = turned(
+        shown.rgba8.as_chunks::<4>().0,
+        guide.width,
+        guide.height,
+        up,
+    );
+    let rgb = rgb.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+    let found = cut(Shown {
+        width: width as u32,
+        height: height as u32,
+        rgb,
+    })?;
+    let held: f32 = found.share.iter().sum();
+    if f64::from(held) < LEAST_SUBJECT * found.share.len() as f64 {
+        return Ok(None);
+    }
+    let (share, w, h) = turned(&found.share, found.width, found.height, back);
+    Ok(fitted(
+        AreaKind::Subject,
+        &guide,
+        &share,
         (w, h),
-    )
+        SUBJECT_RADIUS,
+    ))
 }
 
 /// Which pixels are sky.
@@ -262,14 +335,18 @@ fn sky_of(look: &Look) -> Option<Vec<bool>> {
     sure.then_some(sky)
 }
 
-/// The area that `rough`, `w` by `h`, marks, with its edges moved onto those of the picture.
-/// This is the guided filter of He, Sun, and Tang: around every pixel the map is taken to
-/// follow the picture's color in a straight line.
-fn fitted(of: AreaKind, guide: &Look, rough: &[bool], (w, h): (usize, usize)) -> Option<Area> {
-    let rough: Vec<f32> = rough.iter().map(|&on| f32::from(u8::from(on))).collect();
+/// The area that `rough`, `w` by `h`, marks, with its edges moved onto those of the picture
+/// that are within `radius` pixels of `guide`. This is the guided filter of He, Sun, and Tang:
+/// around every pixel the map is taken to follow the picture's color in a straight line.
+fn fitted(
+    of: AreaKind,
+    guide: &Look,
+    rough: &[f32],
+    (w, h): (usize, usize),
+    radius: usize,
+) -> Option<Area> {
     let (gw, gh) = (guide.width, guide.height);
-    let rough = enlarged(&rough, (w, h), (gw, gh));
-    let radius = (gw.max(gh) / 85).max(2);
+    let rough = enlarged(rough, (w, h), (gw, gh));
     let alpha: Vec<u8> = follow(guide, &rough, radius, 2e-4)
         .iter()
         .map(|v| (((v - 0.15) / 0.7).clamp(0.0, 1.0) * 255.0).round() as u8)

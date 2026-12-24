@@ -13,6 +13,7 @@ use crate::keymap::Scope;
 use crate::mask::Screen;
 use crate::mask::{self, Grip, Kind, Tip};
 use crate::panel::{Knob, MaskPart};
+use crate::recognizer::{Heard, Order};
 use crate::viewer::{Pointer, Quality, RenderJob};
 
 const RAW: &str = "P8020007.ORF";
@@ -158,11 +159,11 @@ fn the_sky_becomes_a_mask_that_is_one_step_to_undo_and_is_there_again_later() {
     assert!(masks(&h).is_empty());
     add(&mut h, SKY);
     assert_eq!(
-        h.skies.len(),
+        h.searches.len(),
         1,
         "a second click while it looks asks for nothing"
     );
-    h.find_skies();
+    h.find_areas();
     let found = masks(&h);
     let MaskShape::Area(sky) = &found[0].shape else {
         panic!("{:?} is no area", found[0].shape);
@@ -187,14 +188,14 @@ fn a_sky_found_after_the_tool_or_the_picture_closed_is_dropped() {
     let mut h = opened(JPEG);
     add(&mut h, SKY);
     h.key("Escape");
-    h.find_skies();
+    h.find_areas();
     assert!(masks(&h).is_empty());
 
     h.key("m");
     add(&mut h, SKY);
     h.send(Message::FilmPressed(h.id(RAW)));
     h.key("m");
-    h.find_skies();
+    h.find_areas();
     assert!(masks(&h).is_empty());
     assert!(h.meta(JPEG).edits.masks.params.list.is_empty());
 }
@@ -207,14 +208,14 @@ fn the_sky_of_the_picture_left_does_not_land_on_the_one_looked_at_next() {
     h.load();
     h.key("m");
     add(&mut h, SKY);
-    let own = h.skies.pop().unwrap();
-    assert_eq!(h.skies.len(), 1);
-    h.find_skies();
+    let own = h.searches.pop().unwrap();
+    assert_eq!(h.searches.len(), 1);
+    h.find_areas();
     assert!(masks(&h).is_empty(), "that was the sky of the other one");
     assert!(!h.app.settled(), "its own is still looked for");
-    h.skies.push(own);
-    h.find_skies();
-    assert!(h.app.viewer().unwrap().mask.unwrap().finding.eq(&false));
+    h.searches.push(own);
+    h.find_areas();
+    assert!(h.app.viewer().unwrap().mask.unwrap().finding.is_none());
 }
 
 #[test]
@@ -225,7 +226,7 @@ fn a_mask_added_while_the_sky_is_looked_for_stays_beside_it() {
     h.send(Message::Pointer(Pointer::Pressed(200.0, 200.0)));
     h.send(Message::Pointer(Pointer::Moved(260.0, 200.0)));
     h.send(Message::Before(true));
-    h.find_skies();
+    h.find_areas();
     let kinds: Vec<Kind> = masks(&h).iter().map(|m| Kind::of(&m.shape)).collect();
     assert_eq!(kinds, [Kind::Brush, SKY]);
     let MaskShape::Brush(brush) = &masks(&h)[0].shape else {
@@ -245,12 +246,102 @@ fn a_picture_without_a_sky_says_so_and_changes_nothing() {
     h.view("wood.png");
     h.key("m");
     add(&mut h, SKY);
-    h.find_skies();
+    h.find_areas();
     assert!(masks(&h).is_empty() && h.writes.is_empty());
     let words = h.app.notice_words().unwrap();
     assert!(words.contains("No daytime sky was found"), "{words}");
     add(&mut h, SKY);
-    assert_eq!(h.skies.len(), 1, "it can be asked again");
+    assert_eq!(h.searches.len(), 1, "it can be asked again");
+}
+
+const SUBJECT: Kind = Kind::Area(AreaKind::Subject);
+
+/// The mask tool on the JPEG, with the model for subjects turned on and taken for being here.
+fn with_subjects() -> Harness {
+    let mut h = opened(JPEG);
+    h.send(Message::Recognize(Ask::Subjects(true)));
+    h.send(Message::Heard(Heard::Models(vec![crema_library::SUBJECT])));
+    h
+}
+
+fn answer(h: &mut Harness, found: Result<Option<Area>, String>) {
+    let session = h.viewer().session;
+    h.searches.clear();
+    h.send(Message::AreaFound {
+        session,
+        of: AreaKind::Subject,
+        found,
+    });
+}
+
+#[test]
+fn asking_for_the_subject_without_its_model_opens_the_settings() {
+    let mut h = opened(JPEG);
+    add(&mut h, SUBJECT);
+    assert_eq!(h.app.dialog, Some(Dialog::Settings));
+    assert!(h.searches.is_empty() && masks(&h).is_empty());
+    assert!(!h.app.config.select_subject, "only the user turns it on");
+    h.key("Escape");
+    assert_eq!(h.app.scope(), Scope::Mask, "the tool is still open");
+
+    h.send(Message::Recognize(Ask::Subjects(true)));
+    add(&mut h, SUBJECT);
+    assert_eq!(h.app.dialog, Some(Dialog::Settings), "not downloaded yet");
+    h.key("Escape");
+    h.send(Message::Heard(Heard::Models(vec![crema_library::SUBJECT])));
+    add(&mut h, SUBJECT);
+    assert_eq!(h.app.dialog, None);
+    assert_eq!(h.searches.len(), 1);
+}
+
+#[test]
+fn the_subject_becomes_a_mask_that_is_saved_and_one_step_to_undo() {
+    let mut h = with_subjects();
+    add(&mut h, SUBJECT);
+    assert!(!h.app.settled(), "the search is part of what is under way");
+    add(&mut h, SUBJECT);
+    add(&mut h, SKY);
+    assert_eq!(h.searches.len(), 1, "one search at a time");
+    let area = Area::new(AreaKind::Subject, 2, 2, &[0, 80, 160, 255]).unwrap();
+    answer(&mut h, Ok(Some(area.clone())));
+    assert_eq!(masks(&h)[0].shape, MaskShape::Area(area));
+    assert_eq!(Kind::of(&masks(&h)[0].shape).title(), "Subject");
+    let added = masks(&h);
+    h.flush_writes();
+    let saved = xmp::read(h.app.library.asset(h.id(JPEG)).unwrap()).unwrap();
+    assert_eq!(saved.edits.unwrap().masks.params.list, added);
+    h.key("cmd+z");
+    assert!(masks(&h).is_empty());
+}
+
+#[test]
+fn a_picture_of_nothing_says_so_and_changes_nothing() {
+    let mut h = with_subjects();
+    add(&mut h, SUBJECT);
+    answer(&mut h, Ok(None));
+    assert!(masks(&h).is_empty() && h.writes.is_empty());
+    let words = h.app.notice_words().unwrap();
+    assert!(
+        words.contains("Nothing in this picture stands out"),
+        "{words}"
+    );
+    add(&mut h, SUBJECT);
+    assert_eq!(h.searches.len(), 1, "it can be asked again");
+}
+
+#[test]
+fn a_model_that_is_gone_after_all_says_why_and_is_looked_for_again() {
+    let mut h = with_subjects();
+    add(&mut h, SUBJECT);
+    h.orders.clear();
+    h.find_areas();
+    assert!(masks(&h).is_empty());
+    let words = h.app.notice_words().unwrap();
+    assert!(words.contains("The subject was not looked for"), "{words}");
+    assert!(matches!(h.orders.as_slice(), [Order::CheckModels]));
+    h.send(Message::Heard(Heard::Models(Vec::new())));
+    add(&mut h, SUBJECT);
+    assert_eq!(h.app.dialog, Some(Dialog::Settings));
 }
 
 #[test]

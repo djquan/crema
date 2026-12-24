@@ -54,7 +54,10 @@ impl App {
         if !self.config.recognition.any() {
             return None;
         }
-        if !recognition.missing(&self.config.recognition).is_empty() {
+        if !recognition
+            .missing(self.config.recognition.files())
+            .is_empty()
+        {
             return Some("The models are not downloaded yet.".into());
         }
         let looking = recognition.is_looking();
@@ -129,18 +132,37 @@ impl App {
                 .padding(iced::Padding::default().left(24)),
             );
         }
+        let mut subjects = column![
+            checkbox(self.config.select_subject)
+                .label("Select the subject for a mask")
+                .on_toggle(move |on| ask(Ask::Subjects(on)))
+                .size(14)
+                .text_size(13)
+        ]
+        .spacing(8);
+        if self.config.select_subject {
+            subjects = subjects.push(
+                container(note(
+                    "Click + Subject in Masks. It takes a few seconds and up to 2 GB of memory.",
+                ))
+                .padding(iced::Padding::default().left(24)),
+            );
+        }
         let mut card = column![
             text("Settings").size(15),
             note(
-                "Crema can find who is in your photos. It runs on this computer, and your photos \
-                 never leave it. Only the models are downloaded, from huggingface.co."
+                "Crema can find who is in your photos, and cut out what a photo is of. It runs on \
+                 this computer, and your photos never leave it. Only the models are downloaded, \
+                 from huggingface.co."
             ),
             people,
             pets,
+            subjects,
         ]
         .spacing(16);
 
-        let missing = recognition.missing(wanted);
+        let models = self.config.models();
+        let missing = recognition.missing(models.clone());
         if recognition.download.is_none() && !missing.is_empty() {
             card = card.push(
                 row![
@@ -174,8 +196,8 @@ impl App {
             }
             card = card.push(failed);
         }
-        if wanted.any() {
-            let credits: Vec<&str> = wanted.files().iter().map(|file| file.credit).collect();
+        if !models.is_empty() {
+            let credits: Vec<&str> = models.iter().map(|file| file.credit).collect();
             card = card.push(
                 text(format!("Models: {}.", credits.join("; ")))
                     .size(11)

@@ -7,13 +7,16 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 use std::{fs, iter, thread};
 
-use crema_core::{Area, Asset, AssetId, EditParams, Flag, LinearImage, WhiteBalance};
+use crema_core::{Area, AreaKind, Asset, AssetId, EditParams, Flag, LinearImage, WhiteBalance};
 use crema_io::{
     Extent, FileStamp, LensCorrection, Parts, Region, decode_lens, embedded_preview, read_exif, xmp,
 };
-use crema_library::{DirBatch, ThumbError, Thumbnail, image_orientation, scan_photos};
+use crema_library::{
+    Cutter, DirBatch, ModelStore, ThumbError, Thumbnail, image_orientation, open_cutter,
+    scan_photos,
+};
 use crema_pipeline::{
-    AutoAdjustments, OutputSpec, Pyramid, Window, auto_white_balance, frame_size,
+    AutoAdjustments, Found, OutputSpec, Pyramid, Window, auto_white_balance, frame_size,
     neutral_white_balance, orient, render_linear,
 };
 use iced::widget::image::Handle;
@@ -230,16 +233,39 @@ pub fn auto_adjust(source: &Pyramid, edits: &EditParams) -> Option<AutoAdjustmen
     crema_pipeline::auto_adjust(proxy, edits)
 }
 
-/// The sky of the picture as `edits` turn and expose it.
-pub fn find_sky(source: &Pyramid, edits: &EditParams) -> Option<Area> {
+/// The sky or the subject of the picture as `edits` turn and expose it.
+pub fn find_area(
+    of: AreaKind,
+    models: &ModelStore,
+    source: &Pyramid,
+    edits: &EditParams,
+) -> Result<Option<Area>, String> {
+    let side = match of {
+        AreaKind::Sky => 1024,
+        AreaKind::Subject => 1536,
+    };
     let top = source.top();
     let (width, height) = frame_size(
         top.width,
         top.height,
         &EditParams::default(),
-        OutputSpec::LongEdge(1024),
+        OutputSpec::LongEdge(side),
     );
-    crema_pipeline::find_sky(source.covering(width, height), edits)
+    let picture = source.covering(width, height);
+    match of {
+        AreaKind::Sky => Ok(crema_pipeline::find_sky(picture, edits)),
+        AreaKind::Subject => crema_pipeline::find_subject(picture, edits, |shown| {
+            let shown = RgbImage::from_raw(shown.width, shown.height, shown.rgb)
+                .ok_or("the picture has no pixels")?;
+            let cores = thread::available_parallelism().map_or(1, usize::from);
+            let cutter = open_cutter(models, (cores / 2).clamp(1, 8)).map_err(|e| e.to_string())?;
+            Ok(Found {
+                width: Cutter::SIDE as usize,
+                height: Cutter::SIDE as usize,
+                share: cutter.cut(&shown).map_err(|e| e.to_string())?,
+            })
+        }),
+    }
 }
 
 /// The White Balance that makes the neighbourhood of `point` (a fraction of the frame
@@ -504,13 +530,15 @@ mod tests {
         let image = LinearImage::new(300, 200, pixels.collect()).unwrap();
         let source = Pyramid::build(image);
         let mut edits = EditParams::default();
-        assert_eq!(find_sky(&source, &edits), None);
+        let models = ModelStore::new(PathBuf::from("no models"));
+        let sky = |edits: &EditParams| find_area(AreaKind::Sky, &models, &source, edits).unwrap();
+        assert_eq!(sky(&edits), None);
         edits.tone.enabled = true;
         edits.tone.params.exposure_ev = 5.0;
-        assert_eq!(find_sky(&source, &edits), None);
+        assert_eq!(sky(&edits), None);
         edits.geometry.enabled = true;
         edits.geometry.params.rotation = Rotation::Deg90;
-        let alpha = find_sky(&source, &edits).unwrap().alpha().unwrap();
+        let alpha = sky(&edits).unwrap().alpha().unwrap();
         let share = alpha.iter().filter(|a| **a > 127).count() as f64 / alpha.len() as f64;
         assert!((share - 0.3).abs() < 0.02, "{share}");
     }
