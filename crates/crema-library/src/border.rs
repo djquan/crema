@@ -148,23 +148,27 @@ pub fn add_border(image: Rgb16Image, border: Border) -> Option<Rgb16Image> {
     if samples.checked_mul(2)? > crate::export::MAX_OUTPUT_BYTES {
         return None;
     }
-    let thickness = border.width.pixels(image.width().max(image.height())) as usize;
-    let out_width = w as usize;
-    let full_row: Vec<u16> = border.color.to_rgb16().repeat(out_width);
+    let thickness = (w as usize - width) / 2;
+    let full_row = border.color.to_rgb16().repeat(w as usize);
     let side = &full_row[..thickness * 3];
-    let mut samples = Vec::with_capacity(samples);
-    for _ in 0..thickness {
-        samples.extend_from_slice(&full_row);
+    let mut framed = image.into_samples();
+    framed.try_reserve_exact(samples - framed.len()).ok()?;
+    framed.resize(samples, 0);
+
+    // Each row moves right and down. Moving the last row first keeps unread rows intact.
+    for y in (0..h as usize).rev() {
+        let start = y * full_row.len();
+        let end = start + full_row.len();
+        if y < thickness || y >= h as usize - thickness {
+            framed[start..end].copy_from_slice(&full_row);
+        } else {
+            let src = (y - thickness) * width * 3;
+            framed.copy_within(src..src + width * 3, start + side.len());
+            framed[start..start + side.len()].copy_from_slice(side);
+            framed[end - side.len()..end].copy_from_slice(side);
+        }
     }
-    for row in image.samples().chunks_exact((width * 3).max(1)) {
-        samples.extend_from_slice(side);
-        samples.extend_from_slice(row);
-        samples.extend_from_slice(side);
-    }
-    for _ in 0..thickness {
-        samples.extend_from_slice(&full_row);
-    }
-    Rgb16Image::new(w, h, samples)
+    Rgb16Image::new(w, h, framed)
 }
 
 #[cfg(test)]
@@ -219,18 +223,30 @@ mod tests {
 
     #[test]
     fn the_edges_are_the_color_and_the_inside_is_the_image_untouched() {
-        let (w, h) = (40, 25);
+        for (w, h, permille) in [
+            (40, 25, 100),
+            (1, 1, 5),
+            (1, 300, 100),
+            (299, 1, 100),
+            (33, 127, 5),
+            (193, 112, 15),
+        ] {
+            check_pixels(w, h, permille);
+        }
+    }
+
+    fn check_pixels(w: u32, h: u32, permille: u16) {
         let image = numbered(w, h);
         let color = Srgb8([18, 52, 86]);
         let out = add_border(
             image.clone(),
             Border {
-                width: width(100),
+                width: width(permille),
                 color,
             },
         )
         .unwrap();
-        let t = 4;
+        let t = width(permille).pixels(w.max(h));
         assert_eq!((out.width(), out.height()), (w + 2 * t, h + 2 * t));
         let fill = [18 * 257, 52 * 257, 86 * 257];
         for y in 0..out.height() {
@@ -243,6 +259,18 @@ mod tests {
                 };
                 assert_eq!(pixel(&out, x, y), expected, "({x}, {y})");
             }
+        }
+    }
+
+    #[test]
+    fn framing_a_thin_strip_cannot_exceed_the_export_budget() {
+        let border = Border {
+            width: BorderWidth::MAX,
+            color: Srgb8::WHITE,
+        };
+        for (w, h) in [(50_000, 1), (1, 50_000)] {
+            let strip = Rgb16Image::new(w, h, vec![0; 150_000]).unwrap();
+            assert!(add_border(strip, border).is_none());
         }
     }
 

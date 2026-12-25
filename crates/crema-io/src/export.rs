@@ -57,6 +57,10 @@ impl Rgb16Image {
         &self.samples
     }
 
+    pub fn into_samples(self) -> Vec<u16> {
+        self.samples
+    }
+
     fn to_rgb8(&self) -> Vec<u8> {
         self.samples
             .iter()
