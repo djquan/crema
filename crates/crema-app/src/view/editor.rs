@@ -152,7 +152,9 @@ impl App {
             },
             (None, None, None) => Tool::Pan { zoomed },
         };
-        let tool = spots.as_ref().map_or(tool, |s| Tool::Spots(s.grips()));
+        let tool = spots
+            .as_ref()
+            .map_or(tool, |s| Tool::Spots(s.grips().collect()));
         let stage = canvas(Stage {
             image: image.map(|(f, rect)| (&f.image, rect)),
             tool,

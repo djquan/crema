@@ -302,16 +302,15 @@ pub struct SpotOverlay {
 
 impl SpotOverlay {
     /// Every circle a press grabs: its middle and how far from it.
-    pub fn grips(&self) -> Vec<(Point, f32)> {
-        let held = self.circles.iter().flat_map(|(c, selected)| {
+    pub fn grips(&self) -> impl Iterator<Item = (Point, f32)> {
+        self.circles.iter().flat_map(|(c, selected)| {
             let source = c.source.filter(|_| *selected);
             let reach = c.reach();
             [Some(c.place), source]
                 .into_iter()
                 .flatten()
                 .map(move |(x, y)| (Point::new(x, y), reach))
-        });
-        held.collect()
+        })
     }
 
     fn paint(&self, frame: &mut Frame, at: Option<Point>) {
@@ -338,10 +337,9 @@ impl SpotOverlay {
         let Some(at) = at else {
             return;
         };
-        let grips = self.grips();
-        if !grips
-            .iter()
-            .any(|(center, reach)| center.distance(at) <= *reach)
+        if !self
+            .grips()
+            .any(|(center, reach)| center.distance(at) <= reach)
         {
             draw_line(frame, &Path::circle(at, self.radius), 0.8, &[]);
         }

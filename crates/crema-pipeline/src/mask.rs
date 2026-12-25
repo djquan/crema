@@ -587,20 +587,25 @@ pub fn show_mask(
         return;
     };
     let width = output.width as usize;
-    output
-        .rgba8
-        .par_chunks_mut(width * 4)
-        .enumerate()
-        .for_each_init(
-            || (vec![0.0; width], vec![0.0; width]),
-            |(weights, near), (y, row)| {
-                weight.row(window.y + y as u32, window.x, weights, near);
-                for (p, w) in row.as_chunks_mut::<4>().0.iter_mut().zip(&*weights) {
-                    for (v, tint) in p.iter_mut().zip(TINT) {
-                        let shown = f32::from(*v);
-                        *v = (shown + (tint - shown) * w * TINT_STRENGTH).round() as u8;
+    super::on_viewer(|| {
+        output
+            .rgba8
+            .par_chunks_mut(width * 4)
+            .enumerate()
+            .for_each_init(
+                || (vec![0.0; width], vec![0.0; width]),
+                |(weights, near), (y, row)| {
+                    weight.row(window.y + y as u32, window.x, weights, near);
+                    for (p, w) in row.as_chunks_mut::<4>().0.iter_mut().zip(&*weights) {
+                        if *w == 0.0 {
+                            continue;
+                        }
+                        for (v, tint) in p.iter_mut().zip(TINT) {
+                            let shown = f32::from(*v);
+                            *v = (shown + (tint - shown) * w * TINT_STRENGTH).round() as u8;
+                        }
                     }
-                }
-            },
-        );
+                },
+            );
+    });
 }

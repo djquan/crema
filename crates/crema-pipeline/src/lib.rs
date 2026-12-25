@@ -478,6 +478,10 @@ pub fn render_part(
     window: Window,
     mark_clipping: bool,
 ) -> RenderOutput {
+    on_viewer(|| draw_window(part, edits, frame, window, mark_clipping))
+}
+
+fn on_viewer<T: Send>(draw: impl FnOnce() -> T + Send) -> T {
     // A filmstrip RAW decode can occupy every global worker for hundreds of milliseconds.
     // Keep interactive windows on a small pool so the next drag need not wait for it.
     static VIEWER: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(|| {
@@ -487,7 +491,6 @@ pub fn render_part(
             .build()
             .ok()
     });
-    let draw = || draw_window(part, edits, frame, window, mark_clipping);
     match &*VIEWER {
         Some(pool) => pool.install(draw),
         None => draw(),
