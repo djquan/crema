@@ -537,10 +537,10 @@ thread_local! {
     static CONTAINING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-/// Keeps panics that [`contain`] turns into errors off stderr, for a process to call at
-/// startup. A truncated ARW panics once per rayon task, thousands of lines per open, and the
-/// error already says what happened. rayon's threads run outside the `contain` that started
-/// them, so a panic there is known by rawler's source path. Every other panic prints as before.
+/// Call at startup to silence panic reports that the decoder turns into errors.
+/// A truncated ARW can panic once per Rayon task and print thousands of lines.
+/// Worker threads run outside the decoder's panic guard, so the hook also recognizes
+/// panics by rawler's source path. Other panics still reach the previous hook.
 pub fn silence_contained_panics() {
     static INSTALL: std::sync::Once = std::sync::Once::new();
     INSTALL.call_once(|| {

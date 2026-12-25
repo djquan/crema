@@ -403,14 +403,14 @@ pub struct ExportSettings {
 /// than it renders, on one thread, so this many keep the renderer busy.
 const ENCODERS: usize = 3;
 
-/// Exports `items`, calling `done` in item order with each one's index and outcome. One thread
-/// renders while [`ENCODERS`] encode into temporary files, so at most `ENCODERS + 1` rendered
-/// images wait or encode at once. Files take their final names in item order, so a name two
-/// items want goes to the earlier. Stops before placing the next item once `cancel` is set,
-/// dropping whatever is in flight; returns whether that left any item undone. A panic fails
-/// only the item it happened in, and one outside any item ends the batch as a cancel would,
-/// so a caller waiting for the batch always hears the end of it. Temporary files an export
-/// killed mid-write left in the folder are removed first.
+/// Exports `items` and calls `done` with each index and outcome in order. One thread
+/// renders while three workers encode temporary files. At most four rendered images
+/// wait or encode at once. The first item requesting a filename gets it.
+///
+/// Setting `cancel` stops the batch before placing the next file and discards work in
+/// progress. The return value indicates whether any items remain unfinished. A panic
+/// within an item fails that item alone. A panic outside an item cancels the batch.
+/// The batch first cleans up temporary files left by interrupted exports.
 pub fn export_batch(
     items: &[ExportItem],
     settings: &ExportSettings,

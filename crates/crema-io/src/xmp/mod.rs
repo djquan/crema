@@ -75,7 +75,8 @@ pub enum EditsLock {
 pub struct Sidecar {
     pub rating: Rating,
     pub flag: Flag,
-    /// From `lr:hierarchicalSubject` and `dc:subject`. See [`keywords`].
+    /// Paths from `lr:hierarchicalSubject` plus flat `dc:subject` keywords
+    /// that do not already appear at a level of those paths.
     pub keywords: BTreeSet<KeywordPath>,
     /// `Err` when `crema:Edits` is present but unreadable; callers use default edits then.
     pub edits: Result<EditParams, EditsError>,
@@ -392,8 +393,8 @@ enum NewValue {
 /// (attribute or element form) and inserting missing ones on the first top-level
 /// `rdf:Description`: text as attributes, bags as child elements after any bag already
 /// there, else first. A bag found in attribute form, which cannot hold one, moves to element
-/// form. Every other byte is copied through, and so are bag items Crema cannot read (see
-/// [`unread_items`]). The document's own line ending and indentation unit are used.
+/// form. Nonblank items Crema cannot interpret as keywords keep their original markup.
+/// The patch preserves unrelated bytes and uses the document's line endings and indentation.
 pub fn patch(doc: &str, change: &SidecarChange) -> Result<String, XmpError> {
     patch_with_source(doc, change, None)
 }
@@ -751,7 +752,7 @@ pub fn write(asset: &Asset, change: &SidecarChange) -> Result<Sidecar, XmpError>
     write_batch(&[job]).pop().expect("one job")
 }
 
-/// Whether [`write`] would take this change now, without making it. It goes as far as the
+/// Whether [`write()`] would take this change now, without making it. It goes as far as the
 /// temporary file that a write renames into place, then removes it, so a read-only sidecar,
 /// a folder that cannot be written, and a sidecar Crema must leave alone all say so here.
 pub fn check_write(asset: &Asset, change: &SidecarChange) -> Result<(), XmpError> {
@@ -789,11 +790,10 @@ const EMPTY_WAIT: Duration = Duration::from_secs(1);
 /// change or has its own lost; a directory's jobs share one turn and one directory fsync. A
 /// symlinked sidecar stays a link, and the file it points to is replaced.
 ///
-/// A job is refused, leaving the sidecar as it was, when the directory stays locked by
-/// another process for [`LOCK_WAIT`], when the sidecar is empty and stays so for
-/// [`EMPTY_WAIT`] (another app may be rewriting it in place), when the sidecar is read-only,
-/// when the photo is another file than the job says, or
-/// when the sidecar holds what the job does not expect.
+/// A job waits up to ten seconds for a directory lock and one second for an empty
+/// sidecar to fill in, since another app may be rewriting it in place. A timeout,
+/// a read-only sidecar, or a mismatch with the expected photo or sidecar contents
+/// leaves the sidecar unchanged.
 pub fn write_batch(jobs: &[Job]) -> Vec<Result<Sidecar, XmpError>> {
     let mut results: Vec<Option<Result<Sidecar, XmpError>>> =
         (0..jobs.len()).map(|_| None).collect();

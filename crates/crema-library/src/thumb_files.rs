@@ -122,7 +122,7 @@ fn store(path: &Path, temp: &Path, mut file: fs::File, bytes: &[u8]) -> io::Resu
 const STALE_TEMP: Duration = Duration::from_secs(60 * 60);
 
 /// Deletes the entries of `dir` used longest ago until the rest fit in `budget` bytes, and
-/// the temporary files of writers killed mid-write. A file under any name [`write`] does not
+/// the temporary files of writers killed mid-write. A file under any name [`write()`] does not
 /// make, a link, and a folder all stay.
 pub fn sweep(dir: &Path, budget: u64) {
     let Ok(listed) = fs::read_dir(dir) else {
