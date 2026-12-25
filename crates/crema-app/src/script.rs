@@ -708,11 +708,20 @@ struct StageDragLog {
     released: Option<Instant>,
     /// When each frame was drawn while the pointer moved.
     ticks: Vec<Instant>,
-    /// The generation and render time of each frame on screen when last looked at, and
-    /// each new frame's arrival and render time.
     seen: Vec<(u64, Duration)>,
-    shown: Vec<Instant>,
+    /// Renders shown from the first move through release, excluding the final redraw.
     rendering: Vec<Duration>,
+}
+
+impl StageDragLog {
+    fn record(&mut self, frames: Vec<(u64, Duration)>) {
+        if !self.ticks.is_empty() && self.released.is_none() {
+            for (frame, _) in frames.iter().zip(&self.seen).filter(|(a, b)| a.0 != b.0) {
+                self.rendering.push(frame.1);
+            }
+        }
+        self.seen = frames;
+    }
 }
 
 struct DragLog {
@@ -721,9 +730,19 @@ struct DragLog {
     released: Option<Instant>,
     /// The generation of the frame on screen when last looked at.
     seen: u64,
-    /// Each new frame on screen: when it was seen, how long it took to render, and its
-    /// quality.
-    shown: Vec<(Instant, Duration, Quality)>,
+    drafts: Vec<Duration>,
+    /// Rendering time and delay until the final frame appeared.
+    full: Option<(Duration, Duration)>,
+}
+
+impl DragLog {
+    fn record(&mut self, now: Instant, elapsed: Duration, quality: Quality) {
+        match (self.released, quality) {
+            (None, Quality::Draft) => self.drafts.push(elapsed),
+            (Some(released), Quality::Full) => self.full = Some((elapsed, now - released)),
+            _ => {}
+        }
+    }
 }
 
 struct SweepLog {
@@ -989,13 +1008,14 @@ impl Script {
             started: now,
             released: None,
             seen: viewer.frame.as_ref().map_or(0, |f| f.generation),
-            shown: Vec::new(),
+            drafts: Vec::new(),
+            full: None,
         });
         if let Some(frame) = &viewer.frame
             && frame.generation != log.seen
         {
             log.seen = frame.generation;
-            log.shown.push((now, frame.elapsed, frame.quality));
+            log.record(now, frame.elapsed, frame.quality);
         }
         if log.sent < frames {
             log.sent += 1;
@@ -1013,7 +1033,7 @@ impl Script {
                 Vec::new()
             };
         }
-        let report = drag_report(log, knob, frames);
+        let report = drag_report(log, knob, frames, released);
         self.drag = None;
         self.advance();
         vec![Op::Log(report)]
@@ -1037,7 +1057,6 @@ impl Script {
             released: None,
             ticks: Vec::new(),
             seen: on_screen(app),
-            shown: Vec::new(),
             rendering: Vec::new(),
         });
         let (ops, done) = stage_drag(
@@ -1092,7 +1111,6 @@ impl Script {
             released: None,
             ticks: Vec::new(),
             seen: on_screen(app),
-            shown: Vec::new(),
             rendering: Vec::new(),
         });
         let (ops, done) = stage_drag(log, app, now, Message::Pointer, word);
@@ -1119,7 +1137,6 @@ impl Script {
             released: None,
             ticks: Vec::new(),
             seen: on_screen(app),
-            shown: Vec::new(),
             rendering: Vec::new(),
         });
         let message = move |pointer| Message::PanePointer(pane, pointer);
@@ -1186,12 +1203,7 @@ fn stage_drag(
     message: impl Fn(Pointer) -> Message,
     name: &str,
 ) -> (Vec<Op>, bool) {
-    let frames = on_screen(app);
-    for (frame, _) in frames.iter().zip(&log.seen).filter(|(a, b)| a.0 != b.0) {
-        log.shown.push(now);
-        log.rendering.push(frame.1);
-    }
-    log.seen = frames;
+    log.record(on_screen(app));
     let pointer = |p: (f32, f32), first: bool| {
         Op::Dispatch(message(if first {
             Pointer::Pressed(p.0, p.1)
@@ -1228,10 +1240,22 @@ fn stage_drag(
         }
         return (Vec::new(), false);
     }
-    (vec![Op::Log(stage_report(log, released, name))], true)
+    (vec![Op::Log(stage_report(log, name))], true)
 }
 
-fn stage_report(log: &StageDragLog, released: Instant, name: &str) -> String {
+fn frames_per_second(frames: usize, span_ms: f64) -> f64 {
+    if span_ms > 0.0 {
+        frames as f64 * 1000.0 / span_ms
+    } else {
+        0.0
+    }
+}
+
+fn plural_suffix(n: usize) -> &'static str {
+    if n == 1 { "" } else { "s" }
+}
+
+fn stage_report(log: &StageDragLog, name: &str) -> String {
     let ms = |d: Duration| d.as_secs_f64() * 1000.0;
     let mut intervals: Vec<f64> = log.ticks.windows(2).map(|w| ms(w[1] - w[0])).collect();
     let span = log
@@ -1239,7 +1263,7 @@ fn stage_report(log: &StageDragLog, released: Instant, name: &str) -> String {
         .first()
         .zip(log.ticks.last())
         .map_or(0.0, |(a, b)| ms(*b - *a));
-    let fps = intervals.len() as f64 / (span / 1000.0).max(1e-9);
+    let fps = frames_per_second(intervals.len(), span);
     intervals.sort_by(f64::total_cmp);
     let at = |q: f64| {
         intervals
@@ -1247,16 +1271,18 @@ fn stage_report(log: &StageDragLog, released: Instant, name: &str) -> String {
             .copied()
             .unwrap_or(f64::NAN)
     };
-    let renders = log.shown.iter().filter(|at| **at <= released).count();
+    let renders = log.rendering.len();
+    let moves = log.path.len() - 1;
     format!(
-        "{name}: {} moves over {span:.0} ms ({fps:.1} fps), frame interval ms p50 {:.1} \
-         p95 {:.1} max {:.1}; {renders} renders shown while moving ({:.1} fps a side), \
+        "{name}: {moves} move{} over {span:.0} ms ({fps:.1} fps), frame interval ms p50 {:.1} \
+         p95 {:.1} max {:.1}; {renders} render{} shown while moving ({:.1} fps a side), \
          render ms mean {:.1} max {:.1}",
-        log.path.len() - 1,
+        plural_suffix(moves),
         at(0.5),
         at(0.95),
         at(1.0),
-        renders as f64 / log.seen.len().max(1) as f64 / (span / 1000.0).max(1e-9),
+        plural_suffix(renders),
+        frames_per_second(renders, span) / log.seen.len().max(1) as f64,
         if log.rendering.is_empty() {
             0.0
         } else {
@@ -1266,50 +1292,43 @@ fn stage_report(log: &StageDragLog, released: Instant, name: &str) -> String {
     )
 }
 
-fn drag_report(log: &DragLog, knob: Knob, frames: u32) -> String {
+fn drag_report(log: &mut DragLog, knob: Knob, frames: u32, released: Instant) -> String {
     let ms = |d: Duration| d.as_secs_f64() * 1000.0;
-    let released = log.released.unwrap_or(log.started);
-    let during: Vec<&(Instant, Duration, Quality)> = log
-        .shown
-        .iter()
-        .filter(|(at, ..)| *at <= released)
-        .collect();
     let span = ms(released - log.started);
-    let fps = during.len() as f64 / (span / 1000.0).max(1e-9);
-    let mut renders: Vec<f64> = during
-        .iter()
-        .filter(|(.., q)| *q == Quality::Draft)
-        .map(|(_, d, _)| ms(*d))
-        .collect();
-    renders.sort_by(f64::total_cmp);
-    let at = |q: f64| {
-        renders
-            .get(((renders.len().max(1) - 1) as f64 * q).round() as usize)
-            .copied()
-            .unwrap_or(f64::NAN)
-    };
-    let mean = renders.iter().sum::<f64>() / renders.len().max(1) as f64;
-    let full = log
-        .shown
-        .iter()
-        .rev()
-        .find(|(.., q)| *q == Quality::Full)
-        .map_or(f64::NAN, |(_, d, _)| ms(*d));
-    let settle = log
-        .shown
-        .last()
-        .map_or(f64::NAN, |(at, ..)| ms(*at - released));
-    format!(
-        "drag {}: {frames} moves over {span:.0} ms, {} frames shown ({fps:.1} fps)\n  \
-         draft render ms: mean {mean:.1} p50 {:.1} p95 {:.1} max {:.1} ({} drafts)\n  \
-         full render on release: {full:.1} ms, on screen {settle:.0} ms after release",
+    let drafts = &mut log.drafts;
+    let count = drafts.len();
+    let fps = frames_per_second(count, span);
+    let suffix = plural_suffix(count);
+    let mut out = format!(
+        "drag {}: {frames} move{} over {span:.0} ms, {count} frame{suffix} shown ({fps:.1} fps)\n  ",
         knob.name(),
-        during.len(),
-        at(0.5),
-        at(0.95),
-        at(1.0),
-        renders.len(),
-    )
+        plural_suffix(frames as usize)
+    );
+    if drafts.is_empty() {
+        out.push_str("no drafts shown while moving");
+    } else {
+        drafts.sort_unstable();
+        let at = |q: f64| ms(drafts[((count - 1) as f64 * q).round() as usize]);
+        let mean = drafts.iter().copied().map(ms).sum::<f64>() / count as f64;
+        let _ = write!(
+            out,
+            "draft render ms: mean {mean:.1} p50 {:.1} p95 {:.1} max {:.1} ({count} draft{suffix})",
+            at(0.5),
+            at(0.95),
+            at(1.0)
+        );
+    }
+    if let Some((elapsed, settle)) = log.full {
+        let _ = write!(
+            out,
+            "\n  full render on release: {:.1} ms, on screen {:.0} ms after release",
+            ms(elapsed),
+            ms(settle)
+        );
+    } else {
+        out.push_str("\n  no full render shown after release");
+    }
+    out
 }
 
 /// A press and release at a fraction of the picture on screen.
@@ -1445,7 +1464,7 @@ fn report(log: &SweepLog, count: usize, columns: usize) -> String {
     let _ = writeln!(
         out,
         "  frame interval ms: mean {mean:.2} p50 {p50:.2} p95 {p95:.2} p99 {p99:.2} max {max:.2}; {slow} frames over 17.7 ms ({:.1} fps mean)",
-        1000.0 / mean
+        frames_per_second(1, mean)
     );
     let _ = write!(
         out,
@@ -2107,6 +2126,68 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_drag_without_drafts_does_not_report_an_earlier_render_as_its_result() {
+        let started = Instant::now();
+        let ms = Duration::from_millis;
+        let mut log = DragLog {
+            sent: 2,
+            started,
+            released: None,
+            seen: 1,
+            drafts: Vec::new(),
+            full: None,
+        };
+        let released = started + ms(10);
+        log.record(started + ms(4), ms(3), Quality::Full);
+        log.released = Some(released);
+        let report = drag_report(&mut log, Knob::Exposure, 2, released);
+        assert!(report.contains("0 frames shown (0.0 fps)"), "{report}");
+        assert!(report.contains("no drafts"), "{report}");
+        assert!(report.contains("no full render"), "{report}");
+        assert!(!report.contains("NaN"));
+
+        log.released = None;
+        log.record(started + ms(5), ms(2), Quality::Draft);
+        log.record(released, ms(2), Quality::Draft);
+        log.released = Some(released);
+        log.record(released, ms(9), Quality::Draft);
+        log.record(started + ms(25), ms(7), Quality::Full);
+        let report = drag_report(&mut log, Knob::Exposure, 2, released);
+        assert!(report.contains("2 frames shown (200.0 fps)"), "{report}");
+        assert!(
+            report.contains("mean 2.0 p50 2.0 p95 2.0 max 2.0"),
+            "{report}"
+        );
+        assert!(report.contains("7.0 ms, on screen 15 ms after release"));
+    }
+
+    #[test]
+    fn a_pan_measures_only_changed_frames_while_the_pointer_moves() {
+        let now = Instant::now();
+        let ms = Duration::from_millis;
+        let mut log = StageDragLog {
+            path: vec![(0.0, 0.0), (1.0, 1.0)],
+            sent: 0,
+            released: None,
+            ticks: Vec::new(),
+            seen: vec![(1, ms(9)), (1, ms(9))],
+            rendering: Vec::new(),
+        };
+        log.record(vec![(2, ms(8)), (2, ms(8))]);
+        log.ticks.push(now);
+        log.record(vec![(2, ms(8)), (3, ms(2))]);
+        log.ticks.push(now + ms(10));
+        log.released = log.ticks.last().copied();
+        log.record(vec![(3, ms(19)), (4, ms(21))]);
+        let report = stage_report(&log, "pan");
+        assert!(report.contains("1 move over 10 ms"), "{report}");
+        assert!(report.contains("1 render shown"), "{report}");
+        assert!(report.contains("50.0 fps a side"), "{report}");
+        assert!(report.contains("render ms mean 2.0 max 2.0"), "{report}");
+        assert_eq!(frames_per_second(1, 0.0), 0.0);
     }
 
     #[test]
