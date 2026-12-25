@@ -40,7 +40,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
@@ -57,12 +57,21 @@ jobs:
       - name: Install test tools on macOS
         if: runner.os == 'macOS'
         run: brew install exiftool
-      - run: scripts/ci-test.sh
       - uses: actions/cache@v5
         with:
           path: .ci-samples
           key: ci-samples-${{ hashFiles('scripts/ci-smoke.sh') }}
-      - run: scripts/ci-smoke.sh
+      - name: Check the CLI and workspace with public photos
+        env:
+          RUST_TEST_THREADS: "2"
+        run: scripts/ci-smoke.sh --workspace
+      - name: Build and launch the bundled executable
+        if: runner.os == 'macOS'
+        run: |
+          cargo build --locked -p crema-app
+          bundle="$RUNNER_TEMP/Crema.app"
+          scripts/bundle-macos.sh target/debug/crema-app "$bundle"
+          "$bundle/Contents/MacOS/crema-app" --version
 
   msrv:
     runs-on: ubuntu-latest

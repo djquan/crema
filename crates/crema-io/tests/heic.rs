@@ -6,6 +6,7 @@ mod common;
 use std::fs;
 use std::path::Path;
 
+use common::photos::camera;
 use common::{TempDir, raw_fixture};
 use crema_core::{LinearImage, Orientation, Referred};
 use crema_io::{DecodeError, Extent, Region, decode, decode_extent, read_exif, read_shot_info};
@@ -82,7 +83,7 @@ const APPLE: [(&str, (u32, u32), Boxes); 2] = [
 #[test]
 fn a_heic_decodes_as_apple_shows_it() {
     for (name, size, boxes) in APPLE {
-        let decoded = decode(&raw_fixture(name)).unwrap();
+        let decoded = decode(&camera(name)).unwrap();
         assert_eq!((decoded.image.width, decoded.image.height), size, "{name}");
         assert_eq!(decoded.exif.dimensions, Some(size), "{name}");
         assert_eq!(decoded.image.referred, Referred::Display, "{name}");
@@ -106,7 +107,7 @@ fn a_heic_comes_back_upright_and_is_not_turned_again() {
         ("../heic/IMG_3139.HEIC", (3024, 4032)),
         ("../heic/IMG_1823.HEIC", (4032, 3024)),
     ] {
-        let path = raw_fixture(name);
+        let path = camera(name);
         let summary = read_exif(&path).unwrap();
         assert_eq!(summary.orientation, Orientation::Normal, "{name}");
         assert_eq!(summary.dimensions, Some(upright), "{name}");
@@ -123,7 +124,7 @@ fn a_heic_comes_back_upright_and_is_not_turned_again() {
 
 #[test]
 fn a_turned_heic_is_the_same_picture_as_apples() {
-    let upside_down = srgb_boxes(&decode(&raw_fixture("../heic/IMG_1823.HEIC")).unwrap().image);
+    let upside_down = srgb_boxes(&decode(&camera("../heic/IMG_1823.HEIC")).unwrap().image);
     // `sips` keeps the pixels as stored: these are its boxes read back to front.
     let stored = [
         [[1, 71, 83], [102, 169, 191], [85, 165, 190], [8, 70, 84]],
@@ -146,7 +147,7 @@ fn a_turned_heic_is_the_same_picture_as_apples() {
 
 #[test]
 fn a_region_of_a_heic_is_that_part_of_the_whole_picture() {
-    let path = raw_fixture("../heic/IMG_3139.HEIC");
+    let path = camera("../heic/IMG_3139.HEIC");
     let whole = decode(&path).unwrap().image;
     let region = Region {
         x: 1000,
@@ -283,7 +284,7 @@ fn what_is_not_read_says_what_it_is() {
 fn a_heic_with_broken_exif_still_reports_its_size() {
     let dir = TempDir::new("heic-exif");
     let path = dir.path().join("x.HEIC");
-    let mut bytes = fs::read(raw_fixture("IMG_3324.HEIC")).unwrap();
+    let mut bytes = fs::read(camera("IMG_3324.HEIC")).unwrap();
     let at = bytes.windows(6).position(|w| w == b"Exif\0\0").unwrap();
     bytes[at + 6..at + 14].fill(0xFF);
     fs::write(&path, bytes).unwrap();

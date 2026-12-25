@@ -49,16 +49,8 @@ mod dng;
 #[path = "../tests/common/icc.rs"]
 mod test_profile;
 
-/// A file in `fixtures/raw/`, which `scripts/fetch-fixtures.sh` copies from the photo library.
 #[cfg(test)]
-pub(crate) fn fixture(name: &str) -> std::path::PathBuf {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/raw")
-        .join(name);
-    assert!(
-        path.is_file(),
-        "missing fixture {}: run scripts/fetch-fixtures.sh",
-        path.display()
-    );
-    path
-}
+#[path = "../../../tests/photos.rs"]
+mod photos;
+#[cfg(test)]
+pub(crate) use photos::sample as fixture;

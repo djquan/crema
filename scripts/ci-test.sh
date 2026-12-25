@@ -8,6 +8,9 @@
 set -uo pipefail
 
 MIN_PASSED=1800
+if [[ -n ${CREMA_TEST_PHOTOS:-} ]]; then
+    MIN_PASSED=2350
+fi
 
 log=$(mktemp "${TMPDIR:-/tmp}/crema-ci-test.XXXXXX") || exit 1
 trap 'rm -f "$log"' EXIT

@@ -12,7 +12,9 @@ without testing anything. Run them with `--nocapture` to see whether they were s
 
 ## Get the fixtures
 
-Most tests need real photos, which are too large and too private for git.
+To run the CI suite without access to the owner's photos, use `scripts/ci-smoke.sh --workspace`. The first run downloads four RAWs from raw.pixls.us to `.ci-samples/`. Each run verifies SHA-256 hashes and stages real copies in a temporary folder.
+
+For all camera reference tests, you also need the private photos.
 
 | Folder | In git | Contents |
 | --- | --- | --- |
@@ -27,7 +29,7 @@ To fill the two ignored folders, run the fetch script:
 scripts/fetch-fixtures.sh
 ```
 
-The script copies named files from `~/Pictures/Photos`, or from the folder in `CREMA_LIBRARY`. The names belong to the owner's library, so on another machine, edit the list in the script or supply files of the same names. The tests assert values from those exact files.
+The script copies named files from `~/Pictures/Photos`, or from the folder in `CREMA_LIBRARY`. The camera tests depend on those exact files, including GPS coordinates, maker notes, embedded packets and Apple's reference pixels.
 
 ## Run the tests
 
@@ -58,7 +60,7 @@ GitHub Actions runs `.github/workflows/ci.yml` on pushes to main, on pull reques
 | Job | Checks |
 | --- | --- |
 | `lint` | `cargo fmt --check`, and clippy with warnings as errors |
-| `test` | `scripts/ci-test.sh` and `scripts/ci-smoke.sh`, on Linux and macOS |
+| `test` | `scripts/ci-smoke.sh --workspace` on Linux and macOS, plus a macOS bundle and executable version check |
 | `msrv` | `cargo check` on Rust 1.94 |
 | `dependencies` | `cargo deny` for licenses, advisories, banned crates, and sources |
 
@@ -67,9 +69,11 @@ of Iced and image that their current releases still require. Each exception name
 its dependency path. Vulnerability checks remain enabled; remove the exceptions
 when upstream releases stop using those crates.
 
-The photo fixtures stay off GitHub because they are personal and many carry GPS positions. `scripts/ci-test.sh` skips only tests that report a missing private photo under `fixtures/raw/` or `fixtures/heic/` and name the fetch script. Other failures, interrupted runs and incomplete logs fail the check. The script requires at least 1,800 passes (`MIN_PASSED`) to catch large gaps in coverage. Run `cargo test --workspace` with fixtures locally before you trust a change to decoding or the app.
+`scripts/ci-smoke.sh` drives the release CLI through rendering, rating, flagging, scanning and thumbnail generation. It also checks rejection of malformed HEICs. With `--workspace` it then calls `scripts/ci-test.sh` with `CREMA_TEST_PHOTOS` set only for the test run. The staged folder keeps the original grid order. It includes a 61 MP Sony RAW, copies of the Olympus and iPhone samples, two rendered JPEGs, and the Lightroom sidecar. The portrait JPEG has EXIF rotation and embedded XMP. The two generated HEIC grids repeat the 64-pixel tile from `sane.HEIC` in separate byte ranges. The large grid has a 4032 × 3024 canvas and a container rotation of three quarter turns.
 
-`scripts/ci-smoke.sh` covers part of that gap. It downloads three public RAW samples from raw.pixls.us, checks their hashes, and drives `crema` through render, rate, flag, scan, and thumbnails. It also confirms that hostile HEICs are refused. The app window and the frame-rate scripts do not run on CI.
+In [the test helpers](../tests/photos.rs), `sample` accepts a staged file and `camera` always requires the original capture. Without a staging folder both read the private fixtures. A missing staged input fails the run. Only a missing private file that names the fetch script counts as a skip. Other failures, interrupted runs and incomplete logs fail the check. The minimum pass count is 2,350 with staged photos and 1,800 for the standalone checker.
+
+The macOS job validates the bundle and runs its executable with `--version`. Window and frame-rate checks still need a display.
 
 ## Lens correction tests
 
@@ -91,6 +95,19 @@ These scripts drive the real window on copies of the fixtures and fail on a bad 
 | `scripts/organization-check.sh [binary]` | Cross-folder albums, smart membership after rating changes, removal recovery, rename and restart persistence, unchanged photo bytes, and no sidecars from organization-only actions |
 
 `sidecar-check.sh` and `export-check.sh` need `exiftool`. Frame rates in `viewer-check.sh` depend on the machine and sit close to the 60 Hz limit.
+
+To repeat the viewer check with the public 61 MP sample after `scripts/ci-smoke.sh --workspace`, run this from the repository root on a machine with a display.
+
+```bash
+(
+    set -eu
+    raw=$(mktemp -d)
+    trap 'rm -rf "$raw"' EXIT
+    cp .ci-samples/large.ARW "$raw/DSC00294.ARW"
+    cp fixtures/xmp/lightroom-attribute-form.xmp "$raw/DSC00294.xmp"
+    CREMA_TEST_PHOTOS="$raw" scripts/viewer-check.sh
+)
+```
 
 `auto-check.py` keeps its logs and screenshots in a new temporary folder and prints the path. You can pass a new artifact directory as its only argument. It refuses an existing directory or a destination under `fixtures/`.
 

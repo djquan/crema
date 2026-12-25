@@ -28,17 +28,9 @@ impl TempDir {
     }
 }
 
-pub fn fixture(name: &str) -> PathBuf {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/raw")
-        .join(name);
-    assert!(
-        path.exists(),
-        "missing fixture {}: run scripts/fetch-fixtures.sh",
-        path.display()
-    );
-    path
-}
+#[path = "../../../tests/photos.rs"]
+mod photos;
+pub use photos::sample as fixture;
 
 pub fn file_of(asset: &Asset) -> crema_io::FileStamp {
     crema_io::FileStamp::read(asset.primary().path()).unwrap()

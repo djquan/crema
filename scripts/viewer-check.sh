@@ -10,6 +10,7 @@ set -euo pipefail
 
 unset CDPATH
 root=$(cd "$(dirname "$0")/.." && pwd)
+raw=$(cd -- "${CREMA_TEST_PHOTOS:-$root/fixtures/raw}" && pwd -P)
 
 cargo build --quiet --release -p crema-app --manifest-path "$root/Cargo.toml"
 app="$root/target/release/crema-app"
@@ -22,7 +23,7 @@ if [[ $(uname -s) == Darwin ]] && ! defaults read crema-app NSAppSleepDisabled >
     defaults write crema-app NSAppSleepDisabled -bool YES
     trap 'defaults delete crema-app NSAppSleepDisabled 2>/dev/null || true; rm -rf -- "$work"' EXIT
 fi
-cp "$root/fixtures/raw/DSC00294.ARW" "$root/fixtures/raw/DSC00294.xmp" "$photos/"
+cp "$raw/DSC00294.ARW" "$raw/DSC00294.xmp" "$photos/"
 original=$(shasum -a 256 "$photos/DSC00294.ARW")
 
 fail() { echo "viewer-check: FAIL: $*" >&2; exit 1; }
@@ -61,8 +62,8 @@ echo "thumbnail: mean $before unedited, $edited edited at 0 EV, $brighter at +1.
 
 pair="$work/pair"
 mkdir -p "$pair"
-cp "$root/fixtures/raw/DSC00294.ARW" "$pair/DSC00294.ARW"
-cp "$root/fixtures/raw/DSC00294.ARW" "$pair/DSC00295.ARW"
+cp "$raw/DSC00294.ARW" "$pair/DSC00294.ARW"
+cp "$raw/DSC00294.ARW" "$pair/DSC00295.ARW"
 CREMA_CONFIG_DIR="$work/config" CREMA_CACHE_DIR="$work/cache" CREMA_DATA_DIR="$work/data" CREMA_WINDOW=1280x860 \
     CREMA_SCREENSHOT="shots/viewer-check-compare.png" CREMA_SCRIPT="
         wait-scan key:Home wait-thumbs open wait-render key:c wait-render

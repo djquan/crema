@@ -271,9 +271,14 @@ fn two_specks_beside_each_other_can_both_be_clicked() {
     let long = screen(&h).long_side();
     h.send(Message::Spot(SpotEdit::Size(3.0 / long)));
     let at = stage(&h, 0.5, 0.5);
-    click(&mut h, at);
-    click(&mut h, (at.0 + 7.0, at.1));
-    assert_eq!(spots(&h).len(), 2);
+    // The automatic source can land on the next speck and intercept its click.
+    for (i, x) in [at.0, at.0 + 7.0].into_iter().enumerate() {
+        click(&mut h, (x, at.1));
+        assert_eq!(spots(&h).len(), i + 1);
+        let from = source(&h, i);
+        drag(&mut h, from, (x, at.1 - 50.0));
+        assert!(near(circles(&h, i).place, (x, at.1)));
+    }
     click(&mut h, (at.0 + 1.0, at.1 + 1.0));
     assert_eq!(spots(&h).len(), 2);
     assert_eq!(h.viewer().selected_spot().unwrap().0, 0);

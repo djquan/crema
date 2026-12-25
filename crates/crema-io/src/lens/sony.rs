@@ -102,7 +102,7 @@ mod tests {
     use super::*;
 
     fn profile() -> Profile {
-        let source = RawSource::new(&crate::fixture("DSC00294.ARW")).unwrap();
+        let source = RawSource::new(&crate::photos::camera("DSC00294.ARW")).unwrap();
         sony_profile(&source).expect("the fixture carries all three tables")
     }
 

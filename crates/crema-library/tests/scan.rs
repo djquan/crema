@@ -213,11 +213,20 @@ fn an_unreadable_subfolder_is_reported_in_its_own_batch() {
 #[test]
 fn reads_sidecar_rating_flag_keywords_and_edits_with_exif_per_asset() {
     let dir = TempDir::new("meta");
-    dir.copy_fixture("P8050110.ORF", "P8050110.ORF");
-    dir.copy_fixture("P8050110.JPG", "P8050110.JPG");
-    dir.copy_fixture("P8050110.xmp", "P8050110.xmp");
-    dir.copy_fixture("IMG_4002.JPG", "IMG_4002.JPG");
-    dir.copy_fixture("IMG_3324.HEIC", "phone/IMG_3324.HEIC");
+    for name in [
+        "P8050110.ORF",
+        "P8050110.JPG",
+        "P8050110.xmp",
+        "IMG_4002.JPG",
+    ] {
+        fs::copy(common::photos::camera(name), dir.path().join(name)).unwrap();
+    }
+    fs::create_dir(dir.path().join("phone")).unwrap();
+    fs::copy(
+        common::photos::camera("IMG_3324.HEIC"),
+        dir.path().join("phone/IMG_3324.HEIC"),
+    )
+    .unwrap();
 
     let pair = crema_core::group_into_assets([
         dir.path().join("P8050110.ORF"),

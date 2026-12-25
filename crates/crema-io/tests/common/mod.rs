@@ -10,22 +10,15 @@ pub fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-/// A file in `fixtures/raw/`, which `scripts/fetch-fixtures.sh` copies from the photo library.
-pub fn raw_fixture(name: &str) -> PathBuf {
-    let path = repo_root().join("fixtures/raw").join(name);
-    assert!(
-        path.is_file(),
-        "missing fixture {}: run scripts/fetch-fixtures.sh to copy it from the photo library",
-        path.display()
-    );
-    path
-}
+#[path = "../../../../tests/photos.rs"]
+pub mod photos;
+pub use photos::sample as raw_fixture;
 
 /// The first 4 MiB of the fixture ARW, with its SubIFD's StripByteCounts set to 1 so the file
 /// looks whole. rawler's tasks slice past the end of it.
 pub fn crashing_arw() -> Vec<u8> {
     const STRIP_BYTE_COUNTS_VALUE: usize = 138_768;
-    let mut bytes = fs::read(raw_fixture("DSC00294.ARW")).unwrap();
+    let mut bytes = fs::read(photos::camera("DSC00294.ARW")).unwrap();
     bytes.truncate(4 << 20);
     bytes[STRIP_BYTE_COUNTS_VALUE..STRIP_BYTE_COUNTS_VALUE + 4]
         .copy_from_slice(&1u32.to_le_bytes());

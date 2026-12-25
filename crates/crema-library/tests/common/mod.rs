@@ -3,25 +3,16 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::ops::{Deref, DerefMut};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::{fs, io};
 
 use crema_io::FileStamp;
 use crema_io::xmp::SidecarChange;
 use crema_library::{Journal, Kept, Note};
 
-/// A file in `fixtures/raw/`, which `scripts/fetch-fixtures.sh` copies from the photo library.
-pub fn raw_fixture(name: &str) -> PathBuf {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/raw")
-        .join(name);
-    assert!(
-        path.is_file(),
-        "missing fixture {}: run scripts/fetch-fixtures.sh to copy it from the photo library",
-        path.display()
-    );
-    path
-}
+#[path = "../../../../tests/photos.rs"]
+pub mod photos;
+pub use photos::sample as raw_fixture;
 
 #[path = "../../../../tests/temp_dir.rs"]
 mod temp_dir;

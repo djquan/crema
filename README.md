@@ -217,7 +217,7 @@ cargo clippy --workspace --all-targets
 cargo fmt --all
 ```
 
-Most tests need the photos in `fixtures/raw/` and `fixtures/heic/`. The fetch script copies them by name from the owner's library, so on another machine edit its list or supply files with the same names. The tests also need `exiftool` and `xmllint`. [Testing](docs/testing.md) explains what CI runs, the scripts that drive the real window, and `scripts/readiness-check.sh`, the full gate before a release.
+Without the private camera files, run `scripts/ci-smoke.sh --workspace`. This runs the CLI and the workspace on verified public and generated photos, and reports tests that still require an exact capture. Both paths need `exiftool` and `xmllint`. [Testing](docs/testing.md) covers setup, real-window checks and the release checks in `scripts/readiness-check.sh`.
 
 The workspace has seven crates:
 

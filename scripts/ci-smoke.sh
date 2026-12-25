@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
 # Drives the release CLI through public RAW samples and the synthetic HEICs. The samples come
 # from raw.pixls.us and are checked by hash. They give CI real ARW, ORF, and DNG decoding
-# without the private fixtures.
+# without the private fixtures. --workspace also stages a full grid for ci-test.sh.
 #
-# usage: scripts/ci-smoke.sh
+# usage: scripts/ci-smoke.sh [--workspace]
 set -euo pipefail
 
+if (( $# > 1 )) || [[ $# == 1 && $1 != --workspace ]]; then
+    echo 'usage: scripts/ci-smoke.sh [--workspace]' >&2
+    exit 2
+fi
 root=$(cd "$(dirname "$0")/.." && pwd)
 samples="$root/.ci-samples"
 work=$(mktemp -d "${TMPDIR:-/tmp}/crema-ci-smoke.XXXXXX")
@@ -71,5 +75,29 @@ for hostile in bomb_65280 budget_1900 t422 red_pq2020; do
     fi
     [ ! -e "$work/no.jpg" ] || fail "$hostile left a file"
 done
+
+if [[ ${1:-} == --workspace ]]; then
+    # Keep the app's grid order and orientation cases without touching private fixtures.
+    fetch large.ARW 'https://raw.pixls.us/data/Sony/ILCE-7RM4/DSC00397.ARW' \
+        e6dafe42643f69ab9d1fd00414b7a1f5104df354bb589201600ac934b29b5e4a
+    raw="$work/fixtures/raw"
+    mkdir -p "$raw" "$work/fixtures/heic"
+    cp "$work/photos/large.ARW" "$raw/DSC00294.ARW"
+    cp "$work/photos/sample.DNG" "$raw/IMG_4095.DNG"
+    cp "$work/photos/sample.DNG" "$raw/IMG_4103.DNG"
+    cp "$work/photos/sample.ORF" "$raw/P8020007.ORF"
+    cp "$work/photos/sample.ORF" "$raw/P8050110.ORF"
+    cp "$root/fixtures/synthetic/grid_256.HEIC" "$raw/IMG_3324.HEIC"
+    cp "$root/fixtures/synthetic/grid_4032_rot3.HEIC" "$work/fixtures/heic/IMG_3139.HEIC"
+    "$crema" render "$raw/P8020007.ORF" --long-edge 1280 --out "$raw/P8050110.JPG"
+    # The sky test needs the iPhone scene. Keep its turn in the JPEG's EXIF.
+    exiftool -q -o "$work/level.DNG" -IFD0:Orientation#=1 "$raw/IMG_4095.DNG"
+    "$crema" render "$work/level.DNG" --out "$raw/IMG_4002.JPG"
+    exiftool -q -overwrite_original -EXIF:Orientation#=6 -XMP-dc:Creator=Crema \
+        -XMP-xmp:Rating=0 "$raw/IMG_4002.JPG"
+    cp "$root/fixtures/xmp/lightroom-attribute-form.xmp" "$raw/DSC00294.xmp"
+    cp "$root/fixtures/xmp/lightroom-attribute-form.xmp" "$raw/P8050110.xmp"
+    (cd "$root" && CREMA_TEST_PHOTOS="$raw" scripts/ci-test.sh)
+fi
 
 echo "ci-smoke: passed"

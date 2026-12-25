@@ -5,6 +5,8 @@ use std::process::{Command, Output};
 use crema_core::{Asset, EditParams, File, Flag, Rating, SidecarName};
 use crema_io::xmp::{self, SidecarChange};
 
+#[path = "../../../tests/photos.rs"]
+mod photos;
 #[path = "../../../tests/temp_dir.rs"]
 mod temp_dir;
 use temp_dir::TempDir;
@@ -16,14 +18,7 @@ impl TempDir {
     }
 
     fn copy_as(&self, name: &str, dest: &str) -> PathBuf {
-        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../fixtures/raw")
-            .join(name);
-        assert!(
-            source.is_file(),
-            "missing fixture {}: run scripts/fetch-fixtures.sh",
-            source.display()
-        );
+        let source = photos::sample(name);
         let dest = self.0.join(dest);
         fs::copy(source, &dest).unwrap();
         dest
@@ -545,7 +540,7 @@ fn lookcheck_measures_each_raw_against_its_camera_rendering() {
         "IMG_4095.DNG",
         "IMG_4002.JPG",
     ] {
-        photos.copy(name);
+        fs::copy(photos::camera(name), photos.path().join(name)).unwrap();
     }
     let cache_dir = cache.path().join("look");
     let out = ok(&["lookcheck", s(photos.path()), "--cache", s(&cache_dir)]);

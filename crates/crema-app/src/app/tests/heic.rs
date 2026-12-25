@@ -46,12 +46,7 @@ fn paste_reaches_a_heic_with_no_complaint() {
 
 #[test]
 fn a_heic_exports_upright_as_a_jpeg() {
-    let turned = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/heic/IMG_3139.HEIC");
-    assert!(
-        turned.exists(),
-        "missing fixture {}: run scripts/fetch-fixtures.sh",
-        turned.display()
-    );
+    let turned = crate::testing::fixture("../heic/IMG_3139.HEIC");
     assert_eq!(export_heic(&turned).dimensions(), (3024, 4032));
 }
 

@@ -3442,7 +3442,7 @@ mod tests {
 
     #[test]
     fn a_rotated_raw_without_a_preview_still_reports_none() {
-        let orf = fixture("P8020007.ORF");
+        let orf = crate::photos::camera("P8020007.ORF");
         assert_eq!(embedded_preview(&orf).unwrap(), None);
     }
 
@@ -3521,7 +3521,7 @@ mod tests {
 
     #[test]
     fn a_raw_whose_half_size_falls_short_is_developed_in_full() {
-        let path = fixture("IMG_4095.DNG");
+        let path = crate::photos::camera("IMG_4095.DNG");
         let full = decode(&path).unwrap();
         let whole = decode_extent(&path, Extent::LongEdge(10_000)).unwrap();
         assert_eq!(whole.image.pixels, full.image.pixels);
@@ -3537,7 +3537,7 @@ mod tests {
     #[test]
     fn an_iphone_dng_carries_its_lens_shading_as_a_gain_map() {
         for name in ["IMG_4095.DNG", "IMG_4103.DNG"] {
-            let path = fixture(name);
+            let path = crate::photos::camera(name);
             let source = open_raw(&path).unwrap();
             let decoder = rawler::get_decoder(&source).unwrap();
             let found = shading_opcodes(decoder.as_ref());
@@ -3546,7 +3546,7 @@ mod tests {
                 "{name}: {found:?}"
             );
         }
-        let source = open_raw(&fixture("DSC00294.ARW")).unwrap();
+        let source = open_raw(&crate::photos::camera("DSC00294.ARW")).unwrap();
         let decoder = rawler::get_decoder(&source).unwrap();
         assert!(
             shading_opcodes(decoder.as_ref()).is_empty(),

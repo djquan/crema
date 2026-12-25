@@ -7,6 +7,7 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
+use common::photos::camera;
 use common::{TempDir, raw_fixture, xmp_fixture};
 use crema_core::{Asset, EditParams, File, Flag, KeywordPath, Rating, SidecarName};
 use crema_io::xmp::{self, EditsError, EditsLock, Job, KeywordChange, SidecarChange, XmpError};
@@ -544,12 +545,12 @@ fn assert_well_formed(doc: &str) {
 #[test]
 fn camera_packets_and_sidecars_keep_valid_xml_through_edits_and_keyword_changes() {
     for name in ["P8050110.xmp", "DSC00294.xmp"] {
-        let original = fs::read_to_string(raw_fixture(name)).unwrap();
+        let original = fs::read_to_string(camera(name)).unwrap();
         check_property_changes(&original);
         check_keyword_changes(&original);
     }
     for name in ["IMG_4002.JPG", "DSC00294.ARW", "IMG_4095.DNG"] {
-        let original = embedded_xmp(&raw_fixture(name))
+        let original = embedded_xmp(&camera(name))
             .unwrap()
             .unwrap_or_else(|| panic!("expected embedded XMP in {name}"));
         check_property_changes(&original);
@@ -682,7 +683,8 @@ fn writing_twice_gives_the_same_bytes() {
 #[test]
 fn write_seeds_a_new_sidecar_from_the_jpeg_packet() {
     let dir = TempDir::new("seed");
-    let jpeg = dir.copy_raw_fixture("IMG_4002.JPG");
+    let jpeg = dir.path().join("IMG_4002.JPG");
+    fs::copy(camera("IMG_4002.JPG"), &jpeg).unwrap();
     let asset = single(jpeg.clone());
     let packet = embedded_xmp(&jpeg).unwrap().unwrap();
 
@@ -702,7 +704,7 @@ fn write_seeds_a_new_sidecar_from_the_jpeg_packet() {
     );
     assert_eq!(
         fs::read(&jpeg).unwrap(),
-        fs::read(raw_fixture("IMG_4002.JPG")).unwrap()
+        fs::read(camera("IMG_4002.JPG")).unwrap()
     );
     assert_eq!(xmp::read(&asset).unwrap().rating, rating(3));
 }
