@@ -89,7 +89,10 @@ impl Recognized {
     fn has_models(&mut self) {
         let files = PeopleModel::ALL.into_iter().flat_map(PeopleModel::files);
         let files = files.chain(crema_library::PET_FILES);
-        self.h.send(Message::Heard(Heard::Models(files.collect())));
+        self.h.send(Message::Heard(Heard::Models {
+            here: files.collect(),
+            stored: true,
+        }));
     }
 
     fn ask(&mut self, ask: Ask) {
@@ -191,9 +194,10 @@ fn turning_it_on_finds_everyone_and_is_remembered() {
 #[test]
 fn without_the_models_nothing_starts_and_the_download_covers_just_what_is_missing() {
     let mut r = family();
-    r.h.send(Message::Heard(Heard::Models(vec![
-        PeopleModel::Small.files()[0],
-    ])));
+    r.h.send(Message::Heard(Heard::Models {
+        here: vec![PeopleModel::Small.files()[0]],
+        stored: true,
+    }));
     r.h.send(Message::Recognize(Ask::People(Some(PeopleModel::Small))));
     assert!(r.h.orders.is_empty(), "{:?}", r.h.orders);
     r.h.send(Message::Recognize(Ask::Download));
@@ -220,7 +224,10 @@ fn without_the_models_nothing_starts_and_the_download_covers_just_what_is_missin
 #[test]
 fn a_failed_download_says_why_and_can_be_started_again() {
     let mut r = family();
-    r.h.send(Message::Heard(Heard::Models(Vec::new())));
+    r.h.send(Message::Heard(Heard::Models {
+        here: Vec::new(),
+        stored: false,
+    }));
     r.h.send(Message::Recognize(Ask::Pets(true)));
     r.h.send(Message::Recognize(Ask::Download));
     r.h.send(Message::Heard(Heard::Downloaded(Err(Some(
@@ -240,7 +247,10 @@ fn a_failed_download_says_why_and_can_be_started_again() {
 #[test]
 fn a_cancelled_download_does_not_end_the_one_started_after_it() {
     let mut r = family();
-    r.h.send(Message::Heard(Heard::Models(Vec::new())));
+    r.h.send(Message::Heard(Heard::Models {
+        here: Vec::new(),
+        stored: false,
+    }));
     r.h.send(Message::Recognize(Ask::Pets(true)));
     r.h.send(Message::Recognize(Ask::Download));
     r.h.send(Message::Recognize(Ask::CancelDownload));
@@ -582,6 +592,79 @@ fn turning_it_off_leaves_the_page_and_the_filter() {
 }
 
 #[test]
+fn settings_can_delete_sightings_without_installed_models() {
+    let mut r = family();
+    r.ask(Ask::OpenSettings);
+    assert!(!r.h.app.config.recognition.any());
+    assert!(r.recognition().cast.paths.is_empty());
+    assert!(r.recognition().has_data());
+    r.ask(Ask::DeleteData);
+    assert!(!r.dirs.sightings().exists());
+    assert!(!r.recognition().has_data());
+}
+
+#[test]
+fn settings_can_delete_an_unfinished_download_on_its_own() {
+    let mut r = family();
+    r.ask(Ask::DeleteData);
+    fs::create_dir_all(r.dirs.models()).unwrap();
+    let part = r.dirs.models().join(format!("{}.part", SUBJECT.name));
+    fs::write(&part, b"unfinished").unwrap();
+    r.ask(Ask::OpenSettings);
+    assert!(r.recognition().has_data());
+    r.ask(Ask::DeleteData);
+    assert!(!part.exists());
+    assert!(!r.recognition().has_data());
+}
+
+#[test]
+fn deleting_sightings_leaves_unrelated_files_and_folders_alone() {
+    let mut r = family();
+    let dir = r.dirs.sightings();
+    let other = dir.join("other");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("notes"), b"keep me").unwrap();
+    fs::write(dir.join("work.log"), b"also mine").unwrap();
+    r.ask(Ask::DeleteData);
+    assert_eq!(fs::read(other.join("notes")).unwrap(), b"keep me");
+    assert_eq!(fs::read(dir.join("work.log")).unwrap(), b"also mine");
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 2);
+    assert!(!r.recognition().has_data());
+}
+
+#[test]
+fn deleting_models_never_follows_a_link_to_another_folder() {
+    let mut r = family();
+    let dir = TempDir::new("elsewhere");
+    let other = dir.path().join(SUBJECT.name);
+    fs::write(&other, b"not ours").unwrap();
+    std::os::unix::fs::symlink(dir.path(), r.dirs.models()).unwrap();
+    r.ask(Ask::DeleteData);
+    assert_eq!(fs::read(other).unwrap(), b"not ours");
+    assert!(!r.dirs.sightings().exists());
+    let notice = r.h.app.notice_words().unwrap();
+    assert!(notice.contains("Not everything deleted"), "{notice}");
+    assert!(notice.contains("models"), "{notice}");
+    assert!(r.recognition().has_data());
+}
+
+#[test]
+fn a_linked_sightings_folder_is_reported_instead_of_claiming_to_delete_it() {
+    let mut r = family();
+    let dir = r.dirs.sightings();
+    let other = dir.with_file_name("another");
+    fs::rename(&dir, &other).unwrap();
+    std::os::unix::fs::symlink(&other, &dir).unwrap();
+    r.ask(Ask::DeleteData);
+    assert!(dir.is_symlink());
+    assert!(other.join("photos.log").exists());
+    let notice = r.h.app.notice_words().unwrap();
+    assert!(notice.contains("Not everything deleted"), "{notice}");
+    assert!(notice.contains("sightings"), "{notice}");
+    assert!(r.recognition().has_data());
+}
+
+#[test]
 fn deleting_the_data_turns_it_off_and_keeps_the_names() {
     let mut r = family();
     r.turn_on();
@@ -702,7 +785,10 @@ fn every_page_and_state_draws() {
     let _ = r.h.app.view();
     r.ask(Ask::OpenSettings);
     let _ = r.h.app.view();
-    r.h.send(Message::Heard(Heard::Models(Vec::new())));
+    r.h.send(Message::Heard(Heard::Models {
+        here: Vec::new(),
+        stored: false,
+    }));
     let _ = r.h.app.view();
     r.h.send(Message::Recognize(Ask::Download));
     let _ = r.h.app.view();

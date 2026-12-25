@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use crema_io::FileStamp;
@@ -229,7 +229,9 @@ impl ModelStore {
             || bytes.len() as u64 != file.bytes
             || blake3::hash(&bytes).to_hex().as_str() != file.blake3
         {
-            if FileStamp::of_file(&input).map_err(io_error)? == stamp {
+            if private_dir::check_folder(&self.dir).is_ok()
+                && FileStamp::of_file(&input).map_err(io_error)? == stamp
+            {
                 discard(&path, &input)?;
             }
             return Err(ModelError::Different { name: file.name });
@@ -254,15 +256,30 @@ impl ModelStore {
         })
     }
 
+    fn removable(&self, kept: &[ModelFile]) -> impl Iterator<Item = PathBuf> {
+        EVERY_FILE.into_iter().flat_map(move |file| {
+            let model = (!kept.contains(&file)).then(|| self.path(&file));
+            std::iter::once(self.part(&file)).chain(model)
+        })
+    }
+
+    /// Includes incomplete and damaged files which cannot be used as models.
+    pub fn has_data(&self) -> bool {
+        private_dir::has_files(&self.dir, self.removable(&[]))
+    }
+
     /// Deletes the models that are not among `kept`, and any unfinished download.
     pub fn keep_only(&self, kept: &[ModelFile]) -> Result<(), ModelError> {
-        for file in EVERY_FILE {
-            remove(&self.part(&file))?;
-            if !kept.contains(&file) {
-                remove(&self.path(&file))?;
+        let _alone = self
+            .downloading
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        private_dir::remove_files(&self.dir, self.removable(kept)).map_err(|source| {
+            ModelError::Io {
+                path: self.dir.clone(),
+                source,
             }
-        }
-        Ok(())
+        })
     }
 
     /// Fetches `file`, telling `progress` how many bytes of it are here. A dropped
@@ -275,12 +292,16 @@ impl ModelStore {
         mut progress: impl FnMut(u64),
     ) -> Result<(), ModelError> {
         file.check_name()?;
-        let _alone = self.downloading.lock();
+        let _alone = self
+            .downloading
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let part = self.part(file);
         let io_error = |source| ModelError::Io {
             path: part.clone(),
             source,
         };
+        private_dir::check_folder(&self.dir).map_err(io_error)?;
         private_dir::create(&self.dir).map_err(io_error)?;
         let mut out = crema_io::open_private(&part).map_err(io_error)?;
         out.try_lock().map_err(|e| io_error(e.into()))?;
@@ -834,6 +855,46 @@ mod tests {
         assert!(matches!(error, ModelError::Different { .. }), "{error}");
         fs::write(store.path(&file), b"short").unwrap();
         assert!(!store.has(&file));
+    }
+
+    #[test]
+    fn cleanup_leaves_a_busy_download_alone_and_can_retry_it() {
+        let folder = Folder::new("busy-download");
+        let store = folder.store();
+        fs::create_dir_all(store.dir()).unwrap();
+        let path = store.part(&FACE_DETECTOR);
+        let busy = crema_io::open_private(&path).unwrap();
+        busy.try_lock().unwrap();
+        fs::write(&path, b"in progress").unwrap();
+        fs::write(store.path(&SUBJECT), b"old").unwrap();
+        let reason = store.keep_only(&[]).unwrap_err().to_string();
+        assert!(reason.contains(FACE_DETECTOR.name), "{reason}");
+        assert_eq!(fs::read(&path).unwrap(), b"in progress");
+        assert!(!store.path(&SUBJECT).exists());
+        assert!(store.has_data());
+        drop(busy);
+        store.keep_only(&[]).unwrap();
+        assert!(!path.exists());
+        assert!(!store.has_data());
+    }
+
+    #[test]
+    fn a_linked_models_folder_cannot_redirect_a_download_or_damage_cleanup() {
+        let folder = Folder::new("linked-model-folder");
+        let store = folder.store();
+        let other = folder.0.join("other");
+        fs::create_dir(&other).unwrap();
+        std::os::unix::fs::symlink(&other, store.dir()).unwrap();
+        let file = model("https://example.invalid".into(), b"expected");
+        fs::write(store.path(&file), b"mine").unwrap();
+        fs::write(store.part(&file), b"expected").unwrap();
+        assert!(matches!(
+            store.read(&file),
+            Err(ModelError::Different { .. })
+        ));
+        assert!(store.download(&file, &GO, |_| {}).is_err());
+        assert_eq!(fs::read(other.join(file.name)).unwrap(), b"mine");
+        assert_eq!(fs::read(store.part(&file)).unwrap(), b"expected");
     }
 
     #[test]

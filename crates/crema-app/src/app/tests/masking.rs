@@ -260,7 +260,10 @@ const SUBJECT: Kind = Kind::Area(AreaKind::Subject);
 fn with_subjects() -> Harness {
     let mut h = opened(JPEG);
     h.send(Message::Recognize(Ask::Subjects(true)));
-    h.send(Message::Heard(Heard::Models(vec![crema_library::SUBJECT])));
+    h.send(Message::Heard(Heard::Models {
+        here: vec![crema_library::SUBJECT],
+        stored: true,
+    }));
     h
 }
 
@@ -293,7 +296,10 @@ fn asking_for_the_subject_without_its_model_opens_the_settings() {
     add(&mut h, SUBJECT);
     assert_eq!(h.app.dialog, Some(Dialog::Settings), "not downloaded yet");
     h.key("Escape");
-    h.send(Message::Heard(Heard::Models(vec![crema_library::SUBJECT])));
+    h.send(Message::Heard(Heard::Models {
+        here: vec![crema_library::SUBJECT],
+        stored: true,
+    }));
     h.send(Message::Recognize(Ask::Subjects(false)));
     add(&mut h, SUBJECT);
     assert_eq!(h.app.dialog, Some(Dialog::Settings), "switched off");
@@ -350,7 +356,10 @@ fn a_model_that_is_gone_after_all_says_why_and_is_looked_for_again() {
     let words = h.app.notice_words().unwrap();
     assert!(words.contains("The subject was not looked for"), "{words}");
     assert!(matches!(h.orders.as_slice(), [Order::CheckModels]));
-    h.send(Message::Heard(Heard::Models(Vec::new())));
+    h.send(Message::Heard(Heard::Models {
+        here: Vec::new(),
+        stored: false,
+    }));
     add(&mut h, SUBJECT);
     assert_eq!(h.app.dialog, Some(Dialog::Settings));
 }
@@ -747,7 +756,10 @@ fn only_the_current_subject_search_adds_an_undo_step() {
     let mut h = Harness::generated(&["a.jpg"]);
     h.view("a.jpg");
     h.send(Message::Recognize(Ask::Subjects(true)));
-    h.send(Message::Heard(Heard::Models(vec![crema_library::SUBJECT])));
+    h.send(Message::Heard(Heard::Models {
+        here: vec![crema_library::SUBJECT],
+        stored: true,
+    }));
     for _ in 0..2 {
         h.key("m");
         add(&mut h, SUBJECT);

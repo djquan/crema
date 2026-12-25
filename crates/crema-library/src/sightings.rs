@@ -20,6 +20,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::log::{Log, Record, read_since};
 use crate::models::PeopleModel;
+use crate::private_dir;
+
+const PHOTO_LOG: &str = "photos.log";
 
 /// A photo by its content: the hash of its length, its first block, and its last.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -189,7 +192,26 @@ pub struct Sightings {
 }
 
 impl Sightings {
+    fn logs(dir: &Path) -> impl Iterator<Item = PathBuf> {
+        let people = PeopleModel::ALL.into_iter().map(Subject::People);
+        people
+            .chain([Subject::Pets])
+            .map(Subject::file)
+            .chain([PHOTO_LOG])
+            .map(|name| dir.join(name))
+    }
+
+    pub fn has_data(dir: &Path) -> bool {
+        private_dir::has_files(dir, Self::logs(dir))
+    }
+
+    /// Remove every subject's sightings and the shared photo keys. Names live separately.
+    pub fn delete_all(dir: &Path) -> io::Result<()> {
+        private_dir::remove_files(dir, Self::logs(dir))
+    }
+
     pub fn open(dir: &Path, subject: Subject) -> io::Result<Sightings> {
+        private_dir::check_folder(dir)?;
         let mut photos = HashMap::new();
         let log = Log::open(&dir.join(subject.file()), MAGIC, |record| {
             let (key, seen) = read_look(record, |kind, rect, score, vector| Sighting {
@@ -270,8 +292,9 @@ struct Entry {
 
 impl PhotoKeys {
     pub fn open(dir: &Path) -> io::Result<PhotoKeys> {
+        private_dir::check_folder(dir)?;
         let mut paths = HashMap::new();
-        let log = Log::open(&dir.join("photos.log"), PHOTO_MAGIC, |record| {
+        let log = Log::open(&dir.join(PHOTO_LOG), PHOTO_MAGIC, |record| {
             let mut record = Record(record);
             let len = u64::from_le_bytes(record.take()?);
             let modified = u64::from_le_bytes(record.take()?);
@@ -491,6 +514,24 @@ pub(crate) mod tests {
 
     fn key(n: u8) -> PhotoKey {
         PhotoKey([n; 16])
+    }
+
+    #[test]
+    fn a_linked_folder_cannot_redirect_log_repair() {
+        let folder = Folder::new("foreign-logs");
+        let other = folder.0.join("other");
+        let dir = folder.0.join("sightings");
+        fs::create_dir(&other).unwrap();
+        std::os::unix::fs::symlink(&other, &dir).unwrap();
+        for name in [PHOTO_LOG, Subject::Pets.file()] {
+            fs::write(other.join(name), b"mine").unwrap();
+        }
+        assert!(PhotoKeys::open(&dir).is_err());
+        assert!(Sightings::open(&dir, Subject::Pets).is_err());
+        assert!(Sightings::delete_all(&dir).is_err());
+        for name in [PHOTO_LOG, Subject::Pets.file()] {
+            assert_eq!(fs::read(other.join(name)).unwrap(), b"mine");
+        }
     }
 
     #[test]

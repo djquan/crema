@@ -2,10 +2,9 @@
 //! threads of its own.
 
 use std::collections::VecDeque;
-use std::fs;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -14,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use crema_library::{
     Cast, Dirs, Index, ModelError, ModelFile, ModelStore, People, Progress, Recognition, Root,
-    Spot, cut_out, look_through, open_eyes, panic_message, photos, unseen,
+    Sightings, Spot, cut_out, look_through, open_eyes, panic_message, photos, unseen,
 };
 use iced::futures::channel::oneshot;
 use iced::widget::image::Handle;
@@ -64,8 +63,11 @@ pub enum Order {
 /// What comes back.
 #[derive(Clone, Debug)]
 pub enum Heard {
-    /// The model files that are here.
-    Models(Vec<ModelFile>),
+    /// Usable models and whether there is anything to delete, even an unfinished download.
+    Models {
+        here: Vec<ModelFile>,
+        stored: bool,
+    },
     /// How many bytes of a download are here.
     Downloading(u64),
     /// A download ended, with the reason if it failed and `None` for one cancelled.
@@ -92,6 +94,12 @@ pub enum Heard {
     NamesSaved(Result<(), String>),
 }
 
+fn inventory(models: &ModelStore, sightings: &Path) -> Heard {
+    let here = models.here();
+    let stored = !here.is_empty() || Sightings::has_data(sightings) || models.has_data();
+    Heard::Models { here, stored }
+}
+
 type Tell = Arc<dyn Fn(Heard) + Send + Sync>;
 
 /// Pixels a side of a face on screen, twice what the page lays out for sharp displays.
@@ -106,6 +114,7 @@ pub struct Recognizer {
     tell: Tell,
     jobs: Sender<Job>,
     models: ModelStore,
+    sightings: PathBuf,
     names: LatestWriter<People>,
     /// Set to stop the latest look, download, or batch of faces.
     look: Arc<AtomicBool>,
@@ -137,6 +146,7 @@ impl Recognizer {
             tell,
             jobs,
             models,
+            sightings: dirs.sightings(),
             names,
             look: Arc::default(),
             download: Arc::default(),
@@ -163,7 +173,7 @@ impl Recognizer {
             }
             Order::StopLooking => renew(&mut self.look),
             Order::Regroup { turn, names } => self.send(Job::Regroup { turn, names }),
-            Order::CheckModels => (self.tell)(Heard::Models(self.models.here())),
+            Order::CheckModels => (self.tell)(inventory(&self.models, &self.sightings)),
             Order::Download(files) => {
                 renew(&mut self.download);
                 self.fetch(files);
@@ -196,6 +206,7 @@ impl Recognizer {
             self.models.clone(),
             self.download.clone(),
         );
+        let sightings = self.sightings.clone();
         thread::spawn(move || {
             const EVERY: Duration = Duration::from_millis(100);
             let mut told: Option<Instant> = None;
@@ -217,7 +228,7 @@ impl Recognizer {
                 ModelError::Cancelled => None,
                 e => Some(e.to_string()),
             })));
-            tell(Heard::Models(models.here()));
+            tell(inventory(&models, &sightings));
         });
     }
 
@@ -328,7 +339,7 @@ impl Looker {
                 Job::Delete => {
                     seen = None;
                     (self.tell)(Heard::Deleted(self.delete()));
-                    (self.tell)(Heard::Models(self.models.here()));
+                    (self.tell)(inventory(&self.models, &self.sightings));
                 }
             }
         }
@@ -401,13 +412,13 @@ impl Looker {
     }
 
     fn delete(&self) -> Result<(), String> {
-        match fs::remove_dir_all(&self.sightings) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => {
-                return Err(format!("{}: {e}", self.sightings.display()));
-            }
-            _ => {}
+        let logs = Sightings::delete_all(&self.sightings)
+            .map_err(|e| format!("{}: {e}", self.sightings.display()));
+        let models = self.models.keep_only(&[]).map_err(|e| e.to_string());
+        match (logs, models) {
+            (Err(a), Err(b)) => Err(format!("{a}. {b}")),
+            (a, b) => a.and(b),
         }
-        self.models.keep_only(&[]).map_err(|e| e.to_string())
     }
 }
 

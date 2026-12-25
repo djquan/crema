@@ -51,4 +51,4 @@ These figures come from public test photos: 9,164 press photos of 1,680 adults, 
 
 All three are in `~/Library/Application Support/crema/` on macOS and `$XDG_DATA_HOME/crema/` on Linux, usually `~/.local/share/crema/`. `CREMA_DATA_DIR` overrides the folder. Nothing is written beside your photos, into sidecars, or into exports.
 
-`sightings/` holds numbers computed from faces, which can identify a person. **Delete Models and Data** in Settings turns recognition and the **Subject** mask off, and removes `sightings/` and `models/`. Masks already made stay. The names stay; delete `people.toml` to remove those too. Back that file up if naming everyone again would hurt.
+`sightings/` holds numbers computed from faces, which can identify a person. **Delete Models and Data** in Settings turns recognition and the **Subject** mask off, and removes Crema’s logs in `sightings/` and model files in `models/`, including unfinished downloads. It leaves unrelated files alone and reports links or busy files that prevent cleanup. Existing masks and names stay. Delete `people.toml` to remove the names too. Back that file up if naming everyone again would hurt.

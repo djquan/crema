@@ -86,6 +86,7 @@ pub struct Recognizing {
     pub locked: Option<String>,
     /// The model files that are here.
     here: Vec<ModelFile>,
+    stored: bool,
     /// Bytes here and in all of the download under way.
     pub download: Option<(u64, u64)>,
     /// What the look under way looks for, and where.
@@ -123,6 +124,7 @@ impl Recognizing {
         Recognizing {
             people,
             locked,
+            stored: !here.is_empty(),
             here,
             due: true,
             ..Recognizing::default()
@@ -137,7 +139,7 @@ impl Recognizing {
 
     /// Whether there is anything to delete.
     pub fn has_data(&self) -> bool {
-        !self.here.is_empty() || !self.cast.paths.is_empty()
+        self.stored || !self.cast.paths.is_empty()
     }
 
     pub fn is_looking(&self) -> bool {
@@ -427,7 +429,8 @@ impl App {
 
     pub(super) fn heard(&mut self, heard: Heard) -> Vec<Effect> {
         match heard {
-            Heard::Models(here) => {
+            Heard::Models { here, stored } => {
+                self.recognition.stored = stored;
                 let wanted = self.config.recognition.files();
                 let lacked = !self.recognition.missing(wanted.clone()).is_empty();
                 self.recognition.here = here;
