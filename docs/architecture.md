@@ -66,7 +66,7 @@ Each kind of work has its own policy, because each has a different idea of what 
 
 | Work | Policy | Where |
 | --- | --- | --- |
-| Viewer decode and render | Newest wins, older requests are dropped. The decoder also holds the picture last left and, read while nothing waits, the one likely to come next. It serves either only if the file's size and date still match | `mailbox.rs`, `workers.rs` |
+| Viewer decode and render | Newest wins, older requests are dropped. The decoder holds the last picture and reads the next when idle. It reuses a picture only if the file's size and date still match. Window renders use up to eight dedicated workers so thumbnail decodes cannot occupy them | `mailbox.rs`, `workers.rs`, `crema-pipeline/src/lib.rs` |
 | Noise reduction | One picture at a time, once per decoded picture, when its edits first ask. The picture stays up with its noise meanwhile | `workers.rs`, `crema-pipeline/src/noise.rs` |
 | Thumbnails | Priority pool, visible cells first, with light and heavy classes | `crema-library/src/pool.rs` |
 | Sidecar writes | Never dropped, batched by folder, retried on failure | `writer.rs` |

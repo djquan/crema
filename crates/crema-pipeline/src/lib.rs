@@ -21,6 +21,7 @@ mod resample;
 mod spot;
 
 use std::borrow::Cow;
+use std::sync::LazyLock;
 
 use crema_core::{Curve, EditParams, Geometry, LinearImage, Noise, Spot, Spots};
 use rayon::prelude::*;
@@ -471,6 +472,29 @@ pub fn render(src: &LinearImage, edits: &EditParams, spec: OutputSpec) -> Render
 /// `mark_clipping`, clipped highlights are painted red and crushed shadows blue in the
 /// pixels, over what the histogram counted.
 pub fn render_part(
+    part: Part,
+    edits: &EditParams,
+    frame: (u32, u32),
+    window: Window,
+    mark_clipping: bool,
+) -> RenderOutput {
+    // A filmstrip RAW decode can occupy every global worker for hundreds of milliseconds.
+    // Keep interactive windows on a small pool so the next drag need not wait for it.
+    static VIEWER: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(rayon::current_num_threads().min(8))
+            .thread_name(|i| format!("crema-viewer-{i}"))
+            .build()
+            .ok()
+    });
+    let draw = || draw_window(part, edits, frame, window, mark_clipping);
+    match &*VIEWER {
+        Some(pool) => pool.install(draw),
+        None => draw(),
+    }
+}
+
+fn draw_window(
     part: Part,
     edits: &EditParams,
     frame: (u32, u32),
