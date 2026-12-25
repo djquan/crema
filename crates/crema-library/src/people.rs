@@ -70,6 +70,38 @@ impl Spot {
     }
 }
 
+/// Look up large batches by photo while keeping the user's order in the saved lists.
+enum Matches<'a> {
+    Few(&'a [Spot]),
+    ByPhoto(Vec<&'a Spot>),
+}
+
+impl<'a> Matches<'a> {
+    fn new(spots: &'a [Spot]) -> Self {
+        if spots.len() <= 64 {
+            return Self::Few(spots);
+        }
+        let mut sorted: Vec<_> = spots.iter().collect();
+        sorted.sort_unstable_by_key(|s| s.photo);
+        Self::ByPhoto(sorted)
+    }
+
+    fn remove_from(&self, saved: &mut Vec<Spot>) {
+        match self {
+            Self::Few([]) => {}
+            Self::Few([one]) => saved.retain(|s| !one.is(s)),
+            Self::Few(spots) => saved.retain(|s| !spots.iter().any(|n| n.is(s))),
+            Self::ByPhoto(sorted) => saved.retain(|s| {
+                let first = sorted.partition_point(|n| n.photo < s.photo);
+                !sorted[first..]
+                    .iter()
+                    .take_while(|n| n.photo == s.photo)
+                    .any(|n| n.is(s))
+            }),
+        }
+    }
+}
+
 mod corners {
     use super::*;
     use serde::{Deserializer, Serializer};
@@ -182,8 +214,8 @@ impl People {
         self.all.iter().find(|p| p.id == id)
     }
 
-    /// Says that `spots` are the `being` called `name`, who may be new. A spot belongs to one
-    /// name, so it leaves any other. Invalid input leaves the names alone.
+    /// Says that `spots` are the `being` called `name`, who may be new. A face has one name
+    /// within its kind. People and pets can overlap in the same photo.
     pub fn name(&mut self, being: Being, name: &str, spots: &[Spot]) -> Option<PersonId> {
         let name = name.trim();
         if name.is_empty() || !spots.iter().all(|s| s.rect.is_fraction()) {
@@ -204,10 +236,11 @@ impl People {
             });
             id
         };
-        for person in &mut self.all {
-            person.confirmed.retain(|s| !spots.iter().any(|n| n.is(s)));
+        let named = Matches::new(spots);
+        for person in self.all.iter_mut().filter(|p| p.being == being) {
+            named.remove_from(&mut person.confirmed);
             if person.id == id {
-                person.refused.retain(|s| !spots.iter().any(|n| n.is(s)));
+                named.remove_from(&mut person.refused);
                 person.confirmed.extend(spots);
             }
         }
@@ -238,15 +271,18 @@ impl People {
             Some(other) => {
                 let unknown = self.get(other)?.unknown.merged(&self.get(id)?.unknown)?;
                 let at = self.all.iter().position(|p| p.id == id)?;
-                let gone = self.all.remove(at);
+                let mut gone = self.all.remove(at);
                 let kept = self.all.iter_mut().find(|p| p.id == other)?;
                 kept.unknown = unknown;
                 // The user has now said both are one, which outweighs an older refusal.
-                kept.refused
-                    .retain(|s| !gone.confirmed.iter().any(|c| c.is(s)));
-                let refused = gone.refused.into_iter();
-                let refused = refused.filter(|s| !kept.confirmed.iter().any(|c| c.is(s)));
-                kept.refused.extend(refused.collect::<Vec<_>>());
+                if !kept.refused.is_empty() {
+                    Matches::new(&gone.confirmed).remove_from(&mut kept.refused);
+                }
+                if !gone.refused.is_empty() {
+                    Matches::new(&kept.confirmed).remove_from(&mut gone.refused);
+                    Matches::new(&kept.refused).remove_from(&mut gone.refused);
+                }
+                kept.refused.extend(gone.refused);
                 kept.confirmed.extend(gone.confirmed);
                 Some(other)
             }
@@ -428,6 +464,35 @@ being = 'cat'
     }
 
     #[test]
+    fn naming_a_pet_does_not_erase_a_person_in_the_same_place() {
+        let mut people = People::default();
+        let person = people
+            .name(Being::Person, "Robin", &[spot(1, 0.1)])
+            .unwrap();
+        let dog = people.name(Being::Dog, "Robin", &[spot(1, 0.11)]).unwrap();
+        assert_eq!(people.get(person).unwrap().confirmed, [spot(1, 0.1)]);
+        assert_eq!(people.get(dog).unwrap().confirmed, [spot(1, 0.11)]);
+    }
+
+    #[test]
+    fn confirming_a_group_keeps_other_faces_in_each_photo_in_order() {
+        let mut people = People::default();
+        let both: Vec<_> = (0..120)
+            .flat_map(|i| [spot(i, 0.1), spot(i, 0.6)])
+            .collect();
+        let ana = people.name(Being::Person, "Ana", &both).unwrap();
+        let bo = people.name(Being::Person, "Bo", &[]).unwrap();
+        people.refuse(bo, spot(42, 0.12));
+        people.refuse(bo, spot(42, 0.61));
+        let group: Vec<_> = (0..120).rev().map(|i| spot(i, 0.11)).collect();
+        people.name(Being::Person, "Bo", &group).unwrap();
+        let remaining: Vec<_> = (0..120).map(|i| spot(i, 0.6)).collect();
+        assert_eq!(people.get(ana).unwrap().confirmed, remaining);
+        assert_eq!(people.get(bo).unwrap().confirmed, group);
+        assert_eq!(people.get(bo).unwrap().refused, [spot(42, 0.61)]);
+    }
+
+    #[test]
     fn the_last_word_on_a_face_counts() {
         let mut people = People::default();
         let ana = people.name(Being::Person, "Ana", &[spot(1, 0.5)]).unwrap();
@@ -446,7 +511,9 @@ being = 'cat'
         let ana = people.name(Being::Person, "Ana", &[spot(1, 0.5)]).unwrap();
         let anna = people.name(Being::Person, "Anna", &[spot(2, 0.5)]).unwrap();
         people.refuse(ana, spot(2, 0.5));
-        people.refuse(anna, spot(3, 0.5));
+        people.refuse(ana, spot(3, 0.5));
+        people.refuse(anna, spot(3, 0.51));
+        people.refuse(anna, spot(1, 0.51));
         assert_eq!(people.rename(anna, "ana"), Some(ana));
         assert_eq!(people.all().len(), 1);
         let joined = people.get(ana).unwrap();

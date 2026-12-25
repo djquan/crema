@@ -325,7 +325,8 @@ impl Faces<'_> {
             in_photo.entry(spot.photo).or_default().push(i);
         }
         let find = |said: &[Spot]| -> Vec<usize> {
-            said.iter()
+            let mut found: Vec<_> = said
+                .iter()
                 .filter_map(|s| {
                     let near = in_photo.get(&s.photo)?.iter().copied();
                     near.filter(|&i| self.spots[i].is(s)).max_by(|&a, &b| {
@@ -333,7 +334,11 @@ impl Faces<'_> {
                         overlap(a).total_cmp(&overlap(b))
                     })
                 })
-                .collect()
+                .collect();
+            // A new model can find one face where an older model found two.
+            found.sort_unstable();
+            found.dedup();
+            found
         };
         let (places, known): (Vec<usize>, Vec<crema_vision::Known>) = people
             .all()
@@ -429,6 +434,30 @@ mod tests {
 
     const ANA: [f32; 3] = [1.0, 0.1, 0.0];
     const BO: [f32; 3] = [0.0, 0.1, 1.0];
+
+    #[test]
+    fn two_old_boxes_matching_one_new_face_only_vote_once() {
+        let folder = Folder::new("one-vote");
+        let (index, paths) = index(
+            &folder,
+            &[
+                ("first.jpg", vec![face(0.2, &[1., 0., 0.])]),
+                ("second.jpg", vec![face(0.2, &[0., 1., 0.])]),
+                ("maybe.jpg", vec![face(0.2, &[0.75, 0., 0.66])]),
+            ],
+        );
+        let at = |i: usize, x: f32| Spot {
+            photo: index.keys.known(&paths[i]).unwrap(),
+            rect: face(x, &ANA).rect,
+        };
+        let mut people = People::default();
+        let said = [at(0, 0.175), at(1, 0.2), at(0, 0.225)];
+        assert!(!said[0].is(&said[2]));
+        people.name(Being::Person, "Ana", &said).unwrap();
+        let cast = Cast::of(&index, &people, &paths);
+        assert_eq!(cast.known[0].confirmed, said);
+        assert!(cast.known[0].alike.is_empty());
+    }
 
     #[test]
     fn a_name_given_once_is_found_in_the_other_photos() {
