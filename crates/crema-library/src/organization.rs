@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
@@ -81,25 +82,29 @@ pub struct Organization {
     protected: Option<toml::Value>,
 }
 
+// toml::Value reads signed integers. Keep the last representable value for an
+// exhausted counter so a settings save can always be opened again.
+const END_OF_IDS: u64 = i64::MAX as u64;
+
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
-struct Stored {
+struct Stored<'a> {
     version: u32,
-    albums: Vec<Album>,
-    last_source: Option<ActiveSource>,
+    albums: Cow<'a, [Album]>,
+    last_source: Option<Cow<'a, ActiveSource>>,
     next_id: u64,
     #[serde(flatten)]
-    unknown: UnknownSettings,
+    unknown: Cow<'a, UnknownSettings>,
 }
 
-impl Default for Stored {
+impl Default for Stored<'_> {
     fn default() -> Self {
         Self {
             version: 1,
-            albums: Vec::new(),
+            albums: Cow::default(),
             last_source: None,
             next_id: 1,
-            unknown: UnknownSettings::default(),
+            unknown: Cow::default(),
         }
     }
 }
@@ -123,10 +128,10 @@ impl Serialize for Organization {
         }
         Stored {
             version: 1,
-            albums: self.albums.clone(),
-            last_source: self.last_source.clone(),
+            albums: Cow::Borrowed(&self.albums),
+            last_source: self.last_source.as_ref().map(Cow::Borrowed),
             next_id: self.next_id,
-            unknown: self.unknown.clone(),
+            unknown: Cow::Borrowed(&self.unknown),
         }
         .serialize(serializer)
     }
@@ -135,7 +140,7 @@ impl Serialize for Organization {
 impl<'de> Deserialize<'de> for Organization {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = toml::Value::deserialize(deserializer)?;
-        let parsed: Result<Stored, _> = raw.clone().try_into();
+        let parsed: Result<Stored<'_>, _> = raw.clone().try_into();
         if let Ok(stored) = parsed {
             let ids: BTreeSet<_> = stored.albums.iter().map(|a| a.id).collect();
             let valid = stored.version == 1
@@ -153,12 +158,13 @@ impl<'de> Deserialize<'de> for Organization {
             if valid {
                 let next_id = stored
                     .next_id
-                    .max(ids.last().map_or(1, |id| id.0.saturating_add(1)));
+                    .max(ids.last().map_or(1, |id| id.0.saturating_add(1)))
+                    .min(END_OF_IDS);
                 return Ok(Self {
-                    albums: stored.albums,
-                    last_source: stored.last_source,
+                    albums: stored.albums.into_owned(),
+                    last_source: stored.last_source.map(Cow::into_owned),
                     next_id,
-                    unknown: stored.unknown,
+                    unknown: stored.unknown.into_owned(),
                     protected: None,
                 });
             }
@@ -187,7 +193,7 @@ impl Organization {
     }
 
     pub fn create(&mut self, name: String, kind: AlbumKind) -> Option<AlbumId> {
-        if self.protected() || name.trim().is_empty() || self.next_id == u64::MAX {
+        if self.protected() || name.trim().is_empty() || self.next_id >= END_OF_IDS {
             return None;
         }
         let id = AlbumId(self.next_id);
@@ -212,11 +218,11 @@ impl Organization {
             ActiveSource::Album(id) => match self.album(*id).map(|a| &a.kind) {
                 Some(AlbumKind::Manual { members }) => members
                     .iter()
-                    .filter_map(|p| p.parent().map(ToOwned::to_owned))
+                    .filter_map(|p| p.parent())
                     .collect::<BTreeSet<_>>()
                     .into_iter()
                     .map(|path| Root {
-                        path,
+                        path: path.to_owned(),
                         subfolders: false,
                     })
                     .collect(),

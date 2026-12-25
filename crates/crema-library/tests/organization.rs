@@ -149,3 +149,88 @@ fn manual_membership_resolves_either_file_of_a_new_raw_jpeg_pair() {
     assert!(found[0].asset.files().any(|f| f.path() == jpeg));
     assert!(config.organization.contains(&source, &found[0].asset));
 }
+
+#[test]
+fn even_the_last_storable_album_id_can_be_reopened_after_a_settings_save() {
+    let dir = TempDir::new("last-album");
+    let path = dir.path().join("config.toml");
+    for (next, albums) in [
+        (i64::MAX, String::new()),
+        (
+            1,
+            format!(
+                "\n[[organization.albums]]\nid = {}\nname = 'Keep me'\n[organization.albums.kind]\nkind = 'manual'\nmembers = []\n",
+                i64::MAX
+            ),
+        ),
+    ] {
+        let text = format!("[organization]\nversion = 1\nnext_id = {next}\n{albums}");
+        std::fs::write(&path, text).unwrap();
+        let loaded = Config::load(&path);
+        assert_eq!(loaded.notice, None);
+        let mut config = loaded.config;
+        let before = config.organization.clone();
+        assert!(!before.protected());
+        let created = config.organization.create(
+            "Out of numbers".into(),
+            AlbumKind::Manual {
+                members: BTreeSet::new(),
+            },
+        );
+        config.save(&path).unwrap();
+        let again = Config::load(&path);
+        assert_eq!(again.notice, None);
+        assert_eq!(created, None);
+        assert_eq!(again.config.organization, before);
+    }
+}
+
+#[test]
+fn a_manual_album_keeps_unknown_fields_and_names_that_are_not_text() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    let dir = TempDir::new("mixed-names");
+    let path = dir.path().join("config.toml");
+    let text = "
+[organization]
+version = 1
+future = 'keep'
+
+[[organization.albums]]
+id = 2
+name = 'Archive'
+color = 'red'
+[organization.albums.kind]
+kind = 'manual'
+members = []
+";
+    std::fs::write(&path, text).unwrap();
+    let mut config = Config::load(&path).config;
+    let album = &mut config.organization.albums[0];
+    let id = album.id;
+    let AlbumKind::Manual { members } = &mut album.kind else {
+        panic!("Archive should be a manual album");
+    };
+    members.insert(
+        dir.path()
+            .join(OsString::from_vec(b"raw-\xff.arw".to_vec())),
+    );
+    members.insert(dir.path().join("1234.jpg"));
+    members.insert(dir.path().join("café/Ç.jpg"));
+    let source = ActiveSource::Album(id);
+    config.organization.last_source = Some(source.clone());
+    config.save(&path).unwrap();
+    let first = std::fs::read_to_string(&path).unwrap();
+    assert!(first.contains("future = \"keep\"") && first.contains("color = \"red\""));
+    assert!(first.contains("bytes = ") && first.contains("ff2e617277"));
+    let loaded = Config::load(&path);
+    assert_eq!(loaded.notice, None);
+    assert_eq!(loaded.config, config);
+    let folders = loaded.config.organization.roots(&source, &[]);
+    assert_eq!(folders.len(), 2);
+    assert_eq!(folders[0].path, dir.path());
+    assert_eq!(folders[1].path, dir.path().join("café"));
+    assert!(folders.iter().all(|r| !r.subfolders));
+    loaded.config.save(&path).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), first);
+}
