@@ -23,11 +23,10 @@
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
-use std::{fs, thread};
+use std::thread;
 
 use crema_core::{AreaKind, EditParams};
-use crema_io::{LensCorrection, Parts};
+use crema_io::{FileStamp, LensCorrection, Parts};
 use crema_library::ModelStore;
 use crema_pipeline::{NoiseProfile, Pyramid, Window, clean, clean_part};
 
@@ -172,7 +171,7 @@ impl Finder {
 /// measured in a part of the picture all of them share.
 #[derive(Default)]
 pub struct DetailReader {
-    noise: Option<(PathBuf, Option<Stamp>, LensCorrection, NoiseProfile)>,
+    noise: Option<(PathBuf, FileStamp, LensCorrection, NoiseProfile)>,
 }
 
 impl DetailReader {
@@ -182,11 +181,13 @@ impl DetailReader {
         ask: DetailAsk,
         lens: LensCorrection,
     ) -> Result<Detail, String> {
+        let stamp = FileStamp::read(path).ok();
         let profile = ask
             .noise
-            .map(|sample| self.profile(path, sample, lens))
+            .map(|sample| self.profile(path, stamp, sample, lens))
             .transpose()?;
         let image = disk::decode_detail(path, ask.rect, lens)?;
+        check_unchanged(path, stamp)?;
         Ok(Detail {
             rect: ask.rect,
             cleaned: profile.map(|profile| clean_part(&image, &profile)),
@@ -197,19 +198,19 @@ impl DetailReader {
     fn profile(
         &mut self,
         path: &Path,
+        now: Option<FileStamp>,
         sample: Window,
         lens: LensCorrection,
     ) -> Result<NoiseProfile, String> {
-        let now = stamp(path);
         let known = self
             .noise
             .as_ref()
-            .filter(|(p, stamp, l, _)| p == path && stamp.is_some() && *stamp == now && *l == lens);
+            .filter(|(p, stamp, l, _)| p == path && Some(*stamp) == now && *l == lens);
         if let Some((.., profile)) = known {
             return Ok(*profile);
         }
         let profile = NoiseProfile::measure(&disk::decode_detail(path, sample, lens)?);
-        self.noise = Some((path.to_path_buf(), now, lens, profile));
+        self.noise = now.map(|stamp| (path.to_path_buf(), stamp, lens, profile));
         Ok(profile)
     }
 }
@@ -233,18 +234,20 @@ pub struct Decoder {
 /// A decoded picture, and its file as it stood before the decode.
 struct Picture {
     path: PathBuf,
-    stamp: Stamp,
+    stamp: FileStamp,
     lens: LensCorrection,
     parts: Parts,
     pyramid: Arc<Pyramid>,
 }
 
-/// A file's size and date.
-type Stamp = (u64, SystemTime);
-
-fn stamp(path: &Path) -> Option<Stamp> {
-    let meta = fs::metadata(path).ok()?;
-    Some((meta.len(), meta.modified().ok()?))
+fn check_unchanged(path: &Path, stamp: Option<FileStamp>) -> Result<(), String> {
+    if stamp.is_some() && FileStamp::read(path).ok() != stamp {
+        return Err(format!(
+            "{} changed while it was being decoded",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 /// The pictures an open can be served from without a decode. The UI thread waits on its
@@ -273,7 +276,7 @@ struct Taken {
 
 impl Shelf {
     /// The held picture of `path` decoded with `lens` if its file still has `stamp`.
-    fn take(&mut self, path: &Path, stamp: Option<Stamp>, lens: LensCorrection) -> Taken {
+    fn take(&mut self, path: &Path, stamp: Option<FileStamp>, lens: LensCorrection) -> Taken {
         let asked = |p: &Picture| p.path == path && Some(p.stamp) == stamp && p.lens == lens;
         let at = self.left.iter().position(asked);
         let went_back = std::mem::replace(&mut self.went_back, at.is_some());
@@ -333,8 +336,9 @@ impl Shelf {
 /// `path` decoded with `lens`, and as a picture to hold, unless its file has no date to know
 /// it by.
 fn read(path: PathBuf, lens: LensCorrection) -> Result<(Opened, Option<Picture>), String> {
-    let stamp = stamp(&path);
+    let stamp = FileStamp::read(&path).ok();
     let (pyramid, parts) = disk::decode_pyramid(&path, disk::HELD_PIXELS, lens)?;
+    check_unchanged(&path, stamp)?;
     let pyramid = Arc::new(pyramid);
     let opened = Opened {
         pyramid: Arc::clone(&pyramid),
@@ -390,7 +394,7 @@ impl Decoder {
                 }
                 match request {
                     Request::Open(path, next, lens) => {
-                        let now = stamp(&path);
+                        let now = FileStamp::read(&path).ok();
                         let taken = shelf.lock().unwrap().take(&path, now, lens);
                         wanted = next.filter(|_| !taken.keeps_guess);
                         // The preview and info are a tenth of the decode; they run beside
@@ -479,8 +483,9 @@ impl Decoder {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::sync::mpsc;
-    use std::time::{Duration, Instant};
+    use std::time::{Duration, Instant, SystemTime};
 
     use crema_core::{EditParams, LinearImage};
 
@@ -795,10 +800,9 @@ mod tests {
         let dir = TempDir::new("ahead");
         let next = dir.copy(JPEG);
         let (decoder, held) = guessed(&next);
-        let meta = fs::metadata(&next).unwrap();
-        // Spoiled bytes under the same size and date: only the held picture can answer.
-        spoil(&next, meta.len(), meta.modified().unwrap());
+        let ahead = cached(&decoder, &next);
         assert!(opened(&decoder, &held, &next).is_ok());
+        assert!(Arc::ptr_eq(&ahead, &cached(&decoder, &next)));
         assert!(decoder.shelf.lock().unwrap().ahead.is_none(), "served once");
     }
 
@@ -809,6 +813,7 @@ mod tests {
         let meta = fs::metadata(&next).unwrap();
         let later = meta.modified().unwrap() + Duration::from_secs(2);
         for (length, modified) in [
+            (meta.len(), meta.modified().unwrap()),
             (meta.len(), later),
             (meta.len() + 1, meta.modified().unwrap()),
         ] {
@@ -900,8 +905,6 @@ mod tests {
             .collect()
     }
 
-    /// Copies of a picture under `names`, and a way to spoil one so that it keeps its size
-    /// and date: after that only a held picture can answer for it.
     fn copies<const N: usize>(dir: &TempDir, names: [&str; N]) -> [PathBuf; N] {
         names.map(|name| {
             let path = dir.path().join(name);
@@ -910,9 +913,29 @@ mod tests {
         })
     }
 
-    fn spoil_unseen(path: &Path) {
-        let meta = fs::metadata(path).unwrap();
-        spoil(path, meta.len(), meta.modified().unwrap());
+    fn cached(decoder: &Decoder, path: &Path) -> Arc<Pyramid> {
+        let shelf = decoder.shelf.lock().unwrap();
+        let picture = shelf
+            .shown
+            .iter()
+            .map(|(_, p)| p)
+            .chain(&shelf.left)
+            .chain(&shelf.ahead)
+            .find(|p| p.path == path)
+            .unwrap();
+        Arc::clone(&picture.pyramid)
+    }
+
+    #[test]
+    fn a_replacement_with_the_same_size_and_date_is_not_served_from_the_guess() {
+        let dir = TempDir::new("ahead");
+        let next = dir.copy(JPEG);
+        let (decoder, held) = guessed(&next);
+        let meta = fs::metadata(&next).unwrap();
+        let replacement = dir.path().join("new.jpg");
+        spoil(&replacement, meta.len(), meta.modified().unwrap());
+        fs::rename(replacement, &next).unwrap();
+        assert!(opened(&decoder, &held, &next).is_err());
     }
 
     #[test]
@@ -922,9 +945,10 @@ mod tests {
         let (decoder, mut held) = decoder();
         held.release();
         assert_eq!(stepped(&decoder, &held, 1, &[&a, &b]), [true; 2]);
-        spoil_unseen(&a);
-        spoil_unseen(&b);
+        let before = [cached(&decoder, &a), cached(&decoder, &b)];
         assert_eq!(stepped(&decoder, &held, 3, &[&a, &b, &a]), [true; 3]);
+        assert!(Arc::ptr_eq(&before[0], &cached(&decoder, &a)));
+        assert!(Arc::ptr_eq(&before[1], &cached(&decoder, &b)));
     }
 
     #[test]
@@ -973,11 +997,14 @@ mod tests {
         let [a, b, c] = copies(&dir, ["a.jpg", "b.jpg", "c.jpg"]);
         let (decoder, mut held) = decoder();
         held.release();
-        assert_eq!(stepped(&decoder, &held, 1, &[&a, &b, &c]), [true; 3]);
+        assert_eq!(stepped(&decoder, &held, 1, &[&a, &b]), [true; 2]);
+        let first = Arc::downgrade(&cached(&decoder, &a));
+        let second = cached(&decoder, &b);
+        assert_eq!(stepped(&decoder, &held, 3, &[&c]), [true]);
+        assert!(first.upgrade().is_none());
         assert_eq!(decoder.shelf.lock().unwrap().left.len(), 1);
-        spoil_unseen(&a);
-        spoil_unseen(&b);
-        assert_eq!(stepped(&decoder, &held, 4, &[&b, &a]), [true, false]);
+        assert_eq!(stepped(&decoder, &held, 4, &[&b]), [true]);
+        assert!(Arc::ptr_eq(&second, &cached(&decoder, &b)));
     }
 
     #[test]
@@ -1000,15 +1027,17 @@ mod tests {
         let (decoder, mut held) = decoder();
         held.release();
         assert_eq!(stepped(&decoder, &held, 1, &[&a, &b]), [true; 2]);
-        spoil_unseen(&b);
+        let before = [cached(&decoder, &a), cached(&decoder, &b)];
         decoder.watch(&[3, 4]);
-        decoder.open(3, b, None, LensCorrection::On);
-        decoder.open(4, a, None, LensCorrection::On);
+        decoder.open(3, b.clone(), None, LensCorrection::On);
+        decoder.open(4, a.clone(), None, LensCorrection::On);
         for _ in 0..2 {
             let last = until_decoded(&held).pop();
             assert!(matches!(last, Some(Message::Decoded { result: Ok(_), .. })));
         }
         assert_eq!(decoder.shelf.lock().unwrap().shown.len(), 2);
+        assert!(Arc::ptr_eq(&before[0], &cached(&decoder, &a)));
+        assert!(Arc::ptr_eq(&before[1], &cached(&decoder, &b)));
     }
 
     #[test]
