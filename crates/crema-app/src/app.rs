@@ -811,8 +811,7 @@ pub struct App {
     /// When each thumbnail was last wanted, for eviction, on `thumb_clock`.
     thumb_seen: HashMap<AssetId, u64>,
     thumb_clock: u64,
-    /// Tickets of thumbnails being decoded that the grid scrolled away from. The work is
-    /// done either way, so what they deliver is kept.
+    /// Recent offscreen requests can still finish. Jobs dropped from the queue never reply.
     abandoned_thumbs: HashMap<AssetId, u64>,
     requested_visible: Option<Range<usize>>,
     pub(crate) window: Size,
@@ -1230,9 +1229,12 @@ impl App {
                 let abandoned = self.abandoned_thumbs.get(&id) == Some(&ticket);
                 if abandoned {
                     self.abandoned_thumbs.remove(&id);
-                    if let (Ok(image), false) = (&result, self.thumbs.contains_key(&id)) {
-                        self.thumbs.insert(id, Thumb::Ready(image.clone()));
+                    if let Ok(image) = result
+                        && self.thumbs.len() < THUMBS_HELD
+                    {
+                        self.thumbs.entry(id).or_insert(Thumb::Ready(image));
                     }
+                    return Vec::new();
                 }
                 if let Some(thumb) = self.thumbs.get_mut(&id)
                     && matches!(thumb, Thumb::Pending { ticket: t, .. } if *t == ticket)
@@ -2261,7 +2263,6 @@ impl App {
                 }
             }
         });
-        self.evict_thumbs(wanted);
         let library = &self.library;
         let mut requests = Vec::new();
         for index in want {
@@ -2290,6 +2291,7 @@ impl App {
                 edits: meta.edits.clone(),
             });
         }
+        self.evict_thumbs(wanted);
         if requests.is_empty() && self.requested_visible.as_ref() == Some(&visible) {
             return Vec::new();
         }
@@ -2297,23 +2299,26 @@ impl App {
         vec![Effect::Thumbs { requests, visible }]
     }
 
-    /// Drops the decoded thumbnails seen longest ago past `THUMBS_HELD`, or past `wanted`
-    /// when the grid wants more than that: what is on screen is seen just now, so it goes
-    /// last.
+    /// Reserve space for pending tiles before they arrive. Failed tiles hold a copy
+    /// of their edits, so they share the same limit. All wanted tiles have the newest clock.
     fn evict_thumbs(&mut self, wanted: usize) {
+        let oldest = self.next_ticket.saturating_sub(THUMBS_HELD as u64);
+        self.abandoned_thumbs
+            .retain(|id, ticket| *ticket > oldest && self.library.position(*id).is_some());
+        self.thumb_seen
+            .retain(|id, _| self.thumbs.contains_key(id) || self.abandoned_thumbs.contains_key(id));
         let held = THUMBS_HELD.max(wanted);
-        let mut ready: Vec<(u64, AssetId)> = self
-            .thumbs
-            .iter()
-            .filter(|(_, thumb)| matches!(thumb, Thumb::Ready(_)))
-            .map(|(&id, _)| (self.thumb_seen.get(&id).copied().unwrap_or(0), id))
-            .collect();
-        if ready.len() <= held {
+        if self.thumbs.len() <= held {
             return;
         }
-        let over = ready.len() - held;
-        ready.select_nth_unstable(over - 1);
-        for (_, id) in &ready[..over] {
+        let mut tiles: Vec<_> = self
+            .thumbs
+            .keys()
+            .map(|&id| (self.thumb_seen.get(&id).copied().unwrap_or(0), id))
+            .collect();
+        let over = tiles.len() - held;
+        tiles.select_nth_unstable(over - 1);
+        for (_, id) in &tiles[..over] {
             self.thumbs.remove(id);
             self.thumb_seen.remove(id);
         }

@@ -2040,6 +2040,60 @@ fn thumbnails_scrolled_past_stay_for_the_way_back() {
 }
 
 #[test]
+fn a_fast_scroll_forgets_requests_that_never_started() {
+    let mut app = big_library(12_000);
+    let first = app.library.shown()[0];
+    let old = ticket(&app, first);
+    for row in (20..2300).step_by(20) {
+        scroll_to_row(&mut app, row);
+    }
+    app.update(Message::Thumb {
+        ticket: old,
+        id: first,
+        result: Ok(picture(0)),
+    });
+    assert!(
+        !app.thumbs.contains_key(&first),
+        "a distant tile displaced a recent one"
+    );
+    assert!(app.abandoned_thumbs.len() <= THUMBS_HELD);
+    assert!(app.thumb_seen.len() <= app.thumbs.len() + THUMBS_HELD);
+    scroll_to_row(&mut app, 0);
+    assert_ne!(ticket(&app, first), old);
+    deliver_pending(&mut app);
+    assert!(app.visible_thumbs_settled());
+}
+
+#[test]
+fn failed_thumbnails_do_not_keep_every_assets_edits_in_memory() {
+    let mut app = big_library(3456);
+    for row in (0..680).step_by(10) {
+        scroll_to_row(&mut app, row);
+        let pending: Vec<_> = app
+            .thumbs
+            .iter()
+            .filter_map(|(&id, t)| match t {
+                Thumb::Pending { ticket, .. } => Some((id, *ticket)),
+                _ => None,
+            })
+            .collect();
+        for (id, ticket) in pending {
+            app.update(Message::Thumb {
+                id,
+                ticket,
+                result: Err("unreadable".into()),
+            });
+        }
+        assert!(app.visible_thumbs_settled());
+        assert!(
+            app.thumbs.len() <= THUMBS_HELD,
+            "row {row}: {}",
+            app.thumbs.len()
+        );
+    }
+}
+
+#[test]
 fn the_held_thumbnails_are_bounded_and_the_oldest_go_never_the_visible() {
     let mut app = big_library(3456);
     let rows = app.visible_range().len() / 5;
@@ -2048,6 +2102,7 @@ fn the_held_thumbnails_are_bounded_and_the_oldest_go_never_the_visible() {
         scroll_to_row(&mut app, row);
         assert!(ready(&app) <= THUMBS_HELD, "{} at row {row}", ready(&app));
         deliver_pending(&mut app);
+        assert!(ready(&app) <= THUMBS_HELD, "after delivery at row {row}");
         for index in app.visible_range() {
             let id = app.library.shown()[index];
             assert!(
