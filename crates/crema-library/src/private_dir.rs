@@ -1,6 +1,6 @@
 use std::fs;
 use std::io;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::Path;
 
 /// Creates `dir` and its missing parents for this user alone, as the XDG base directory
@@ -11,6 +11,13 @@ pub fn create(dir: &Path) -> io::Result<()> {
         .recursive(true)
         .mode(0o700)
         .create(dir)
+}
+
+/// The single name of the open file, not a link or a replacement.
+pub fn owns(path: &Path, file: &fs::File) -> io::Result<bool> {
+    let held = file.metadata()?;
+    let named = fs::symlink_metadata(path)?;
+    Ok(held.nlink() == 1 && held.dev() == named.dev() && held.ino() == named.ino())
 }
 
 /// Room for large manual albums and recognition lists. Never save a file we cannot reload.

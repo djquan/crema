@@ -12,7 +12,7 @@ use std::ops::Range;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use crate::private_dir;
+use crate::private_dir::{self, owns};
 
 /// A file of records that only grows: a magic line, then for each record its length, a
 /// checksum, and its bytes. A crash can only tear the last one, which is cut off on opening.
@@ -227,12 +227,6 @@ fn replacement(path: &Path, magic: &[u8; NAME]) -> io::Result<(PathBuf, File)> {
         }
         return Ok((new, file));
     }
-}
-
-fn owns(path: &Path, file: &File) -> io::Result<bool> {
-    let held = file.metadata()?;
-    let named = fs::symlink_metadata(path)?;
-    Ok(held.nlink() == 1 && held.dev() == named.dev() && held.ino() == named.ino())
 }
 
 /// A record as it is written: its length, its checksum, and its bytes.

@@ -2,12 +2,13 @@
 //! the only code in Crema that uses the network, and it runs only when the user asks.
 
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crema_io::FileStamp;
 use crema_vision::{FaceModel, PeopleModels, PetModels};
 use serde::{Deserialize, Serialize};
 use ureq::tls::{TlsConfig, TlsProvider};
@@ -24,6 +25,18 @@ pub struct ModelFile {
     pub blake3: &'static str,
     /// Who made it and under what license, for the settings.
     pub credit: &'static str,
+}
+
+impl ModelFile {
+    fn check_name(&self) -> Result<(), ModelError> {
+        if Path::new(self.name).file_name() != Some(self.name.as_ref()) {
+            return Err(ModelError::Io {
+                path: self.name.into(),
+                source: io::Error::new(io::ErrorKind::InvalidInput, "invalid model file name"),
+            });
+        }
+        Ok(())
+    }
 }
 
 const FACE_DETECTOR: ModelFile = ModelFile {
@@ -181,7 +194,8 @@ impl ModelStore {
 
     /// Whether a file of the right name and length is here. `read` checks what is in it.
     pub fn has(&self, file: &ModelFile) -> bool {
-        fs::metadata(self.path(file)).is_ok_and(|m| m.is_file() && m.len() == file.bytes)
+        file.check_name().is_ok()
+            && fs::metadata(self.path(file)).is_ok_and(|m| m.is_file() && m.len() == file.bytes)
     }
 
     /// Every model file that is here.
@@ -189,22 +203,35 @@ impl ModelStore {
         EVERY_FILE.into_iter().filter(|f| self.has(f)).collect()
     }
 
-    /// The model's bytes, when they are the ones published. A file that is not is deleted, so
-    /// that it counts as missing.
+    /// Returns only published model bytes. Discard a damaged copy if it is still ours.
     pub fn read(&self, file: &ModelFile) -> Result<Vec<u8>, ModelError> {
+        file.check_name()?;
         let path = self.path(file);
         let io_error = |source| ModelError::Io {
             path: path.clone(),
             source,
         };
+        let input = crema_io::open_regular(&path).map_err(io_error)?;
+        let stamp = FileStamp::of_file(&input).map_err(io_error)?;
         let mut bytes = Vec::new();
-        crema_io::open_regular(&path)
-            .map_err(io_error)?
-            .take(file.bytes.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .map_err(io_error)?;
-        if blake3::hash(&bytes).to_hex().as_str() != file.blake3 {
-            remove(&path)?;
+        if stamp.size == file.bytes {
+            let len = usize::try_from(stamp.size)
+                .map_err(|_| io_error(io::ErrorKind::FileTooLarge.into()))?;
+            bytes
+                .try_reserve_exact(len)
+                .map_err(|e| io_error(io::Error::other(e)))?;
+            (&input)
+                .take(file.bytes)
+                .read_to_end(&mut bytes)
+                .map_err(io_error)?;
+        }
+        if stamp.size != file.bytes
+            || bytes.len() as u64 != file.bytes
+            || blake3::hash(&bytes).to_hex().as_str() != file.blake3
+        {
+            if FileStamp::of_file(&input).map_err(io_error)? == stamp {
+                discard(&path, &input)?;
+            }
             return Err(ModelError::Different { name: file.name });
         }
         Ok(bytes)
@@ -230,9 +257,9 @@ impl ModelStore {
     /// Deletes the models that are not among `kept`, and any unfinished download.
     pub fn keep_only(&self, kept: &[ModelFile]) -> Result<(), ModelError> {
         for file in EVERY_FILE {
-            let whole = (!kept.contains(&file)).then(|| self.path(&file));
-            for path in whole.into_iter().chain([self.part(&file)]) {
-                remove(&path)?;
+            remove(&self.part(&file))?;
+            if !kept.contains(&file) {
+                remove(&self.path(&file))?;
             }
         }
         Ok(())
@@ -247,6 +274,7 @@ impl ModelStore {
         cancel: &AtomicBool,
         mut progress: impl FnMut(u64),
     ) -> Result<(), ModelError> {
+        file.check_name()?;
         let _alone = self.downloading.lock();
         let part = self.part(file);
         let io_error = |source| ModelError::Io {
@@ -255,49 +283,97 @@ impl ModelStore {
         };
         private_dir::create(&self.dir).map_err(io_error)?;
         let mut out = crema_io::open_private(&part).map_err(io_error)?;
-        let mut hasher = blake3::Hasher::new();
-        let mut prefix = (&mut out).take(file.bytes.saturating_add(1));
-        let mut have = io::copy(&mut prefix, &mut hasher).map_err(io_error)?;
-        if have > file.bytes {
-            out.set_len(0).map_err(io_error)?;
-            io::Seek::rewind(&mut out).map_err(io_error)?;
-            hasher.reset();
-            have = 0;
+        out.try_lock().map_err(|e| io_error(e.into()))?;
+        if !private_dir::owns(&part, &out).map_err(io_error)? {
+            return Err(io_error(io::Error::other("the partial download changed")));
         }
-        progress(have);
-        let agent = agent(file.url);
-        let mut failures = 0;
-        while have < file.bytes {
-            let before = have;
-            let fetched = fetch(&agent, file, have, cancel, |block| {
-                out.write_all(block).map_err(io_error)?;
-                hasher.update(block);
-                have += block.len() as u64;
-                progress(have);
-                Ok(())
-            });
-            match fetched {
-                Ok(()) => {}
-                Err(ModelError::Network(reason)) => {
-                    failures = if have > before { 1 } else { failures + 1 };
-                    if failures >= TRIES {
-                        return Err(ModelError::Network(reason));
-                    }
-                }
-                Err(e) => {
-                    if matches!(e, ModelError::Cancelled) {
-                        remove(&part)?;
-                    }
-                    return Err(e);
+        let received = receive(file, &part, &mut out, cancel, &mut progress);
+        match received {
+            Err(error @ (ModelError::Cancelled | ModelError::Different { .. })) => {
+                discard(&part, &out)?;
+                Err(error)
+            }
+            Err(error) => Err(error),
+            Ok(()) => fs::rename(&part, self.path(file)).map_err(io_error),
+        }
+    }
+}
+
+fn receive(
+    file: &ModelFile,
+    part: &Path,
+    out: &mut fs::File,
+    cancel: &AtomicBool,
+    progress: &mut impl FnMut(u64),
+) -> Result<(), ModelError> {
+    let io_error = |source| ModelError::Io {
+        path: part.to_owned(),
+        source,
+    };
+    let mut have = out.seek(SeekFrom::End(0)).map_err(io_error)?;
+    if have > file.bytes {
+        out.set_len(0).map_err(io_error)?;
+        out.rewind().map_err(io_error)?;
+        have = 0;
+    }
+    progress(have);
+    let agent = agent(file.url);
+    let mut failures = 0;
+    while have < file.bytes {
+        let before = have;
+        let fetched = fetch(&agent, file, have, cancel, |block| {
+            out.write_all(block).map_err(io_error)?;
+            have += block.len() as u64;
+            progress(have);
+            Ok(())
+        });
+        match fetched {
+            Ok(()) => {}
+            Err(ModelError::Network(reason)) => {
+                failures = if have > before { 1 } else { failures + 1 };
+                if failures >= TRIES {
+                    return Err(ModelError::Network(reason));
                 }
             }
+            Err(e) => return Err(e),
         }
-        if hasher.finalize().to_hex().as_str() != file.blake3 {
-            remove(&part)?;
-            return Err(ModelError::Different { name: file.name });
-        }
-        out.sync_all().map_err(io_error)?;
-        fs::rename(&part, self.path(file)).map_err(io_error)
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ModelError::Cancelled);
+    }
+
+    // Verify the bytes under the name being published, including any resumed prefix.
+    out.sync_all().map_err(io_error)?;
+    let before = FileStamp::of_file(out).map_err(io_error)?;
+    out.rewind().map_err(io_error)?;
+    let mut hash = blake3::Hasher::new();
+    let bytes = io::copy(&mut Read::by_ref(out).take(file.bytes), &mut hash).map_err(io_error)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ModelError::Cancelled);
+    }
+    if !private_dir::owns(part, out).map_err(io_error)?
+        || FileStamp::of_file(out).map_err(io_error)? != before
+    {
+        return Err(io_error(io::Error::other("the partial download changed")));
+    }
+    if before.size != file.bytes
+        || bytes != file.bytes
+        || hash.finalize().to_hex().as_str() != file.blake3
+    {
+        return Err(ModelError::Different { name: file.name });
+    }
+    Ok(())
+}
+
+fn discard(path: &Path, file: &fs::File) -> Result<(), ModelError> {
+    match private_dir::owns(path, file) {
+        Ok(true) => remove(path),
+        Ok(false) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(ModelError::Io {
+            path: path.to_owned(),
+            source,
+        }),
     }
 }
 
@@ -499,6 +575,107 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_at_the_last_progress_update_cannot_install_a_model() {
+        let folder = Folder::new("cancel-final");
+        let store = folder.store();
+        let bytes = body();
+        let file = model("https://example.invalid".into(), &bytes);
+        fs::create_dir_all(store.dir()).unwrap();
+        fs::write(store.part(&file), bytes).unwrap();
+        let cancel = AtomicBool::new(false);
+        let result = store.download(&file, &cancel, |have| {
+            assert_eq!(have, file.bytes);
+            cancel.store(true, Ordering::Relaxed);
+        });
+        assert!(matches!(result, Err(ModelError::Cancelled)));
+        assert!(folder.files().is_empty());
+    }
+
+    #[test]
+    fn only_the_verified_contents_of_the_same_download_can_be_installed() {
+        let folder = Folder::new("verify-part");
+        let store = folder.store();
+        let bytes = body();
+        let file = model("https://example.invalid".into(), &bytes);
+        let part = store.part(&file);
+        let other = folder.0.join("other");
+        let mut changed = bytes.clone();
+        changed[0] ^= 1;
+        fs::create_dir_all(store.dir()).unwrap();
+        fs::write(store.path(&file), b"previous version").unwrap();
+        for replace in [false, true] {
+            fs::write(&part, &bytes).unwrap();
+            let result = store.download(&file, &GO, |_| {
+                if replace {
+                    fs::write(&other, &changed).unwrap();
+                    fs::rename(&other, &part).unwrap();
+                } else {
+                    fs::write(&part, &changed).unwrap();
+                }
+            });
+            assert!(result.is_err());
+            assert_eq!(fs::read(store.path(&file)).unwrap(), b"previous version");
+            if replace {
+                assert!(fs::read(&part).unwrap() == changed);
+            } else {
+                assert!(!part.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn a_replacement_is_left_alone_even_when_the_download_is_cancelled() {
+        let folder = Folder::new("cancel-swap");
+        let store = folder.store();
+        let mut file = model("https://example.invalid".into(), b"complete");
+        file.bytes = 10;
+        let part = store.part(&file);
+        let cancel = AtomicBool::new(false);
+        let result = store.download(&file, &cancel, |_| {
+            fs::rename(&part, folder.0.join("old")).unwrap();
+            fs::write(&part, b"unrelated").unwrap();
+            cancel.store(true, Ordering::Relaxed);
+        });
+        assert!(matches!(result, Err(ModelError::Cancelled)));
+        assert_eq!(fs::read(&part).unwrap(), b"unrelated");
+        assert!(!store.path(&file).exists());
+    }
+
+    #[test]
+    fn a_second_store_cannot_take_an_active_download() {
+        let folder = Folder::new("competing");
+        let store = folder.store();
+        let file = model("https://example.invalid".into(), b"whole model");
+        fs::create_dir_all(store.dir()).unwrap();
+        fs::write(store.part(&file), b"whole model").unwrap();
+        store
+            .download(&file, &GO, |_| {
+                let another = folder.store();
+                assert!(another.download(&file, &GO, |_| {}).is_err());
+                assert!(!another.has(&file));
+            })
+            .unwrap();
+        assert_eq!(store.read(&file).unwrap(), b"whole model");
+    }
+
+    #[test]
+    fn a_model_name_cannot_reach_outside_the_download_folder() {
+        let folder = Folder::new("bad-name");
+        let store = folder.store();
+        fs::create_dir_all(store.dir()).unwrap();
+        let outside = folder.0.join("original");
+        fs::write(&outside, b"do not touch").unwrap();
+        let mut file = model("https://example.invalid".into(), b"not the same");
+        file.name = "../original";
+        assert!(!store.has(&file));
+        assert!(store.read(&file).is_err());
+        assert_eq!(fs::read(&outside).unwrap(), b"do not touch");
+        fs::write(folder.0.join("original.part"), b"not the same").unwrap();
+        assert!(store.download(&file, &GO, |_| {}).is_err());
+        assert_eq!(fs::read(&outside).unwrap(), b"do not touch");
+    }
+
+    #[test]
     fn a_download_arrives_whole_and_reports_its_progress() {
         let folder = Folder::new("whole");
         let (url, _) = serve(body(), vec![Serve::Range]);
@@ -638,6 +815,23 @@ mod tests {
         });
         assert_eq!(store.read(&file).unwrap(), body());
         assert_eq!(folder.files(), ["test.onnx"]);
+    }
+
+    #[test]
+    fn finding_a_bad_model_leaves_a_link_to_another_file_alone() {
+        let folder = Folder::new("model-link");
+        let store = folder.store();
+        fs::create_dir_all(store.dir()).unwrap();
+        let file = model("https://example.invalid".into(), b"expected");
+        let original = folder.0.join("other");
+        fs::write(&original, b"differed").unwrap();
+        fs::hard_link(&original, store.path(&file)).unwrap();
+        assert!(matches!(
+            store.read(&file),
+            Err(ModelError::Different { .. })
+        ));
+        assert_eq!(fs::read(&original).unwrap(), b"differed");
+        assert_eq!(fs::read(store.path(&file)).unwrap(), b"differed");
     }
 
     #[test]
