@@ -2209,15 +2209,19 @@ mod tests {
     }
 
     #[test]
-    fn a_file_named_alike_that_is_another_one_is_not_another_spelling() {
+    fn a_cached_spelling_only_matches_the_same_file() {
         let w = World::new("relocate-alike");
-        let one = w.photo("a/one.arw", 1);
-        w.photo("a/One.arw", 2);
-        let listed = OsString::from("One.arw");
-        let listed = HashMap::from([(fold_name(&listed), vec![listed])]);
-        let folder = w.at("a");
-        let mut before = Spellings(HashMap::from([(folder.clone(), Some((folder, listed)))]));
-        assert_eq!(before.listed_as(&one), None);
+        let listed = w.photo("a/One.arw", 1);
+        let mut before = Spellings::default();
+        assert_eq!(before.listed_as(&listed), None);
+
+        let lower = w.at("a/one.arw");
+        if lower.try_exists().unwrap() {
+            assert_eq!(before.listed_as(&lower), Some(listed));
+        } else {
+            w.photo("a/one.arw", 2);
+            assert_eq!(before.listed_as(&lower), None);
+        }
     }
 
     #[test]

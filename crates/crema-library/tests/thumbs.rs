@@ -597,7 +597,7 @@ fn a_cache_over_its_budget_drops_the_entries_used_longest_ago_and_nothing_else()
     let mut others = vec![
         setup.files.path().join(format!("{}.jpg", hash("a"))),
         at("holiday.jpg"),
-        at(&format!("{}.jpg", hash("A"))),
+        at(&format!("{}.jpg", hash("F"))),
         at(&format!("{}.jpg", "a".repeat(63))),
         at(&format!("{}.jpeg", hash("a"))),
         at(&format!("{}.xmp", hash("a"))),

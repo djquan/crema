@@ -94,7 +94,8 @@ fn walks_depth_first_in_name_order_and_skips_hidden_entries() {
 /// unpacked archive must not reach the reader.
 #[test]
 fn only_regular_files_are_listed() {
-    let dir = TempDir::new("special");
+    // The macOS per-user temp path can exceed the Unix socket address limit.
+    let dir = TempDir::new_in(Path::new("/tmp"), "special");
     let real = dir.write("real/a.png", b"x");
     let pipe = dir.path().join("pipe.jpg");
     let made = std::process::Command::new("mkfifo")

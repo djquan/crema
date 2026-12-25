@@ -25,22 +25,26 @@ pub fn raw_fixture(name: &str) -> PathBuf {
     path
 }
 
-/// A fresh, canonical directory under the system temp dir, removed on drop.
+/// A fresh, canonical directory removed on drop.
 pub struct TempDir(PathBuf);
 
 impl TempDir {
     pub fn new(label: &str) -> TempDir {
+        Self::new_in(&std::env::temp_dir(), label)
+    }
+
+    pub fn new_in(parent: &Path, label: &str) -> TempDir {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = std::env::temp_dir().join(format!(
+        let path = parent.join(format!(
             "crema-library-{label}-{}-{nanos}-{}",
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
-        fs::create_dir_all(&path).unwrap();
+        fs::create_dir(&path).unwrap();
         TempDir(fs::canonicalize(path).unwrap())
     }
 
