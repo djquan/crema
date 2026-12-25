@@ -424,7 +424,10 @@ mod tests {
 
     #[test]
     fn the_previewed_name_numbers_the_first_file_as_the_batch_will() {
-        let asset = asset_at(&crate::testing::fixture("IMG_4002.JPG"));
+        let dir = crate::testing::TempDir::new("preview-name");
+        let source = dir.path().join("IMG_4002.JPG");
+        image::RgbImage::new(12, 8).save(&source).unwrap();
+        let asset = asset_at(&source);
         let meta = AssetMeta {
             rating: crema_core::Rating::UNRATED,
             flag: crema_core::Flag::None,
@@ -450,6 +453,22 @@ mod tests {
         assert_eq!(first, "IMG_4002-01.jpg");
         assert_eq!(preview_name(&asset, &meta, 12, &defaults), first);
         assert_eq!(preview_name(&asset, &meta, 1, &defaults), "IMG_4002-1.jpg");
+
+        let long = ExportDefaults {
+            name_pattern: NamePattern::parse(&("é".repeat(125) + "秋{name}")).unwrap(),
+            ..defaults
+        };
+        let output = crema_library::write_new(
+            dir.path(),
+            &stem(&asset, &meta, 1, 1, &long),
+            "jpg",
+            &std::fs::read(&source).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            preview_name(&asset, &meta, 1, &long),
+            output.file_name().unwrap().to_str().unwrap()
+        );
     }
 
     #[test]

@@ -222,23 +222,53 @@ impl NamePattern {
         })
     }
 
+    /// The visible stem that fits on disk. Every export format uses a three-byte extension.
     pub fn expand(&self, fields: &NameFields<'_>) -> String {
-        let width = fields.count.max(1).to_string().len();
-        let mut out = String::new();
+        use std::fmt::Write as _;
+
+        const ROOM: usize = NAME_MAX - ".jpg".len();
+        let mut out = String::with_capacity(self.text.len().max(fields.stem.len()).min(ROOM));
         for piece in &self.pieces {
-            match piece {
-                Piece::Text(text) => out.push_str(text),
-                Piece::Name => out.push_str(fields.stem),
-                Piece::Index => out.push_str(&format!("{:0width$}", fields.index)),
-                Piece::Date => out.push_str(&match fields.captured {
+            if out.len() >= ROOM {
+                break;
+            }
+            let text: &str = match piece {
+                Piece::Text(text) => text,
+                Piece::Name => fields.stem,
+                Piece::Index => {
+                    let width = fields.count.max(1).ilog10() as usize + 1;
+                    write!(out, "{:0width$}", fields.index).unwrap();
+                    continue;
+                }
+                Piece::Date => match fields.captured {
                     Some(time) => {
                         let (y, m, d, ..) = time.civil();
-                        format!("{y:04}-{m:02}-{d:02}")
+                        write!(out, "{y:04}-{m:02}-{d:02}").unwrap();
+                        continue;
                     }
-                    None => "undated".to_owned(),
-                }),
-                Piece::Rating => out.push_str(&fields.rating.stars().to_string()),
+                    None => "undated",
+                },
+                Piece::Rating => {
+                    write!(out, "{}", fields.rating.stars()).unwrap();
+                    continue;
+                }
+            };
+            let text = if out.is_empty() {
+                text.trim_start_matches('.')
+            } else {
+                text
+            };
+            let room = ROOM - out.len();
+            if text.len() > room {
+                out.reserve_exact(room);
+                out.push_str(&text[..text.floor_char_boundary(room)]);
+                break;
             }
+            out.push_str(text);
+        }
+        out.truncate(out.floor_char_boundary(ROOM));
+        if out.is_empty() {
+            out.push_str("export");
         }
         out
     }
@@ -277,6 +307,7 @@ impl From<NamePattern> for String {
 /// `stem` so the file is never hidden, and a name too long for the filesystem is cut short.
 /// Temporary files an export killed mid-write left in `dir` are removed first.
 pub fn write_new(dir: &Path, stem: &str, ext: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+    let stem = output_stem(stem, ext)?;
     ExportTemp::cleanup(dir);
     let mut temp = ExportTemp::new(dir)?;
     temp.write_all(bytes)?;
@@ -286,6 +317,22 @@ pub fn write_new(dir: &Path, stem: &str, ext: &str, bytes: &[u8]) -> io::Result<
 /// The longest file name, in bytes, that APFS, HFS+, and exFAT all take.
 const NAME_MAX: usize = 255;
 
+fn output_stem<'a>(stem: &'a str, ext: &str) -> io::Result<&'a str> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "expected one export file name");
+    if stem.contains(['/', '\0']) || ext.is_empty() || ext.contains(['/', '\0']) {
+        return Err(invalid());
+    }
+    let stem = match stem.trim_start_matches('.') {
+        "" => "export",
+        stem => stem,
+    };
+    let end = stem.floor_char_boundary((NAME_MAX - 1).saturating_sub(ext.len()));
+    if end == 0 {
+        return Err(invalid());
+    }
+    Ok(&stem[..end])
+}
+
 fn place_new(
     temp: &ExportTemp,
     dir: &Path,
@@ -293,20 +340,13 @@ fn place_new(
     ext: &str,
     next: &mut u64,
 ) -> io::Result<PathBuf> {
-    let stem = match stem.trim_start_matches('.') {
-        "" => "export",
-        stem => stem,
-    };
     temp.publish_first((*next..=u64::from(u32::MAX)).map(|n| {
         *next = n + 1;
         let suffix = match n {
             0 => format!(".{ext}"),
             n => format!("-{n}.{ext}"),
         };
-        let mut end = stem.len().min(NAME_MAX.saturating_sub(suffix.len()));
-        while !stem.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = stem.floor_char_boundary(NAME_MAX.saturating_sub(suffix.len()));
         dir.join(format!("{}{suffix}", &stem[..end]))
     }))
 }
@@ -509,21 +549,24 @@ fn encode_temp(
 }
 
 /// Gives a finished `temp` its final name, returning the path.
-fn place(
-    item: &ExportItem,
+fn place<'a>(
+    item: &'a ExportItem,
     settings: &ExportSettings,
     temp: ExportTemp,
-    suffixes: &mut BTreeMap<String, u64>,
+    suffixes: &mut BTreeMap<&'a str, u64>,
 ) -> Result<PathBuf, String> {
     item.check_source()?;
+    let ext = extension(settings.format);
+    let in_folder = |e: io::Error| format!("{}: {e}", settings.folder.display());
+    let stem = output_stem(&item.stem, ext).map_err(in_folder)?;
     place_new(
         &temp,
         &settings.folder,
-        &item.stem,
-        extension(settings.format),
-        suffixes.entry(item.stem.clone()).or_default(),
+        stem,
+        ext,
+        suffixes.entry(stem).or_default(),
     )
-    .map_err(|e| format!("{}: {e}", settings.folder.display()))
+    .map_err(in_folder)
 }
 
 /// Runs one picture's develop or write, turning a panic into an error naming `source`, so
@@ -612,6 +655,26 @@ mod tests {
         assert_eq!(pattern.expand(&fields("a", 3, 9)), "3");
         assert_eq!(pattern.expand(&fields("a", 3, 10)), "03");
         assert_eq!(pattern.expand(&fields("a", 1000, 1000)), "1000");
+    }
+
+    #[test]
+    fn the_stem_shown_before_export_is_visible_and_leaves_room_for_the_extension() {
+        let plain = NamePattern::default();
+        assert_eq!(plain.expand(&fields("..", 1, 1)), "export");
+        assert_eq!(plain.expand(&fields(".trip", 1, 1)), "trip");
+        let prefix = "秋".repeat(83);
+        for (token, end) in [("{n}", "00"), ("{date}", "20"), ("{name}", "")] {
+            let pattern = NamePattern::parse(&format!("{prefix}{token}-tail")).unwrap();
+            let result = pattern.expand(&fields("旅", 1, 1234));
+            assert_eq!(result, format!("{prefix}{end}"));
+            for format in [
+                ExportFormat::Png,
+                ExportFormat::Jpeg(crema_io::JpegQuality::new(90).unwrap()),
+                ExportFormat::Tiff16,
+            ] {
+                assert!(result.len() + 1 + extension(format).len() <= NAME_MAX);
+            }
+        }
     }
 
     #[test]

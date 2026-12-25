@@ -118,6 +118,25 @@ fn write_new_reports_a_missing_folder_and_leaves_nothing() {
 }
 
 #[test]
+fn an_export_name_cannot_choose_another_folder() {
+    let dir = TempDir::new("export-folder");
+    let out = dir.path().join("chosen");
+    fs::create_dir(&out).unwrap();
+    let outside = dir.path().join("outside");
+    for (stem, extension) in [
+        (outside.to_str().unwrap(), "jpg"),
+        ("nested/x", "png"),
+        ("photo", "jpg/other"),
+        ("photo", &"x".repeat(254)),
+    ] {
+        let error = write_new(&out, stem, extension, b"render").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(names(dir.path()), ["chosen"]);
+        assert!(names(&out).is_empty());
+    }
+}
+
+#[test]
 fn write_new_shortens_a_name_too_long_for_the_filesystem() {
     let dir = TempDir::new("write-new-long");
     for stem in ["a".repeat(251), "é".repeat(140), "b".repeat(400)] {
@@ -614,6 +633,55 @@ fn tiny_jpeg(path: &std::path::Path) -> PathBuf {
         .save(path)
         .unwrap();
     path.to_path_buf()
+}
+
+#[test]
+fn a_batch_refuses_a_path_as_a_name_and_numbers_shortened_names_in_order() {
+    let dir = TempDir::new("batch-names");
+    let path = tiny_jpeg(&dir.path().join("tiny.jpg"));
+    let settings = ExportSettings {
+        format: ExportFormat::Png,
+        long_edge: None,
+        border: None,
+        dpi: Dpi::default(),
+        copyright: None,
+        folder: dir.path().join("out"),
+    };
+    let item = |stem: String| ExportItem {
+        asset: asset(&path),
+        expected: crema_io::FileStamp::read(&path).unwrap(),
+        companion: None,
+        edits: EditParams::default(),
+        stem,
+        metadata: None,
+    };
+    let prefix = "é".repeat(125);
+    let outside = dir.path().join("outside");
+    let batch = [
+        item(format!("{prefix}秋1")),
+        item(outside.to_str().unwrap().to_owned()),
+        item(format!("{prefix}秋2")),
+    ];
+    let mut done = Vec::new();
+    assert!(!export_batch(
+        &batch,
+        &settings,
+        &AtomicBool::new(false),
+        |_, result| done.push(result)
+    ));
+    assert_eq!(done.len(), 3);
+    assert_eq!(done[0], Ok(settings.folder.join(format!("{prefix}.png"))));
+    assert!(done[1].is_err());
+    assert!(!outside.with_extension("png").exists());
+    assert_eq!(
+        done[2],
+        Ok(settings.folder.join(format!("{}-1.png", "é".repeat(124))))
+    );
+    assert_eq!(names(&settings.folder).len(), 2);
+    assert_eq!(
+        fs::read(done[0].as_ref().unwrap()).unwrap(),
+        fs::read(done[2].as_ref().unwrap()).unwrap()
+    );
 }
 
 #[test]
