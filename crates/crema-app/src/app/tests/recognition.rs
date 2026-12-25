@@ -1,5 +1,4 @@
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::time::Instant;
 
 use crema_library::{
     ActiveSource, Being, Dirs, People, PeopleModel, PhotoKeys, SUBJECT, Sightings, Species, Subject,
@@ -106,7 +105,9 @@ impl Recognized {
                 deleting |= matches!(order, Order::DeleteData);
                 self.recognizer.run(order);
             }
-            let wait = if deleting || self.h.app.recognition.is_looking() {
+            let busy =
+                deleting || self.recognition().is_looking() || !self.recognition().faces_settled();
+            let wait = if busy {
                 Duration::from_secs(30)
             } else {
                 Duration::from_millis(150)
@@ -116,11 +117,7 @@ impl Recognized {
                     deleting &= !matches!(word, Heard::Deleted(_));
                     self.h.send(Message::Heard(word));
                 }
-                Err(RecvTimeoutError::Timeout)
-                    if !deleting && !self.h.app.recognition.is_looking() =>
-                {
-                    return;
-                }
+                Err(RecvTimeoutError::Timeout) if !busy => return,
                 Err(e) => panic!("the look never ended: {e}"),
             }
         }
@@ -363,17 +360,58 @@ fn faces_arrive_for_the_page() {
     let mut r = family();
     r.turn_on();
     r.ask(Ask::OpenPage);
-    let started = Instant::now();
-    loop {
-        let recognition = r.recognition();
-        let strangers = recognition.strangers_shown().iter();
-        let mut spots = strangers.flat_map(stranger_faces);
-        let Some(missing) = spots.find(|spot| recognition.face(spot).is_none()) else {
-            break;
-        };
-        assert!(started.elapsed() < Duration::from_secs(30), "{missing:?}");
-        r.settle();
+    let recognition = r.recognition();
+    assert!(recognition.faces_settled());
+    assert!(!recognition.strangers_shown().is_empty());
+    for spot in recognition
+        .strangers_shown()
+        .iter()
+        .flat_map(stranger_faces)
+    {
+        assert!(recognition.face(spot).is_some(), "{spot:?}");
     }
+}
+
+#[test]
+fn an_unavailable_photo_finishes_loading_and_is_retried_on_the_next_visit() {
+    let mut r = family();
+    r.turn_on();
+    let spot = *stranger_faces(&r.recognition().cast.strangers[0])
+        .first()
+        .unwrap();
+    let path = r.recognition().cast.paths[&spot.photo][0].clone();
+    let away = path.with_extension("away");
+    fs::rename(&path, &away).unwrap();
+    r.ask(Ask::OpenPage);
+    assert!(r.recognition().faces_settled());
+    assert!(r.recognition().face(&spot).is_none());
+
+    r.h.key("Escape");
+    fs::rename(away, path).unwrap();
+    r.ask(Ask::OpenPage);
+    assert!(r.recognition().face(&spot).is_some());
+}
+
+#[test]
+fn an_in_flight_face_cannot_restore_a_picture_after_deleting_recognition_data() {
+    let mut r = family();
+    r.turn_on();
+    r.h.send(Message::Recognize(Ask::OpenPage));
+    for order in std::mem::take(&mut r.h.orders) {
+        r.recognizer.run(order);
+    }
+    let face = r.heard.recv_timeout(Duration::from_secs(30)).unwrap();
+    let Heard::Face {
+        spot,
+        picture: Some(_),
+        ..
+    } = face
+    else {
+        panic!("expected a face, got {face:?}");
+    };
+    r.ask(Ask::DeleteData);
+    r.h.send(Message::Heard(face));
+    assert!(r.recognition().face(&spot).is_none());
 }
 
 #[test]

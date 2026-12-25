@@ -1,5 +1,6 @@
 //! Who is in the photos: what is turned on, what the looks found, and the names given.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
@@ -72,6 +73,12 @@ pub struct PeoplePage {
     pub forgetting: bool,
 }
 
+enum Face {
+    Waiting,
+    Unavailable,
+    Ready(Handle),
+}
+
 #[derive(Default)]
 pub struct Recognizing {
     pub people: People,
@@ -103,8 +110,8 @@ pub struct Recognizing {
     pub who: Option<Who>,
     /// Where the photos of `who` are.
     who_paths: HashSet<PathBuf>,
-    /// The faces on the page, `None` until they arrive and for good when they cannot.
-    faces: HashMap<(PhotoKey, [u32; 4]), Option<Handle>>,
+    face_turn: u64,
+    faces: HashMap<(PhotoKey, [u32; 4]), Face>,
 }
 
 impl Recognizing {
@@ -155,7 +162,10 @@ impl Recognizing {
 
     /// The faces asked for have arrived.
     pub fn faces_settled(&self) -> bool {
-        self.faces.values().all(Option::is_some)
+        !self
+            .faces
+            .values()
+            .any(|face| matches!(face, Face::Waiting))
     }
 
     /// How many photos they are in.
@@ -173,7 +183,10 @@ impl Recognizing {
 
     /// The face of `spot`, once it is here.
     pub fn face(&self, spot: &Spot) -> Option<&Handle> {
-        self.faces.get(&spot.key())?.as_ref()
+        match self.faces.get(&spot.key())? {
+            Face::Ready(picture) => Some(picture),
+            Face::Waiting | Face::Unavailable => None,
+        }
     }
 
     fn names(&self) -> Names {
@@ -327,6 +340,7 @@ impl App {
                 self.config.recognition.pets = false;
                 self.config.select_subject = false;
                 let mut effects = self.recognition_changed();
+                self.recognition.face_turn += 1;
                 self.recognition.faces.clear();
                 effects.push(Effect::Recognize(Order::DeleteData));
                 effects
@@ -474,8 +488,16 @@ impl App {
                     return self.look();
                 }
             }
-            Heard::Face { spot, picture } => {
-                self.recognition.faces.insert(spot.key(), picture);
+            Heard::Face {
+                turn,
+                spot,
+                picture,
+            } => {
+                if turn == self.recognition.face_turn
+                    && let Some(face @ Face::Waiting) = self.recognition.faces.get_mut(&spot.key())
+                {
+                    *face = picture.map_or(Face::Unavailable, Face::Ready);
+                }
             }
             Heard::Deleted(Ok(())) => {
                 self.tell(Severity::Info, "Models and recognition data deleted");
@@ -722,7 +744,7 @@ impl App {
             return Vec::new();
         };
         let recognition = &self.recognition;
-        let mut spots: Vec<Spot> = match page.open.and_then(|id| recognition.known(id)) {
+        let spots: Vec<Spot> = match page.open.and_then(|id| recognition.known(id)) {
             Some(known) => {
                 let (confirmed, alike) = faces_shown(known);
                 alike.iter().chain(confirmed).copied().collect()
@@ -736,21 +758,25 @@ impl App {
                     .collect()
             }
         };
-        spots.retain(|spot| !recognition.faces.contains_key(&spot.key()));
+        let recognition = &mut self.recognition;
         let wanted: Vec<(Spot, Vec<PathBuf>)> = spots
             .into_iter()
             .filter_map(|spot| {
                 let paths = recognition.cast.paths.get(&spot.photo)?;
+                let Entry::Vacant(entry) = recognition.faces.entry(spot.key()) else {
+                    return None;
+                };
+                entry.insert(Face::Waiting);
                 Some((spot, paths.clone()))
             })
             .collect();
         if wanted.is_empty() {
             return Vec::new();
         }
-        for (spot, _) in &wanted {
-            self.recognition.faces.insert(spot.key(), None);
-        }
-        vec![Effect::Recognize(Order::Faces(wanted))]
+        vec![Effect::Recognize(Order::Faces {
+            turn: recognition.face_turn,
+            wanted,
+        })]
     }
 
     /// Leaves one person for everyone. `None` when the page shows everyone already.
@@ -769,11 +795,12 @@ impl App {
             return Vec::new();
         }
         self.route = Route::Grid;
+        self.recognition.face_turn += 1;
         let faces = &mut self.recognition.faces;
         if faces.len() > FACES_HELD {
             faces.clear();
         }
-        faces.retain(|_, picture| picture.is_some());
+        faces.retain(|_, face| matches!(face, Face::Ready(_)));
         let mut effects = vec![Effect::Recognize(Order::DropFaces)];
         effects.extend(self.take_held_back());
         effects

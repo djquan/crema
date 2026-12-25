@@ -52,7 +52,10 @@ pub enum Order {
     /// Delete the models and everything seen with them. Names stay.
     DeleteData,
     /// Cut these faces out of their photos.
-    Faces(Vec<(Spot, Vec<PathBuf>)>),
+    Faces {
+        turn: u64,
+        wanted: Vec<(Spot, Vec<PathBuf>)>,
+    },
     /// The faces asked for and not here yet are no longer wanted.
     DropFaces,
     SaveNames(Box<People>),
@@ -81,6 +84,7 @@ pub enum Heard {
         result: Result<Progress, String>,
     },
     Face {
+        turn: u64,
         spot: Spot,
         picture: Option<Handle>,
     },
@@ -168,9 +172,10 @@ impl Recognizer {
             Order::DeleteData => {
                 renew(&mut self.look);
                 renew(&mut self.download);
+                renew(&mut self.faces);
                 self.send(Job::Delete);
             }
-            Order::Faces(wanted) => self.cut(wanted),
+            Order::Faces { turn, wanted } => self.cut(turn, wanted),
             Order::DropFaces => renew(&mut self.faces),
             Order::SaveNames(people) => self.names.submit(people),
         }
@@ -216,7 +221,7 @@ impl Recognizer {
         });
     }
 
-    fn cut(&self, wanted: Vec<(Spot, Vec<PathBuf>)>) {
+    fn cut(&self, turn: u64, wanted: Vec<(Spot, Vec<PathBuf>)>) {
         let wanted = Arc::new(Mutex::new(wanted.into_iter()));
         for _ in 0..FACE_THREADS {
             let (tell, cancel, wanted) = (self.tell.clone(), self.faces.clone(), wanted.clone());
@@ -233,7 +238,11 @@ impl Recognizer {
                             .ok()?
                             .ok()
                     });
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
                     tell(Heard::Face {
+                        turn,
                         spot,
                         picture: cut.map(|cut| rgba_handle(&cut)),
                     });
