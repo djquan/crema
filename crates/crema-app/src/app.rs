@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -74,6 +74,7 @@ use trashing::Trashing;
 mod undoing;
 use undoing::{Tag, Tagged};
 mod viewing;
+mod warnings;
 
 pub use keywording::{KEYWORD_FIELD, KeywordEdit, KeywordSheet};
 pub use pasting::{Copied, PasteSheet};
@@ -1317,16 +1318,8 @@ impl App {
                 let mut effects =
                     self.show_replaced(&read.others, read.arrivals, read.notes, read.at);
                 effects.extend(self.adopt(read.rereads));
-                let failed = !read.failures.is_empty();
-                for (id, note) in read.failures {
-                    self.library
-                        .set_sidecar_stamp(id, Some(SidecarStamp::Unverified(None)));
-                    self.unknown_metadata.insert(id);
-                    self.warned.insert(id, note.text.clone());
-                    self.scan_warnings.retain(|old| old.path != note.path);
-                    self.scan_warnings.push(note);
-                }
-                if failed {
+                if !read.failures.is_empty() {
+                    self.note_failures(read.failures);
                     effects.extend(self.requery());
                 }
                 effects
@@ -1653,7 +1646,7 @@ impl App {
     }
 
     /// Adds what was read of photos to the library, with what is known of them besides.
-    fn arrive(&mut self, mut arrivals: Vec<Arrival>, mut warnings: Vec<ScanNote>) {
+    fn arrive(&mut self, mut arrivals: Vec<Arrival>, warnings: Vec<ScanNote>) {
         for arrival in &mut arrivals {
             self.saves.overlay(arrival);
             let asset = &arrival.scanned.asset;
@@ -1662,20 +1655,11 @@ impl App {
             } else {
                 self.unknown_metadata.remove(&asset.id());
             }
-        }
-        for arrival in &arrivals {
-            let asset = &arrival.scanned.asset;
-            let id = asset.id();
-            if let Some(note) = warnings.iter().find(|w| warned_about(asset, &w.path)) {
-                self.warned.insert(id, note.text.clone());
-            }
             self.saves
-                .set_edits_lock(id, arrival.scanned.edits_lock.as_ref());
+                .set_edits_lock(asset.id(), arrival.scanned.edits_lock.as_ref());
         }
+        self.note_scan(&arrivals, warnings);
         self.library.add(arrivals);
-        let noted: BTreeSet<&PathBuf> = self.scan_warnings.iter().map(|w| &w.path).collect();
-        warnings.retain(|warning| !noted.contains(&warning.path));
-        self.scan_warnings.extend(warnings);
     }
 
     /// Returns whether the shown list may be stale, too.
@@ -1683,25 +1667,21 @@ impl App {
         let mut changed = false;
         let mut redo = Vec::new();
         let mut effects = Vec::new();
+        self.note_rereads(&rereads);
         for reread in rereads {
             self.saves
                 .set_edits_lock(reread.id, reread.edits_lock.as_ref());
-            if self.warned.remove(&reread.id).is_some()
-                && let Some(asset) = self.library.asset(reread.id)
-            {
-                let sidecar = asset.sidecar_path();
-                self.scan_warnings.retain(|note| note.path != sidecar);
-            }
             changed |= self.unknown_metadata.remove(&reread.id);
             if !merged && self.saves.contains(reread.id) {
                 continue;
             }
             if let Some(meta) = self.library.meta_mut(reread.id) {
-                let before = (meta.rating, meta.flag, meta.keywords.clone());
+                changed |= meta.rating != reread.rating
+                    || meta.flag != reread.flag
+                    || meta.keywords != reread.keywords;
                 meta.rating = reread.rating;
                 meta.flag = reread.flag;
                 meta.keywords = reread.keywords;
-                changed |= before != (meta.rating, meta.flag, meta.keywords.clone());
                 if let Some(edits) = reread.edits
                     && meta.edits != edits
                 {
@@ -2426,18 +2406,6 @@ impl App {
         }
     }
 
-    /// Drops what was said to be wrong with the files of the photos `ids`.
-    pub(super) fn forget_warnings(&mut self, ids: &[AssetId]) {
-        let photos = ids.iter().filter_map(|&id| self.library.asset(id));
-        let paths: BTreeSet<PathBuf> = photos.flat_map(warning_paths).collect();
-        self.scan_warnings
-            .retain(|note| !paths.contains(&note.path));
-        for id in ids {
-            self.warned.remove(id);
-            self.unknown_metadata.remove(id);
-        }
-    }
-
     /// Shows `arrivals`, which have the names of the photos `others` that are shown so far and
     /// were read at `at`. They are other photos: what was decided about the old ones, also while
     /// these were read, is not for them.
@@ -2976,23 +2944,6 @@ const SETTLED: Duration = Duration::from_secs(10);
 
 /// How soon the photos that do not are read again.
 const SETTLE: Duration = Duration::from_secs(2);
-
-/// Whether a scan warning about `path` is about one of `asset`'s files.
-/// The files of `asset` that a warning of a scan can be about.
-fn warning_paths(asset: &Asset) -> impl Iterator<Item = PathBuf> {
-    let photo = asset.primary().path().to_path_buf();
-    [
-        Some(asset.sidecar_path()),
-        asset.old_sidecar_path(),
-        Some(photo),
-    ]
-    .into_iter()
-    .flatten()
-}
-
-fn warned_about(asset: &Asset, path: &Path) -> bool {
-    warning_paths(asset).any(|its| its == path)
-}
 
 #[cfg(test)]
 mod tests;

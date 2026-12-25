@@ -1525,6 +1525,89 @@ fn the_quick_filter_key_goes_round_and_cmd_f_focuses_the_search() {
 }
 
 #[test]
+fn repairing_a_sidecar_keeps_the_warning_for_the_damaged_photo() {
+    let dir = TempDir::new("photo-still-damaged");
+    let photo = dir.path().join("cut.jpg");
+    fs::write(&photo, [0xff, 0xd8, 0xff, 0xe1, 0, 64, b'E', b'x']).unwrap();
+    let sidecar = dir.path().join("cut.jpg.xmp");
+    fs::write(&sidecar, [0xff]).unwrap();
+    let mut h = Harness::open(dir);
+    let id = h.id("cut.jpg");
+    assert_eq!(h.app.scan_warnings.len(), 2, "{:?}", h.app.scan_warnings);
+    assert!(h.app.scan_warnings.iter().any(|note| note.path == sidecar));
+    assert!(h.app.warned.contains_key(&id));
+    let photo_note = h
+        .app
+        .scan_warnings
+        .iter()
+        .find(|note| note.path == photo)
+        .unwrap()
+        .clone();
+    fs::remove_file(&sidecar).unwrap();
+    h.send(Message::WindowFocused);
+    assert_eq!(h.app.warned.get(&id), Some(&photo_note.text));
+    assert_eq!(h.app.scan_warnings, [photo_note]);
+    assert!(!h.app.unknown_metadata.contains(&id));
+}
+
+#[test]
+fn edits_that_become_unreadable_get_a_warning_until_they_are_fixed() {
+    let dir = TempDir::new("bad-edits-on-focus");
+    image::RgbImage::new(8, 4)
+        .save(dir.path().join("a.png"))
+        .unwrap();
+    let mut h = Harness::open(dir);
+    let id = h.id("a.png");
+    let sidecar = h.app.library.asset(id).unwrap().sidecar_path();
+    let broken = saving::NEWER_EDITS
+        .replace(r#"crema:Version="4""#, r#"crema:Version="1""#)
+        .replace(r#"crema:Edits="{}""#, r#"crema:Edits="= broken""#);
+    fs::write(&sidecar, &broken).unwrap();
+    h.send(Message::WindowFocused);
+    assert_eq!(h.meta("a.png").rating, Rating::new(1).unwrap());
+    assert!(h.app.saves().edits_locked(id).is_some());
+    assert_eq!(h.app.scan_warnings.len(), 1);
+    assert_eq!(h.app.scan_warnings[0].path, sidecar);
+    assert_eq!(h.app.warned[&id], h.app.scan_warnings[0].text);
+    assert_eq!(fs::read_to_string(&sidecar).unwrap(), broken);
+    fs::remove_file(sidecar).unwrap();
+    h.send(Message::WindowFocused);
+    assert!(h.app.saves().edits_locked(id).is_none());
+    assert!(h.app.scan_warnings.is_empty());
+    assert!(!h.app.warned.contains_key(&id));
+}
+
+#[test]
+fn each_sidecar_failure_keeps_its_own_badge_across_scans_and_repairs() {
+    let dir = TempDir::new("many-broken-sidecars");
+    let photo = dir.path().join("0.png");
+    image::RgbImage::new(8, 4).save(&photo).unwrap();
+    for i in 1..300 {
+        fs::copy(&photo, dir.path().join(format!("{i}.png"))).unwrap();
+    }
+    let mut h = Harness::open(dir);
+    for i in 0..300 {
+        let asset = h.app.library.asset(h.id(&format!("{i}.png"))).unwrap();
+        fs::write(asset.sidecar_path(), [0xff]).unwrap();
+    }
+    h.send(Message::WindowFocused);
+    h.send(Message::WindowFocused);
+    assert_eq!(h.app.scan_warnings.len(), 300);
+    assert_eq!(h.app.warned.len(), 300);
+    for i in (0..300).step_by(2) {
+        let asset = h.app.library.asset(h.id(&format!("{i}.png"))).unwrap();
+        fs::remove_file(asset.sidecar_path()).unwrap();
+    }
+    h.send(Message::WindowFocused);
+    assert_eq!(h.app.scan_warnings.len(), 150);
+    for i in 0..300 {
+        let id = h.id(&format!("{i}.png"));
+        assert_eq!(h.app.warned.contains_key(&id), i % 2 == 1);
+        assert_eq!(h.app.unknown_metadata.contains(&id), i % 2 == 1);
+    }
+}
+
+#[test]
 fn a_malformed_sidecar_names_its_file_and_marks_its_tile_until_it_is_fixed() {
     let dir = TempDir::new("app-malformed");
     let raw = dir.path().join("P1.ORF");

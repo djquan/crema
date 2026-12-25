@@ -1,6 +1,6 @@
 //! Following manual album members that were moved or renamed outside Crema, and undoing it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use crema_core::{Asset, AssetId, File};
@@ -10,7 +10,7 @@ use crema_library::{
 };
 
 use super::organization::{AlbumDrag, AlbumSheet};
-use super::{App, Dialog, Effect, Reread, ScanNote, Severity, warned_about};
+use super::{App, Dialog, Effect, Reread, ScanNote, Severity};
 use crate::library::Arrival;
 use crate::relocator::{Heard, Mark, Order};
 use crate::writer::REPLACED;
@@ -410,11 +410,17 @@ impl App {
                 new.push(arrival);
             }
         }
-        let about =
-            |arrival: &Arrival, note: &ScanNote| warned_about(&arrival.scanned.asset, &note.path);
-        notes.retain(|note| shown.iter().chain(&new).any(|arrival| about(arrival, note)));
-        effects.extend(self.reread(shown));
-        self.arrive(new, notes);
+        effects.extend(self.reread(&mut shown));
+        if !notes.is_empty() {
+            let paths: HashSet<_> = shown
+                .iter()
+                .chain(&new)
+                .flat_map(|arrival| super::warnings::warning_paths(&arrival.scanned.asset))
+                .collect();
+            notes.retain(|note| paths.contains(&note.path));
+            self.note_scan(shown.iter().chain(&new), notes);
+        }
+        self.arrive(new, Vec::new());
         effects.extend(self.hand_over(&heirs));
         self.note_emptied(moves);
         effects.extend(self.arrange_followed());
@@ -503,9 +509,9 @@ impl App {
     }
 
     /// Takes in what `arrivals`, which are in the library, hold now.
-    fn reread(&mut self, mut arrivals: Vec<Arrival>) -> Vec<Effect> {
+    fn reread(&mut self, arrivals: &mut [Arrival]) -> Vec<Effect> {
         let mut rereads = Vec::new();
-        for arrival in &mut arrivals {
+        for arrival in arrivals {
             self.saves.overlay(arrival);
             let scanned = &arrival.scanned;
             let id = scanned.asset.id();
