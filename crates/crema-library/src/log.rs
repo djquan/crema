@@ -9,7 +9,7 @@ use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::private_dir;
@@ -61,22 +61,27 @@ impl Log {
         magic: &[u8; NAME],
         records: impl IntoIterator<Item = io::Result<Vec<u8>>>,
     ) -> io::Result<Log> {
-        let new = path.with_extension("new");
-        match fs::remove_file(&new) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => {}
+        if let Some(dir) = path.parent() {
+            private_dir::create(dir)?;
         }
-        let write = || -> io::Result<Log> {
-            let mut log = Log::open(&new, magic, |_| None)?;
+        let (new, file) = replacement(path, magic)?;
+        let mut log = Log { file, end: 0 };
+        let write = || -> io::Result<()> {
+            log.write(magic)?;
+            log.file.set_len(log.end)?;
             for record in records {
                 log.append(&record?)?;
             }
             log.sync()?;
-            fs::rename(&new, path)?;
-            Ok(log)
+            if !owns(&new, &log.file)? || log.file.metadata()?.len() != log.end {
+                return Err(io::Error::other("the temporary log changed while writing"));
+            }
+            fs::rename(&new, path)
         };
-        let log = write().inspect_err(|_| {
-            let _ = fs::remove_file(&new);
+        write().inspect_err(|_| {
+            if owns(&new, &log.file).unwrap_or(false) {
+                let _ = fs::remove_file(&new);
+            }
         })?;
         // The new log has its name, so this is no reason to go on with the old one. Until the
         // folder is synced a power cut may bring that back, which is whole too, and some
@@ -174,6 +179,58 @@ impl Log {
         self.end += bytes.len() as u64;
         Ok(())
     }
+}
+
+/// Reuse an interrupted rewrite only if its header identifies it. A crash can also
+/// leave an empty file, which is indistinguishable from someone else's file.
+fn replacement(path: &Path, magic: &[u8; NAME]) -> io::Result<(PathBuf, File)> {
+    let mut n = 0;
+    loop {
+        let new = if n == 0 {
+            path.with_extension("new")
+        } else {
+            path.with_added_extension(format!("new-{n}"))
+        };
+        n += 1;
+        if new == path {
+            continue;
+        }
+        let (mut file, leftover) = match File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&new)
+        {
+            Ok(file) => (file, false),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                (crema_io::open_private(&new)?, true)
+            }
+            Err(e) => return Err(e),
+        };
+        file.try_lock().map_err(io::Error::from)?;
+        if leftover {
+            let mut header = [0; NAME];
+            if file.metadata()?.len() < Log::START {
+                continue;
+            }
+            file.read_exact(&mut header)?;
+            if &header != magic {
+                continue;
+            }
+            if !owns(&new, &file)? {
+                return Err(io::Error::other("the temporary log changed while opening"));
+            }
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        return Ok((new, file));
+    }
+}
+
+fn owns(path: &Path, file: &File) -> io::Result<bool> {
+    let held = file.metadata()?;
+    let named = fs::symlink_metadata(path)?;
+    Ok(held.nlink() == 1 && held.dev() == named.dev() && held.ino() == named.ino())
 }
 
 /// A record as it is written: its length, its checksum, and its bytes.
@@ -434,6 +491,56 @@ mod tests {
     }
 
     #[test]
+    fn rebuilding_a_log_leaves_unrelated_or_busy_files_at_the_temporary_name_alone() {
+        let folder = Folder::new("log-collision");
+        let path = folder.0.join("keys.log");
+        let new = folder.0.join("keys.new");
+        let magic = b"sixteen of these";
+        let rebuild = || Log::replace(&path, magic, [Ok(b"new".to_vec())]);
+        Log::replace(&path, magic, [Ok(b"old".to_vec())]).unwrap();
+        for bytes in [b"unrelated notes about this album".as_slice(), b""] {
+            fs::write(&new, bytes).unwrap();
+            let mut rewritten = rebuild().unwrap();
+            assert_eq!(rewritten.read(Log::START, 3).unwrap(), b"new");
+            assert_eq!(fs::read(&new).unwrap(), bytes);
+        }
+        let before = fs::read(&path).unwrap();
+        fs::write(&new, magic).unwrap();
+        let busy = File::open(&new).unwrap();
+        busy.try_lock().unwrap();
+        assert!(rebuild().is_err());
+        assert_eq!(fs::read(&new).unwrap(), magic);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        drop(busy);
+        let mut rewritten = rebuild().unwrap();
+        assert_eq!(rewritten.read(Log::START, 3).unwrap(), b"new");
+    }
+
+    #[test]
+    fn swapping_a_temporary_log_neither_publishes_nor_removes_the_replacement() {
+        let folder = Folder::new("log-swapped");
+        let path = folder.0.join("keys.log");
+        let new = folder.0.join("keys.new");
+        let magic = b"sixteen of these";
+        Log::replace(&path, magic, [Ok(b"old".to_vec())]).unwrap();
+        let before = fs::read(&path).unwrap();
+        for fail in [false, true] {
+            let notes = folder.photo("notes", b"notes");
+            let records = std::iter::once_with(|| {
+                fs::rename(&notes, &new)?;
+                if fail {
+                    return fs::read(&notes);
+                }
+                Ok(b"new".to_vec())
+            });
+            assert!(Log::replace(&path, magic, records).is_err());
+            assert_eq!(fs::read(&path).unwrap(), before);
+            assert_eq!(fs::read(&new).unwrap(), b"notes");
+            fs::remove_file(&new).unwrap();
+        }
+    }
+
+    #[test]
     fn a_log_that_cannot_be_written_anew_leaves_the_old_one_and_no_other() {
         let folder = Folder::new("log-replace");
         let path = folder.0.join("keys.log");
@@ -449,7 +556,6 @@ mod tests {
 
     #[test]
     fn a_new_log_is_the_one_in_use_even_where_the_folder_cannot_be_synced() {
-        use std::os::unix::fs::PermissionsExt;
         let folder = Folder::new("log-unsynced");
         let path = folder.0.join("keys.log");
         let magic = b"sixteen of these";
