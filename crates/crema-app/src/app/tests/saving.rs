@@ -290,6 +290,66 @@ fn trashing_an_unsaved_asset_forgets_its_changes() {
 }
 
 #[test]
+fn a_pending_rating_keeps_its_value_without_hiding_an_external_flag_or_keyword() {
+    let mut h = Harness::generated(&["a.jpg"]);
+    rate(&mut h, &["a.jpg"], "4");
+    let id = h.id("a.jpg");
+    let asset = h.app.library.asset(id).unwrap().clone();
+    let keyword = KeywordPath::parse("Outside").unwrap();
+    xmp::write(
+        &asset,
+        &SidecarChange {
+            rating: Rating::new(1),
+            flag: Some(Flag::Picked),
+            keywords: xmp::KeywordChange {
+                add: [keyword.clone()].into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    h.send(Message::WindowFocused);
+    let meta = h.meta("a.jpg");
+    assert_eq!(meta.rating.stars(), 4);
+    assert_eq!(meta.flag, Flag::Picked);
+    assert!(meta.keywords.contains(&keyword));
+    assert!(h.app.saves().contains(id));
+    assert_eq!(xmp::read(&asset).unwrap().rating.stars(), 1);
+    h.flush_writes();
+    let saved = xmp::read(&asset).unwrap();
+    assert_eq!(saved.rating.stars(), 4);
+    assert_eq!(saved.flag, Flag::Picked);
+    assert!(saved.keywords.contains(&keyword));
+    assert!(h.app.saves().is_empty());
+}
+
+#[test]
+fn a_late_scan_cannot_unlock_edits_protected_by_a_more_recent_save() {
+    let mut h = Harness::generated(&["a.jpg"]);
+    let id = h.id("a.jpg");
+    let mut arrivals = Vec::new();
+    crema_library::scan(&h.app.config.roots, |batch| {
+        arrivals.extend(disk::arrivals(batch).0);
+        ControlFlow::Continue(())
+    });
+    fs::write(sidecar(&h, "a.jpg"), NEWER_EDITS).unwrap();
+    rate(&mut h, &["a.jpg"], "4");
+    h.flush_writes();
+    assert!(h.app.saves().edits_locked(id).is_some());
+    h.send(Message::Scanned {
+        generation: h.app.scan.generation,
+        arrivals,
+        warnings: Vec::new(),
+    });
+    assert_eq!(h.meta("a.jpg").rating.stars(), 4);
+    assert!(h.app.saves().edits_locked(id).is_some());
+    h.view("a.jpg");
+    h.send(Message::SetKnob(Knob::Exposure, 1.0));
+    assert_eq!(edit_writes(&h, "a.jpg"), 0);
+}
+
+#[test]
 fn after_a_write_the_grid_shows_what_another_app_merged_in() {
     let mut h = Harness::fixtures();
     rate(&mut h, &[A], "2");
@@ -315,25 +375,30 @@ fn after_a_write_the_grid_shows_what_another_app_merged_in() {
 }
 
 #[test]
-fn a_write_result_does_not_undo_a_newer_change_still_pending() {
-    let mut h = Harness::fixtures();
-    rate(&mut h, &[A], "2");
-    let first = std::mem::take(&mut h.writes);
+fn a_late_write_reply_keeps_the_pending_rating_and_the_refreshed_flag() {
+    let mut h = Harness::generated(&["a.jpg"]);
+    rate(&mut h, &["a.jpg"], "2");
+    let first = h.write_replies().pop().unwrap();
+    assert_eq!(rating_on_disk(&h, "a.jpg"), 2);
     h.key("4");
-    let Effect::Write { id, seq, .. } = first[0] else {
-        panic!("a write");
-    };
-    let stale = xmp::Sidecar {
-        rating: Rating::new(2).unwrap(),
-        ..xmp::Sidecar::default()
-    };
-    h.send(Message::Written(Written {
-        id,
-        seq,
-        file: h.app.library.file(id).unwrap(),
-        result: Ok((Box::new(stale), None)),
-    }));
-    assert_eq!(h.meta(A).rating.stars(), 4, "the pending 4 stays on screen");
+    let asset = h.app.library.asset(h.id("a.jpg")).unwrap().clone();
+    xmp::write(
+        &asset,
+        &SidecarChange {
+            flag: Some(Flag::Picked),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    h.send(Message::WindowFocused);
+    assert_eq!(h.meta("a.jpg").flag, Flag::Picked);
+    h.send(first);
+    assert_eq!(h.meta("a.jpg").rating.stars(), 4);
+    assert_eq!(h.meta("a.jpg").flag, Flag::Picked);
+    h.flush_writes();
+    let saved = xmp::read(&asset).unwrap();
+    assert_eq!(saved.rating.stars(), 4);
+    assert_eq!(saved.flag, Flag::Picked);
 }
 
 /// A sidecar a newer Crema wrote: its edits can only be read.

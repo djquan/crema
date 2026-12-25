@@ -294,7 +294,7 @@ fn a_folder_with_no_pictures_says_so_once_the_scan_is_done() {
     let dir = TempDir::new("empty-folder");
     let (mut app, _) = App::new(Config::default(), vec![dir.path().to_path_buf()], WINDOW);
     assert_eq!(app.empty_grid(), None, "still scanning");
-    let generation = app.scan_generation;
+    let generation = app.scan.generation;
     app.update(Message::ScanFinished {
         generation,
         at: SystemTime::now(),

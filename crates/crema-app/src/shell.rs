@@ -15,8 +15,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crema_core::{Asset, AssetId, EditParams};
 use crema_library::{
-    Config, ConfigLease, Dirs, JobPanicked, ModelStore, People, PriorityPool, Root, ThumbCache,
-    ThumbError, Thumbnail, Work, export_batch, panic_message, thumb_workers,
+    Config, ConfigLease, Dirs, JobPanicked, ModelStore, People, PriorityPool, Root, Scanned,
+    ThumbCache, ThumbError, Thumbnail, Work, export_batch, panic_message, thumb_workers,
 };
 use iced::futures::channel::{mpsc, oneshot};
 use iced::widget::operation::{AbsoluteOffset, focus, scroll_to};
@@ -31,7 +31,6 @@ use crate::export::failure_text;
 use crate::journaler::Journaler;
 use crate::keymap::{self, KeySpec, Mods};
 use crate::latest_writer::LatestWriter;
-use crate::library::Arrival;
 use crate::recognizer::Recognizer;
 use crate::relocator::Relocator;
 use crate::script::{Op, Script};
@@ -231,7 +230,7 @@ impl Shell {
         if let Some(notice) = options.notice {
             app.tell(Severity::Error, notice);
         }
-        let wanted_scan = Arc::new(AtomicU64::new(app.scan_generation));
+        let wanted_scan = Arc::new(AtomicU64::new(app.scan.generation));
         let mut shell = Shell {
             app,
             pool,
@@ -368,7 +367,7 @@ impl Shell {
     fn dispatch(&mut self, message: Message) -> Task<Event> {
         let effects = self.app.update(message);
         self.wanted_scan
-            .store(self.app.scan_generation, Ordering::Relaxed);
+            .store(self.app.scan.generation, Ordering::Relaxed);
         let live = self.app.live_sessions();
         self.decoder.watch(&live);
         self.renderer.watch(&live);
@@ -432,12 +431,18 @@ impl Shell {
                 }
                 Task::none()
             }
+            Effect::WaitForCopies {
+                generation,
+                ids,
+                after,
+            } => background("waiting for copies", move || {
+                thread::sleep(after);
+                Some(Event::App(Message::CheckCopies { generation, ids }))
+            }),
             Effect::Recheck {
                 generation,
                 entries,
-                after,
             } => background("rereading sidecars", move || {
-                thread::sleep(after);
                 Some(Event::App(Message::Reread {
                     generation,
                     read: disk::recheck(entries),
@@ -797,6 +802,10 @@ fn scan_batches(
     wanted: &AtomicU64,
     tx: &mpsc::UnboundedSender<Message>,
 ) {
+    let current = || wanted.load(Ordering::Relaxed) == generation && !tx.is_closed();
+    if !current() {
+        return;
+    }
     let send = |(arrivals, warnings)| {
         let _ = tx.unbounded_send(Message::Scanned {
             generation,
@@ -806,17 +815,16 @@ fn scan_batches(
     };
     let mut found = Found::default();
     crema_library::scan(roots, |batch| {
+        if !current() {
+            return ControlFlow::Break(());
+        }
         found.add(disk::arrivals(batch));
         if let Some(due) = found.due(Instant::now()) {
             send(due);
         }
-        if wanted.load(Ordering::Relaxed) == generation {
-            ControlFlow::Continue(())
-        } else {
-            ControlFlow::Break(())
-        }
+        ControlFlow::Continue(())
     });
-    if !(found.rest.0.is_empty() && found.rest.1.is_empty()) {
+    if current() && !(found.rest.0.is_empty() && found.rest.1.is_empty()) {
         send(found.rest);
     }
 }
@@ -851,21 +859,21 @@ fn contained(what: &str, work: impl FnOnce() -> Option<Event>) -> Option<Event> 
 /// time costs it a pass over the whole library, however little is new.
 #[derive(Default)]
 struct Found {
-    rest: (Vec<Arrival>, Vec<ScanNote>),
+    rest: (Vec<Scanned>, Vec<ScanNote>),
     sent: Option<Instant>,
 }
 
 impl Found {
     const EVERY: Duration = Duration::from_millis(100);
 
-    fn add(&mut self, (arrivals, warnings): (Vec<Arrival>, Vec<ScanNote>)) {
+    fn add(&mut self, (arrivals, warnings): (Vec<Scanned>, Vec<ScanNote>)) {
         self.rest.0.extend(arrivals);
         self.rest.1.extend(warnings);
     }
 
     /// Everything held, when it is time to send it: the first at once, so that a folder
     /// shows its pictures right away.
-    fn due(&mut self, now: Instant) -> Option<(Vec<Arrival>, Vec<ScanNote>)> {
+    fn due(&mut self, now: Instant) -> Option<(Vec<Scanned>, Vec<ScanNote>)> {
         if self
             .sent
             .is_some_and(|sent| now.duration_since(sent) < Self::EVERY)
@@ -1086,13 +1094,13 @@ mod tests {
                 })
                 .sum::<usize>()
         };
-        let first = shell.app.scan_generation;
+        let first = shell.app.scan.generation;
         assert_eq!(found(&shell, first), 3);
         let folder = ActiveSource::Folder(dir.path().join("c"));
         let _ = shell.update(Event::App(Message::SelectSource(folder)));
-        assert_ne!(shell.app.scan_generation, first);
-        assert_eq!(found(&shell, first), 1);
-        assert_eq!(found(&shell, shell.app.scan_generation), 3);
+        assert_ne!(shell.app.scan.generation, first);
+        assert_eq!(found(&shell, first), 0, "an obsolete scan delivers nothing");
+        assert_eq!(found(&shell, shell.app.scan.generation), 3);
     }
 
     #[test]
@@ -1150,8 +1158,8 @@ mod tests {
             arrivals.extend(disk::arrivals(batch).0);
             ControlFlow::Continue(())
         });
-        let id = arrivals[0].scanned.asset.id();
-        let generation = shell.app.scan_generation;
+        let id = arrivals[0].asset.id();
+        let generation = shell.app.scan.generation;
         for message in [
             Message::Scanned {
                 generation,

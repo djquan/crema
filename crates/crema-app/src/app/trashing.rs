@@ -176,6 +176,7 @@ pub(super) fn background(message: &Message) -> bool {
         | Message::Written(..)
         | Message::NotCached(..)
         | Message::RetryWrites(..)
+        | Message::CheckCopies { .. }
         | Message::Reread { .. }
         | Message::Trashed(..)
         | Message::Failed(..)

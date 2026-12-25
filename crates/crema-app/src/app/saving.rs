@@ -5,14 +5,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use crema_core::{Asset, AssetId};
+use crema_core::{Asset, AssetId, AssetMeta};
 use crema_io::FileStamp;
-use crema_io::xmp::{EditsLock, Sidecar, SidecarChange};
-use crema_library::{Kept, Note};
+use crema_io::xmp::{EditsLock, Sidecar, SidecarChange, SidecarStamp};
+use crema_library::{Kept, Note, Scanned};
 
 use super::recovering::Recorded;
 use super::{App, Dialog, Effect, Reread, RootCheck, Severity};
-use crate::library::Arrival;
 use crate::writer::{Cause, REPLACED, Written};
 
 /// The longest wait between retries of failed writes.
@@ -366,37 +365,52 @@ impl Saves {
     }
 
     /// Gives `arrival` what was saved after it was read, and what is not saved yet.
-    pub(super) fn overlay(&self, arrival: &mut Arrival) {
-        let id = arrival.scanned.asset.id();
-        let file = arrival.file();
+    pub(super) fn overlay(&self, arrival: &mut Scanned) {
+        let id = arrival.asset.id();
+        let file = arrival.file;
         if let Some(saved) = self.saved_since(id, arrival) {
             let sidecar = &saved.sidecar;
-            arrival.scanned.meta.rating = sidecar.rating;
-            arrival.scanned.meta.flag = sidecar.flag;
-            arrival.scanned.meta.keywords = sidecar.keywords.clone();
+            arrival.meta.rating = sidecar.rating;
+            arrival.meta.flag = sidecar.flag;
+            arrival.meta.keywords = sidecar.keywords.clone();
             if let Ok(edits) = &sidecar.edits {
-                arrival.scanned.meta.edits = edits.clone();
+                arrival.meta.edits = edits.clone();
             }
-            arrival.sidecar_mtime = saved.mtime;
-            arrival.scanned.sidecar = Some(crema_io::xmp::SidecarStamp::Unverified(saved.mtime));
-            arrival.scanned.metadata_readable = true;
+            arrival.edits_lock = sidecar.edits_lock();
+            arrival.sidecar = Some(SidecarStamp::Unverified(saved.mtime));
+            arrival.metadata_readable = true;
         }
         if let Some(unsaved) = self.unsaved.get(&id) {
             debug_assert_eq!(unsaved.file, file);
             let change = &unsaved.kept.change;
-            let meta = &mut arrival.scanned.meta;
+            let meta = &mut arrival.meta;
             if let Some(rating) = change.rating {
                 meta.rating = rating;
             }
             if let Some(flag) = change.flag {
                 meta.flag = flag;
             }
-            meta.keywords
-                .retain(|k| !change.keywords.remove.contains(k));
-            meta.keywords.extend(change.keywords.add.iter().cloned());
+            meta.keywords = change.keywords.apply(std::mem::take(&mut meta.keywords));
             if let Some(edits) = &change.edits {
                 meta.edits = edits.clone();
             }
+        }
+    }
+
+    /// Another app may have changed a field that the pending write leaves alone.
+    pub(super) fn overlay_reread(&self, read: &mut Reread, current: &AssetMeta) {
+        let Some(unsaved) = self.unsaved.get(&read.id) else {
+            return;
+        };
+        let change = &unsaved.kept.change;
+        read.rating = change.rating.unwrap_or(read.rating);
+        read.flag = change.flag.unwrap_or(read.flag);
+        if !change.keywords.is_empty() {
+            // Keep the list being edited stable until the writer returns the merged keywords.
+            read.keywords.clone_from(&current.keywords);
+        }
+        if let Some(edits) = &change.edits {
+            read.edits = Some(edits.clone());
         }
     }
 
@@ -487,11 +501,11 @@ impl Saves {
         &mut self,
         old: AssetId,
         there: AssetId,
-        arrival: &Arrival,
+        arrival: &Scanned,
     ) -> (Vec<Kept>, Option<Effect>) {
-        let (asset, meta) = (&arrival.scanned.asset, &arrival.scanned.meta);
+        let (asset, meta) = (&arrival.asset, &arrival.meta);
         let id = asset.id();
-        let file = arrival.file();
+        let file = arrival.file;
         let mut stranded: Vec<Kept> = Vec::new();
         if self.file(there).is_some_and(|there| there != file) {
             stranded.extend(self.strand(there));
@@ -533,15 +547,17 @@ impl Saves {
     }
 
     /// What was saved of the photo `id` after `arrival` was read.
-    fn saved_since(&self, id: AssetId, arrival: &Arrival) -> Option<&Saved> {
+    fn saved_since(&self, id: AssetId, arrival: &Scanned) -> Option<&Saved> {
         let saved = self.saved.get(&id)?;
-        (saved.file == arrival.file() && arrival.sidecar_mtime <= saved.mtime).then_some(saved)
+        (saved.file == arrival.file
+            && arrival.sidecar.and_then(SidecarStamp::modified) <= saved.mtime)
+            .then_some(saved)
     }
 
     /// Whether the sidecar beside `arrival`, a place known as `there` so far, holds what the
     /// change to `old` never saw: the same photo was decided about there, or by another app.
     /// What is unsaved of `there` is newer than either.
-    fn is_outdated(&self, old: AssetId, there: AssetId, arrival: &Arrival) -> bool {
+    fn is_outdated(&self, old: AssetId, there: AssetId, arrival: &Scanned) -> bool {
         let Some(unsaved) = self.unsaved.get(&old) else {
             return false;
         };
@@ -549,18 +565,16 @@ impl Saves {
         if let Some(newer) = self.unsaved.get(&there) {
             kept.change.drop_what(&newer.kept.change);
         }
-        let meta = &arrival.scanned.meta;
+        let meta = &arrival.meta;
+        let mtime = arrival.sidecar.and_then(SidecarStamp::modified);
         let untouched = match self.saved_since(there, arrival) {
             Some(Saved { sidecar, mtime, .. }) => {
                 let edits = sidecar.edits.as_ref().ok();
                 kept.untouched(sidecar.rating, sidecar.flag, edits, *mtime)
             }
             // The sidecar was left behind.
-            None if arrival.sidecar_mtime.is_none() => return false,
-            None => {
-                let edits = Some(&meta.edits);
-                kept.untouched(meta.rating, meta.flag, edits, arrival.sidecar_mtime)
-            }
+            None if mtime.is_none() => return false,
+            None => kept.untouched(meta.rating, meta.flag, Some(&meta.edits), mtime),
         };
         !untouched.unwrap_or(false)
     }
@@ -701,7 +715,7 @@ impl App {
         let overtaken = self
             .recovering
             .overtake(&asset, file, self.library.photo_key(id), &change);
-        if overtaken.is_empty() && self.rereads_due == 0 && !self.saves.lacks(id, &change) {
+        if overtaken.is_empty() && self.scan.rereads_due == 0 && !self.saves.lacks(id, &change) {
             return Vec::new();
         }
         let write = self.write(id, asset, change.clone(), change);
@@ -720,12 +734,12 @@ impl App {
 
     /// Gives each of `arrivals` the id its photo is known by. What is unsaved of another photo
     /// that had its name is for the user to choose about.
-    pub(super) fn identify(&mut self, arrivals: &mut [Arrival]) {
+    pub(super) fn identify(&mut self, arrivals: &mut [Scanned]) {
         let mut old = Vec::new();
         for arrival in arrivals {
-            let file = arrival.file();
-            let asset = self.know(arrival.scanned.asset.clone(), file, &mut old);
-            arrival.scanned.asset = asset;
+            let file = arrival.file;
+            let asset = self.know(arrival.asset.clone(), file, &mut old);
+            arrival.asset = asset;
         }
         self.part_with(&old);
     }
@@ -793,16 +807,14 @@ impl App {
         }
         let shown = self.library.file(written.id) == Some(written.file);
         if shown && let Ok((sidecar, mtime)) = written.result {
-            let sidecar = *sidecar;
-            effects.extend(self.adopt(vec![Reread {
-                id: written.id,
-                sidecar: Some(crema_io::xmp::SidecarStamp::Unverified(mtime)),
-                edits_lock: sidecar.edits_lock(),
-                rating: sidecar.rating,
-                flag: sidecar.flag,
-                keywords: sidecar.keywords,
-                edits: sidecar.edits.ok(),
-            }]));
+            if !self.saves.contains(written.id) {
+                let stamp = Some(SidecarStamp::Unverified(mtime));
+                effects
+                    .extend(self.refresh_metadata(vec![Reread::new(written.id, stamp, *sidecar)]));
+            } else if let Some(lock) = sidecar.edits_lock() {
+                // A partial save can reveal protected edits, but its other fields may be stale.
+                self.saves.set_edits_lock(written.id, Some(&lock));
+            }
         }
         effects.extend(self.check_roots(RootCheck::Timer));
         if self.quit.is_none() {

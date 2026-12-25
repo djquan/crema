@@ -69,6 +69,8 @@ Each kind of work has its own policy, because each has a different idea of what 
 | Viewer decode and render | Each session keeps its newest request. Closing a mailbox lets the worker finish its current job and discards queued work. The decoder holds the last picture and reads the next when idle. It reuses a picture only if the file's size and date still match. Window renders use up to eight dedicated workers so thumbnail decodes cannot occupy them | `mailbox.rs`, `workers.rs`, `crema-pipeline/src/lib.rs` |
 | Noise reduction | One picture at a time, once per decoded picture, when its edits first ask. The picture stays up with its noise meanwhile | `workers.rs`, `crema-pipeline/src/noise.rs` |
 | Thumbnails | The app tracks requested tiles and checks each reply against its ticket. On the Bursts page, only frames in the requested groups count toward completion. The pool gives visible cells priority and separates light and heavy jobs | `crema-app/src/app/thumbnails.rs`, `crema-library/src/pool.rs` |
+| Folder scans | Opening a source starts a new generation. Only batches and timers for the current generation can update the grid | `shell.rs`, `app/scanning.rs` |
+| Metadata refresh | Each photo tracks the latest file check separately from its metadata revision. A local edit invalidates older metadata without hiding a file replacement | `library.rs`, `app/scanning.rs`, `disk.rs` |
 | Sidecar writes | Never dropped, batched by folder, retried on failure | `writer.rs` |
 | Recovery journal | One thread appends what is unsaved and syncs it to disk, then notes what was saved | `journaler.rs`, `crema-library/src/journal.rs` |
 | Settings and names | One writer that saves the newest queued snapshot, retains it for retry, and flushes it before normal exit | `latest_writer.rs` |
@@ -84,6 +86,8 @@ Pictures over 64 MP are held at one third size and read at full size by region w
 ## Why sidecars instead of a database
 
 A database would be faster to query, and it would also be one more thing to lose, migrate, and keep in sync. Sidecars move with the photos and other tools can read them. They are harder to write safely, so `crema_io::xmp` patches the existing document without reserializing it and keeps everything it does not understand. A write takes a per-folder lock and merges against the document read at write time. The lock coordinates Crema writers. They share a limit on staged files, keep the temporary files locked and compare their bytes with the intended documents before renaming them. Other editors may not honor it, so simultaneous saves to the same sidecar are unsupported. [Sidecars](sidecars.md) has the ownership and migration rules.
+
+A scan or a sidecar refresh shows pending changes over the values read from disk. A pending rating, for example, leaves another editor's flag and keywords visible. An earlier write can finish while a newer change is pending. Only the final write supplies the grid with the merged sidecar.
 
 ## Why unsaved changes are kept twice
 

@@ -124,7 +124,7 @@ impl App {
                     photos(at.total)
                 ),
             ),
-            Pass::Done(_) | Pass::Idle if self.scanning => (
+            Pass::Done(_) | Pass::Idle if !self.scan_done() => (
                 "Looking for bursts",
                 "Photos are still coming in. Bursts show up here as they are found.".to_owned(),
             ),

@@ -12,7 +12,7 @@ use crema_io::{
     Extent, FileStamp, LensCorrection, Parts, Region, decode_lens, embedded_preview, read_exif, xmp,
 };
 use crema_library::{
-    Cutter, DirBatch, ModelStore, ThumbError, Thumbnail, image_orientation, open_cutter,
+    Cutter, DirBatch, ModelStore, Scanned, ThumbError, Thumbnail, image_orientation, open_cutter,
     scan_photos,
 };
 use crema_pipeline::{
@@ -22,8 +22,8 @@ use crema_pipeline::{
 use iced::widget::image::Handle;
 use image::{DynamicImage, RgbImage};
 
-use crate::app::{Doomed, Recheck, Rechecked, Reread, ScanNote, ThumbImage};
-use crate::library::Arrival;
+use crate::app::{Doomed, Rechecked, Reread, ScanNote, ThumbImage};
+use crate::library::Recheck;
 use crate::viewer::{Info, sample_pixel};
 
 pub fn canonical_folder(path: &Path) -> Result<PathBuf, String> {
@@ -121,25 +121,17 @@ pub fn sidecar_mtime(asset: &Asset) -> Option<SystemTime> {
     xmp::sidecar_stamp(asset).and_then(xmp::SidecarStamp::modified)
 }
 
-/// A scan batch with each asset's sidecar mtime, and its warnings as text.
-pub fn arrivals(batch: DirBatch) -> (Vec<Arrival>, Vec<ScanNote>) {
-    let arrivals = batch
-        .assets
-        .into_iter()
-        .map(|scanned| Arrival {
-            sidecar_mtime: scanned.sidecar.and_then(xmp::SidecarStamp::modified),
-            scanned,
-        })
-        .collect();
+/// Keeps the file stamps sampled by the scanner with the metadata they describe.
+pub fn arrivals(batch: DirBatch) -> (Vec<Scanned>, Vec<ScanNote>) {
     let warnings = batch
         .warnings
-        .iter()
+        .into_iter()
         .map(|warning| ScanNote {
-            path: warning.path.clone(),
+            path: warning.path,
             text: warning.problem.to_string(),
         })
         .collect();
-    (arrivals, warnings)
+    (batch.assets, warnings)
 }
 
 /// `picture` as the renderer takes it.
@@ -339,8 +331,7 @@ fn average_around(image: &LinearImage, point: [f32; 2], radius: i64) -> [f32; 3]
     sum.map(|v| (v / n) as f32)
 }
 
-/// Reads again every sidecar whose mtime differs from the one last seen, and as a whole every
-/// photo that is another file now.
+/// Reads changed sidecars and rescans photos whose files have been replaced.
 pub fn recheck(entries: Vec<Recheck>) -> Rechecked {
     let mut read = Rechecked {
         at: SystemTime::now(),
@@ -349,13 +340,12 @@ pub fn recheck(entries: Vec<Recheck>) -> Rechecked {
         arrivals: Vec::new(),
         notes: Vec::new(),
         failures: Vec::new(),
-        revisions: HashMap::new(),
     };
     let mut replaced = BTreeSet::new();
     for entry in entries {
         let photo = entry.asset.primary().path();
         if FileStamp::read(photo).is_ok_and(|now| now != entry.file) {
-            read.others.push(entry.id);
+            read.others.push((entry.id, entry.revision));
             replaced.insert(photo.to_path_buf());
             continue;
         }
@@ -363,19 +353,13 @@ pub fn recheck(entries: Vec<Recheck>) -> Rechecked {
         if stamp == entry.known && !matches!(stamp, Some(xmp::SidecarStamp::Unverified(_))) {
             continue;
         }
-        read.revisions.insert(entry.id, entry.revision);
         match xmp::read_tracked(&entry.asset, &mut stamp) {
-            Ok(sidecar) => read.rereads.push(Reread {
-                id: entry.id,
-                sidecar: stamp,
-                rating: sidecar.rating,
-                flag: sidecar.flag,
-                edits_lock: sidecar.edits_lock(),
-                keywords: sidecar.keywords,
-                edits: sidecar.edits.ok(),
-            }),
+            Ok(sidecar) => read
+                .rereads
+                .push((entry.revision, Reread::new(entry.id, stamp, sidecar))),
             Err(error) => read.failures.push((
                 entry.id,
+                entry.revision,
                 ScanNote {
                     path: entry.asset.sidecar_path(),
                     text: error.to_string(),
@@ -960,11 +944,12 @@ mod tests {
         .unwrap();
         let rereads = recheck(entries(None, None)).rereads;
         assert_eq!(rereads.len(), 1);
-        assert_eq!(rereads[0].id, a.id());
-        assert_eq!(rereads[0].rating, Rating::new(4).unwrap());
-        assert_eq!(rereads[0].flag, Flag::Picked);
-        assert_eq!(rereads[0].sidecar, xmp::sidecar_stamp(&a));
-        assert!(rereads[0].sidecar.is_some());
+        let (_, read) = &rereads[0];
+        assert_eq!(read.id, a.id());
+        assert_eq!(read.rating, Rating::new(4).unwrap());
+        assert_eq!(read.flag, Flag::Picked);
+        assert_eq!(read.sidecar, xmp::sidecar_stamp(&a));
+        assert!(read.sidecar.is_some());
 
         assert!(
             recheck(entries(xmp::sidecar_stamp(&a), None))

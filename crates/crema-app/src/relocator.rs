@@ -9,13 +9,12 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
 use crema_library::{
-    Chosen, Dirs, KeyBook, Membership, Report, Request, caught, look, scan_photos,
+    Chosen, Dirs, KeyBook, Membership, Report, Request, Scanned, caught, look, scan_photos,
 };
 use iced::futures::channel::oneshot;
 
 use crate::app::ScanNote;
 use crate::disk;
-use crate::library::Arrival;
 
 /// What the app asks for. Any order stops the look under way, so a look has to follow every
 /// `Mark` sooner or later.
@@ -52,7 +51,7 @@ pub enum Heard {
         turn: u64,
         report: Box<Report>,
         /// The photos that were found again, as they are there.
-        arrivals: Vec<Arrival>,
+        arrivals: Vec<Scanned>,
         notes: Vec<ScanNote>,
     },
     /// The look is over.

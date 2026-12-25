@@ -131,7 +131,7 @@ impl App {
     /// Whether the page has nothing left to measure. Anywhere else there is nothing to wait for.
     pub(crate) fn bursts_settled(&self) -> bool {
         let over = matches!(self.culling.pass, Pass::Done(_) | Pass::Failed(..));
-        !self.bursts_page() || (over && !self.scanning)
+        !self.bursts_page() || (over && self.scan_done())
     }
 
     /// The shelf the page lays its bursts out on.

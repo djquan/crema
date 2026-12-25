@@ -31,7 +31,7 @@ impl Capture {
                     path.display()
                 ));
             }
-            if app.scanning && is_picture(&existing) {
+            if !app.scan_done() && is_picture(&existing) {
                 return Err(format!(
                     "{}: wait for the scan before replacing a picture",
                     path.display()
@@ -162,13 +162,13 @@ mod tests {
         let dir = TempDir::new("capture-wait");
         let path = dir.path().join("previous.png");
         let mut app = empty();
-        app.scanning = true;
+        app.scan.active = true;
         Capture::new(&app, path.clone())
             .unwrap()
             .image(1, 1, &[0; 4])
             .unwrap();
         assert!(Capture::new(&app, path.clone()).is_err());
-        app.scanning = false;
+        app.scan.active = false;
         Capture::new(&app, path.clone())
             .unwrap()
             .image(1, 1, &[255; 4])

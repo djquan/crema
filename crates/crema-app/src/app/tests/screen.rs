@@ -349,7 +349,7 @@ fn the_trash_dialog_names_the_files() {
 #[test]
 fn an_unavailable_folder_does_not_hide_an_error() {
     let mut app = big_library(20);
-    let generation = app.scan_generation;
+    let generation = app.scan.generation;
     app.update(Message::RootsChecked {
         generation,
         folders: vec![("/big".into(), false)],
@@ -708,7 +708,7 @@ fn the_page_of_bursts_is_drawn_with_every_kind_of_caption() {
 fn the_page_never_says_there_are_no_bursts_while_photos_come_in() {
     let mut screen = bursts_page(12, Vec::new());
     let turn = screen.app.culling.turn;
-    screen.app.scanning = true;
+    screen.app.scan.active = true;
     let over = |failed| {
         Message::Culled(culler::Heard::Measured {
             turn,
@@ -725,7 +725,7 @@ fn the_page_never_says_there_are_no_bursts_while_photos_come_in() {
     assert!(words.contains("Looking for bursts"), "{words}");
     assert!(!words.contains("No bursts found"), "{words}");
     assert!(!screen.app.bursts_settled());
-    let generation = screen.app.scan_generation;
+    let generation = screen.app.scan.generation;
     screen.send(Message::ScanFinished {
         generation,
         at: SystemTime::now(),

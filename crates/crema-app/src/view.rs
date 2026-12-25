@@ -765,7 +765,7 @@ impl App {
             settings::DELETING.to_owned()
         } else if let Some(Quit::Saving) = self.quit() {
             format!("Saving {}…", changes(self.writes_pending()))
-        } else if self.scanning {
+        } else if !self.scan_done() {
             let scanning = format!("Scanning… {}", crate::app::thousands(self.library.total()));
             let words: Vec<String> = [scanning]
                 .into_iter()

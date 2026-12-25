@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+#[cfg(test)]
 use std::time::SystemTime;
 
 use crema_core::{Asset, AssetId, AssetMeta, Flag, KeywordPath, Metadata, Query, Rating, arrange};
@@ -6,19 +7,15 @@ use crema_io::FileStamp;
 use crema_io::xmp::SidecarStamp;
 use crema_library::{PhotoKey, Scanned};
 
-/// One scanned asset and the sidecar mtime its metadata was read at (`None` when it had no
-/// sidecar), so a later check can tell whether another app rewrote it.
 #[derive(Clone, Debug)]
-pub struct Arrival {
-    pub scanned: Scanned,
-    pub sidecar_mtime: Option<SystemTime>,
-}
-
-impl Arrival {
-    /// The photo's file as it was read.
-    pub fn file(&self) -> FileStamp {
-        self.scanned.file
-    }
+pub struct Recheck {
+    pub id: AssetId,
+    pub revision: u64,
+    pub asset: Asset,
+    /// The photo's file, as the library has it.
+    pub file: FileStamp,
+    /// The current or legacy sidecar as the library last saw it.
+    pub known: Option<SidecarStamp>,
 }
 
 #[derive(Debug)]
@@ -26,14 +23,22 @@ struct Files {
     primary: FileStamp,
     key: Option<PhotoKey>,
     companion: Option<FileStamp>,
+    sidecar: Option<SidecarStamp>,
+    /// A newer scan or check supersedes an older replacement, even if nothing changed.
+    checked: u64,
+    /// Local changes also supersede metadata, but cannot cancel a file replacement.
+    revision: u64,
 }
 
-impl From<&Scanned> for Files {
-    fn from(scan: &Scanned) -> Self {
+impl Files {
+    fn new(scan: &Scanned, revision: u64) -> Self {
         Self {
             primary: scan.file,
             key: scan.key,
             companion: scan.companion,
+            sidecar: scan.sidecar,
+            checked: revision,
+            revision,
         }
     }
 }
@@ -45,8 +50,6 @@ pub struct Library {
     assets: Vec<Asset>,
     meta: Metadata,
     files: HashMap<AssetId, Files>,
-    sidecars: HashMap<AssetId, Option<SidecarStamp>>,
-    revisions: HashMap<AssetId, u64>,
     next_revision: u64,
     by_id: HashMap<AssetId, usize>,
     shown: Vec<AssetId>,
@@ -69,17 +72,15 @@ impl Library {
     }
 
     /// Adds or replaces assets. The shown list is stale until `requery`.
-    pub fn add(&mut self, arrivals: impl IntoIterator<Item = Arrival>) {
+    pub fn add(&mut self, arrivals: impl IntoIterator<Item = Scanned>) {
         self.recount_touched();
-        for Arrival { scanned, .. } in arrivals {
+        for scanned in arrivals {
             let id = scanned.asset.id();
-            self.revise(id);
-            self.files.insert(id, Files::from(&scanned));
+            self.record_files(&scanned);
             count(&mut self.keywords, &scanned.meta.keywords);
             if let Some(old) = self.meta.insert(id, scanned.meta) {
                 uncount(&mut self.keywords, &old.keywords);
             }
-            self.sidecars.insert(id, scanned.sidecar);
             match self.by_id.get(&id) {
                 Some(&i) => self.assets[i] = scanned.asset,
                 None => {
@@ -95,8 +96,7 @@ impl Library {
         let id = scanned.asset.id();
         if let Some(&at) = self.by_id.get(&id) {
             self.assets[at] = scanned.asset.clone();
-            self.files.insert(id, Files::from(scanned));
-            self.revise(id);
+            self.record_files(scanned);
         }
         if let Some(meta) = self.meta.get_mut(&id) {
             (meta.modified, meta.size) = (scanned.meta.modified, scanned.meta.size);
@@ -117,9 +117,7 @@ impl Library {
             if let Some(old) = self.meta.remove(id) {
                 uncount(&mut self.keywords, &old.keywords);
             }
-            self.revisions.remove(id);
             self.files.remove(id);
-            self.sidecars.remove(id);
         }
         let ids: HashSet<&AssetId> = ids.iter().collect();
         self.assets.retain(|a| !ids.contains(&a.id()));
@@ -238,31 +236,50 @@ impl Library {
     }
 
     pub fn revision(&self, id: AssetId) -> Option<u64> {
-        self.revisions.get(&id).copied()
+        Some(self.files.get(&id)?.revision)
+    }
+
+    fn record_files(&mut self, scan: &Scanned) {
+        self.next_revision += 1;
+        self.files
+            .insert(scan.asset.id(), Files::new(scan, self.next_revision));
     }
 
     fn revise(&mut self, id: AssetId) {
         self.next_revision += 1;
-        self.revisions.insert(id, self.next_revision);
+        self.files.get_mut(&id).unwrap().revision = self.next_revision;
     }
 
-    pub fn begin_recheck(&mut self, id: AssetId) -> u64 {
-        self.revise(id);
-        self.next_revision
+    /// Reserve the revision when asking, even if the check later finds no changes.
+    pub fn begin_recheck(&mut self, id: AssetId) -> Option<Recheck> {
+        let asset = self.asset(id)?.clone();
+        let files = self.files.get_mut(&id)?;
+        self.next_revision += 1;
+        files.checked = self.next_revision;
+        files.revision = self.next_revision;
+        Some(Recheck {
+            id,
+            revision: files.revision,
+            asset,
+            file: files.primary,
+            known: files.sidecar,
+        })
+    }
+
+    pub fn accepts_replacement(&self, id: AssetId, revision: u64) -> bool {
+        self.files
+            .get(&id)
+            .is_some_and(|files| revision == files.checked)
     }
 
     #[cfg(test)]
     pub fn sidecar_mtime(&self, id: AssetId) -> Option<SystemTime> {
-        self.sidecar_stamp(id).and_then(SidecarStamp::modified)
-    }
-
-    pub fn sidecar_stamp(&self, id: AssetId) -> Option<SidecarStamp> {
-        self.sidecars.get(&id).copied().flatten()
+        self.files.get(&id)?.sidecar?.modified()
     }
 
     pub fn set_sidecar_stamp(&mut self, id: AssetId, stamp: Option<SidecarStamp>) {
-        if let Some(sidecar) = self.sidecars.get_mut(&id) {
-            *sidecar = stamp;
+        if let Some(files) = self.files.get_mut(&id) {
+            files.sidecar = stamp;
         }
     }
 
@@ -301,39 +318,36 @@ mod tests {
 
     use super::*;
 
-    fn arrival(name: &str, keywords: &[&str]) -> Arrival {
+    fn arrival(name: &str, keywords: &[&str]) -> Scanned {
         let path = PathBuf::from("/p").join(name);
-        Arrival {
-            scanned: Scanned {
-                key: None,
-                file: FileStamp {
-                    modified: SystemTime::UNIX_EPOCH,
-                    size: 0,
-                    device: 0,
-                    inode: 0,
-                    changed: (0, 0),
-                },
-                companion: None,
-                asset: group_into_assets([path]).remove(0),
-                meta: AssetMeta {
-                    rating: Rating::UNRATED,
-                    flag: Flag::None,
-                    keywords: keywords
-                        .iter()
-                        .map(|k| KeywordPath::parse(k).unwrap())
-                        .collect(),
-                    edits: EditParams::default(),
-                    captured: None,
-                    modified: SystemTime::UNIX_EPOCH,
-                    size: 0,
-                    camera: None,
-                    exposure: None,
-                },
-                sidecar: None,
-                metadata_readable: true,
-                edits_lock: None,
+        Scanned {
+            key: None,
+            file: FileStamp {
+                modified: SystemTime::UNIX_EPOCH,
+                size: 0,
+                device: 0,
+                inode: 0,
+                changed: (0, 0),
             },
-            sidecar_mtime: None,
+            companion: None,
+            asset: group_into_assets([path]).remove(0),
+            meta: AssetMeta {
+                rating: Rating::UNRATED,
+                flag: Flag::None,
+                keywords: keywords
+                    .iter()
+                    .map(|k| KeywordPath::parse(k).unwrap())
+                    .collect(),
+                edits: EditParams::default(),
+                captured: None,
+                modified: SystemTime::UNIX_EPOCH,
+                size: 0,
+                camera: None,
+                exposure: None,
+            },
+            sidecar: None,
+            metadata_readable: true,
+            edits_lock: None,
         }
     }
 

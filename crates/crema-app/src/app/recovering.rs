@@ -640,7 +640,7 @@ impl App {
             }
         }
         let mut effects = self.recover(usable);
-        effects.extend(self.recheck_photos(&behind));
+        effects.extend(self.recheck_photos(behind));
         effects
     }
 
@@ -666,20 +666,10 @@ impl App {
             let (sidecar, _) = self
                 .saves
                 .newest(asset, current.file, sidecar, sidecar_mtime);
-            shown.insert(
-                asset,
-                Reread {
-                    id: asset,
-                    sidecar: Some(crema_io::xmp::SidecarStamp::Unverified(sidecar_mtime)),
-                    edits_lock: sidecar.edits_lock(),
-                    rating: sidecar.rating,
-                    flag: sidecar.flag,
-                    keywords: sidecar.keywords,
-                    edits: sidecar.edits.ok(),
-                },
-            );
+            let stamp = crema_io::xmp::SidecarStamp::Unverified(sidecar_mtime);
+            shown.insert(asset, Reread::new(asset, Some(stamp), sidecar));
         }
-        let mut effects = self.show(shown.into_values().collect());
+        let mut effects = self.refresh_metadata(shown.into_values().collect());
         effects.extend(writes);
         effects
     }

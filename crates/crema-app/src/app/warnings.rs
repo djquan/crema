@@ -5,7 +5,7 @@ use super::*;
 impl App {
     pub(super) fn note_scan<'a>(
         &mut self,
-        arrivals: impl IntoIterator<Item = &'a Arrival>,
+        arrivals: impl IntoIterator<Item = &'a Scanned>,
         mut notes: Vec<ScanNote>,
     ) {
         if notes.is_empty() {
@@ -14,7 +14,7 @@ impl App {
         {
             let first = first_warning(&notes);
             for arrival in arrivals {
-                let asset = &arrival.scanned.asset;
+                let asset = &arrival.asset;
                 if let Some(text) = first(asset) {
                     self.warned.insert(asset.id(), text.to_owned());
                 }

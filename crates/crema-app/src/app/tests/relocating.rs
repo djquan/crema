@@ -775,7 +775,7 @@ fn a_repair_leaves_what_is_going_on_in_the_open_album_alone() {
     let found = shown(&h, "archive/a.jpg");
     assert_eq!(h.app.library.shown().len(), 5, "and it is shown at {found}");
     assert!(h.app.scan_warnings.is_empty());
-    assert!(!h.app.scanning);
+    assert!(h.app.scan_done());
 }
 
 #[test]
@@ -1349,7 +1349,7 @@ fn a_scan_from_before_a_repair_leaves_no_warning_of_the_folder_that_was_renamed(
     h.relocate(&mut keys);
     h.perform(scan);
     h.relocate(&mut keys);
-    assert!(!h.app.scanning);
+    assert!(h.app.scan_done());
     assert_eq!(h.app.library.shown().len(), 5);
     assert!(h.app.scan_warnings.is_empty(), "{:?}", h.app.scan_warnings);
 }

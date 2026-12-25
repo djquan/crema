@@ -200,14 +200,14 @@ fn a_late_scan_cannot_undo_a_pending_or_just_saved_change() {
     h.key("5");
     h.send(Message::SelectSource(ActiveSource::AllPhotos));
     h.send(Message::Scanned {
-        generation: h.app.scan_generation,
+        generation: h.app.scan.generation,
         arrivals: arrivals.clone(),
         warnings: Vec::new(),
     });
     assert_eq!(h.app.library.meta(id).unwrap().rating.stars(), 5);
     h.flush_writes();
     h.send(Message::Scanned {
-        generation: h.app.scan_generation,
+        generation: h.app.scan.generation,
         arrivals,
         warnings: Vec::new(),
     });
@@ -221,7 +221,7 @@ fn an_offline_folder_does_not_hold_back_changes_in_another_folder() {
     let away = h.dir.path().join("away");
     fs::rename(&missing, &away).unwrap();
     h.send(Message::RootsChecked {
-        generation: h.app.scan_generation,
+        generation: h.app.scan.generation,
         folders: vec![(missing.clone(), false)],
         by: RootCheck::Focus,
     });
@@ -246,7 +246,7 @@ fn an_offline_folder_does_not_hold_back_changes_in_another_folder() {
     assert!(h.app.saves.missing_folders.contains(&missing));
     fs::rename(&away, &missing).unwrap();
     h.send(Message::RootsChecked {
-        generation: h.app.scan_generation,
+        generation: h.app.scan.generation,
         folders: vec![(missing, true)],
         by: RootCheck::Focus,
     });
@@ -281,7 +281,7 @@ fn picker_cancellation_and_stale_scan_failures_leave_the_current_source_unchange
     assert!(h.app.update(Message::FolderPicked(Ok(None))).is_empty());
     assert_eq!(h.app.source, source);
     h.send(Message::ScanFailed {
-        generation: h.app.scan_generation - 1,
+        generation: h.app.scan.generation - 1,
         reason: "old error".into(),
     });
     assert!(h.app.notice.as_ref().is_none_or(|n| n.words != "old error"));
@@ -370,13 +370,13 @@ fn scan_arrivals_keep_the_sidecar_timestamp_captured_with_the_read() {
         .collect();
     let arrival = arrivals
         .iter()
-        .find(|a| a.scanned.asset.id() == asset.id())
+        .find(|a| a.asset.id() == asset.id())
         .unwrap();
     assert_eq!(
-        arrival.sidecar_mtime, None,
+        arrival.sidecar, None,
         "a later write must not lend its timestamp to old scan contents"
     );
-    assert_eq!(arrival.scanned.meta.rating, Rating::UNRATED);
+    assert_eq!(arrival.meta.rating, Rating::UNRATED);
 }
 
 #[test]
@@ -799,13 +799,13 @@ fn renaming_a_background_album_preserves_the_current_source_and_selected_group()
     h.send(Message::SelectSource(ActiveSource::AllPhotos));
     h.key("cmd+a");
     let selected = h.app.selection.in_order(h.app.library.shown());
-    let generation = h.app.scan_generation;
+    let generation = h.app.scan.generation;
     h.send(Message::EditAlbum(id));
     h.send(Message::AlbumEdit(AlbumEdit::Name("Daily picks".into())));
     h.send(Message::Action(Action::Confirm));
     assert_eq!(h.app.source, Some(ActiveSource::AllPhotos));
     assert_eq!(h.app.selection.in_order(h.app.library.shown()), selected);
-    assert_eq!(h.app.scan_generation, generation);
+    assert_eq!(h.app.scan.generation, generation);
     assert!(matches!(h.app.route, Route::Grid));
     restart(&mut h);
     assert_eq!(
@@ -822,7 +822,7 @@ fn renaming_the_active_manual_album_keeps_its_selection_without_rescanning() {
     let id = create(&mut h, "Selected", false, true);
     h.key("cmd+a");
     let selected = h.app.selection.in_order(h.app.library.shown());
-    let generation = h.app.scan_generation;
+    let generation = h.app.scan.generation;
     h.send(Message::EditAlbum(id));
     h.send(Message::AlbumEdit(AlbumEdit::Name(
         "Renamed selected".into(),
@@ -830,7 +830,7 @@ fn renaming_the_active_manual_album_keeps_its_selection_without_rescanning() {
     let effects = h.app.update(Message::Action(Action::Confirm));
     assert!(matches!(effects.as_slice(), [Effect::SaveConfig(_)]));
     h.perform(effects);
-    assert_eq!(h.app.scan_generation, generation);
+    assert_eq!(h.app.scan.generation, generation);
     assert_eq!(h.app.source, Some(ActiveSource::Album(id)));
     assert_eq!(h.app.selection.in_order(h.app.library.shown()), selected);
     assert_eq!(h.app.library.shown().len(), 2);
@@ -841,7 +841,7 @@ fn changing_active_smart_rules_updates_visible_photos_without_a_new_scan() {
     let mut h = photos();
     let id = create(&mut h, "Smart", true, false);
     assert_eq!(h.app.library.shown().len(), 2);
-    let generation = h.app.scan_generation;
+    let generation = h.app.scan.generation;
     h.send(Message::EditAlbum(id));
     h.send(Message::AlbumEdit(AlbumEdit::Prefix("one".into())));
     let effects = h.app.update(Message::Action(Action::Confirm));
@@ -851,7 +851,7 @@ fn changing_active_smart_rules_updates_visible_photos_without_a_new_scan() {
             .any(|effect| matches!(effect, Effect::Scan { .. }))
     );
     h.perform(effects);
-    assert_eq!(h.app.scan_generation, generation);
+    assert_eq!(h.app.scan.generation, generation);
     assert_eq!(h.app.source, Some(ActiveSource::Album(id)));
     assert_eq!(h.app.library.shown().len(), 1);
     assert_eq!(
@@ -875,7 +875,7 @@ fn editing_background_smart_rules_preserves_the_open_viewer_without_requerying()
     let photo = h.app.library.shown()[0];
     h.send(Message::CellOpened(photo));
     let session = h.app.viewer().unwrap().session;
-    let generation = h.app.scan_generation;
+    let generation = h.app.scan.generation;
     let shown = h.app.library.shown().to_vec();
     h.send(Message::EditAlbum(id));
     h.send(Message::AlbumEdit(AlbumEdit::Prefix("two".into())));
@@ -884,7 +884,7 @@ fn editing_background_smart_rules_preserves_the_open_viewer_without_requerying()
     h.perform(effects);
     assert_eq!(h.app.source, Some(ActiveSource::AllPhotos));
     assert_eq!(h.app.library.shown(), shown);
-    assert_eq!(h.app.scan_generation, generation);
+    assert_eq!(h.app.scan.generation, generation);
     assert_eq!(h.app.viewer().unwrap().session, session);
     assert_eq!(h.app.viewer().unwrap().asset, photo);
     assert!(h.app.selection.contains(photo));
@@ -945,7 +945,7 @@ fn undoing_album_removal_restores_real_files_and_persists_through_the_settings_w
     let sidecar = h.dir.path().join("a/one.xmp");
     fs::write(&sidecar, b"existing sidecar remains unchanged").unwrap();
     h.key("cmd+a");
-    let generation = h.app.scan_generation;
+    let generation = h.app.scan.generation;
     h.send(Message::RemoveFromAlbum);
     assert!(members(&h, id).is_empty());
     assert!(h.app.library.shown().is_empty());
@@ -954,7 +954,7 @@ fn undoing_album_removal_restores_real_files_and_persists_through_the_settings_w
     assert_eq!(members(&h, id), paths);
     assert_eq!(h.app.library.shown().len(), 2);
     assert_eq!(
-        h.app.scan_generation, generation,
+        h.app.scan.generation, generation,
         "loaded assets only need requery"
     );
     assert!(h.app.removed_album_members.is_none());
@@ -1002,7 +1002,7 @@ fn background_undo_merges_later_members_and_keeps_the_current_name_and_browsing_
     h.send(Message::AlbumEdit(AlbumEdit::Name("After".into())));
     h.send(Message::Action(Action::Confirm));
     let selected = h.app.selection.in_order(h.app.library.shown());
-    let generation = h.app.scan_generation;
+    let generation = h.app.scan.generation;
     let effects = h.app.update(Message::UndoAlbumChange);
     assert!(effects.iter().all(|e| matches!(
         e,
@@ -1013,7 +1013,7 @@ fn background_undo_merges_later_members_and_keeps_the_current_name_and_browsing_
     assert_eq!(h.app.config.organization.album(id).unwrap().name, "After");
     assert_eq!(h.app.source, Some(ActiveSource::AllPhotos));
     assert_eq!(h.app.selection.in_order(h.app.library.shown()), selected);
-    assert_eq!(h.app.scan_generation, generation);
+    assert_eq!(h.app.scan.generation, generation);
     assert_eq!(h.app.notice_words(), Some("Restored photos to After"));
 }
 
@@ -1061,15 +1061,15 @@ fn undo_after_refresh_loads_restored_members_from_previously_unscanned_directori
         h.send(Message::RemoveFromAlbum);
         h.send(Message::Refresh);
         assert_eq!(h.app.library.shown().len(), if remove_all { 0 } else { 1 });
-        let generation = h.app.scan_generation;
+        let generation = h.app.scan.generation;
         let effects = h.app.update(Message::UndoAlbumChange);
         assert!(effects.iter().any(|e| matches!(e, Effect::Scan { .. })));
         h.perform(effects);
         assert_eq!(h.app.source, Some(ActiveSource::Album(id)));
-        assert!(h.app.scan_generation > generation);
+        assert!(h.app.scan.generation > generation);
         assert_eq!(h.app.library.shown().len(), 2);
         assert_eq!(members(&h, id).len(), 2);
-        assert!(!h.app.scanning);
+        assert!(h.app.scan_done());
     }
 }
 
@@ -1318,7 +1318,7 @@ fn album_picker_search_is_local_and_matches_manual_names_in_order() {
     h.key("cmd+a");
     let config = h.app.config.clone();
     let selected = h.app.selection.in_order(h.app.library.shown());
-    let generation = h.app.scan_generation;
+    let generation = h.app.scan.generation;
     let source = h.app.source.clone();
     let effects = h.app.update(Message::ChooseAlbum);
     assert!(matches!(
@@ -1349,7 +1349,7 @@ fn album_picker_search_is_local_and_matches_manual_names_in_order() {
         );
         assert_eq!(h.app.config, config);
         assert_eq!(h.app.selection.in_order(h.app.library.shown()), selected);
-        assert_eq!(h.app.scan_generation, generation);
+        assert_eq!(h.app.scan.generation, generation);
         assert_eq!(h.app.source, source);
     }
     for message in [
@@ -1799,7 +1799,7 @@ fn protected_album_settings_keep_the_photo_context_action_inert() {
 fn folder_settings_cancel_and_unchanged_save_do_not_change_roots_or_scan() {
     let mut h = photos();
     let root = h.app.config.roots[0].clone();
-    let generation = h.app.scan_generation;
+    let generation = h.app.scan.generation;
     let saved = h.saved.len();
     h.send(Message::OpenFolderSettings(root.path.clone()));
     h.send(Message::FolderSettingsSubfolders(!root.subfolders));
@@ -1810,7 +1810,7 @@ fn folder_settings_cancel_and_unchanged_save_do_not_change_roots_or_scan() {
     h.send(Message::OpenFolderSettings(root.path.clone()));
     assert!(h.app.update(Message::Action(Action::Confirm)).is_empty());
     assert!(h.app.dialog.is_none());
-    assert_eq!(h.app.scan_generation, generation);
+    assert_eq!(h.app.scan.generation, generation);
     assert_eq!(h.saved.len(), saved);
 }
 
@@ -1826,12 +1826,12 @@ fn folder_settings_save_resolves_the_path_after_roots_are_reordered() {
     h.send(Message::FolderSettingsSubfolders(!root.subfolders));
     h.app.config.roots.swap(0, 1);
     let saved = h.saved.len();
-    let generation = h.app.scan_generation;
+    let generation = h.app.scan.generation;
     h.send(Message::Action(Action::Confirm));
     assert!(h.app.dialog.is_none());
     assert!(h.app.config.roots[0].subfolders);
     assert_eq!(h.app.config.roots[1].subfolders, !root.subfolders);
-    assert!(h.app.scan_generation > generation);
+    assert!(h.app.scan.generation > generation);
     assert_eq!(h.saved.len(), saved + 1);
     restart(&mut h);
     assert_eq!(h.app.config.roots[1].subfolders, !root.subfolders);

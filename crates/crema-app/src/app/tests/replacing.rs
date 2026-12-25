@@ -93,20 +93,13 @@ fn a_look_at_new_photos_does_not_count_as_the_answer_that_is_still_due() {
     h.key("5");
     h.flush_writes();
     h.send(Message::Refresh);
-    let Some(Effect::Recheck {
-        generation,
-        entries,
-        ..
-    }) = h.settling.pop()
-    else {
-        panic!()
-    };
-    let read = disk::recheck(entries);
+    h.rereads = Some(Vec::new());
+    h.settle();
+    let early = h.rereads.as_mut().unwrap().pop().unwrap();
     h.send(Message::CellPressed(h.id("a.jpg")));
     elsewhere(&h, "a.jpg", 2);
-    h.rereads = Some(Vec::new());
     h.send(Message::WindowFocused);
-    h.send(Message::Reread { generation, read });
+    h.send(early);
     h.key("5");
     h.answer_rereads();
     h.flush_writes();
@@ -309,6 +302,48 @@ fn both_sides_of_compare_open_anew() {
 }
 
 #[test]
+fn overlapping_replacements_show_the_last_file_even_when_the_first_reply_arrives_first() {
+    let mut h = Harness::generated(&["a.jpg"]);
+    h.rereads = Some(Vec::new());
+    grow(&h, "a.jpg");
+    elsewhere(&h, "a.jpg", 2);
+    h.send(Message::WindowFocused);
+    grow(&h, "a.jpg");
+    elsewhere(&h, "a.jpg", 5);
+    h.send(Message::WindowFocused);
+    assert_eq!(h.rereads.as_ref().unwrap().len(), 2);
+    h.answer_rereads();
+    assert_eq!(h.meta("a.jpg").rating.stars(), 5);
+    assert_eq!(
+        h.app.library.file(h.id("a.jpg")),
+        Some(FileStamp::read(&h.path("a.jpg")).unwrap())
+    );
+}
+
+#[test]
+fn a_repaired_sidecar_does_not_keep_a_warning_from_an_older_batch_of_replacements() {
+    let mut h = Harness::generated(&["a.jpg", "b.jpg"]);
+    h.rereads = Some(Vec::new());
+    grow(&h, "a.jpg");
+    grow(&h, "b.jpg");
+    elsewhere(&h, "b.jpg", 3);
+    let sidecar = h.path("a.jpg.xmp");
+    fs::write(&sidecar, b"<broken").unwrap();
+    h.send(Message::WindowFocused);
+    fs::remove_file(&sidecar).unwrap();
+    elsewhere(&h, "a.jpg", 5);
+    let effects = h.app.recheck_photos([h.id("a.jpg")]);
+    h.perform(effects);
+    let stale = h.rereads.as_mut().unwrap().remove(0);
+    h.send(stale);
+    assert_eq!(h.meta("b.jpg").rating.stars(), 3);
+    assert!(!h.app.scan_warnings.iter().any(|note| note.path == sidecar));
+    h.answer_rereads();
+    assert_eq!(h.meta("a.jpg").rating.stars(), 5);
+    assert!(!h.app.scan_warnings.iter().any(|note| note.path == sidecar));
+}
+
+#[test]
 fn rereads_that_arrive_in_the_other_order_lose_nothing() {
     let mut h = Harness::generated(&["a.jpg"]);
     h.rereads = Some(Vec::new());
@@ -467,6 +502,20 @@ fn a_photo_that_was_still_being_copied_is_shown_by_itself_and_can_be_rated() {
     h.flush_writes();
     assert_eq!(on_disk(&h, "b.jpg").rating.stars(), 5);
     assert!(h.app.recovering().rows().is_empty());
+}
+
+#[test]
+fn a_file_finished_after_a_focus_check_is_still_seen_by_the_scan_timer() {
+    let mut h = Harness::generated(&["a.jpg"]);
+    h.send(Message::Refresh);
+    let original = h.id("a.jpg");
+    assert_eq!(h.settling.len(), 1);
+    h.send(Message::WindowFocused);
+    grow(&h, "a.jpg");
+    elsewhere(&h, "a.jpg", 3);
+    h.settle();
+    assert_ne!(h.id("a.jpg"), original);
+    assert_eq!(h.meta("a.jpg").rating.stars(), 3);
 }
 
 #[test]
@@ -1131,7 +1180,7 @@ fn the_count_of_rereads_ends_at_zero() {
         while !h.settling.is_empty() {
             h.settle();
         }
-        assert_eq!(h.app.rereads_due, 0, "round {round}");
+        assert_eq!(h.app.scan.rereads_due, 0, "round {round}");
     }
 }
 

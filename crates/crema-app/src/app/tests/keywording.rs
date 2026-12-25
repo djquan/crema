@@ -539,6 +539,9 @@ fn keywords_another_app_writes_are_read_when_the_window_regains_focus() {
         "an asset with a write in flight keeps the app's keywords"
     );
     assert!(knows(&h, "Elsewhere > Added"));
+    h.flush_writes();
+    assert_eq!(keywords_of(&h, "IMG_3324.HEIC"), ["Mine", "Theirs"]);
+    assert_eq!(on_disk(&h, "IMG_3324.HEIC"), ["Mine", "Theirs"]);
     type_keyword(&mut h, "added");
     assert_eq!(suggestions(&h), ["Elsewhere > Added"]);
 }

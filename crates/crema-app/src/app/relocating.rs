@@ -6,12 +6,11 @@ use std::path::{Path, PathBuf};
 use crema_core::{Asset, AssetId, File};
 use crema_io::FileStamp;
 use crema_library::{
-    ActiveSource, AlbumId, AlbumKind, Chosen, Left, Membership, Repair, Report, Request,
+    ActiveSource, AlbumId, AlbumKind, Chosen, Left, Membership, Repair, Report, Request, Scanned,
 };
 
 use super::organization::{AlbumDrag, AlbumSheet};
 use super::{App, Dialog, Effect, Reread, ScanNote, Severity};
-use crate::library::Arrival;
 use crate::relocator::{Heard, Mark, Order};
 use crate::writer::REPLACED;
 
@@ -234,7 +233,7 @@ impl App {
     fn apply_report(
         &mut self,
         report: Report,
-        arrivals: Vec<Arrival>,
+        arrivals: Vec<Scanned>,
         notes: Vec<ScanNote>,
     ) -> Vec<Effect> {
         self.relocation.left = report.left;
@@ -292,13 +291,13 @@ impl App {
     fn show_moved(
         &mut self,
         moves: &[Repair],
-        arrivals: Vec<Arrival>,
+        arrivals: Vec<Scanned>,
         mut notes: Vec<ScanNote>,
     ) -> Vec<Effect> {
         let origins = origins(moves);
         let at_new: BTreeMap<_, _> = arrivals
             .iter()
-            .map(|arrival| (arrival.scanned.asset.primary().path(), arrival))
+            .map(|arrival| (arrival.asset.primary().path(), arrival))
             .collect();
         let known = |from: &Path, to: &Path| -> Vec<FileStamp> {
             let now = at_new.get(to);
@@ -306,7 +305,7 @@ impl App {
                 .iter()
                 .filter(|moved| moved.from == from && moved.to == to);
             (was.filter_map(|moved| moved.was))
-                .chain(now.map(|arrival| arrival.file()))
+                .chain(now.map(|arrival| arrival.file))
                 .collect()
         };
         let known: BTreeMap<&Path, Vec<FileStamp>> = (origins.iter())
@@ -315,7 +314,7 @@ impl App {
             .collect();
         for (to, from) in &origins {
             for &from in from {
-                let key = at_new.get(to).and_then(|a| a.scanned.key);
+                let key = at_new.get(to).and_then(|a| a.key);
                 let recovered = self.recovering.follow(from, to, &known[from], key);
                 self.saves.notes.extend(recovered);
                 self.follow_who(from, to);
@@ -325,8 +324,8 @@ impl App {
         let mut effects = Vec::new();
         let (mut shown, mut new, mut heirs) = (Vec::new(), Vec::new(), Vec::new());
         for mut arrival in arrivals {
-            let file = arrival.file();
-            let at = arrival.scanned.asset.primary().path().to_path_buf();
+            let file = arrival.file;
+            let at = arrival.asset.primary().path().to_path_buf();
             let there = self.identities.of(&at);
             let mut before: Vec<(AssetId, &Path)> = (origins.get(at.as_path()).into_iter())
                 .flatten()
@@ -364,7 +363,7 @@ impl App {
             }
             // The other file of a pair may have been shown on its own. What is unsaved of it is
             // for a sidecar that the pair does not use.
-            let beside = arrival.scanned.asset.files().filter(|f| f.path() != at);
+            let beside = arrival.asset.files().filter(|f| f.path() != at);
             let beside: Vec<AssetId> = beside.map(|f| self.identities.of(f.path())).collect();
             if self.sessions().iter().any(|v| beside.contains(&v.asset)) {
                 let mut in_hand = self.end_drag();
@@ -375,7 +374,7 @@ impl App {
                 effects.extend(in_hand);
             }
             self.identify(std::slice::from_mut(&mut arrival));
-            let id = arrival.scanned.asset.id();
+            let id = arrival.asset.id();
             let here = self.library.asset(there).is_some();
             if id != there && here {
                 heirs.push((there, id));
@@ -403,7 +402,7 @@ impl App {
             }
             gone.retain(|gone| *gone != id);
             self.drop_photos(&gone);
-            let asset = &arrival.scanned.asset;
+            let asset = &arrival.asset;
             if self.library.asset(asset.id()).is_some() {
                 shown.push(arrival);
             } else if here || self.in_open_album(asset) {
@@ -415,7 +414,7 @@ impl App {
             let paths: HashSet<_> = shown
                 .iter()
                 .chain(&new)
-                .flat_map(|arrival| super::warnings::warning_paths(&arrival.scanned.asset))
+                .flat_map(|arrival| super::warnings::warning_paths(&arrival.asset))
                 .collect();
             notes.retain(|note| paths.contains(&note.path));
             self.note_scan(shown.iter().chain(&new), notes);
@@ -458,8 +457,8 @@ impl App {
 
     /// Whether all files of the photo `id`, whose main one was at `from`, are where `arrival`
     /// was read.
-    fn came_whole(&self, id: AssetId, from: &Path, arrival: &Arrival, origins: &Origins) -> bool {
-        let now = &arrival.scanned.asset;
+    fn came_whole(&self, id: AssetId, from: &Path, arrival: &Scanned, origins: &Origins) -> bool {
+        let now = &arrival.asset;
         let whole = |old: &Asset| {
             old.primary().path() == from
                 && old
@@ -488,10 +487,10 @@ impl App {
     }
 
     /// Has the library and the viewers read the photo `id` from where `arrival` found it.
-    fn show_at(&mut self, id: AssetId, arrival: &Arrival, origins: &Origins) {
-        let asset = &arrival.scanned.asset;
+    fn show_at(&mut self, id: AssetId, arrival: &Scanned, origins: &Origins) {
+        let asset = &arrival.asset;
         self.forget_warnings(&[id]);
-        self.library.moved(&arrival.scanned);
+        self.library.moved(arrival);
         let now = |path: &PathBuf| {
             let to = self.file_now(&File::new(path.clone())?, asset, origins)?;
             Some((path.clone(), to.path().to_path_buf()))
@@ -509,11 +508,10 @@ impl App {
     }
 
     /// Takes in what `arrivals`, which are in the library, hold now.
-    fn reread(&mut self, arrivals: &mut [Arrival]) -> Vec<Effect> {
+    fn reread(&mut self, arrivals: &mut [Scanned]) -> Vec<Effect> {
         let mut rereads = Vec::new();
-        for arrival in arrivals {
-            self.saves.overlay(arrival);
-            let scanned = &arrival.scanned;
+        for scanned in arrivals {
+            self.saves.overlay(scanned);
             let id = scanned.asset.id();
             if !scanned.metadata_readable {
                 self.unknown_metadata.insert(id);
@@ -529,7 +527,7 @@ impl App {
                 edits_lock: scanned.edits_lock.clone(),
             });
         }
-        self.take_in(rereads, true).0
+        self.apply_metadata(rereads).0
     }
 
     fn in_open_album(&self, asset: &Asset) -> bool {
@@ -664,7 +662,7 @@ impl App {
 
     /// Gives the warnings already on screen what the newest look found out.
     fn refresh_missing_notes(&mut self) {
-        if self.scanning {
+        if !self.scan_done() {
             return;
         }
         self.note_missing_members();

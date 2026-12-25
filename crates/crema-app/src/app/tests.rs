@@ -65,7 +65,7 @@ struct Harness {
     /// While set, answers of rereads wait here.
     rereads: Option<Vec<Message>>,
     /// The rechecks of new photos that are to come.
-    settling: Vec<Effect>,
+    settling: Vec<Message>,
     /// When the notices on screen go away.
     notice_timers: Vec<(u64, Duration)>,
     /// What the recognizer was asked for.
@@ -130,7 +130,7 @@ impl Harness {
             ControlFlow::Continue(())
         });
         self.send(Message::Scanned {
-            generation: self.app.scan_generation,
+            generation: self.app.scan.generation,
             arrivals,
             warnings: Vec::new(),
         });
@@ -266,7 +266,9 @@ impl Harness {
                         self.send(message);
                     }
                 }
-                Effect::Recheck { after, .. } if !after.is_zero() => self.settling.push(effect),
+                Effect::WaitForCopies {
+                    generation, ids, ..
+                } => self.settling.push(Message::CheckCopies { generation, ids }),
                 Effect::Recheck {
                     generation,
                     entries,
@@ -446,19 +448,8 @@ impl Harness {
 
     /// Reads the new photos again, as is due some time after a scan.
     fn settle(&mut self) {
-        for effect in std::mem::take(&mut self.settling) {
-            let Effect::Recheck {
-                generation,
-                entries,
-                ..
-            } = effect
-            else {
-                unreachable!()
-            };
-            self.send(Message::Reread {
-                generation,
-                read: disk::recheck(entries),
-            });
+        for message in std::mem::take(&mut self.settling) {
+            self.send(message);
         }
     }
 
@@ -542,8 +533,8 @@ impl Harness {
         assert!(self.viewer().settled(), "{name} is on screen");
     }
 
-    /// Runs the queued sidecar writes through a real writer and reports them back.
-    fn flush_writes(&mut self) {
+    /// Let writes reach disk before the window receives their replies.
+    fn write_replies(&mut self) -> Vec<Message> {
         let (tx, rx) = std::sync::mpsc::channel();
         let writer = SidecarWriter::new(Duration::ZERO, move |w| tx.send(w).unwrap());
         for effect in self.writes.drain(..) {
@@ -560,8 +551,12 @@ impl Harness {
             }
         }
         drop(writer);
-        for written in rx {
-            self.send(Message::Written(written));
+        rx.into_iter().map(Message::Written).collect()
+    }
+
+    fn flush_writes(&mut self) {
+        for reply in self.write_replies() {
+            self.send(reply);
         }
     }
 
@@ -1480,7 +1475,7 @@ fn stale_scan_batches_and_thumbnails_are_ignored() {
         Some(Thumb::Failed { reason, .. }) if reason.contains("Heic")
     ));
 
-    let current = h.app.scan_generation;
+    let current = h.app.scan.generation;
     let warnings = h.app.scan_warnings.clone();
     h.send(Message::Scanned {
         generation: current - 1,
@@ -1785,9 +1780,9 @@ fn switching_folders_starts_a_new_generation() {
     let other = TempDir::new("app-other");
     other.copy("IMG_4002.JPG");
     h.send(Message::FolderInput(other.path().display().to_string()));
-    let before = h.app.scan_generation;
+    let before = h.app.scan.generation;
     h.send(Message::AddFolder);
-    assert_eq!(h.app.scan_generation, before + 1);
+    assert_eq!(h.app.scan.generation, before + 1);
     assert_eq!(h.names(), ["IMG_4002.JPG"]);
     assert_eq!(h.app.folder_index(), Some(1));
     assert_eq!(h.app.folder_input, "");
@@ -1847,34 +1842,31 @@ pub(super) fn big_library(count: usize) -> App {
     let paths = (0..count).map(|i| PathBuf::from(format!("/big/IMG_{i:05}.jpg")));
     let arrivals = group_into_assets(paths)
         .into_iter()
-        .map(|asset| Arrival {
-            scanned: Scanned {
-                key: None,
-                file: FileStamp {
-                    modified: SystemTime::UNIX_EPOCH,
-                    size: 0,
-                    device: 0,
-                    inode: 0,
-                    changed: (0, 0),
-                },
-                companion: None,
-                sidecar: None,
-                metadata_readable: true,
-                asset,
-                meta: AssetMeta {
-                    rating: Rating::UNRATED,
-                    flag: Flag::None,
-                    keywords: Default::default(),
-                    edits: EditParams::default(),
-                    captured: None,
-                    modified: SystemTime::UNIX_EPOCH,
-                    size: 0,
-                    camera: None,
-                    exposure: None,
-                },
-                edits_lock: None,
+        .map(|asset| Scanned {
+            key: None,
+            file: FileStamp {
+                modified: SystemTime::UNIX_EPOCH,
+                size: 0,
+                device: 0,
+                inode: 0,
+                changed: (0, 0),
             },
-            sidecar_mtime: None,
+            companion: None,
+            sidecar: None,
+            metadata_readable: true,
+            asset,
+            meta: AssetMeta {
+                rating: Rating::UNRATED,
+                flag: Flag::None,
+                keywords: Default::default(),
+                edits: EditParams::default(),
+                captured: None,
+                modified: SystemTime::UNIX_EPOCH,
+                size: 0,
+                camera: None,
+                exposure: None,
+            },
+            edits_lock: None,
         })
         .collect();
     let config = Config {
@@ -1885,7 +1877,7 @@ pub(super) fn big_library(count: usize) -> App {
         ..Config::default()
     };
     let (mut app, _) = App::new(config, Vec::new(), WINDOW);
-    let generation = app.scan_generation;
+    let generation = app.scan.generation;
     app.update(Message::Scanned {
         generation,
         arrivals,
