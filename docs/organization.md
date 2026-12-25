@@ -10,9 +10,19 @@ Crema works with photos in their existing folders. Adding a folder or a photo to
 
 Use **…** beside a folder to change **Show Subfolders** or remove the folder from **My Folders**. Removing a folder keeps its photos, sidecars, and manual album memberships.
 
-Click **Refresh** after changes made outside Crema. Missing folders appear in scan warnings and remain configured, so you can reconnect a drive and refresh.
-
 Folders passed on the command line also become roots. Launch without folder arguments to restore the last source, including an album.
+
+## Refresh a folder
+
+| What changed | What to do |
+| --- | --- |
+| You added, moved, or removed files outside Crema | Click **Refresh** to rescan the current folder or album. Switching sources stops the previous scan from adding more photos to the grid. |
+| Another editor changed a sidecar | Return to the Crema window. Crema checks known photos and updates fields you are not editing. Use **Refresh** to rescan the whole source. |
+| A file was still copying during the scan | Crema checks recently modified files again after a short delay. If a slow copy still looks incomplete, finish copying and click **Refresh**. |
+| A drive disconnected | Leave the folder configured. Reconnect the drive and check the status bar. Crema retries waiting saves when the folder returns. Refresh to find new files. |
+| A different photo took the same filename | Check the [recovery message](sidecars.md#recover-changes-after-a-crash) before applying pending changes. The replacement has its own edit history. |
+
+Avoid writing to the same sidecar from two applications at once. If Crema is still saving a rating, a refreshed flag can appear alongside it. A keyword list you are editing stays in place until the writer returns the merged list.
 
 ## Add photos to a manual album
 
@@ -22,7 +32,7 @@ Folders passed on the command line also become roots. Launch without folder argu
 
 An album can contain photos from several folders. Adding the same photo again does not create a duplicate membership.
 
-To use the keyboard or search a long album list, press **Cmd+Option+A** in the grid. You can also right-click a photo and choose **Add to Album…**; the menu acts on the whole selection when the photo is part of it. Search by album name, then click a result. Enter adds the selection when exactly one album matches. Duplicate names remain separate albums, so choose the intended result explicitly.
+To use the keyboard or search a long album list, press **Cmd+Option+A** in the grid. You can also right-click a photo and choose **Add to Album…**. The menu acts on the whole selection when the photo is part of it. Search by album name, then click a result. Enter adds the selection when exactly one album matches. Duplicate names remain separate albums, so choose the intended result explicitly.
 
 `Cmd` means Ctrl outside macOS, and Option means Alt.
 
@@ -42,7 +52,7 @@ Use **…** beside an album to rename it or delete its definition. Deleting an a
 
 A photo must match every rule. For example, combine a rating of at least four stars with a picked flag to collect your rated picks. Filename prefixes ignore case. A keyword rule includes that keyword and its descendants, and every keyword rule must match.
 
-Smart albums search the currently configured folders and respect each folder's **Show Subfolders** setting. They cannot accept dragged photos. Changes to ratings, flags, or keywords in Crema update membership. Use **Refresh** for changes made by another app.
+Smart albums search the currently configured folders and respect each folder's **Show Subfolders** setting. They cannot accept dragged photos. Changes to ratings, flags, or keywords in Crema update membership. When you return to Crema, refreshed metadata can also change membership. Click **Refresh** to include new files.
 
 Grid filters further narrow the displayed photos without changing saved rules. Use **…** beside the smart album to edit its rules. Saving rules for the active album updates its visible photos.
 

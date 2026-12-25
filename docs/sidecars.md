@@ -93,11 +93,14 @@ A spot outside these limits is kept and does nothing, and so is any past the fir
 
 ## Write behavior
 
-- A write changes only the properties above. Every other byte of the document stays as it was.
-- Ratings, flags, and keywords merge three ways: what Crema last read, what it wants, and what is on disk now.
+The writer reads the current document under a folder lock and patches the properties that changed. It preserves unknown properties and refuses XMP documents over 64 MiB. Crema instances share the lock. Other editors may ignore it, so finish saving in one application before using another.
+
+- A pending rating or flag takes precedence for that field. A keyword change adds and removes individual paths in the current document.
+- When the window regains focus, Crema checks the sidecars of known photos. Unrelated fields can refresh while a write is pending. A keyword list being edited stays visible until the merged keywords come back from the writer.
+- A late scan or write reply cannot clear a newer edit lock or override a pending rating. A new file at the same path does not inherit an unsaved change intended for the old one.
 - `crema:Edits` written by a newer Crema is locked. Crema shows why and refuses to overwrite it.
 - A read-only sidecar is refused, not replaced.
-- Writes go to a temp file and rename over the sidecar, under a per-folder lock.
+- Crema writes a temporary file and renames it over the sidecar. A lock or sync failure is a save failure. Check the status bar before disconnecting a drive.
 - A corrupt `crema:Edits` value is kept, not discarded.
 - A changed sidecar records its primary file in `crema:SourceFile`. Another source cannot inherit its stem sidecar after a sibling disappears. A full filename sidecar explicitly assigns ownership.
 - A stem sidecar containing Crema edits, flags, or a version without a source owner is refused. External Lightroom metadata without Crema properties keeps the normal RAW sidecar convention.
@@ -124,7 +127,7 @@ Crema builds from before the lens correction treat version 3 edits as read-only.
 
 ## Lens correction and the version
 
-The `lens` module of `crema:Edits` holds one switch, `enabled`, for the whole lens correction (distortion, dark corners, and color fringing, from the data the camera wrote into the RAW). A picture with no `lens` entry has the correction on. Only an edit that turns it off stores `[lens]` with `enabled = false`.
+The `lens` module of `crema:Edits` holds one switch, `enabled`, for the whole lens correction (distortion, dark corners, and color fringing, from the data the camera wrote into the RAW). New photos start with correction enabled. An edit that turns it off stores `[lens]` with `enabled = false`.
 
 Edits saved before the correction existed were made without it, and Crema keeps those pictures looking as they did. So a sidecar with `crema:Edits` and no `lens` entry reads with the correction off when its `crema:Version` is 2 or lower or missing, and on when it is 3. An empty `crema:Edits`, one with every section off, and a sidecar with no edits at all are an unedited picture, which has the correction on.
 
@@ -132,15 +135,16 @@ Edits saved before the correction existed were made without it, and Crema keeps 
 
 ## Recover changes after a crash
 
-Crema saves a change to the sidecar within a moment. Until then, and for as long as it cannot be saved, the change is also kept on this computer, in `recovery.log` in the data folder. That is `~/Library/Application Support/crema/` on macOS and `$XDG_DATA_HOME/crema/` on Linux, usually `~/.local/share/crema/`.
+Crema queues a sidecar write when you finish an edit. It also records pending changes in `recovery.log` in the [data directory](../README.md#what-to-back-up). This local journal can restore changes after a crash, even if the photo drive was disconnected.
 
-If Crema or the computer stops before a change is saved, the next start looks at the photo:
+At startup, Crema checks each journal entry against the photo and its sidecar.
 
 | The photo now | What Crema does |
 |---|---|
-| As it was | Saves the change and says so |
+| The sidecar already contains the change | Clears the journal entry without rewriting the sidecar |
+| Same file with no conflicting changes | Retries the save and reports recovery after the write succeeds |
 | Changed since, in Crema or elsewhere, or replaced by another file | Leaves it alone and asks. **Use** puts the recovered change in place, **Discard** drops it |
-| Not there, such as on a drive that is away, or with a sidecar that cannot be read | Waits, and looks again when you open a folder or return to the window |
+| Missing photo, offline drive, or unreadable sidecar | Waits, and looks again when you open a folder or return to the window |
 
 Crema says that a change is recovered only once the sidecar has it. Click the message on the status bar to see what waits or needs a choice.
 

@@ -1,36 +1,33 @@
 # Changes
 
-What changed for the people who use Crema, newest first. A release takes its number from `version` in `Cargo.toml` and needs a section here.
+## 0.1.0 (unreleased)
 
-## 0.1.0
+Crema opens folders directly on Linux and macOS. It keeps edits in XMP sidecars and exports finished copies as JPEG, PNG, or 16-bit TIFF.
 
-The first release.
+### Browse and organize
 
-**Browse and organize**
+- Browse RAW, JPEG, HEIC, PNG, and TIFF files. Switch between a paired RAW and JPEG in the viewer. A JPEG with its own sidecar remains independent.
+- Rate, flag, search, filter, and add hierarchical keywords. Collect photos in manual albums or save rules in smart albums.
+- Review bursts and compare two photos. Crema suggests a sharp frame and waits for you to accept it.
+- Optionally download models for local people and pet recognition.
 
-- Folders are read in place, with nothing to import. It opens RAW files, JPEG, HEIC, PNG, and TIFF. A RAW and its JPEG show as one photo.
-- Ratings, flags, and keywords, with search, filters, and albums that you fill or that follow rules. An album follows its photos when they are moved or renamed.
-- The Bursts page groups shots of one moment and suggests the sharpest.
-- Optional recognition of people and pets, on this computer only, once you download its models.
+### Edit
 
-**Edit**
+- Start with Auto or adjust white balance, tone, color, detail, levels, curves, HSL, black and white, split toning, and vignette.
+- Crop, straighten, and rotate. Apply lens corrections recorded in supported Sony ARW and DNG files.
+- Adjust grain and color speckle separately. Remove spots with an automatic or manually selected source.
+- Apply linear, radial, brush, sky, or subject masks. Subject selection requires a model download.
+- Undo edits, paste settings across a selection, or save presets for editing and export.
 
-- Everything is kept in XMP sidecars. Originals are never written.
-- Auto, crop, white balance, tone, enhance, detail, levels, curves, HSL, black and white, split toning, and vignette.
-- Lens correction from what the camera wrote into a Sony RAW or a DNG.
-- Noise reduction, apart for grain and color speckle, measured from the picture.
-- Spot removal, with a source that Crema picks and you can move.
-- Masks: linear, radial, brush, the sky, and the subject. The subject needs a model, which you download in Settings.
-- Presets, for a selection of photos or for an export only.
-- Undo for every step, compare two photos, and paste edits onto many.
+### Refresh and recover
 
-**Keep**
+- Switching folders discards late scan results. Crema checks recent files again while copies finish and refreshes changed photos and sidecars when the window regains focus.
+- Pending edits stay visible while unrelated metadata refreshes. A late save reply cannot replace a newer pending change.
+- Crema protects edits written by newer versions. It checks journaled changes against the current photo before retrying a save after a crash.
+- Manual albums can follow a moved file when exactly one copy matches its recorded content.
 
-- Unsaved changes come back after a crash or a power cut.
-- Edits that a newer Crema wrote are shown but not changed.
+### Before you start
 
-**Know before you start**
+Back up your originals, sidecars, settings, and recovery data. Camera tests cover specific Sony ARW, Olympus ORF, and Apple DNG samples. Other cameras depend on decoder support.
 
-- RAW files from Sony (ARW), Olympus (ORF), and Apple and Adobe (DNG) are tested. Those of other makers open if the decoder knows them, untested.
-- `README.txt` in the Linux archive names the glibc it needs. On macOS, build from source.
-- The README lists what it cannot do, under Limits.
+The Linux archive lists its minimum glibc version in `README.txt`. Build the macOS application from source. See the [README](https://github.com/djquan/crema/blob/main/README.md#limits) for format and recovery limits.

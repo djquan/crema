@@ -1,5 +1,7 @@
 # Production readiness pass
 
+This is the original audit checklist. The [review](../docs/production-readiness.md) records the findings and remaining limits. Use [Testing](../docs/testing.md) for current commands. The [decision log](production-readiness.tsv) preserves the evidence for this pass.
+
 - [x] Read the Principles section of poteto-mode in full.
 - [x] Phase A: Frame.
 - [x] Phase B: Design the workflow.

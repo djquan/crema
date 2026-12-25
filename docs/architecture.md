@@ -1,27 +1,50 @@
-# About Crema's architecture
+# Crema architecture
 
-Crema is seven crates with one idea behind them: the picture on disk never changes, so everything the user does is a small set of parameters, and every view of a picture is computed from the file plus those parameters.
+Crema renders each view from the source photo and a set of edit parameters. The seven workspace crates separate image math, file formats, library state, and the two user interfaces.
 
 ```mermaid
 flowchart TD
     app[crema-app<br/>iced GUI] --> library[crema-library<br/>scan, thumbnails, config, export]
     cli[crema-cli] --> library
-    library --> vision[crema-vision<br/>faces and animals]
+    library --> vision[crema-vision<br/>recognition and subject masks]
     library --> io[crema-io<br/>decode, EXIF, XMP, encode]
     library --> pipeline[crema-pipeline<br/>image math]
     io --> core[crema-core<br/>shared types]
     pipeline --> core
 ```
 
-The arrows show the main direction of use, and the app and the CLI also call the lower crates directly. Nothing points upward.
+The diagram shows the main dependencies. The app and CLI also use lower-level crates directly. Run `cargo tree --workspace --depth 1` to inspect the direct dependencies.
 
-`crema-core` holds the types everyone shares: `Asset`, `EditParams`, `Rating`, `Flag`, and undo history. `crema-pipeline` is pure math, so it can be tested without a file. `crema-io` is the boundary with the filesystem and with every parser that handles untrusted bytes. `crema-vision` finds and compares faces and animals in a decoded picture; it reads no files and uses no network. `crema-library` adds folders, caches, batches, and the recognition models. `crema-library/src/models.rs` is the only code that uses the network, and it runs only when the user asks for a model. The CLI and the app sit on top and share all of it, which is why `crema render` and the app's export can produce identical bytes.
+| Crate | Responsibility |
+| --- | --- |
+| [`crema-core`](../crates/crema-core/src/) | Shared types, edit history, queries, and burst grouping. It depends on no other Crema crate. |
+| [`crema-pipeline`](../crates/crema-pipeline/src/) | Image math on decoded pixels, without file access. |
+| [`crema-vision`](../crates/crema-vision/src/) | Recognition and subject masks on pixels, without filesystem or network access. |
+| [`crema-io`](../crates/crema-io/src/) | Decoding, EXIF, XMP, file identity, and export encoding. |
+| [`crema-library`](../crates/crema-library/src/) | Scans, configuration, caches, batch exports, journals, and models. [Model downloads](../crates/crema-library/src/models.rs) require an explicit user action. |
+| [`crema-app`](../crates/crema-app/src/) | The Iced window, application state, and background workers. |
+| [`crema-cli`](../crates/crema-cli/src/) | The `crema` commands, which share the app's image processing and sidecar code. |
 
 ## Why the app is a reducer
 
 `App::update` takes a `Message` and returns a list of `Effect`s. It never touches disk or starts a thread. The `Shell` in `shell.rs` runs those effects and turns their results back into messages.
 
-The cost is some indirection. The benefit is large: the test harness in `app/tests.rs` drives the real application logic with no window, and runs the effects itself. Almost every bug found in review could be written as a test this way. `script.rs` adds the same control over the real window, for checks that need real frames.
+[Reducer tests](../crates/crema-app/src/app/tests.rs) drive the application without a window and run effects on temporary copies. [Scripted window checks](testing.md#drive-the-app-from-a-script) also exercise rendering. Pointer dispatch needs [separate checks](testing.md#check-organization-and-native-dragging) because script steps can send messages directly.
+
+## Folder scans and metadata refresh
+
+[`app/scanning.rs`](../crates/crema-app/src/app/scanning.rs) owns the scan generation, folder timer, and outstanding rereads. Closing a source advances its generation. The shell stops sending obsolete batches, and the reducer rejects any late replies from the previous generation.
+
+The scanner sends each `Scanned` photo with the file and sidecar stamps sampled during the read. [`Library`](../crates/crema-app/src/library.rs) keeps those stamps with the photo and tracks two kinds of change.
+
+| Event | What becomes stale |
+| --- | --- |
+| A new scan, move, or recheck for that photo | Older replacement results and metadata replies, including read failures |
+| A local edit or completed metadata update | Older metadata replies. A pending file replacement check still counts. |
+
+Focus checks first establish which roots are available. A separate five-second timer detects drives that return and retries waiting saves. After a scan, files modified within the last ten seconds get a follow-up check after two seconds. The timer carries photo IDs. When it fires, `begin_recheck` reads the current library state so an intervening focus check cannot cancel the follow-up.
+
+[`Saves`](../crates/crema-app/src/app/saving.rs) reconciles scan results with writes that landed during the scan and changes still waiting to save. A refreshed flag can appear beside a pending rating. A keyword list being edited stays stable until the writer returns the merged keywords. The reducer handles replacements separately so an edit follows the file the user saw.
 
 ## How a picture becomes pixels
 
@@ -66,9 +89,9 @@ Each kind of work has its own policy, because each has a different idea of what 
 
 | Work | Policy | Where |
 | --- | --- | --- |
-| Viewer decode and render | Each session keeps its newest request. Closing a mailbox lets the worker finish its current job and discards queued work. The decoder holds the last picture and reads the next when idle. It reuses a picture only if the file's size and date still match. Window renders use up to eight dedicated workers so thumbnail decodes cannot occupy them | `mailbox.rs`, `workers.rs`, `crema-pipeline/src/lib.rs` |
+| Viewer decode and render | Each session keeps its newest request. Closing a mailbox lets the worker finish its current job and discards queued work. The decoder holds the last picture and reads the next when idle. Reuse requires a matching path, file stamp, and lens setting. The stamp includes device, inode, size, modification time, and status change time. Window renders use up to eight dedicated workers so thumbnail decodes cannot occupy them | `mailbox.rs`, `workers.rs`, `crema-pipeline/src/lib.rs` |
 | Noise reduction | One picture at a time, once per decoded picture, when its edits first ask. The picture stays up with its noise meanwhile | `workers.rs`, `crema-pipeline/src/noise.rs` |
-| Thumbnails | The app tracks requested tiles and checks each reply against its ticket. On the Bursts page, only frames in the requested groups count toward completion. The pool gives visible cells priority and separates light and heavy jobs | `crema-app/src/app/thumbnails.rs`, `crema-library/src/pool.rs` |
+| Thumbnails | Each reply must match a request ticket. The app keeps up to 720 tiles or the current request set if larger. Only requested burst frames count toward completion on the Bursts page. The pool prioritizes visible cells and separates light and heavy jobs | `crema-app/src/app/thumbnails.rs`, `crema-library/src/pool.rs` |
 | Folder scans | Opening a source starts a new generation. Only batches and timers for the current generation can update the grid | `shell.rs`, `app/scanning.rs` |
 | Metadata refresh | Each photo tracks the latest file check separately from its metadata revision. A local edit invalidates older metadata without hiding a file replacement | `library.rs`, `app/scanning.rs`, `disk.rs` |
 | Sidecar writes | Never dropped, batched by folder, retried on failure | `writer.rs` |
@@ -76,18 +99,18 @@ Each kind of work has its own policy, because each has a different idea of what 
 | Settings and names | One writer that saves the newest queued snapshot, retains it for retry, and flushes it before normal exit | `latest_writer.rs` |
 | Recognition | One thread owns what was seen. It looks at photos on a third of the cores, saves as it goes, and stops for a newer order | `recognizer.rs`, `crema-library/src/recognition.rs` |
 | Album repair | One thread owns `album-keys.log`. It records what new members hold, then looks for the ones that are missing. A newer order cancels the look under way, but what the person decided is always written down | `relocator.rs`, `crema-library/src/relocate.rs`, `crema-library/src/keybook.rs` |
-| Sky for a mask | Background analysis of a proxy, about half a second; dropped when the mask tool or the picture closed since | `shell.rs`, `disk.rs`, `crema-pipeline/src/area.rs` |
-| Subject for a mask | The same worker, on up to 8 threads, about 5 seconds and 2 GB; loads the model for the one picture | `shell.rs`, `disk.rs`, `crema-vision/src/subject.rs`, `crema-pipeline/src/area.rs` |
-| Auto adjustment | Background analysis with bounded image statistics and trial renders; results apply only to the matching viewer session and request | `shell.rs`, `disk.rs`, `crema-pipeline/src/auto.rs` |
-| Export | A cancellable batch that publishes completed temps without replacing files, with exclusive streaming on filesystems without hard links | `crema-library/src/export.rs` |
+| Sky for a mask | The worker analyzes a reduced image. Closing the mask tool or leaving the picture invalidates the reply | `shell.rs`, `disk.rs`, `crema-pipeline/src/area.rs` |
+| Subject for a mask | The mask worker loads the model for one photo and runs it on up to eight threads. Inference needs about 2 GB | `shell.rs`, `disk.rs`, `crema-vision/src/subject.rs`, `crema-pipeline/src/area.rs` |
+| Auto adjustment | Background analysis uses bounded image statistics and trial renders. Results apply only to the matching viewer session and request | `shell.rs`, `disk.rs`, `crema-pipeline/src/auto.rs` |
+| Export | Up to three encoders stage files. Before publication Crema verifies the length and BLAKE3 digest of each staged file. Destinations are tried in item order without replacing existing files | `crema-library/src/export.rs`, `crema-io/src/export_temp.rs` |
+
+[Crop sessions](../crates/crema-app/src/app/cropping.rs) keep temporary geometry outside edit history. A drag uses the coordinate mapping captured at press time. Moving the crop rectangle updates its overlay. Straightening requests draft renders while moving and a full render on release. Finishing a changed crop records one undo step. Canceling discards the session.
 
 Pictures over 64 MP are held at one third size and read at full size by region when you zoom, which keeps a panorama from holding gigabytes of floats.
 
 ## Why sidecars instead of a database
 
 A database would be faster to query, and it would also be one more thing to lose, migrate, and keep in sync. Sidecars move with the photos and other tools can read them. They are harder to write safely, so `crema_io::xmp` patches the existing document without reserializing it and keeps everything it does not understand. A write takes a per-folder lock and merges against the document read at write time. The lock coordinates Crema writers. They share a limit on staged files, keep the temporary files locked and compare their bytes with the intended documents before renaming them. Other editors may not honor it, so simultaneous saves to the same sidecar are unsupported. [Sidecars](sidecars.md) has the ownership and migration rules.
-
-A scan or a sidecar refresh shows pending changes over the values read from disk. A pending rating, for example, leaves another editor's flag and keywords visible. An earlier write can finish while a newer change is pending. Only the final write supplies the grid with the merged sidecar.
 
 ## Why unsaved changes are kept twice
 
@@ -176,7 +199,7 @@ A name points at places in photos, not at a model's numbers. Switching models, o
 
 `Cast` is worked out from scratch each time, on the recognizer's thread. The reducer holds the latest one and never compares faces itself. While a name is being typed it holds back a new one, so that no card moves under the cursor.
 
-## Why culling is split into numbers kept per photo and a grouping made each time
+## Why burst measurements and rankings are separate
 
 Whether two frames belong to one burst, and which is sharpest, depends on the other frames. So `crema-library` keeps only what is true of one photo alone: when it was taken and by which camera, a small sketch of how it looks, and a 24 by 24 grid of how sharp each cell is. They are keyed by the photo's content like sightings are, and kept in their own append-only log under `cache/cull`, apart from the recognizer's logs because two writers must not share a file. A rename or a move keeps them, a changed file is measured again, and deleting them loses nothing.
 

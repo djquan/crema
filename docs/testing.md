@@ -1,10 +1,18 @@
 # Testing Crema
 
-Crema has no mocks. Tests use real files, real decoders, and real writes in temp folders.
+Run commands from the repository root with Rust 1.94 or newer. Tests use real decoders and writers on temporary copies. Never point a write test at an original photo or use symlinks in place of copies.
 
-The tests also need `exiftool` for metadata interoperability and `xmllint` for XML
-well-formedness. On macOS, run `brew install exiftool`; `xmllint` ships with the OS.
-On Ubuntu, run `sudo apt-get install libimage-exiftool-perl libxml2-utils`.
+Install `exiftool` and `xmllint` for metadata and XML checks. On Ubuntu, run `sudo apt-get install libimage-exiftool-perl libxml2-utils`. On macOS, run `brew install exiftool` and use the system `xmllint`.
+
+## Run without a private library
+
+```bash
+scripts/ci-smoke.sh --workspace
+```
+
+This is the CI test command on Linux and macOS. On the first run it downloads four public RAW files into `.ci-samples/`. It checks their SHA-256 hashes on every run, tests the release CLI, and stages copies for the workspace suite. The final `ci-test:` line separates passes from missing private captures. Look for `ci-smoke: passed` and a successful exit status.
+
+For a faster CLI-only check, omit `--workspace`. Running `scripts/ci-test.sh` alone does not stage public photos.
 
 The tests in `crates/crema-library/tests/journal_full_disk.rs` mount small disks of their
 own and need Linux with `unshare` and unprivileged user namespaces. Elsewhere they pass
@@ -12,13 +20,11 @@ without testing anything. Run them with `--nocapture` to see whether they were s
 
 ## Get the fixtures
 
-To run the CI suite without access to the owner's photos, use `scripts/ci-smoke.sh --workspace`. The first run downloads four RAWs from raw.pixls.us to `.ci-samples/`. Each run verifies SHA-256 hashes and stages real copies in a temporary folder.
-
-For all camera reference tests, you also need the private photos.
+For all camera reference tests, use the exact private captures named in [the fetch script](../scripts/fetch-fixtures.sh). Keep the grid folder unchanged. Extra files change the sort order used in UI tests.
 
 | Folder | In git | Contents |
 | --- | --- | --- |
-| `fixtures/raw/` | No | One small real file per format |
+| `fixtures/raw/` | No | Camera files and sidecars in the app's expected grid order |
 | `fixtures/heic/` | No | Rotated and unprofiled HEICs |
 | `fixtures/xmp/` | Yes | A real Lightroom sidecar |
 | `fixtures/synthetic/` | Yes | Small generated HEICs, including hostile ones |
@@ -33,11 +39,25 @@ The script copies named files from `~/Pictures/Photos`, or from the folder in `C
 
 ## Run the tests
 
+With the exact camera fixtures in place, run the full suite and the same lint checks as CI.
+
 ```bash
-cargo test --workspace
+cargo test --locked --workspace
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
 Five tests are ignored by default. Two measure render or Auto timing, two compare partial and whole-file reads across a library, and one compares subject masks with the full model. Locate them with `rg -n '#\[ignore' crates` before running the relevant test explicitly.
+
+### Check folder refresh and pending edits
+
+These focused tests generate their own photos. They cover overlapping replacements, a delayed copy check, and a write reply arriving after another editor changed a flag.
+
+```bash
+cargo test --locked -p crema-app --lib -- overlapping_replacements_show_the_last_file a_file_finished_after_a_focus_check a_late_write_reply a_pending_rating_keeps_its_value
+```
+
+Run the full [public fixture workflow](#run-without-a-private-library) as well. It exercises keyword editing, recovery, relocation, and the real writer together.
 
 ### Check batches with few open files
 
@@ -59,15 +79,12 @@ GitHub Actions runs `.github/workflows/ci.yml` on pushes to main, on pull reques
 
 | Job | Checks |
 | --- | --- |
-| `lint` | `cargo fmt --check`, and clippy with warnings as errors |
+| `lint` | `cargo fmt --all --check` and workspace Clippy with all targets and warnings as errors |
 | `test` | `scripts/ci-smoke.sh --workspace` on Linux and macOS, plus a macOS bundle and executable version check |
-| `msrv` | `cargo check` on Rust 1.94 |
+| `msrv` | `cargo check --workspace --all-targets --locked` on Rust 1.94 |
 | `dependencies` | `cargo deny` for licenses, advisories, banned crates, and sources |
 
-`deny.toml` lists six maintenance advisory exceptions for transitive dependencies
-of Iced and image that their current releases still require. Each exception names
-its dependency path. Vulnerability checks remain enabled; remove the exceptions
-when upstream releases stop using those crates.
+[`deny.toml`](../deny.toml) documents each exception for transitive dependencies, including the reason for the `lru` exception in the text renderer. Recheck the dependency paths and remove exceptions when upgrades make them unnecessary.
 
 `scripts/ci-smoke.sh` drives the release CLI through rendering, rating, flagging, scanning and thumbnail generation. It also checks rejection of malformed HEICs. With `--workspace` it then calls `scripts/ci-test.sh` with `CREMA_TEST_PHOTOS` set only for the test run. The staged folder keeps the original grid order. It includes a 61 MP Sony RAW, copies of the Olympus and iPhone samples, a JPEG extracted from the Olympus preview, a rendered iPhone JPEG, and the Lightroom sidecar. The 24 MP Sony capture stays outside the grid for comparisons against its camera preview. ExifTool sets orientation, dates and XMP on temporary copies. The portrait JPEG has EXIF rotation and embedded XMP. The two generated HEIC grids repeat the 64-pixel tile from `sane.HEIC` in separate byte ranges. The large grid has a 4032 × 3024 canvas and a container rotation of three quarter turns.
 
@@ -88,7 +105,7 @@ These scripts drive the real window on copies of the fixtures and fail on a bad 
 | Script | Checks |
 | --- | --- |
 | `scripts/sidecar-check.sh` | Culling and keywords change only their own sidecar fields, and exiftool's changes read back |
-| `scripts/viewer-check.sh` | Slider drags hold 30 fps, crop and compare hold 60 renders a second, and edits reach the thumbnail |
+| `scripts/viewer-check.sh` | Slider drags reach 30 fps, crop and compare drags reach 60 UI fps, and rotation and panning show at least 59 rendered frames per second per side during movement. The edited thumbnail must change. |
 | `scripts/release-check.sh ARCHIVE` | An archive from `release-linux.sh` installs, runs, updates, and goes away again, and leaves files of others alone |
 | `scripts/export-check.sh` | App exports match `crema render` byte for byte, and exiftool reads the metadata |
 | `python3 scripts/auto-check.py` | Auto changes real RAW and JPEG pixels and thumbnails; undo, redo, reopen, stable repeat, preserved XMP, and exports match the CLI |
@@ -137,6 +154,17 @@ When changing drag handling or upgrading Iced, also check the native app on disp
 
 Do not substitute reducer messages for this native check. Iced batches can supply the destination cursor even for the source press, which is why event-time hit-testing needs separate verification. macOS group dragging and restart persistence have been checked natively. Linux CI does not establish Linux desktop behavior.
 
+## Check the Linux archive
+
+On Linux, start from a clean checkout with Python 3, `objdump`, and a display available. The archive script uses the workspace version and machine architecture. For version 0.1.0, run the following commands.
+
+```bash
+scripts/release-linux.sh
+scripts/release-check.sh "target/dist/crema-0.1.0-linux-$(uname -m).tar.gz"
+```
+
+Keep the `.sha256` file beside the archive. The checker stages its own installation, tests updates and removal, and checks that unrelated files survive. The archived `README.txt` lists the minimum glibc version found in the binaries.
+
 ## Check the macOS bundle
 
 After building an executable on macOS, package it into a new writable destination:
@@ -152,17 +180,27 @@ For an icon change, unpack `assets/crema.icns` with `iconutil -c iconset -o <new
 
 ## Drive the app from a script
 
-`CREMA_SCRIPT` plays a list of steps in the real window, and `CREMA_SCREENSHOT` saves a PNG and exits. Point the config, cache, and data elsewhere so a run leaves your settings alone:
+`CREMA_SCRIPT` drives the window. `CREMA_SCREENSHOT` saves the final PNG and exits. After the public fixture workflow, try this example with a display and a debug build.
 
 ```bash
-CREMA_CONFIG_DIR=/tmp/c CREMA_CACHE_DIR=/tmp/k CREMA_DATA_DIR=/tmp/d CREMA_WINDOW=1280x860 \
-    CREMA_SCREENSHOT=/tmp/grid.png CREMA_SCRIPT="wait-scan wait-thumbs" \
-    ./target/release/crema-app <folder>
+cargo build --locked -p crema-app
+work=$(mktemp -d)
+mkdir "$work/photos"
+cp .ci-samples/sample.ARW "$work/photos/"
+CREMA_CONFIG_DIR="$work/config" CREMA_CACHE_DIR="$work/cache" CREMA_DATA_DIR="$work/data" \
+    CREMA_WINDOW=1280x860 CREMA_SCREENSHOT="$work/grid.png" \
+    CREMA_SCRIPT="wait-scan wait-thumbs" \
+    ./target/debug/crema-app "$work/photos"
+printf 'Screenshot: %s/grid.png\n' "$work"
 ```
+
+For the repository's images, use the [README screenshot sources and capture steps](screenshots/README.md). Check photo hashes before and after capture.
 
 Use a separate output folder for screenshots, thumbnails and dumps. Run `wait-scan` before replacing a previous image so Crema can check whether it belongs to the library. A refused capture stops the script and returns a failure status.
 
-Run `crema-app --help` for the general steps. Organization steps are listed below. See `script.rs` for the parser. In organization arguments, underscores become spaces, and names select the first exact matching album.
+Run `crema-app --help` for the general steps. See [the parser](../crates/crema-app/src/script.rs) for the complete syntax. In organization arguments, underscores become spaces, and names select the first exact matching album.
+
+### Folders and albums
 
 | Steps | Purpose |
 | --- | --- |
@@ -176,12 +214,18 @@ Run `crema-app --help` for the general steps. Organization steps are listed belo
 | `smart-prefix:TEXT`, `smart-keyword:PATH` | Set the filename prefix or add a keyword rule |
 | `organization-dump:PATH` | Write the active source, roots, album definitions, and scan warnings |
 
+### Recognition and people
+
+| Steps | Purpose |
+| --- | --- |
 | `settings`, `recognize:people=small\|large\|off`, `recognize:pets=on\|off`, `recognize:subjects=on\|off` | Open Settings, or turn recognition or the Subject mask on or off |
 | `recognize:download`, `recognize:delete` | Download the models from the network, or delete them and what was seen |
 | `people`, `people-open:NAME`, `people-show:NAME` | Open the page, open someone, or show their photos |
 | `people-name:N=NAME`, `people-type:N=NAME` | Name the Nth stranger from zero, or only type the name |
 | `people-confirm:NAME`, `people-rename:NAME` | Confirm every match, or rename whoever is open |
 | `people-dump:PATH` | Write everyone named, the strangers, and the animals, with counts |
+
+### Masks, spots, and presets
 
 | Steps | Purpose |
 | --- | --- |
@@ -208,7 +252,7 @@ The tests run without the models, on made-up networks and recorded sightings, so
 The tests run without the model. After changing `crates/crema-vision/src/subject.rs`, the model, or the version of `rten`, compare the answer with that of the model as published, which needs 8 GB of memory:
 
 ```sh
-CREMA_SUBJECT_MODEL=<file> cargo test --release -p crema-vision subject -- --ignored
+CREMA_SUBJECT_MODEL="/path/to/birefnet-lite-fp16.onnx" cargo test --release -p crema-vision subject -- --ignored
 ```
 
 Then add a Subject mask to a few photos of people, animals, and things in the app, and look at the edges at 1:1.
@@ -223,10 +267,13 @@ Tests in `app/tests/screen.rs` click the page's tiles and buttons in the laid-ou
 
 ## Check a change to HEIC decoding
 
-Unit tests cover the fixtures only. After changing `heic.rs`, `sps.rs`, or the `heic-rs` pin, also compare a library against Apple's decoder on macOS:
+After changing `heic.rs`, `sps.rs`, or the `heic-rs` pin, compare a representative library against Apple's decoder on macOS. Use a new directory for each pair of outputs. Set `input` to the path of a test copy.
 
-1. Render each file with `crema render <file> --out <x.png>`.
-2. Convert the same file with `sips -s format png -m "/System/Library/ColorSync/Profiles/sRGB Profile.icc"`.
-3. Compare the two PNGs.
+```bash
+input="/path/to/copy.HEIC"
+work=$(mktemp -d)
+./target/release/crema render "$input" --out "$work/crema.png" --ignore-edits
+sips -s format png -m "/System/Library/ColorSync/Profiles/sRGB Profile.icc" "$input" --out "$work/apple.png"
+```
 
-Expect a median near 48 dB. `sips` keeps pixels as stored, so turn its output to match before comparing rotated files.
+Match the orientation before comparing the two PNGs. `sips` can keep the stored pixel orientation. The original comparison measured a median peak signal-to-noise ratio near 48 dB. Use Apple's output as the reference.

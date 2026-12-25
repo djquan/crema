@@ -1,6 +1,6 @@
 # Noise reduction, spot removal, presets, subject and sky, first release
 
-Goal: clean up a noisy or blemished picture, keep a look and use it again, select the subject or the sky with one click, and hand out a build that installs.
+This historical plan covers noise reduction, spot removal, presets, automatic masks, and Linux packaging. See the [decision log](five-features.tsv), [editing guide](../docs/editing.md), and [current build instructions](../README.md#build-and-run). Packaging a local build does not publish a release.
 
 ## Done means
 
@@ -56,9 +56,9 @@ Cleaning is the slow part and does not depend on the sliders, so it is done once
 4. Subject and sky, up to the model file.
 5. Release, last, so that it holds the rest.
 
-## Parked for the user
+## Outside the original pass
 
-Pushing. Publishing a release. Real high-ISO samples.
+Publishing a release and evaluating additional high-ISO camera samples were separate tasks.
 
 ## A model for the subject
 

@@ -1,6 +1,6 @@
 # Find people and pets
 
-Crema can group your photos by who is in them. It is off until you turn it on. Everything runs on your computer, and your photos never leave it. The only thing Crema uses the network for is downloading models, from huggingface.co, after you click **Download**.
+Crema groups photos by the people and animals it recognizes. Recognition starts off. When you choose **Download**, Crema fetches the selected models from Hugging Face and verifies their checksums. It analyzes photos on your computer without uploading them.
 
 ## Turn it on
 
@@ -8,7 +8,7 @@ Crema can group your photos by who is in them. It is off until you turn it on. E
 2. Turn on **Recognize people**, **Recognize cats and dogs**, or both.
 3. Click **Download**. Crema checks each file against a checksum built into the app and refuses one that differs.
 
-Crema then looks through every folder under **My Folders** in the background, and the status bar shows how far it is. You can keep working, or quit and let it carry on next time. New photos are looked at when a folder is opened or refreshed.
+Crema checks the folders under **My Folders** in the background. The status bar shows progress. You can keep working or quit and resume next time. After adding photos outside Crema, open the folder or click **Refresh**.
 
 | Model | Download | For |
 | --- | --- | --- |
@@ -18,13 +18,13 @@ Crema then looks through every folder under **My Folders** in the background, an
 
 The model behind the **Subject** mask is a separate 115 MB, with its own switch in Settings. It looks at a photo only when you click **+ Subject**.
 
-Without a network on that computer, put the files in the `models` folder yourself, under the names in `crates/crema-library/src/models.rs`. The same checksums apply.
+For offline setup, put the model files in `models/` under the [data directory](../README.md#what-to-back-up). Use the filenames in [the model definitions](../crates/crema-library/src/models.rs). Crema applies the same checksum checks.
 
 ## Name them
 
 Open **People & Pets** in the sidebar. **Who Is This?** shows everyone seen in at least two photos who has no name yet. Type a name and press Enter. Typing a name that exists adds those photos to it, which is how to join two groups of the same person.
 
-Click someone with a name to check their photos:
+Select a name to review the matches.
 
 - **Looks Like Them** holds the faces Crema matched. Answer **Yes** or **No**, or confirm them all.
 - **Not Them** takes a confirmed face back. Crema does not offer it for that name again.
@@ -49,6 +49,10 @@ These figures come from public test photos: 9,164 press photos of 1,680 adults, 
 | What was seen in each photo | `sightings/` |
 | The models | `models/` |
 
-All three are in `~/Library/Application Support/crema/` on macOS and `$XDG_DATA_HOME/crema/` on Linux, usually `~/.local/share/crema/`. `CREMA_DATA_DIR` overrides the folder. Nothing is written beside your photos, into sidecars, or into exports.
+These files live in the [data directory](../README.md#what-to-back-up). Recognition results stay out of sidecars and exports. Treat `sightings/` as private because the measurements can identify people.
 
-`sightings/` holds numbers computed from faces, which can identify a person. **Delete Models and Data** in Settings turns recognition and the **Subject** mask off, and removes Crema’s logs in `sightings/` and model files in `models/`, including unfinished downloads. It leaves unrelated files alone and reports links or busy files that prevent cleanup. Existing masks and names stay. Delete `people.toml` to remove the names too. Back that file up if naming everyone again would hurt.
+## Remove recognition data
+
+Choose **Delete Models and Data** in **Settings**. Crema turns off recognition and subject selection and removes its sightings, models, and partial downloads. It reports links or busy files that block cleanup. Unrelated files, existing masks, and names stay in place.
+
+To keep your naming work, back up `people.toml`. To remove the names too, quit Crema before removing that file from the data directory. This leaves your albums and photo edits in place.

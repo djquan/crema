@@ -1,6 +1,6 @@
 # Masks, smart culling, and lens correction
 
-Goal: adjust part of a picture, find the best frame of a burst, and correct what the lens did, all on this machine.
+This historical plan covers local adjustments, burst ranking, lens correction, and the subsequent recovery work. See the [decision log](masks-culling-lens.tsv), [editing guide](../docs/editing.md), and [burst ranking limits](../docs/culling.md#what-the-ranking-cannot-judge).
 
 ## Done means
 
@@ -50,25 +50,23 @@ Culling is a pure ranking over measurements, with the measuring in a background 
 3. Merge one at a time, suite after each.
 4. Independent review, fixes, window checks, docs.
 
-## Parked for the user
+## Follow-up work
 
-Pushing. A model for "select subject". A model for closed eyes. A lens database for files that carry no lens data.
+The [next pass](five-features-plan.md) added subject masks. Closed-eye detection and a lens database remain outside this design.
 
-## Next: safety net
+## Recovery and album repair
 
 Asked for on 2026-12-22, to start once masks, lens correction, and culling are reviewed and merged.
 
 - Recover unsaved edits after a crash.
 - Repair albums when photos move.
 
-Open details are decided without stopping, and each decision is a row in `masks-culling-lens.tsv` with the phase `safety`. Pushing, new dependencies, and downloads still need a yes.
-
-Built. [Architecture](../docs/architecture.md) describes what it became. It differs from the design below in these points:
+The [architecture guide](../docs/architecture.md) describes the implementation. The following decisions changed during development.
 
 - Album photos match only when every byte does. `PhotoKey` finds candidates and proves nothing.
 - A match by file name is shown as text, not offered.
 - A photo keeps its id when an album follows it, so a change that waits for it goes along.
-- A photo's size and time are recorded with a change, so another photo that takes its name does not get it.
+- A change records the photo's file identity and timestamps. Crema checks them again before writing.
 - A damaged journal is still set aside, and what can be read of it is offered.
 
 ### Design, as it was before the work

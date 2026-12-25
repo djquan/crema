@@ -8,20 +8,21 @@ Run these from the repository root.
 
 | Task | Command |
 | --- | --- |
-| Get fixtures, needed once | `scripts/fetch-fixtures.sh` |
+| Run the CI suite with public and generated photos | `scripts/ci-smoke.sh --workspace` |
+| Copy the exact camera fixtures, if available | `scripts/fetch-fixtures.sh` |
 | Build | `cargo build --workspace` |
 | Test everything | `cargo test --workspace` |
 | Test one crate | `cargo test -p crema-io` |
-| Lint | `cargo clippy --workspace --all-targets` |
+| Lint as CI does | `cargo clippy --workspace --all-targets --locked -- -D warnings` |
 | Format | `cargo fmt --all` |
-| Run the CI tests as CI does | `scripts/ci-test.sh`, then `scripts/ci-smoke.sh` |
+| Check the release CLI alone | `scripts/ci-smoke.sh` |
 | Run the app | `cargo run --release -p crema-app -- <folder>` |
 | Run the CLI | `cargo run --release -p crema-cli -- scan <folder>` |
 | Check organization in a real window, after building | `scripts/organization-check.sh target/debug/crema-app` |
 | Package an existing macOS build | `scripts/bundle-macos.sh target/release/crema-app target/Crema.app` |
 | Build the Linux archive, then check that it installs and goes away again | `scripts/release-linux.sh`, `scripts/release-check.sh target/dist/crema-VERSION-linux-x86_64.tar.gz` |
 
-`cargo test` fails with a message naming the script if `fixtures/raw/` is empty. Most tests need those photos, which are not in git. See [docs/testing.md](docs/testing.md).
+If you do not have the original captures, run `scripts/ci-smoke.sh --workspace`. It stages verified public samples and generated photos, then invokes `scripts/ci-test.sh`. Only tests that require missing private fixtures count as skips. Report them separately. See [Testing](docs/testing.md) for tools and fixture setup.
 
 ## Rules that protect photos
 
@@ -61,6 +62,9 @@ Run these from the repository root.
 | --- | --- |
 | Keys and the help overlay | `crates/crema-app/src/keymap.rs` |
 | App behavior and state | `crates/crema-app/src/app.rs`, `app/*.rs` |
+| Folder scans and metadata refresh | `crates/crema-library/src/scan.rs`, `crates/crema-app/src/app/scanning.rs`, `library.rs`, `disk.rs` |
+| Pending edits and recovery | `crates/crema-app/src/app/saving.rs`, `app/recovering.rs`, `writer.rs`, `crates/crema-library/src/journal.rs` |
+| Crop and preview rendering | `crates/crema-app/src/app/cropping.rs`, `app/viewing.rs`, `workers.rs` |
 | Screens | `crates/crema-app/src/view.rs`, `view/*.rs` |
 | Background work | `crates/crema-app/src/workers.rs`, `mailbox.rs`, `writer.rs` |
 | Folders, albums, and saved rules | `crates/crema-library/src/organization.rs`, `crates/crema-app/src/app/organization.rs`, `crates/crema-app/src/view/organization.rs` |
@@ -74,7 +78,8 @@ Run these from the repository root.
 | Decoding | `crates/crema-io/src/decode.rs`, `heic.rs`, `sps.rs` |
 | Sidecars | `crates/crema-io/src/xmp/` |
 | Export encoding | `crates/crema-io/src/export.rs`, `crates/crema-library/src/export.rs` |
-| Thumbnails | `crates/crema-library/src/thumbs.rs`, `pool.rs` |
+| Thumbnails | `crates/crema-app/src/app/thumbnails.rs`, `crates/crema-library/src/thumbs.rs`, `pool.rs` |
+| README screenshots | [Sources and capture steps](docs/screenshots/README.md) |
 | macOS app bundle and icon | `scripts/bundle-macos.sh`, `assets/crema.png`, `assets/crema.icns` |
 | Linux archive and installer | `scripts/release-linux.sh`, `assets/linux/install.sh`, `CHANGELOG.md` |
 | Licenses that go with the binaries | `scripts/third-party-licenses.py`, `assets/licenses/` |

@@ -1,14 +1,18 @@
 # Pick the best of a burst
 
-After a shoot, the Bursts page shows each run of shots as one group, suggests the sharpest frame, and marks the frames that are soft beside it. Crema only suggests. It flags, rates, moves, and hides nothing until you ask, and where it cannot tell it says so instead of guessing.
+Crema groups similar shots and suggests the sharpest frame when it can distinguish one. No rating or flag changes until you act. The ranking cannot tell whether someone's eyes are closed.
 
 ## Use it
 
-Press `G` in the grid, or click **Bursts**. The page covers the photos the grid shows, and those that arrive while it is open, or only the selected photos when you have selected two or more. It measures them in the background and fills in as it goes. The status bar shows how far it is, and you can keep working. Measuring a photo happens once: the numbers are kept by the photo's content, so closing the page, quitting, or renaming a file costs nothing, and a photo you edit on disk is measured again.
+1. In the grid, select two or more photos to review just those files. Otherwise Crema uses the current grid and includes photos that arrive while the scan runs.
+2. Press `G` or click **Bursts**. The status bar tracks background measurement. Single photos stay out of this view.
+3. Use the arrow keys to inspect a burst. Press `Enter` to open a frame, or `A` to accept a suggestion. Press `Esc` to return to the grid.
 
-The photos stay on the page until you leave it, whatever the grid's quick filter says: a frame you reject while the grid shows picks only keeps its tile and the keyboard. Every key, and Trash in the status bar, acts on the frame in focus, and does nothing while the page has no burst.
+Crema caches measurements by file content. Renaming a photo keeps the result. Changing the photo file triggers a new measurement. The page requests thumbnails for the bursts on display, so unrelated grid thumbnails do not hold up the view.
 
-Each burst is a card of tiles larger than the grid's. Under a tile:
+Grid filters do not remove frames while you review them. If you reject a frame in a picks-only view, it keeps its tile and focus until you leave Bursts. Ratings, flags, and Trash apply to the focused frame.
+
+## Read the labels
 
 - **Suggested: sharpest face** or **Suggested: sharpest** names the frame Crema would pick, and what it judged by.
 - **Soft: missed focus** marks a frame whose faces are clearly less sharp than those of the best frame of its own burst. Without faces it reads **Soft: less detail**, for a frame with clearly less detail than the best one and more of it nowhere.
@@ -16,7 +20,11 @@ Each burst is a card of tiles larger than the grid's. Under a tile:
 - **Too close to call** marks frames that cannot be told apart. When the sharpest frames tie, the burst suggests nothing.
 - **Preview too small to judge**, **Nothing sharp enough to judge**, and **No face to judge here** say why a frame was left out.
 
-Photos shot alone do not show. A page with no bursts says whether it is still measuring or photos are still coming in. The status bar says how many photos could not be measured, with bursts on the page or without, and a pass that fails partway keeps the bursts it found and says where it stopped and why. Bursts found above the one you are reading do not move it. When photos arrive and the bursts are cut anew so that the frame in focus is in none of them, no frame has the keyboard until you press an arrow key or click one, so a key pressed at that moment marks nothing.
+If a pass stops early, Crema keeps the bursts it found and reports the problem. If regrouping removes the focused frame, use an arrow key or click another frame before marking it.
+
+## Keyboard controls
+
+Use `Ctrl` in place of `Cmd` on Linux.
 
 | Key | Action |
 | --- | --- |
@@ -35,13 +43,17 @@ Undo puts back only what the step changed, and only where it is still as the ste
 
 A photo you move to the Trash leaves its burst, and a burst with one frame left leaves the page. When the frame that led is gone, the burst suggests nothing: Crema does not move the suggestion to the next best by itself. When photos arrive later, the burst is ranked again with the frames it has, and may then suggest another.
 
-Scripts can drive it with `key:g`, `wait-bursts`, and `bursts-dump:PATH`.
+See [Testing culling](testing.md#check-a-change-to-culling) for the scripted review and timing checks.
 
 ## How bursts are found
 
-A photo joins a burst when it follows the previous frame of the same camera by 2 seconds or less, has the same size, and looks alike: a sketch of its brightness and color has to correlate at 0.85 or more with that of the previous frame. It also has to show the view of the first frame of the burst, moved by at most an eighth of the picture. That cuts a slow pan, where each view is like the one before it and the last shares nothing with the first, into several bursts, and keeps a burst held by hand whole. Views of a plain sky, or of a level horizon, look alike however far apart they are, so a pan across one can still be one burst. Time and likeness are both needed. Time alone would join two scenes shot a second apart, and likeness alone would join the same scene hours apart. The capture time includes the thousandths of a second the camera records, so frames of a fast burst keep their order. Frames with the same time keep the order of the grid. A photo with no capture time is never in a burst. A burst holds at most 48 frames, and a longer run is cut into several. A pass looks at no more than 10,000 photos, and says so when a folder has more.
+A burst needs capture times, compatible frames, and a similar view. Crema checks the following conditions.
 
-The camera is told by its make and model, so two bodies of one model look like one camera: two people shooting one scene with the same model within 2 seconds share a burst.
+- Consecutive shots from the same camera must be at most two seconds apart and have the same dimensions. Camera identity uses make and model, so two bodies of the same model can share a burst.
+- The brightness and color sketches of consecutive shots must correlate at 0.85 or higher.
+- Each frame must still match the first view within one eighth of the picture. This splits most slow pans. A plain sky or level horizon can still look the same throughout a pan.
+
+Photos without capture times cannot join a burst. Crema uses recorded fractions of a second and keeps grid order for ties. A burst holds up to 48 frames. Longer sequences split into groups. Each pass checks at most 10,000 photos and reports when the selection exceeds that limit.
 
 ## How frames are ranked
 
