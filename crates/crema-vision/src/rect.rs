@@ -10,6 +10,14 @@ pub struct Rect {
 }
 
 impl Rect {
+    /// A nonempty box inside the upright picture, in fractions of its size.
+    pub fn is_fraction(self) -> bool {
+        let axis = |start: f32, length: f32| {
+            start >= 0.0 && start + length > start && start + length <= 1.0
+        };
+        axis(self.x, self.width) && axis(self.y, self.height)
+    }
+
     pub fn area(self) -> f32 {
         self.width.max(0.0) * self.height.max(0.0)
     }

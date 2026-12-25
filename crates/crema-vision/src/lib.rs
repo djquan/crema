@@ -145,9 +145,13 @@ impl Eyes {
         }
         if let Some((finder, reader)) = &self.faces {
             for face in finder.find(picture, &self.pool)? {
+                let rect = face.rect.fraction_of(picture);
+                if !rect.is_fraction() || !face.score.is_finite() {
+                    continue;
+                }
                 seen.push(Sighting {
                     kind: Kind::Person,
-                    rect: face.rect.fraction_of(picture),
+                    rect,
                     score: face.score,
                     embedding: reader.read(picture, &face, &self.pool)?,
                 });
@@ -155,6 +159,10 @@ impl Eyes {
         }
         if let Some((finder, reader)) = &self.animals {
             for animal in finder.find(picture, &self.pool)? {
+                let rect = animal.rect.fraction_of(picture);
+                if !rect.is_fraction() || !animal.score.is_finite() {
+                    continue;
+                }
                 let embedding = if animal.species.has_individuals() {
                     Some(reader.read(picture, animal.rect, &self.pool)?)
                 } else {
@@ -162,7 +170,7 @@ impl Eyes {
                 };
                 seen.push(Sighting {
                     kind: Kind::Animal(animal.species),
-                    rect: animal.rect.fraction_of(picture),
+                    rect,
                     score: animal.score,
                     embedding,
                 });

@@ -357,6 +357,7 @@ impl App {
                     return Vec::new();
                 };
                 let typing = !name.is_empty();
+                page.forgetting = false;
                 page.draft = typing.then_some((named, name));
                 if typing {
                     Vec::new()
@@ -365,24 +366,32 @@ impl App {
                 }
             }
             Ask::Submit(named) => self.submit_name(named),
-            Ask::Confirm(id, spots) => self.change_names(|recognition| {
+            Ask::Confirm(id, mut spots) => self.change_names(|recognition| {
+                let known = recognition.cast.known.iter_mut().find(|k| k.id == id)?;
+                let mut offered: HashSet<_> = known.alike.iter().map(Spot::key).collect();
+                spots.retain(|spot| offered.remove(&spot.key()));
+                if spots.is_empty() {
+                    return None;
+                }
                 let person = recognition.people.get(id)?;
                 let (being, name) = (person.being, person.name.clone());
                 recognition.people.name(being, &name, &spots)?;
-                let known = recognition.cast.known.iter_mut().find(|k| k.id == id)?;
-                known.alike.retain(|spot| !spots.contains(spot));
+                known.alike.retain(|spot| offered.contains(&spot.key()));
                 known.confirmed.extend(spots);
                 Some(())
             }),
             Ask::Refuse(id, spot) => self.change_names(|recognition| {
-                recognition.people.refuse(id, spot);
                 let known = recognition.cast.known.iter_mut().find(|k| k.id == id)?;
+                if !known.confirmed.contains(&spot) && !known.alike.contains(&spot) {
+                    return None;
+                }
+                recognition.people.refuse(id, spot);
                 known.alike.retain(|s| *s != spot);
                 known.confirmed.retain(|s| *s != spot);
                 Some(())
             }),
             Ask::Forget(id) => {
-                let Some(page) = self.people_page_mut() else {
+                let Some(page) = self.people_page_mut().filter(|page| page.open == Some(id)) else {
                     return Vec::new();
                 };
                 if !page.forgetting {
@@ -627,7 +636,7 @@ impl App {
         let Some((_, name)) = page.draft.take_if(|(who, _)| *who == named) else {
             return Vec::new();
         };
-        match named {
+        let mut effects = match named {
             Naming::Stranger(spot) => self.change_names(|recognition| {
                 let strangers = &mut recognition.cast.strangers;
                 let at = strangers.iter().position(|s| s.spots.contains(&spot))?;
@@ -649,26 +658,46 @@ impl App {
             }),
             Naming::Person(id) => {
                 let mut now = id;
+                let mut conflict = false;
                 let effects = self.change_names(|recognition| {
-                    now = recognition.people.rename(id, &name)?;
+                    recognition.people.get(id)?;
+                    let Some(target) = recognition.people.rename(id, &name) else {
+                        conflict = !name.trim().is_empty();
+                        return None;
+                    };
+                    now = target;
                     if now != id {
                         let known = &mut recognition.cast.known;
-                        let at = known.iter().position(|known| known.id == id)?;
-                        let gone = known.remove(at);
-                        let kept = known.iter_mut().find(|known| known.id == now)?;
-                        kept.confirmed.extend(gone.confirmed);
+                        if let Some(at) = known.iter().position(|known| known.id == id) {
+                            let mut gone = known.remove(at);
+                            if let Some(kept) = known.iter_mut().find(|known| known.id == now) {
+                                kept.confirmed.extend(gone.confirmed);
+                            } else {
+                                gone.id = now;
+                                known.push(gone);
+                            }
+                        }
                         if recognition.who == Some(Who::Person(id)) {
                             recognition.who = Some(Who::Person(now));
                         }
                     }
                     Some(())
                 });
+                if conflict {
+                    self.tell(
+                        Severity::Warning,
+                        "Cannot merge these names because their saved details conflict.",
+                    );
+                }
                 if let Some(page) = self.people_page_mut() {
                     page.open = Some(now);
+                    page.forgetting = false;
                 }
                 effects
             }
-        }
+        };
+        effects.extend(self.take_held_back());
+        effects
     }
 
     fn show_who(&mut self, who: Option<Who>) -> Vec<Effect> {

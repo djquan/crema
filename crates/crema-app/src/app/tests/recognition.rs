@@ -412,6 +412,67 @@ fn renaming_to_a_taken_name_joins_them_and_stays_on_their_page() {
 }
 
 #[test]
+fn saved_details_that_disagree_keep_both_names_and_explain_why() {
+    let mut r = family();
+    let file = r.dirs.people_file();
+    let original = "version = 1
+[[person]]
+id = 1
+name = 'Ana'
+being = 'person'
+color = 'blue'
+[[person]]
+id = 2
+name = 'Bo'
+being = 'person'
+color = 'red'
+";
+    fs::write(&file, original).unwrap();
+    let people = People::load(&file).unwrap();
+    r.h.app.recognition = Recognizing::new(Ok(people), Vec::new());
+    r.has_models();
+    r.turn_on();
+    let id = r.id("Bo");
+    r.ask(Ask::OpenPage);
+    r.ask(Ask::OpenPerson(id));
+    r.ask(Ask::Draft(Naming::Person(id), "Ana".into()));
+    r.ask(Ask::Submit(Naming::Person(id)));
+    let notice = r.h.app.notice_words().unwrap();
+    assert!(notice.contains("saved details conflict"), "{notice}");
+    assert_eq!(r.h.app.people_page().unwrap().open, Some(id));
+    assert_eq!(r.saved_names(), ["Ana", "Bo"]);
+    assert_eq!(fs::read_to_string(file).unwrap(), original);
+}
+
+#[test]
+fn a_forget_confirmation_cannot_move_to_a_different_person() {
+    let mut r = family();
+    r.turn_on();
+    let first = r.name_stranger(0, "Ana");
+    let second = r.name_stranger(0, "Bo");
+    r.ask(Ask::OpenPerson(first));
+    r.ask(Ask::Forget(first));
+    r.ask(Ask::Forget(second));
+    assert_eq!(r.saved_names(), ["Ana", "Bo"]);
+    r.ask(Ask::Draft(Naming::Person(first), "Anne".into()));
+    r.ask(Ask::Submit(Naming::Person(first)));
+    r.ask(Ask::Forget(first));
+    assert_eq!(r.saved_names(), ["Anne", "Bo"]);
+}
+
+#[test]
+fn a_late_confirmation_cannot_undo_a_refusal() {
+    let (mut r, id) = named_dog();
+    let refused = r.recognition().people.get(id).unwrap().refused[0];
+    r.ask(Ask::Confirm(id, vec![refused]));
+    assert_eq!(r.saved_names(), ["Rex"]);
+    let people = People::load(&r.dirs.people_file()).unwrap();
+    let rex = people.get(id).unwrap();
+    assert!(rex.refused.contains(&refused));
+    assert_eq!(rex.confirmed.len(), 1);
+}
+
+#[test]
 fn a_name_is_forgotten_only_on_the_second_press() {
     let (mut r, id) = named_dog();
     r.ask(Ask::OpenPerson(id));

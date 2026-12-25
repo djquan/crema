@@ -217,6 +217,12 @@ impl Sightings {
     }
 
     pub fn insert(&mut self, key: PhotoKey, seen: Vec<Sighting>) -> io::Result<()> {
+        if !seen.iter().all(|s| valid_detection(s.rect, s.score)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid recognition result",
+            ));
+        }
         self.log.append(&write_look(key, &seen))?;
         self.photos.insert(key, seen);
         Ok(())
@@ -378,6 +384,10 @@ const PHOTO_MAGIC: &[u8; 16] = b"crema sightings1";
 /// Earlier detections could describe a companion JPEG under the primary's key.
 const MAGIC: &[u8; 16] = b"crema sightings2";
 
+fn valid_detection(rect: Rect, score: f32) -> bool {
+    rect.is_fraction() && (0.0..=1.0).contains(&score)
+}
+
 fn write_look(key: PhotoKey, seen: &[Sighting]) -> Vec<u8> {
     let mut record = key.0.to_vec();
     for s in seen {
@@ -426,6 +436,9 @@ fn read_look<T>(
             height: record.float()?,
         };
         let score = record.float()?;
+        if !valid_detection(rect, score) {
+            return None;
+        }
         let len = u16::from_le_bytes(record.take()?) as usize;
         let vector = record.slice(len)?;
         seen.push(keep(kind, rect, score, vector));
@@ -497,6 +510,39 @@ pub(crate) mod tests {
 
     fn key(n: u8) -> PhotoKey {
         PhotoKey([n; 16])
+    }
+
+    #[test]
+    fn a_bad_detection_cannot_replace_a_photo_or_reappear_after_restart() {
+        let folder = Folder::new("bad-rectangles");
+        let subject = Subject::Pets;
+        let open = || Sightings::open(&folder.0, subject).unwrap();
+        let mut sightings = open();
+        let pet = sighting(Kind::Animal(Species::Dog), 0.5, Some(&[1.0, 0.1]));
+        let good = vec![pet.clone()];
+        sightings.insert(key(1), good.clone()).unwrap();
+        let path = folder.0.join(subject.file());
+        let original = fs::read(&path).unwrap();
+        for (x, width, score) in [
+            (0.9, 0.2, 1.0),
+            (-0.2, 0.5, 0.9),
+            (0.1, 0.0, 0.9),
+            (0.0, 0.2, 1.1),
+            (0.1, 0.5, f32::NAN),
+        ] {
+            let mut bad = pet.clone();
+            bad.rect.x = x;
+            bad.rect.width = width;
+            bad.score = score;
+            assert!(sightings.insert(key(1), vec![bad.clone()]).is_err());
+            assert_eq!(sightings.get(key(1)), Some(good.as_slice()));
+            assert_eq!(fs::read(&path).unwrap(), original);
+            sightings.log.append(&write_look(key(2), &[bad])).unwrap();
+            drop(sightings);
+            sightings = open();
+            assert_eq!(sightings.get(key(2)), None);
+            assert_eq!(fs::read(&path).unwrap(), original);
+        }
     }
 
     #[test]

@@ -167,6 +167,19 @@ pub struct Config {
 #[serde(transparent)]
 pub struct UnknownSettings(toml::Table);
 
+impl UnknownSettings {
+    pub(crate) fn merged(&self, other: &Self) -> Option<Self> {
+        let mut values = self.0.clone();
+        for (key, value) in &other.0 {
+            if values.get(key).is_some_and(|kept| kept != value) {
+                return None;
+            }
+            values.insert(key.clone(), value.clone());
+        }
+        Some(Self(values))
+    }
+}
+
 impl Default for Config {
     fn default() -> Config {
         Config {

@@ -4,6 +4,7 @@
 //! A face is remembered as a place in a photo, not by a model's vector, so names outlive a
 //! change of model.
 
+use std::collections::HashSet;
 #[cfg(test)]
 use std::fs;
 use std::io;
@@ -45,6 +46,7 @@ impl Being {
 
 /// A face, or an animal, at a place in a photo.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Spot {
     pub photo: PhotoKey,
     #[serde(rename = "at", with = "corners")]
@@ -78,12 +80,16 @@ mod corners {
 
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Rect, D::Error> {
         let [x, y, width, height] = Deserialize::deserialize(deserializer)?;
-        Ok(Rect {
+        let rect = Rect {
             x,
             y,
             width,
             height,
-        })
+        };
+        if !rect.is_fraction() {
+            return Err(serde::de::Error::custom("invalid face position"));
+        }
+        Ok(rect)
     }
 }
 
@@ -145,6 +151,17 @@ impl People {
         if people.version > VERSION {
             return Err(unreadable("a newer Crema wrote it".into()));
         }
+        let mut ids = HashSet::new();
+        let mut names = HashSet::new();
+        for person in people.all() {
+            if person.id.0 == 0 || !ids.insert(person.id) {
+                return Err(unreadable("invalid or duplicate person ID".into()));
+            }
+            let name = person.name.trim().to_lowercase();
+            if name.is_empty() || !names.insert((person.being, name)) {
+                return Err(unreadable("blank or duplicate name".into()));
+            }
+        }
         Ok(people)
     }
 
@@ -166,14 +183,17 @@ impl People {
     }
 
     /// Says that `spots` are the `being` called `name`, who may be new. A spot belongs to one
-    /// name, so it leaves any other. `None`, changing nothing, for a blank name.
+    /// name, so it leaves any other. Invalid input leaves the names alone.
     pub fn name(&mut self, being: Being, name: &str, spots: &[Spot]) -> Option<PersonId> {
         let name = name.trim();
-        if name.is_empty() {
+        if name.is_empty() || !spots.iter().all(|s| s.rect.is_fraction()) {
             return None;
         }
-        let id = self.called(being, name).unwrap_or_else(|| {
-            let id = PersonId(self.all.iter().map(|p| p.id.0 + 1).max().unwrap_or(1));
+        let id = if let Some(id) = self.called(being, name) {
+            id
+        } else {
+            let last = self.all.iter().map(|p| p.id.0).max().unwrap_or(0);
+            let id = PersonId(last.checked_add(1)?);
             self.all.push(Person {
                 id,
                 name: name.to_owned(),
@@ -183,7 +203,7 @@ impl People {
                 unknown: UnknownSettings::default(),
             });
             id
-        });
+        };
         for person in &mut self.all {
             person.confirmed.retain(|s| !spots.iter().any(|n| n.is(s)));
             if person.id == id {
@@ -196,7 +216,9 @@ impl People {
 
     /// Says that `spot` is not `id`.
     pub fn refuse(&mut self, id: PersonId, spot: Spot) {
-        if let Some(person) = self.all.iter_mut().find(|p| p.id == id) {
+        if spot.rect.is_fraction()
+            && let Some(person) = self.all.iter_mut().find(|p| p.id == id)
+        {
             person.confirmed.retain(|s| !s.is(&spot));
             if !person.refused.iter().any(|s| s.is(&spot)) {
                 person.refused.push(spot);
@@ -205,7 +227,7 @@ impl People {
     }
 
     /// Calls `id` something else. A name already taken joins the two, and the one who had it
-    /// stays. Returns who `id` is now, or `None`, changing nothing, for a blank name.
+    /// stays. A blank name or conflicting unknown fields leave both records intact.
     pub fn rename(&mut self, id: PersonId, name: &str) -> Option<PersonId> {
         let name = name.trim();
         let being = self.get(id)?.being;
@@ -214,9 +236,11 @@ impl People {
         }
         match self.called(being, name).filter(|&other| other != id) {
             Some(other) => {
+                let unknown = self.get(other)?.unknown.merged(&self.get(id)?.unknown)?;
                 let at = self.all.iter().position(|p| p.id == id)?;
                 let gone = self.all.remove(at);
                 let kept = self.all.iter_mut().find(|p| p.id == other)?;
+                kept.unknown = unknown;
                 // The user has now said both are one, which outweighs an older refusal.
                 kept.refused
                     .retain(|s| !gone.confirmed.iter().any(|c| c.is(s)));
@@ -240,7 +264,7 @@ impl People {
 
     fn called(&self, being: Being, name: &str) -> Option<PersonId> {
         let folded = name.to_lowercase();
-        let same = |p: &&Person| p.being == being && p.name.to_lowercase() == folded;
+        let same = |p: &&Person| p.being == being && p.name.trim().to_lowercase() == folded;
         self.all.iter().find(same).map(|p| p.id)
     }
 }
@@ -302,6 +326,72 @@ mod tests {
             let error = People::load(&path).unwrap_err();
             assert!(matches!(error, PeopleError::Unreadable { .. }), "{error}");
             assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn ambiguous_names_and_unreadable_face_positions_are_left_untouched() {
+        let folder = Folder::new("ambiguous-names");
+        let known = "version = 1\n[[person]]\nid = 3\nname = 'Erin'\nbeing = 'person'\n";
+        let photo = "00000000000000000000000000000001";
+        for extra in [
+            "[[person]]\nid = 3\nname = 'Lee'\nbeing = 'dog'".to_owned(),
+            "[[person]]\nid = 4\nname = 'ERIN'\nbeing = 'person'".to_owned(),
+            "[[person]]\nid = 0\nname = 'Lee'\nbeing = 'cat'".to_owned(),
+            "[[person]]\nid = 1\nname = '  '\nbeing = 'cat'".to_owned(),
+            format!("confirmed = [{{ photo = '{photo}', at = [nan, 0.1, 0.2, 0.3] }}]"),
+            format!("refused = [{{ photo = '{photo}', at = [0.1, 0.1, 0.0, 0.3] }}]"),
+            format!("refused = [{{ photo = '{photo}', at = [0.1, 0.9, 0.2, 0.3] }}]"),
+            format!(
+                "confirmed = [{{ photo = '{photo}', at = [0.1, 0.2, 0.2, 0.3], future = true }}]"
+            ),
+        ] {
+            let text = format!("{known}{extra}\n");
+            let path = folder.photo("people.toml", text.as_bytes());
+            let error = People::load(&path).unwrap_err();
+            assert!(matches!(error, PeopleError::Unreadable { .. }), "{error}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn merging_names_keeps_unrecognized_fields_or_refuses_a_conflict() {
+        let folder = Folder::new("merge-details");
+        for conflict in [false, true] {
+            let other = if conflict {
+                "color = 'red'"
+            } else {
+                "born = 2022"
+            };
+            let text = format!(
+                "version = 1
+[[person]]
+id = 1
+name = 'Ana'
+being = 'cat'
+color = 'blue'
+[[person]]
+id = 2
+name = 'Anna'
+being = 'cat'
+{other}
+"
+            );
+            let path = folder.photo("people.toml", text.as_bytes());
+            let mut names = People::load(&path).unwrap();
+            let original = names.clone();
+            let renamed = names.rename(PersonId(2), "Ana");
+            if conflict {
+                assert_eq!(renamed, None);
+                assert_eq!(names, original);
+                assert_eq!(fs::read_to_string(path).unwrap(), text);
+            } else {
+                assert_eq!(renamed, Some(PersonId(1)));
+                names.save(&path).unwrap();
+                assert_eq!(People::load(&path).unwrap(), names);
+                let saved = fs::read_to_string(path).unwrap();
+                assert!(saved.contains("born = 2022") && saved.contains("color = \"blue\""));
+            }
         }
     }
 
