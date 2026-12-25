@@ -1029,6 +1029,9 @@ fn cleanup_leaves_locked_exports_links_and_malformed_names_untouched() {
     std::os::unix::fs::symlink(&busy, &link).unwrap();
     let folder = dir.path().join(".crema-export.99999.9.tmp");
     fs::create_dir(&folder).unwrap();
+    let other = dir.write("holiday.jpg", b"other photo");
+    fs::File::open(&other).unwrap().set_modified(old).unwrap();
+    fs::hard_link(&other, dir.path().join(".crema-export.99999.10.tmp")).unwrap();
     let before = names(dir.path());
     crema_io::ExportTemp::cleanup(dir.path());
     assert_eq!(names(dir.path()), before);

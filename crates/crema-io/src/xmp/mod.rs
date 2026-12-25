@@ -1499,7 +1499,11 @@ fn contents_match(file: &fs::File, bytes: &[u8]) -> io::Result<bool> {
 fn verify_temp(path: &Path, lock: &fs::File) -> io::Result<()> {
     let held = lock.metadata()?;
     let named = fs::symlink_metadata(path)?;
-    if held.dev() == named.dev() && held.ino() == named.ino() {
+    if held.nlink() != 1 {
+        Err(io::Error::other(
+            "the temporary file no longer has exactly one name",
+        ))
+    } else if held.dev() == named.dev() && held.ino() == named.ino() {
         Ok(())
     } else {
         Err(io::Error::other("another file replaced the temporary"))

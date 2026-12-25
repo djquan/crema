@@ -82,11 +82,7 @@ impl ExportTemp {
             return Err(changed());
         }
         for dest in names {
-            let entry = self.path.symlink_metadata()?;
-            if !entry.is_file() || FileStamp::from_metadata(entry)? != stamp {
-                return Err(changed());
-            }
-            match publish_synced(&self.path, &self.file, &dest) {
+            match publish_synced(&self.path, &self.file, stamp, &dest) {
                 Ok(()) => return Ok(dest),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
@@ -120,9 +116,10 @@ impl ExportTemp {
                 continue;
             };
             if file.try_lock().is_ok()
-                && file
-                    .metadata()
-                    .and_then(|m| m.modified())
+                && let Ok(meta) = file.metadata()
+                && meta.nlink() == 1
+                && meta
+                    .modified()
                     .ok()
                     .and_then(|time| time.elapsed().ok())
                     .is_some_and(|age| age > STALE)

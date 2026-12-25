@@ -1103,11 +1103,16 @@ fn write_atomically_sweeps_stale_temps_beside_its_file() {
             .set_modified(an_hour_ago)
             .unwrap();
     }
+    let linked = dir.path().join(".config.toml.crema-12345-9.tmp");
+    fs::hard_link(&foreign, &linked).unwrap();
+    let before = FileStamp::read(&foreign).unwrap();
     write_atomically(&dir.path().join("config.toml"), b"new").unwrap();
+    assert_eq!(FileStamp::read(&foreign).unwrap(), before);
     assert_eq!(
         dir.entries(),
         [
             ".config.toml.crema-12345-8.tmp",
+            ".config.toml.crema-12345-9.tmp",
             ".other.tmp",
             "config.toml"
         ]
@@ -3075,9 +3080,15 @@ fn a_replacement_at_a_temporary_path_is_neither_published_nor_deleted() {
     replace_during_staging(Replacement::Temporary);
 }
 
+#[test]
+fn staging_refuses_a_temporary_that_gained_another_name() {
+    replace_during_staging(Replacement::Linked);
+}
+
 enum Replacement {
     Photo,
     Sidecar,
+    Linked,
     Temporary,
 }
 
@@ -3125,6 +3136,7 @@ fn replace_during_staging(what: Replacement) {
                 image::RgbImage::new(72, 48).save(path).unwrap();
                 assert_ne!(FileStamp::read(path).unwrap(), original);
             }
+            Replacement::Linked => fs::hard_link(&temporary, dir.path().join("link")).unwrap(),
             Replacement::Temporary => {
                 let notes = dir.path().join("my-notes");
                 fs::write(&notes, b"unrelated replacement").unwrap();
@@ -3141,6 +3153,13 @@ fn replace_during_staging(what: Replacement) {
                 assert!(matches!(error, XmpError::Replaced(p) if p == path));
                 assert!(!a.sidecar_path().exists());
                 assert!(!temporary.exists());
+            }
+            Replacement::Linked => {
+                assert!(!a.sidecar_path().exists());
+                assert_eq!(
+                    FileStamp::read(&temporary).unwrap(),
+                    FileStamp::read(&dir.path().join("link")).unwrap()
+                );
             }
             Replacement::Temporary => {
                 assert_eq!(fs::read(&temporary).unwrap(), b"unrelated replacement");

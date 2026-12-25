@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::io::{self, Cursor, Seek, SeekFrom, Write};
 use std::num::NonZeroU16;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use image::codecs::jpeg::{JpegEncoder, PixelDensity};
@@ -13,11 +14,11 @@ use exif::{Context, Field, In, Rational, SRational, Tag, Value};
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 
-use crate::ExportTemp;
 use crate::embedded::{JPEG_XMP_SIGNATURE, PNG_XMP_KEYWORD};
 use crate::exif::{Coordinate, Fraction, Gps};
 use crate::icc::SRGB;
 use crate::xmp::{Descriptive, escape_text, keyword_bags};
+use crate::{ExportTemp, FileStamp};
 
 /// TIFF tag 700, which holds an XMP packet as bytes.
 const TIFF_XMP: Tag = Tag(Context::Tiff, 700);
@@ -400,14 +401,15 @@ pub fn export(
 /// without hard links stream into an exclusively created file, which can remain partial
 /// if writing fails or the process stops. No failure removes the destination path.
 pub fn publish_new(temp: &Path, dest: &Path) -> io::Result<()> {
-    let source = std::fs::File::open(temp)?;
+    let source = crate::open_regular(temp)?;
     source.sync_all()?;
-    publish_synced(temp, &source, dest)
+    publish_synced(temp, &source, FileStamp::of_file(&source)?, dest)
 }
 
 pub(crate) fn publish_synced(
     temp: &Path,
     mut source: &std::fs::File,
+    stamp: FileStamp,
     dest: &Path,
 ) -> io::Result<()> {
     let dir = dest
@@ -421,6 +423,12 @@ pub(crate) fn publish_synced(
             dest.display()
         ))
     };
+    let entry = temp.symlink_metadata()?;
+    if entry.nlink() != 1 || FileStamp::from_metadata(entry)? != stamp {
+        return Err(io::Error::other(
+            "the temporary export changed after encoding",
+        ));
+    }
     match std::fs::hard_link(temp, dest) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Err(error),

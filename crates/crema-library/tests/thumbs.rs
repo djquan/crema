@@ -607,6 +607,15 @@ fn a_cache_over_its_budget_drops_the_entries_used_longest_ago_and_nothing_else()
         at(".holiday.jpg.crema-1-2.tmp"),
         at(&format!(".{}.jpg.crema-1.tmp", hash("a"))),
     ];
+    for id in [
+        "0-2",
+        "01-2",
+        "1-02",
+        "4294967296-1",
+        "1-18446744073709551616",
+    ] {
+        others.push(at(&format!(".{}.jpg.crema-{id}.tmp", hash("a"))));
+    }
     for path in &others {
         sparse(path, 5 * GIB, 99);
     }

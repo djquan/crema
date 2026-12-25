@@ -139,6 +139,34 @@ fn publishing_a_complete_file_preserves_occupied_destinations() {
 }
 
 #[test]
+fn publishing_a_link_cannot_turn_an_output_into_an_alias_for_another_file() {
+    let dir = TempDir::new("publish-link");
+    let original = dir.path().join("photo.jpg");
+    let staging = dir.path().join("complete.tmp");
+    let output = dir.path().join("out.jpg");
+    std::fs::write(&original, b"original photo").unwrap();
+    std::os::unix::fs::symlink(&original, &staging).unwrap();
+    assert!(crema_io::publish_new(&staging, &output).is_err());
+    assert!(std::fs::symlink_metadata(&output).is_err());
+    assert_eq!(std::fs::read(original).unwrap(), b"original photo");
+}
+
+#[test]
+fn an_export_with_an_unexpected_second_name_is_not_published() {
+    use std::io::Write;
+    let dir = TempDir::new("export-link");
+    let mut temp = crema_io::ExportTemp::new(dir.path()).unwrap();
+    temp.write_all(b"completed render").unwrap();
+    let other = dir.path().join("another.jpg");
+    std::fs::hard_link(dir.path().join(&dir.entries()[0]), &other).unwrap();
+    let output = dir.path().join("output.jpg");
+    assert!(temp.publish(&output).is_err());
+    drop(temp);
+    assert!(!output.exists());
+    assert_eq!(std::fs::read(other).unwrap(), b"completed render");
+}
+
+#[test]
 fn competing_publishers_leave_exactly_one_complete_output() {
     let dir = TempDir::new("publish-race");
     let dest = dir.path().join("output.jpg");

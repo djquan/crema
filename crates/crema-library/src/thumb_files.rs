@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime};
 
 use image::RgbImage;
 
+use crate::private_dir;
 use crate::thumbs::THUMB_EDGE;
 
 /// No entry comes near this. A larger file is something else.
@@ -75,11 +76,8 @@ const TEMP_MARKER: &str = ".crema-";
 /// takes a torn one for missing.
 pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    if fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && meta.nlink() > 1) {
-        return Err(io::Error::other("the cache entry has another hard link"));
-    }
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let (temp, mut file) = loop {
+    let (temp, file) = loop {
         let temp = path.with_file_name(format!(
             ".{name}{TEMP_MARKER}{}-{}.tmp",
             process::id(),
@@ -96,9 +94,26 @@ pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
             Err(e) => return Err(e),
         }
     };
-    let written = file.write_all(bytes).and_then(|()| fs::rename(&temp, path));
-    if written.is_err() {
-        let _ = fs::remove_file(&temp);
+    store(path, &temp, file, bytes)
+}
+
+fn store(path: &Path, temp: &Path, mut file: fs::File, bytes: &[u8]) -> io::Result<()> {
+    let written = (|| {
+        file.write_all(bytes)?;
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() && meta.nlink() > 1 => {
+                return Err(io::Error::other("the cache entry has another hard link"));
+            }
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        if file.metadata()?.len() != bytes.len() as u64 || !private_dir::owns(temp, &file)? {
+            return Err(io::Error::other("the temporary thumbnail changed"));
+        }
+        fs::rename(temp, path)
+    })();
+    if written.is_err() && private_dir::owns(temp, &file).unwrap_or(false) {
+        let _ = fs::remove_file(temp);
     }
     written
 }
@@ -135,7 +150,7 @@ pub fn sweep(dir: &Path, budget: u64) {
             total += u128::from(stamp.bytes);
             entries.push((stamp, file.path()));
         } else if stamp.used.elapsed().is_ok_and(|age| age >= STALE_TEMP) {
-            let _ = fs::remove_file(file.path());
+            remove_unchanged(&file.path(), stamp);
         }
     }
     let budget = u128::from(budget);
@@ -147,13 +162,16 @@ pub fn sweep(dir: &Path, budget: u64) {
         if total <= budget {
             return;
         }
-        // Another worker may have used or replaced this entry during the sweep.
-        if fs::symlink_metadata(&path).is_ok_and(|meta| Entry::of(&meta) == Some(stamp))
-            && fs::remove_file(path).is_ok()
-        {
+        if remove_unchanged(&path, stamp) {
             total -= u128::from(stamp.bytes);
         }
     }
+}
+
+/// Another worker may have used or replaced this entry during the sweep.
+fn remove_unchanged(path: &Path, stamp: Entry) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| Entry::of(&meta) == Some(stamp))
+        && fs::remove_file(path).is_ok()
 }
 
 /// Whether `name` is a blake3 hash and `.jpg`, as every entry's is.
@@ -164,10 +182,42 @@ fn is_entry(name: &str) -> bool {
 }
 
 fn is_temp(name: &str) -> bool {
-    let number = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
-    name.strip_prefix('.')
+    let Some((entry, id)) = name
+        .strip_prefix('.')
         .and_then(|name| name.strip_suffix(".tmp"))
         .and_then(|name| name.split_once(TEMP_MARKER))
-        .and_then(|(entry, id)| Some((entry, id.split_once('-')?)))
-        .is_some_and(|(entry, (pid, n))| is_entry(entry) && number(pid) && number(n))
+    else {
+        return false;
+    };
+    let Some((pid, counter)) = id.split_once('-') else {
+        return false;
+    };
+    is_entry(entry)
+        && pid
+            .parse::<u32>()
+            .is_ok_and(|n| n != 0 && n.to_string() == pid)
+        && counter
+            .parse::<u64>()
+            .is_ok_and(|n| n.to_string() == counter)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::TempDir;
+
+    #[test]
+    fn a_replacement_at_a_temporary_name_is_neither_published_nor_removed() {
+        let dir = TempDir::new("cache-replaced");
+        let path = dir.path().join("cached.jpg");
+        let temp = dir.path().join("pending.tmp");
+        let file = fs::File::create_new(&temp).unwrap();
+        fs::write(&path, b"old thumbnail").unwrap();
+        fs::rename(&temp, dir.path().join("moved")).unwrap();
+        fs::write(&temp, b"someone else's file").unwrap();
+
+        assert!(store(&path, &temp, file, b"new thumbnail").is_err());
+        assert_eq!(fs::read(path).unwrap(), b"old thumbnail");
+        assert_eq!(fs::read(temp).unwrap(), b"someone else's file");
+    }
 }
