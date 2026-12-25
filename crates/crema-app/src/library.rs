@@ -60,6 +60,14 @@ pub struct Library {
 }
 
 impl Library {
+    /// A linked photo can have a different name outside every configured root.
+    pub fn contains_file(&self, file: FileStamp) -> bool {
+        let same = |f: FileStamp| (f.device, f.inode) == (file.device, file.inode);
+        self.files
+            .values()
+            .any(|files| same(files.primary) || files.companion.is_some_and(same))
+    }
+
     /// Adds or replaces assets. The shown list is stale until `requery`.
     pub fn add(&mut self, arrivals: impl IntoIterator<Item = Arrival>) {
         self.recount_touched();

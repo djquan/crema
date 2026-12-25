@@ -17,6 +17,21 @@ pub struct FileStamp {
 }
 
 impl FileStamp {
+    /// An output that can be replaced in place, or no entry. Never follow a final link.
+    pub fn for_replacement(path: &Path) -> io::Result<Option<FileStamp>> {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !meta.is_file() || meta.nlink() != 1 {
+            return Err(io::Error::other(
+                "expected a regular file with no other links",
+            ));
+        }
+        Self::from_metadata(meta).map(Some)
+    }
+
     pub fn read(photo: &Path) -> io::Result<FileStamp> {
         Self::from_metadata(fs::metadata(photo)?)
     }

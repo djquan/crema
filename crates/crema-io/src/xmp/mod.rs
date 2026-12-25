@@ -1383,6 +1383,28 @@ fn embedded_seed(asset: &Asset) -> Result<Option<String>, XmpError> {
 /// error. A final symlink is replaced at `path`; its target is never replaced. Sidecar
 /// writes resolve their intentional links before reaching this boundary.
 pub fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_checked(path, bytes, || Ok(()))
+}
+
+/// Recheck a previously inspected output after staging, just before renaming it into place.
+pub fn write_if_unchanged(
+    path: &Path,
+    bytes: &[u8],
+    previous: Option<FileStamp>,
+) -> io::Result<()> {
+    write_checked(path, bytes, || {
+        if FileStamp::for_replacement(path)? != previous {
+            return Err(io::Error::other("the output changed while saving"));
+        }
+        Ok(())
+    })
+}
+
+fn write_checked(
+    path: &Path,
+    bytes: &[u8],
+    check: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     let dir = parent_dir(path);
     sweep_stale_temps(dir);
     let (tmp, lock) = write_temp(path, bytes, 0o600)?;
@@ -1394,6 +1416,7 @@ pub fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
                 Err(io::Error::other("the temporary contents changed"))
             }
         })
+        .and_then(|()| check())
         .and_then(|()| fs::rename(&tmp, path));
     if renamed.is_err() {
         let _ = remove_temp(&tmp, &lock);

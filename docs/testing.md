@@ -143,7 +143,9 @@ CREMA_CONFIG_DIR=/tmp/c CREMA_CACHE_DIR=/tmp/k CREMA_DATA_DIR=/tmp/d CREMA_WINDO
     ./target/release/crema-app <folder>
 ```
 
-Run `crema-app --help` for the general steps. Organization steps are listed below; `script.rs` is the parser reference. In organization arguments, underscores become spaces, and names select the first exact matching album.
+Use a separate output folder for screenshots, thumbnails and dumps. Run `wait-scan` before replacing a previous image so Crema can check whether it belongs to the library. A refused capture stops the script and returns a failure status.
+
+Run `crema-app --help` for the general steps. Organization steps are listed below. See `script.rs` for the parser. In organization arguments, underscores become spaces, and names select the first exact matching album.
 
 | Steps | Purpose |
 | --- | --- |

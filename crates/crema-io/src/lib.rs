@@ -40,7 +40,7 @@ pub use export_temp::ExportTemp;
 pub use image::RgbImage;
 pub use stamp::FileStamp;
 pub use untrusted::{open_private, open_regular, read_regular};
-pub use xmp::write_atomically;
+pub use xmp::{write_atomically, write_if_unchanged};
 
 #[cfg(test)]
 #[path = "../tests/common/dng.rs"]

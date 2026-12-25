@@ -1,14 +1,13 @@
 //! The iced program: `App` plus the threads that do its effects. `App::update` decides,
 //! `Shell::run` carries the decision out and turns results back into messages.
 
+mod capture;
+
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::fs;
-use std::io::{self, Cursor};
 use std::ops::ControlFlow;
-use std::os::unix::fs::MetadataExt;
 use std::panic::{self, AssertUnwindSafe};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
@@ -24,6 +23,7 @@ use iced::widget::operation::{AbsoluteOffset, focus, scroll_to};
 use iced::window::{self, Screenshot};
 use iced::{Element, Point, Size, Subscription, Task, Theme, event, keyboard};
 
+use self::capture::Capture;
 use crate::app::{App, Effect, Message, Quit, Recognizing, ScanNote, Severity, ThumbImage};
 use crate::culler;
 use crate::disk;
@@ -326,11 +326,10 @@ impl Shell {
             }
             Event::Frame(now) => self.tick(now),
             Event::Shot(path, shot) => {
-                let roots = self.app.config.roots.clone();
+                let capture = Capture::new(&self.app, path);
                 background("saving the screenshot", move || {
-                    let result =
-                        save_rgba(&roots, &path, shot.size.width, shot.size.height, &shot.rgba)
-                            .map(|()| path);
+                    let result = capture
+                        .and_then(|out| out.image(shot.size.width, shot.size.height, &shot.rgba));
                     Some(Event::ShotSaved(result))
                 })
             }
@@ -707,13 +706,17 @@ impl Shell {
                     })),
                 },
                 Op::Dump(path, text) => {
-                    if let Err(e) = write_capture(&self.app.config.roots, &path, text.as_bytes()) {
+                    if let Err(e) =
+                        Capture::new(&self.app, path).and_then(|out| out.write(text.as_bytes()))
+                    {
                         self.fail_script(e);
                         break;
                     }
                 }
                 Op::Image(path, width, height, rgba) => {
-                    if let Err(e) = save_rgba(&self.app.config.roots, &path, width, height, &rgba) {
+                    if let Err(e) = Capture::new(&self.app, path)
+                        .and_then(|out| out.image(width, height, &rgba))
+                    {
                         self.fail_script(e);
                         break;
                     }
@@ -844,75 +847,6 @@ fn contained(what: &str, work: impl FnOnce() -> Option<Event>) -> Option<Event> 
     })
 }
 
-fn save_rgba(
-    roots: &[Root],
-    path: &Path,
-    width: u32,
-    height: u32,
-    rgba: &[u8],
-) -> Result<(), String> {
-    let len = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|n| n.checked_mul(4));
-    if len != Some(rgba.len()) || rgba.is_empty() {
-        return Err(format!(
-            "{}: size does not match the pixels",
-            path.display()
-        ));
-    }
-    let mut bytes = Cursor::new(Vec::new());
-    image::ImageFormat::from_path(path)
-        .and_then(|format| {
-            image::write_buffer_with_format(
-                &mut bytes,
-                rgba,
-                width,
-                height,
-                image::ColorType::Rgba8,
-                format,
-            )
-        })
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    write_capture(roots, path, bytes.get_ref())
-}
-
-/// Scripts may refresh their own output, but never replace a photo or sidecar in the library.
-fn write_capture(roots: &[Root], path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let error = |e: io::Error| format!("{}: {e}", path.display());
-    if path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("xmp") || ext.eq_ignore_ascii_case("acr"))
-    {
-        return Err(format!("{}: reserved for photo metadata", path.display()));
-    }
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if !meta.is_file() || meta.nlink() != 1 {
-                return Err(format!(
-                    "{}: expected a regular file with no other links",
-                    path.display()
-                ));
-            }
-            if path
-                .extension()
-                .and_then(crema_core::Format::from_extension)
-                .is_some()
-            {
-                let existing = path.canonicalize().map_err(error)?;
-                if roots.iter().any(|root| existing.starts_with(&root.path)) {
-                    return Err(format!(
-                        "{}: will not replace a library photo",
-                        path.display()
-                    ));
-                }
-            }
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(error(e)),
-    }
-    crema_io::write_atomically(path, bytes).map_err(error)
-}
-
 /// What a scan found, held back so that the app takes it in a few times a second. Each
 /// time costs it a pass over the whole library, however little is new.
 #[derive(Default)]
@@ -1004,65 +938,15 @@ fn heard(event: iced::Event, status: event::Status, id: window::Id) -> Option<Ev
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::path::Path;
+
     use crema_io::{ExportFormat, JpegQuality};
     use crema_library::{ActiveSource, ExportSettings};
 
     use super::*;
     use crate::relocator::Order;
     use crate::testing::TempDir;
-
-    #[test]
-    fn script_output_leaves_photos_sidecars_and_linked_files_alone() {
-        let dir = TempDir::new("capture-links");
-        let folder = dir.path().join("photos");
-        fs::create_dir(&folder).unwrap();
-        let roots = [Root {
-            path: folder.clone(),
-            subfolders: true,
-        }];
-        let photo = folder.join("source.PNG");
-        image::RgbImage::new(2, 2).save(&photo).unwrap();
-        let before = fs::read(&photo).unwrap();
-        let sidecar = photo.with_extension("XMP");
-        let alias = dir.path().join("alias");
-        std::os::unix::fs::symlink(&folder, &alias).unwrap();
-        let linked = dir.path().join("linked.txt");
-        std::os::unix::fs::symlink(&photo, &linked).unwrap();
-        for path in [
-            &photo,
-            &alias.join("source.PNG"),
-            &sidecar,
-            &folder,
-            &linked,
-        ] {
-            assert!(
-                write_capture(&roots, path, b"dump").is_err(),
-                "{}",
-                path.display()
-            );
-        }
-        let hard_link = dir.path().join("out.png");
-        fs::hard_link(&photo, &hard_link).unwrap();
-        assert!(save_rgba(&roots, &hard_link, 1, 1, &[255; 4]).is_err());
-        assert_eq!(fs::read(&photo).unwrap(), before);
-        assert_eq!(fs::read(&hard_link).unwrap(), before);
-        assert!(linked.is_symlink());
-        assert!(!sidecar.exists());
-    }
-
-    #[test]
-    fn a_failed_capture_preserves_the_last_complete_picture() {
-        let dir = TempDir::new("capture-replace");
-        let path = dir.path().join("out.png");
-        save_rgba(&[], &path, 1, 1, &[0; 4]).unwrap();
-        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
-        let pixels = [12, 34, 56, 255];
-        save_rgba(&[], &path, 1, 1, &pixels).unwrap();
-        for (w, h) in [(0, 0), (1, 2), (u32::MAX, u32::MAX)] {
-            assert!(save_rgba(&[], &path, w, h, &pixels).is_err());
-        }
-        assert_eq!(image::open(&path).unwrap().to_rgba8().into_raw(), pixels);
-    }
 
     fn dirs(dir: &TempDir) -> Dirs {
         Dirs {
