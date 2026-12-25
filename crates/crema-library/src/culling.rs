@@ -374,7 +374,8 @@ mod tests {
 
     #[test]
     fn a_photo_that_panics_the_decoder_counts_as_not_measured_and_the_pass_goes_on() {
-        let dir = std::env::temp_dir().join(format!("crema-cull-panic-{}", std::process::id()));
+        let work = crate::testing::TempDir::new("cull-panic");
+        let dir = work.path();
         let photos = dir.join("photos");
         std::fs::create_dir_all(&photos).unwrap();
         let paths: Vec<_> = (0..4).map(|i| photos.join(format!("{i}.jpg"))).collect();
@@ -390,7 +391,6 @@ mod tests {
         let end = culler
             .measure_by(look, &assets, 1, &AtomicBool::new(false), |_| {})
             .unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!((end.done, end.failed, end.total), (4, 1, 4));
     }
 }

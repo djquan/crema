@@ -2290,7 +2290,8 @@ mod tests {
         );
         drop(input);
 
-        let path = std::env::temp_dir().join(format!("crema-buffer-{}.jpg", std::process::id()));
+        let dir = crate::testing::TempDir::new("buffer");
+        let path = dir.path().join("buffer.jpg");
         RgbImage::from_pixel(8, 6, image::Rgb([30, 80, 140]))
             .save(&path)
             .unwrap();
@@ -2301,7 +2302,6 @@ mod tests {
         assert_eq!(input._permit.cost, jpeg.len * ENCODED_BYTES_PER_FILE_BYTE);
         let grown = BufferedInput::read(open_regular(&path).unwrap(), jpeg.len - 1, 2);
         assert!(matches!(grown, Err(e) if e.kind() == io::ErrorKind::FileTooLarge));
-        fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -2309,8 +2309,8 @@ mod tests {
         use std::sync::mpsc;
         use std::time::Duration;
 
-        let path =
-            std::env::temp_dir().join(format!("crema-preview-budget-{}.jpg", std::process::id()));
+        let dir = crate::testing::TempDir::new("preview-budget");
+        let path = dir.path().join("preview-budget.jpg");
         RgbImage::from_pixel(8, 6, image::Rgb([30, 80, 140]))
             .save(&path)
             .unwrap();
@@ -2332,7 +2332,6 @@ mod tests {
         assert_eq!(preview.image.dimensions(), (4, 3));
         assert_eq!(preview.orientation, Orientation::Normal);
         worker.join().unwrap();
-        fs::remove_file(path).unwrap();
     }
 
     /// A gigabyte of DNG whose first bytes hold a preview of 32 by 24 pixels.
@@ -2342,8 +2341,8 @@ mod tests {
         use std::time::Duration;
 
         let file = dng::with_preview(dng::Photometric::Bayer, 1);
-        let path =
-            std::env::temp_dir().join(format!("crema-huge-preview-{}.dng", std::process::id()));
+        let dir = crate::testing::TempDir::new("huge-preview");
+        let path = dir.path().join("huge-preview.dng");
         fs::write(&path, file).unwrap();
         let sparse = fs::OpenOptions::new().write(true).open(&path).unwrap();
         sparse.set_len(1 << 30).unwrap();
@@ -2357,7 +2356,6 @@ mod tests {
         let preview = rx.recv_timeout(Duration::from_secs(20));
         drop(held);
         worker.join().unwrap().unwrap();
-        fs::remove_file(path).unwrap();
         let preview = preview.expect("no wait").unwrap().expect("a preview");
         assert_eq!(preview.image.dimensions(), (32, 24));
         assert_eq!(preview.image.get_pixel(5, 5).0, [128; 3]);
@@ -2704,8 +2702,8 @@ mod tests {
     #[test]
     fn a_dngs_sensor_is_known_before_it_is_unpacked() {
         use dng::{Photometric, long, short};
-        let dir = std::env::temp_dir().join(format!("crema-io-sensor-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let work = crate::testing::TempDir::new("sensor");
+        let dir = work.path();
         let path = dir.join("x.dng");
         for (photometric, samples, pattern, kind) in [
             (Photometric::Bayer, 1, [2, 2], SensorKind::Bayer),
@@ -2732,7 +2730,6 @@ mod tests {
                 }
             );
         }
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The peaks measured over camera files, in bytes a sensor pixel.
@@ -3237,8 +3234,8 @@ mod tests {
 
     #[test]
     fn a_raw_with_an_embedded_icc_profile_reads() {
-        let dir = std::env::temp_dir().join(format!("crema-io-icc-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let work = crate::testing::TempDir::new("icc");
+        let dir = work.path();
         for name in RAWS {
             for len in [3144, 0x1_0000, 557_168, 3 << 20] {
                 let path = dir.join(name);
@@ -3250,7 +3247,6 @@ mod tests {
                 assert!(raw_decoder(&path, &source).is_ok(), "{name} {len}");
             }
         }
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -3337,13 +3333,13 @@ mod tests {
 
     #[test]
     fn a_raw_cut_short_says_so_without_decoding() {
-        let dir = std::env::temp_dir().join(format!("crema-io-cut-short-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let work = crate::testing::TempDir::new("cut-short");
+        let dir = work.path();
         for name in RAWS {
             assert_eq!(raw_cut_short(&fixture(name)), None, "{name}");
         }
         for name in RAWS {
-            let path = cut_short(name, 0.5, &dir);
+            let path = cut_short(name, 0.5, dir);
             assert_eq!(
                 raw_cut_short(&path),
                 Some("the file ends before its picture data does"),
@@ -3355,7 +3351,6 @@ mod tests {
             );
         }
         assert_eq!(raw_cut_short(&fixture("IMG_4002.JPG")), None);
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

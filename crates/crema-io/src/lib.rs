@@ -17,6 +17,10 @@ mod tiff;
 mod untrusted;
 pub mod xmp;
 
+#[cfg(test)]
+#[path = "../../../tests/temp_dir.rs"]
+mod testing;
+
 pub use decode::{
     DecodeError, Decoded, Extent, LensCorrection, Parts, Permit as ExportPermit, Preview, Region,
     cached_jpeg, cached_png, decode, decode_extent, decode_for_export, decode_lens,

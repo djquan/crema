@@ -304,7 +304,7 @@ mod tests {
     use std::fs;
 
     use super::*;
-    use crate::sightings::tests::Folder;
+    use crate::testing::TempDir as Folder;
 
     fn known(n: u8) -> Known {
         Known {

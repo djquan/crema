@@ -4,8 +4,6 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fs, io};
 
 use crema_io::FileStamp;
@@ -25,33 +23,11 @@ pub fn raw_fixture(name: &str) -> PathBuf {
     path
 }
 
-/// A fresh, canonical directory removed on drop.
-pub struct TempDir(PathBuf);
+#[path = "../../../../tests/temp_dir.rs"]
+mod temp_dir;
+pub use temp_dir::TempDir;
 
 impl TempDir {
-    pub fn new(label: &str) -> TempDir {
-        Self::new_in(&std::env::temp_dir(), label)
-    }
-
-    pub fn new_in(parent: &Path, label: &str) -> TempDir {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = parent.join(format!(
-            "crema-library-{label}-{}-{nanos}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&path).unwrap();
-        TempDir(fs::canonicalize(path).unwrap())
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.0
-    }
-
     /// Copies a `fixtures/raw/` file to `rel` inside the directory, creating parents.
     pub fn copy_fixture(&self, name: &str, rel: &str) -> PathBuf {
         let dest = self.0.join(rel);
@@ -65,12 +41,6 @@ impl TempDir {
         fs::create_dir_all(dest.parent().unwrap()).unwrap();
         fs::write(&dest, bytes).unwrap();
         dest
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 

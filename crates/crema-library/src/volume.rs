@@ -189,7 +189,7 @@ fn plain(field: &[u8]) -> OsString {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sightings::tests::Folder;
+    use crate::testing::TempDir as Folder;
 
     fn volume(mount: &str, id: Option<u8>) -> Volume {
         Volume {

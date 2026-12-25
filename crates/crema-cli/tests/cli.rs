@@ -1,35 +1,15 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crema_core::{Asset, EditParams, File, Flag, Rating, SidecarName};
 use crema_io::xmp::{self, SidecarChange};
 
-/// A fresh directory under the system temp dir, removed on drop. Never inside the library.
-struct TempDir(PathBuf);
+#[path = "../../../tests/temp_dir.rs"]
+mod temp_dir;
+use temp_dir::TempDir;
 
 impl TempDir {
-    fn new(label: &str) -> TempDir {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "crema-cli-{label}-{}-{nanos}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&path).unwrap();
-        TempDir(fs::canonicalize(path).unwrap())
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-
     /// Copies a `fixtures/raw/` file in, keeping its name.
     fn copy(&self, name: &str) -> PathBuf {
         self.copy_as(name, name)
@@ -56,12 +36,6 @@ impl TempDir {
             .collect();
         names.sort();
         names
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 

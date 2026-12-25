@@ -176,7 +176,7 @@ mod tests {
     use std::time::SystemTime;
 
     use super::*;
-    use crate::sightings::tests::Folder;
+    use crate::testing::TempDir as Folder;
 
     static GO: AtomicBool = AtomicBool::new(false);
     static STOP: AtomicBool = AtomicBool::new(true);

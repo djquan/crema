@@ -476,7 +476,7 @@ fn set_aside(path: &Path) -> io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sightings::tests::Folder;
+    use crate::testing::TempDir as Folder;
 
     #[test]
     fn reopening_a_complete_log_does_not_change_its_timestamp() {

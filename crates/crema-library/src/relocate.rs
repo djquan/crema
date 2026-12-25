@@ -893,7 +893,7 @@ mod tests {
 
     use super::*;
     use crate::keybook::Chosen;
-    use crate::sightings::tests::Folder;
+    use crate::testing::TempDir as Folder;
 
     /// Bytes that differ with `seed` all through, so no two photos agree at the ends.
     fn bytes(seed: u8, len: usize) -> Vec<u8> {
@@ -1191,10 +1191,9 @@ mod tests {
         if !shm.is_dir() {
             return;
         }
-        let base = shm.join(format!("crema-relocate-mounted-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(base.join("a")).unwrap();
-        let root = fs::canonicalize(&base).unwrap();
+        let base = Folder::new_in(shm, "relocate-mounted");
+        let root = base.path().to_owned();
+        fs::create_dir(root.join("a")).unwrap();
         let one = root.join("a/one.arw");
         fs::write(&one, bytes(1, LEN)).unwrap();
         let folder = Folder::new("relocate-mounted");
@@ -1215,7 +1214,6 @@ mod tests {
         );
         fs::rename(root.join("a"), root.join("b")).unwrap();
         let report = look(&mut book, &request, &no);
-        let _ = fs::remove_dir_all(&base);
         assert_eq!(repairs(&report), [(one, root.join("b/one.arw"))]);
     }
 

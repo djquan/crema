@@ -398,7 +398,8 @@ fn limits(subject: Subject) -> Thresholds {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sightings::tests::{Folder, sighting};
+    use crate::sightings::tests::sighting;
+    use crate::testing::TempDir as Folder;
     use crema_vision::Sighting;
 
     fn wanted() -> Recognition {

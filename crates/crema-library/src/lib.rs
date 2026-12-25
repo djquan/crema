@@ -24,6 +24,10 @@ mod thumb_files;
 mod thumbs;
 mod volume;
 
+#[cfg(test)]
+#[path = "../../../tests/temp_dir.rs"]
+mod testing;
+
 pub use border::{Border, BorderWidth, Srgb8, add_border};
 pub use config::{
     AfterExport, Config, ConfigError, ConfigLease, Dirs, ExportDefaults, ExportKind, Loaded,

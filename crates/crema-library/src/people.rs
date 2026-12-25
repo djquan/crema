@@ -308,7 +308,7 @@ impl People {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sightings::tests::Folder;
+    use crate::testing::TempDir as Folder;
 
     fn spot(photo: u8, x: f32) -> Spot {
         let photo = PhotoKey::try_from(format!("{photo:02x}").repeat(16)).unwrap();

@@ -217,30 +217,13 @@ impl fmt::Display for Report {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/temp_dir.rs"]
+mod temp_dir;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new() -> TempDir {
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let path =
-                std::env::temp_dir().join(format!("crema-cli-scan-{}-{nanos}", std::process::id()));
-            fs::create_dir_all(path.join("sub")).unwrap();
-            TempDir(path)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use temp_dir::TempDir;
 
     fn jpeg_with_xmp() -> Vec<u8> {
         let payload = b"http://ns.adobe.com/xap/1.0/\0<x:xmpmeta/>";
@@ -253,7 +236,8 @@ mod tests {
 
     #[test]
     fn counts_formats_sidecars_and_leftovers_recursively() {
-        let dir = TempDir::new();
+        let dir = TempDir::new("scan");
+        fs::create_dir(dir.path().join("sub")).unwrap();
         let files: &[(&str, &[u8])] = &[
             ("P1.ORF", b"IIRO\x08\0\0\0"),
             ("P1.JPG", &jpeg_with_xmp()),
@@ -274,10 +258,10 @@ mod tests {
             ("sub/D.xmp", b"<x:xmpmeta/>"),
         ];
         for (name, bytes) in files {
-            fs::write(dir.0.join(name), bytes).unwrap();
+            fs::write(dir.path().join(name), bytes).unwrap();
         }
 
-        let report = scan(&dir.0).unwrap();
+        let report = scan(dir.path()).unwrap();
         let row = |files, with_sidecar, with_embedded_xmp| FormatRow {
             files,
             with_sidecar,

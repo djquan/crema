@@ -764,7 +764,7 @@ fn look(kept: &Kept, assets: &[Asset]) -> Result<Verdict, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sightings::tests::Folder;
+    use crate::testing::TempDir as Folder;
     use std::fs;
 
     fn tagged(n: usize) -> Note {

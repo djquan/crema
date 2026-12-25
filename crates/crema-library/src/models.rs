@@ -455,6 +455,7 @@ mod tests {
     use std::thread;
 
     use super::*;
+    use crate::testing::TempDir as Folder;
 
     /// How the test server treats one request.
     #[derive(Clone, Copy)]
@@ -513,16 +514,7 @@ mod tests {
         let _ = stream.write_all(cut);
     }
 
-    struct Folder(PathBuf);
-
     impl Folder {
-        fn new(label: &str) -> Folder {
-            let name = format!("crema-models-{label}-{}", std::process::id());
-            let path = std::env::temp_dir().join(name);
-            let _ = fs::remove_dir_all(&path);
-            Folder(path)
-        }
-
         fn store(&self) -> ModelStore {
             ModelStore::new(self.0.join("models"))
         }
@@ -535,12 +527,6 @@ mod tests {
                 .collect();
             names.sort();
             names
-        }
-    }
-
-    impl Drop for Folder {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
         }
     }
 

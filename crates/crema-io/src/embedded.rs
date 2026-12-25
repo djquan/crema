@@ -307,8 +307,8 @@ mod tests {
             &[JPEG_XMP_SIGNATURE, b"<x:xmpmeta/>"].concat(),
         ));
         let tiff = tiff_with_tag(true, 1, b"<x:xmpmeta>packet</x:xmpmeta>");
-        let dir = std::env::temp_dir().join(format!("crema-io-cut-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let work = crate::testing::TempDir::new("cut");
+        let dir = work.path();
         for (name, bytes) in [("cut.jpg", &jpeg), ("cut.tif", &tiff)] {
             for len in 0..bytes.len() - 1 {
                 let path = dir.join(name);
@@ -320,7 +320,6 @@ mod tests {
                 );
             }
         }
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

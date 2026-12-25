@@ -349,12 +349,11 @@ mod tests {
     #[test]
     fn the_preview_of_a_raw_held_upright_is_measured_upright() {
         for kind in [dng::Photometric::Bayer, dng::Photometric::Linear] {
-            let path =
-                std::env::temp_dir().join(format!("crema-upright-{}.dng", std::process::id()));
+            let dir = crate::testing::TempDir::new("upright");
+            let path = dir.path().join("upright.dng");
             fs::write(&path, dng::with_preview(kind, 6)).unwrap();
             let asset = crema_core::group_into_assets(vec![path.clone()]).remove(0);
             let picture = camera_picture(&asset, 400).unwrap().unwrap();
-            fs::remove_file(path).unwrap();
             assert_eq!(picture.dimensions(), (24, 32));
         }
     }
