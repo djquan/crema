@@ -141,8 +141,10 @@ impl Log {
         let mut framed = vec![0; len + FRAME];
         self.file.seek(SeekFrom::Start(at))?;
         self.file.read_exact(&mut framed)?;
-        match next_record(&framed) {
-            Some((record, [])) => Ok(record.to_vec()),
+        match frame_parts(&framed) {
+            Some((record, sum)) if record.len() == len && checksum(record) == sum => {
+                Ok(record.to_vec())
+            }
             _ => Err(io::ErrorKind::InvalidData.into()),
         }
     }
@@ -254,7 +256,7 @@ fn checksum(record: &[u8]) -> [u8; 4] {
     [a, b, c, d]
 }
 
-fn next_record(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+fn frame_parts(bytes: &[u8]) -> Option<(&[u8], [u8; 4])> {
     let mut rest = Record(bytes);
     let len = u32::from_le_bytes(rest.take()?) as usize;
     if len > MOST_RECORD {
@@ -262,7 +264,7 @@ fn next_record(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     }
     let sum = rest.take()?;
     let record = rest.slice(len)?;
-    (checksum(record) == sum).then_some((record, rest.0))
+    Some((record, sum))
 }
 
 /// Bytes read from the front.
@@ -359,41 +361,91 @@ pub(crate) enum Piece<T> {
     Lost { torn: bool },
 }
 
-/// Hands every piece of the file to `read`, going on after what is damaged wherever a whole
-/// record that `parse` knows starts again. Returns whether nothing was lost.
+/// Return the open log only if it was read whole. Stream the healthy prefix once,
+/// retaining just the damaged tail for the search for later records.
 pub(crate) fn salvage<T>(
     path: &Path,
     magic: &[u8; NAME],
     max_bytes: u64,
+    tags: &[u8],
     parse: impl Fn(&[u8]) -> Option<T>,
     mut read: impl FnMut(Piece<T>),
-) -> io::Result<bool> {
-    let bytes = match crema_io::read_regular(path, max_bytes) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
-        read => read?,
-    };
-    if !bytes.starts_with(magic) {
-        return Ok(bytes.is_empty());
+) -> io::Result<Option<Log>> {
+    let mut file = crema_io::open_private(path)?;
+    let stamp = crema_io::FileStamp::of_file(&file)?;
+    if stamp.size > max_bytes {
+        return Ok(None);
     }
-    let record_at = |at: usize| {
-        let (record, _) = next_record(&bytes[at..])?;
-        Some((parse(record)?, record.len()))
-    };
-    let mut whole = true;
-    let mut at = NAME;
-    while at < bytes.len() {
-        if let Some((record, len)) = record_at(at) {
-            read(Piece::Record(record, at as u64, len));
-            at += len + FRAME;
+    if stamp.size == 0 {
+        let mut log = Log { file, end: 0 };
+        log.write(magic)?;
+        return Ok(Some(log));
+    }
+    let mut at = Log::START;
+    let end = read_since(&mut file, magic, 0..stamp.size, |record| {
+        read(Piece::Record(parse(record)?, at, record.len()));
+        at += Log::taken(record.len());
+        Some(())
+    })?;
+    if end != 0 && end < stamp.size {
+        let size = usize::try_from(stamp.size - end).map_err(|_| io::ErrorKind::FileTooLarge)?;
+        let mut tail = vec![0; size];
+        file.seek(SeekFrom::Start(end))?;
+        file.read_exact(&mut tail)?;
+        salvage_tail(&tail, end, tags, parse, read);
+    }
+    if crema_io::FileStamp::read(path)? != stamp {
+        return Err(io::Error::other("the recovery log changed while reading"));
+    }
+    Ok((end == stamp.size).then_some(Log { file, end }))
+}
+
+/// At least the first record is damaged. A gap could contain a settlement, so it
+/// must be reported before any later edits.
+fn salvage_tail<T>(
+    bytes: &[u8],
+    offset: u64,
+    tags: &[u8],
+    parse: impl Fn(&[u8]) -> Option<T>,
+    mut read: impl FnMut(Piece<T>),
+) {
+    // Many overlapping lengths in damaged data can otherwise make recovery quadratic.
+    // If the search runs out of work, the original is still kept in full.
+    let mut budget = bytes.len().saturating_mul(8);
+    let mut at = 0;
+    let mut search = 1;
+    while search < bytes.len().saturating_sub(FRAME) {
+        let start = search;
+        search += 1;
+        if !tags.contains(&bytes[start + FRAME]) {
             continue;
         }
-        whole = false;
-        let next = (at + 1..bytes.len()).find(|&at| record_at(at).is_some());
-        let torn = next.is_none() && !holds_a_frame(&bytes[at..]);
-        read(Piece::Lost { torn });
-        at = next.unwrap_or(bytes.len());
+        let Some((record, sum)) = frame_parts(&bytes[start..]) else {
+            continue;
+        };
+        if record.len() > budget {
+            read(Piece::Lost { torn: false });
+            return;
+        }
+        budget -= record.len();
+        if checksum(record) != sum {
+            continue;
+        }
+        let Some(value) = parse(record) else {
+            continue;
+        };
+        if start > at {
+            read(Piece::Lost { torn: false });
+        }
+        read(Piece::Record(value, offset + start as u64, record.len()));
+        at = start + FRAME + record.len();
+        search = at;
     }
-    Ok(whole)
+    if at < bytes.len() {
+        read(Piece::Lost {
+            torn: !holds_a_frame(&bytes[at..]),
+        });
+    }
 }
 
 /// Whether there is as much of `bytes` as its first record says it takes.

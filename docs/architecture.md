@@ -122,6 +122,8 @@ The file grows with every change and is written anew when it has doubled, and at
 
 A journal that cannot be read in full, or holds something this version does not know, stays under another name, and the person is told where. What can be read of it counts. A lost record may have settled any change before it, so those are only offered. The exception is a last record that was cut short, as a crash leaves it: nothing had been called recorded that depends on it.
 
+Crema reads a healthy journal in one buffered pass. After the first damaged record, it searches the remaining bytes for later edits. Overlapping record lengths can make the same bytes appear in many candidate records. If checking them would process more than eight times the size of the damaged tail, recovery stops there and treats the gap as a possible settlement. The backup still holds the entire journal.
+
 ## Why albums live in settings
 
 Albums describe a collection across photos, so they live in `config.toml` rather than in each photo's sidecar. `crema-library/src/organization.rs` defines `ActiveSource`, stable `AlbumId`s, and the two `AlbumKind` variants. Manual membership is a set of canonical file paths. Smart albums store `SmartRules`, which reuse the core query predicates with all rules required to match.

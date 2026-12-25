@@ -3,7 +3,7 @@
 //! left the next time the journal is opened never reached its sidecar.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::{self, File, TryLockError};
+use std::fs::{File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -588,28 +588,27 @@ fn outdate(log: &mut Log, place: Place, newer: &Kept) -> io::Result<()> {
 /// could not be read.
 fn read(path: &Path) -> io::Result<(BTreeMap<u64, Kept>, Places, Option<Log>)> {
     let (mut live, mut places) = (BTreeMap::new(), Places::new());
-    if fs::metadata(path).is_ok_and(|meta| meta.len() > MOST_BYTES) {
-        return Ok((live, places, None));
-    }
-    let whole = salvage(path, MAGIC, MOST_BYTES, Entry::of, |piece| match piece {
-        Piece::Record(Entry::Keep(kept), at, len) => {
-            places.entry(kept.id).or_default().push(Place { at, len });
-            live.insert(kept.id, *kept);
-        }
-        Piece::Record(Entry::Done(id), ..) => {
-            live.remove(&id);
-        }
-        Piece::Record(Entry::Void, ..) | Piece::Lost { torn: true } => {}
-        // It may have settled any of them.
-        Piece::Lost { torn: false } => {
-            live.values_mut().for_each(|kept| kept.overtaken = true);
-        }
-    })?;
-    let log = if whole {
-        Some(Log::open(path, MAGIC, |_| Some(()))?)
-    } else {
-        None
-    };
+    let log = salvage(
+        path,
+        MAGIC,
+        MOST_BYTES,
+        &[KEEP, DONE, VOID],
+        Entry::of,
+        |piece| match piece {
+            Piece::Record(Entry::Keep(kept), at, len) => {
+                places.entry(kept.id).or_default().push(Place { at, len });
+                live.insert(kept.id, *kept);
+            }
+            Piece::Record(Entry::Done(id), ..) => {
+                live.remove(&id);
+            }
+            Piece::Record(Entry::Void, ..) | Piece::Lost { torn: true } => {}
+            // It may have settled any of them.
+            Piece::Lost { torn: false } => {
+                live.values_mut().for_each(|kept| kept.overtaken = true);
+            }
+        },
+    )?;
     Ok((live, places, log))
 }
 
@@ -766,6 +765,7 @@ fn look(kept: &Kept, assets: &[Asset]) -> Result<Verdict, String> {
 mod tests {
     use super::*;
     use crate::sightings::tests::Folder;
+    use std::fs;
 
     fn tagged(n: usize) -> Note {
         let mut change = SidecarChange::default();

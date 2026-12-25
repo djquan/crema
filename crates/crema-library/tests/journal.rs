@@ -358,6 +358,39 @@ fn damage_never_brings_a_settled_value_back_over_a_newer_one_unasked() {
 }
 
 #[test]
+fn a_gap_after_many_records_keeps_later_edits_and_the_exact_damaged_file() {
+    let dir = TempDir::new("journal-gap-after-buffer");
+    let mut journal = Session::open(&dir);
+    let a = Path::new("/p/first.jpg");
+    let b = Path::new("/p/last.jpg");
+    for n in 0..500_u16 {
+        journal
+            .note(vec![keep(a, rate(0), rate(1 + (n % 5) as u8))])
+            .unwrap();
+    }
+    let gap = fs::metadata(log(&dir)).unwrap().len() as usize;
+    assert!(gap > 64 << 10);
+    journal.note(vec![keep(b, rate(0), rate(3))]).unwrap();
+    drop(journal);
+    let mut bytes = fs::read(log(&dir)).unwrap();
+    bytes.splice(gap..gap, vec![0; 128 << 10]);
+    fs::write(log(&dir), &bytes).unwrap();
+    let mut opened = Journal::open(dir.path()).unwrap();
+    assert_eq!(opened.found.len(), 2);
+    assert_eq!(opened.found[0].photo, a);
+    assert!(opened.found[0].overtaken);
+    assert_eq!(opened.found[1].photo, b);
+    assert!(!opened.found[1].overtaken);
+    assert_eq!(opened.found[1].change, rate(3));
+    assert_eq!(fs::read(aside(&mut opened).unwrap()).unwrap(), bytes);
+    drop(opened);
+    assert_eq!(
+        left(&dir),
+        [(a.to_owned(), rate(5)), (b.to_owned(), rate(3))]
+    );
+}
+
+#[test]
 fn a_record_of_a_newer_version_leaves_those_after_it_readable() {
     let (dir, photos) = (
         TempDir::new("journal-mixed"),
