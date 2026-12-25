@@ -266,11 +266,7 @@ impl KeyBook {
     pub fn choose(&mut self, chosen: &[Chosen]) -> io::Result<()> {
         let albums: BTreeSet<AlbumId> = self.known.keys().map(|member| member.album).collect();
         for Chosen { member, seen } in chosen {
-            let seen = seen.map(|seen| State {
-                stamp: Stamp::new(seen.size, Some(seen.modified)),
-                inode: seen.inode,
-                changed: seen.changed,
-            });
+            let seen = seen.map(State::from);
             let there = State::of(&member.path).ok();
             let is_there = there.is_some_and(|there| seen.is_none_or(|seen| seen == there));
             let meant = if is_there {

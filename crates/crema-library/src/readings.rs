@@ -2,11 +2,13 @@
 //! made again, does not read them again.
 
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+
+use crema_io::{FileStamp, open_regular};
 
 use crate::keybook::Fingerprint;
 use crate::sightings::{PhotoKey, Stamp};
@@ -43,8 +45,18 @@ impl State {
     }
 }
 
+impl From<FileStamp> for State {
+    fn from(file: FileStamp) -> Self {
+        Self {
+            stamp: Stamp::new(file.size, Some(file.modified)),
+            changed: file.changed,
+            inode: file.inode,
+        }
+    }
+}
+
 struct Reading {
-    state: State,
+    file: FileStamp,
     key: PhotoKey,
     full: Option<[u8; 32]>,
 }
@@ -52,7 +64,7 @@ struct Reading {
 /// A file read in part.
 struct Underway {
     path: PathBuf,
-    state: State,
+    file: FileStamp,
     hasher: blake3::Hasher,
     at: u64,
 }
@@ -74,12 +86,12 @@ impl Readings {
 
     /// The state in which the file was read, unless it changed since.
     pub(crate) fn state(&self, path: &Path) -> Option<State> {
-        self.known(path).map(|reading| reading.state)
+        self.known(path).map(|reading| reading.file.into())
     }
 
     fn known(&self, path: &Path) -> Option<&Reading> {
         let reading = self.done.get(path)?;
-        (State::of(path).ok()? == reading.state).then_some(reading)
+        (FileStamp::read(path).ok()? == reading.file).then_some(reading)
     }
 
     pub(crate) fn key(&mut self, path: &Path) -> io::Result<PhotoKey> {
@@ -87,12 +99,15 @@ impl Readings {
             return Ok(reading.key);
         }
         self.keyed += 1;
-        let state = State::of(path)?;
-        let key = PhotoKey::of(path)?;
-        unchanged(path, state)?;
-        let full = None;
-        self.done
-            .insert(path.to_path_buf(), Reading { state, key, full });
+        let (key, file) = PhotoKey::stamped(path)?;
+        self.done.insert(
+            path.to_path_buf(),
+            Reading {
+                file,
+                key,
+                full: None,
+            },
+        );
         Ok(key)
     }
 
@@ -104,49 +119,52 @@ impl Readings {
         cancel: &AtomicBool,
     ) -> io::Result<Option<Fingerprint>> {
         let key = self.key(path)?;
-        if let Some(full) = self.done[path].full {
+        let reading = self.done.get_mut(path).expect("key recorded the photo");
+        if let Some(full) = reading.full {
             return Ok(Some(Fingerprint { key, full }));
         }
-        let state = State::of(path)?;
+        let stamp = reading.file;
+        let mut file = open_regular(path)?;
+        if FileStamp::of_file(&file)? != stamp {
+            return Err(io::Error::other("photo changed before reading"));
+        }
         let mut underway = self
             .underway
             .take()
-            .filter(|underway| underway.path == path && underway.state == state)
+            .filter(|underway| underway.path == path && underway.file == stamp)
             .unwrap_or_else(|| {
                 self.hashed += 1;
                 Underway {
                     path: path.to_path_buf(),
-                    state,
+                    file: stamp,
                     hasher: blake3::Hasher::new(),
                     at: 0,
                 }
             });
-        let mut file = File::open(path)?;
         file.seek(SeekFrom::Start(underway.at))?;
-        let mut block = vec![0; READ_BLOCK];
+        let mut block = vec![0; stamp.size.min(READ_BLOCK as u64) as usize];
         loop {
             if cancel.load(Ordering::Relaxed) {
                 self.underway = Some(underway);
                 return Ok(None);
             }
-            let read = file.read(&mut block)?;
-            if read == 0 {
+            if underway.at == stamp.size {
                 break;
             }
-            underway.hasher.update(&block[..read]);
-            underway.at += read as u64;
+            let len = (stamp.size - underway.at).min(READ_BLOCK as u64) as usize;
+            file.read_exact(&mut block[..len])?;
+            underway.hasher.update(&block[..len]);
+            underway.at += len as u64;
         }
-        unchanged(path, state)?;
+        unchanged(path, stamp)?;
         let full = *underway.hasher.finalize().as_bytes();
-        let full = Some(full);
-        self.done
-            .insert(path.to_path_buf(), Reading { state, key, full });
-        Ok(full.map(|full| Fingerprint { key, full }))
+        reading.full = Some(full);
+        Ok(Some(Fingerprint { key, full }))
     }
 }
 
-fn unchanged(path: &Path, state: State) -> io::Result<()> {
-    if State::of(path)? == state {
+fn unchanged(path: &Path, stamp: FileStamp) -> io::Result<()> {
+    if FileStamp::read(path)? == stamp {
         return Ok(());
     }
     Err(io::Error::other("it changed while it was read"))
@@ -154,6 +172,7 @@ fn unchanged(path: &Path, state: State) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
     use std::time::SystemTime;
 
     use super::*;
@@ -250,10 +269,42 @@ mod tests {
     }
 
     #[test]
+    fn a_replaced_photo_never_gets_the_other_files_fingerprint() {
+        use std::os::unix::fs::symlink;
+        let folder = Folder::new("readings-replaced");
+        let files =
+            [1, 2].map(|value| folder.photo(&format!("{value}.dng"), &vec![value; 192 << 10]));
+        let fingerprints = files.each_ref().map(|file| Fingerprint {
+            key: PhotoKey::of(file).unwrap(),
+            full: *blake3::hash(&fs::read(file).unwrap()).as_bytes(),
+        });
+        let photo = folder.0.join("selection.dng");
+        let replacement = folder.0.join("switch");
+        symlink(&files[0], &photo).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for i in 0..500 {
+                    symlink(&files[i % 2], &replacement).unwrap();
+                    fs::rename(&replacement, &photo).unwrap();
+                }
+            });
+            for _ in 0..200 {
+                if let Ok(Some(read)) = Readings::default().whole(&photo, &GO) {
+                    assert!(fingerprints.contains(&read), "mixed two photos: {read:?}");
+                }
+            }
+        });
+        assert_eq!(
+            Readings::default().whole(&photo, &GO).unwrap(),
+            Some(fingerprints[1])
+        );
+    }
+
+    #[test]
     fn a_file_that_changed_while_it_was_read_was_not_read() {
         let folder = Folder::new("readings-during");
         let path = folder.photo("a.dng", &[1; 9000]);
-        let state = State::of(&path).unwrap();
+        let state = FileStamp::read(&path).unwrap();
         assert!(unchanged(&path, state).is_ok());
         fs::write(&path, [2; 9001]).unwrap();
         assert!(unchanged(&path, state).is_err());

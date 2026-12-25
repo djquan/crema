@@ -8,9 +8,9 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -35,13 +35,30 @@ impl PhotoKey {
     }
 
     pub fn of(path: &Path) -> io::Result<PhotoKey> {
-        let mut file = open_regular(path)?;
-        let len = file.metadata()?.len();
+        Self::stamped(path).map(|(key, _)| key)
+    }
+
+    pub(crate) fn stamped(path: &Path) -> io::Result<(PhotoKey, FileStamp)> {
+        let file = open_regular(path)?;
+        let stamp = FileStamp::of_file(&file)?;
+        Ok((Self::read(path, &file, stamp)?, stamp))
+    }
+
+    fn read(path: &Path, file: &fs::File, stamp: FileStamp) -> io::Result<PhotoKey> {
+        let len = stamp.size;
+        let mut block = vec![0; len.min(Self::BLOCK) as usize];
+        file.read_exact_at(&mut block, 0)?;
         let mut hasher = blake3::Hasher::new();
         hasher.update(&len.to_le_bytes());
-        io::copy(&mut (&mut file).take(Self::BLOCK), &mut hasher)?;
-        file.seek(SeekFrom::Start(len.saturating_sub(Self::BLOCK)))?;
-        io::copy(&mut file.take(Self::BLOCK), &mut hasher)?;
+        hasher.update(&block);
+        // Existing keys include both blocks even when they overlap completely.
+        if len > Self::BLOCK {
+            file.read_exact_at(&mut block, len - Self::BLOCK)?;
+        }
+        hasher.update(&block);
+        if FileStamp::read(path)? != stamp {
+            return Err(io::Error::other("photo changed while reading"));
+        }
         let mut key = [0; 16];
         key.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
         Ok(PhotoKey(key))
@@ -324,17 +341,15 @@ impl PhotoKeys {
     /// The photo `path` holds now.
     pub fn key(&mut self, path: &Path) -> io::Result<PhotoKey> {
         self.invalidate(path);
-        let file = FileStamp::opened(path)?;
+        let opened = open_regular(path)?;
+        let file = FileStamp::of_file(&opened)?;
         if let Some(entry) = self.paths.get_mut(path)
             && entry.file == Some(file)
         {
             entry.checked = true;
             return Ok(entry.key);
         }
-        let key = PhotoKey::of(path)?;
-        if FileStamp::read(path)? != file {
-            return Err(io::Error::other("photo changed while reading"));
-        }
+        let key = PhotoKey::read(path, &opened, file)?;
         let stamp = Stamp::new(file.size, Some(file.modified));
         let mut record = Vec::new();
         record.extend(stamp.len.to_le_bytes());
@@ -587,6 +602,34 @@ pub(crate) mod tests {
             let sightings = Sightings::open(&folder.0, Subject::Pets).unwrap();
             assert_eq!(sightings.iter().count(), 0);
             assert_eq!(fs::read(&path).unwrap(), MAGIC);
+        }
+    }
+
+    #[test]
+    fn photo_keys_keep_both_ends_even_when_the_sampled_blocks_overlap() {
+        let folder = Folder::new("sample-edges");
+        let block = 64 * 1024;
+        for len in [
+            0,
+            1,
+            block - 1,
+            block,
+            block + 1,
+            2 * block - 1,
+            2 * block,
+            3 * block,
+        ] {
+            let bytes: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let path = folder.photo("edge.jpg", &bytes);
+            let mut hash = blake3::Hasher::new();
+            hash.update(&(len as u64).to_le_bytes());
+            hash.update(&bytes[..len.min(block)]);
+            hash.update(&bytes[len.saturating_sub(block)..]);
+            assert_eq!(
+                PhotoKey::of(&path).unwrap().bytes(),
+                hash.finalize().as_bytes()[..16],
+                "{len}"
+            );
         }
     }
 

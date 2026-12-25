@@ -23,7 +23,12 @@ impl FileStamp {
 
     /// Check the file behind the name before acting on a scanned photo.
     pub fn opened(photo: &Path) -> io::Result<FileStamp> {
-        Self::from_metadata(crate::open_regular(photo)?.metadata()?)
+        Self::of_file(&crate::open_regular(photo)?)
+    }
+
+    /// The file behind an already open handle, even if another file took its name.
+    pub fn of_file(file: &fs::File) -> io::Result<FileStamp> {
+        Self::from_metadata(file.metadata()?)
     }
 
     /// A rename can change the status time. Use only with evidence of a move.
