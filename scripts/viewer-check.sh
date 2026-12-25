@@ -8,37 +8,37 @@
 # usage: scripts/viewer-check.sh [screenshot-dir]
 set -euo pipefail
 
+unset CDPATH
 root=$(cd "$(dirname "$0")/.." && pwd)
 
-# An app nobody touches for about 25 s gets App Nap, which drops it to 60 fps and below.
-if command -v defaults >/dev/null; then
-    defaults write crema-app NSAppSleepDisabled -bool YES
-fi
 cargo build --quiet --release -p crema-app --manifest-path "$root/Cargo.toml"
 app="$root/target/release/crema-app"
 
-work=$(mktemp -d "${TMPDIR:-/tmp}/crema-viewer-check.XXXXXX")
-trap 'rm -rf "$work"; defaults delete crema-app NSAppSleepDisabled 2>/dev/null || true' EXIT
-shots=${1:-$work}
-photos="$work/photos"
-mkdir -p "$photos" "$work/config" "$work/cache" "$shots"
+source "$root/scripts/check-workdir.sh"
+check_workspace viewer "${1:-}"
+
+# App Nap throttles a long unattended run. Leave any existing preference alone.
+if [[ $(uname -s) == Darwin ]] && ! defaults read crema-app NSAppSleepDisabled >/dev/null 2>&1; then
+    defaults write crema-app NSAppSleepDisabled -bool YES
+    trap 'defaults delete crema-app NSAppSleepDisabled 2>/dev/null || true; rm -rf -- "$work"' EXIT
+fi
 cp "$root/fixtures/raw/DSC00294.ARW" "$root/fixtures/raw/DSC00294.xmp" "$photos/"
 original=$(shasum -a 256 "$photos/DSC00294.ARW")
 
 fail() { echo "viewer-check: FAIL: $*" >&2; exit 1; }
 
 CREMA_CONFIG_DIR="$work/config" CREMA_CACHE_DIR="$work/cache" CREMA_DATA_DIR="$work/data" CREMA_WINDOW=1280x860 \
-    CREMA_SCREENSHOT="$shots/viewer-check.png" CREMA_SCRIPT="
-        wait-scan key:Home wait-thumbs thumb:$work/before.png
+    CREMA_SCREENSHOT="shots/viewer-check.png" CREMA_SCRIPT="
+        wait-scan key:Home wait-thumbs thumb:shots/viewer-check-thumb-before.png
         open wait-render
         drag:tone.exposure=0..2/120
         drag:wb.temperature=4000..9000/120
         drag:detail.clarity=0..0.8/120
         zoom:100 wait-render drag:tone.exposure=2..0/120
         zoom:fit wait-render edit:tone.exposure=0 wait-render
-        key:Escape wait-writes wait-thumbs thumb:$work/edited.png
+        key:Escape wait-writes wait-thumbs thumb:edited.png
         open wait-render edit:tone.exposure=1.5 wait-render
-        key:Escape wait-writes wait-thumbs thumb:$work/brighter.png" \
+        key:Escape wait-writes wait-thumbs thumb:shots/viewer-check-thumb-after.png" \
     "$app" "$photos" 2>&1 | tee "$work/log"
 
 drags=$(grep -c '^crema: drag ' "$work/log" || true)
@@ -50,15 +50,13 @@ done
 echo "drags: every one held 30 fps or more"
 
 mean() { grep -F "thumb $1:" "$work/log" | sed -E 's/.*mean ([0-9.]+).*/\1/'; }
-before=$(mean "$work/before.png") edited=$(mean "$work/edited.png")
-brighter=$(mean "$work/brighter.png")
+before=$(mean "shots/viewer-check-thumb-before.png") edited=$(mean "edited.png")
+brighter=$(mean "shots/viewer-check-thumb-after.png")
 [ -n "$before" ] && [ -n "$edited" ] && [ -n "$brighter" ] || fail "no thumbnail readings"
-cmp -s "$work/before.png" "$work/edited.png" && fail "editing did not change the thumbnail"
-cmp -s "$work/edited.png" "$work/brighter.png" && fail "+1.5 EV did not change the thumbnail"
+cmp -s "shots/viewer-check-thumb-before.png" "edited.png" && fail "editing did not change the thumbnail"
+cmp -s "edited.png" "shots/viewer-check-thumb-after.png" && fail "+1.5 EV did not change the thumbnail"
 awk -v a="$brighter" -v b="$edited" 'BEGIN { exit !(a > b + 10) }' ||
     fail "the +1.5 EV thumbnail is not brighter: mean $edited -> $brighter"
-cp "$work/before.png" "$shots/viewer-check-thumb-before.png"
-cp "$work/brighter.png" "$shots/viewer-check-thumb-after.png"
 echo "thumbnail: mean $before unedited, $edited edited at 0 EV, $brighter at +1.5 EV"
 
 pair="$work/pair"
@@ -66,11 +64,11 @@ mkdir -p "$pair"
 cp "$root/fixtures/raw/DSC00294.ARW" "$pair/DSC00294.ARW"
 cp "$root/fixtures/raw/DSC00294.ARW" "$pair/DSC00295.ARW"
 CREMA_CONFIG_DIR="$work/config" CREMA_CACHE_DIR="$work/cache" CREMA_DATA_DIR="$work/data" CREMA_WINDOW=1280x860 \
-    CREMA_SCREENSHOT="$shots/viewer-check-compare.png" CREMA_SCRIPT="
+    CREMA_SCREENSHOT="shots/viewer-check-compare.png" CREMA_SCRIPT="
         wait-scan key:Home wait-thumbs open wait-render key:c wait-render
         crop:3:2 crop-drag:br=-1800:-1200/120 crop-drag:move=600:300/120
         crop-drag:tl=400:300/120 crop-drag:rotate=5/120 wait-render
-        shot:$shots/viewer-check-crop.png key:Enter wait-render key:Escape
+        shot:shots/viewer-check-crop.png key:Enter wait-render key:Escape
         key:Home key:shift+Right key:k wait-render zoom:100 toggle:sync wait-render
         pan:right=-400:-250/120 pan:left=300:200/120" \
     "$app" "$pair" 2>&1 | tee "$work/log2"

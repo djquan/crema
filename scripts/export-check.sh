@@ -10,17 +10,16 @@
 # usage: scripts/export-check.sh [screenshot-dir]
 set -euo pipefail
 
+unset CDPATH
 root=$(cd "$(dirname "$0")/.." && pwd)
 command -v exiftool >/dev/null || { echo "export-check: needs exiftool" >&2; exit 2; }
 cargo build --quiet --release -p crema-app -p crema-cli --manifest-path "$root/Cargo.toml"
 app="$root/target/release/crema-app"
 cli="$root/target/release/crema"
 
-work=$(mktemp -d "${TMPDIR:-/tmp}/crema-export-check.XXXXXX")
-trap 'rm -rf "$work"' EXIT
-shots=${1:-$work}
-photos="$work/photos" out="$work/out"
-mkdir -p "$photos" "$work/config" "$work/cache" "$shots"
+source "$root/scripts/check-workdir.sh"
+check_workspace export "${1:-}"
+out="$work/out"
 cp "$root/fixtures/raw/DSC00294.ARW" "$root/fixtures/raw/DSC00294.xmp" "$photos/"
 original=$(shasum -a 256 "$photos/DSC00294.ARW")
 
@@ -28,23 +27,25 @@ fail() { echo "export-check: FAIL: $*" >&2; exit 1; }
 copyright="©2026-Crema-Check"
 exif_copyright="(C)2026-Crema-Check"
 
-CREMA_CONFIG_DIR="$work/config" CREMA_CACHE_DIR="$work/cache" CREMA_DATA_DIR="$work/data" CREMA_WINDOW=1280x860 \
-    CREMA_SCREENSHOT="$shots/export-check.png" CREMA_SCRIPT="
+# Keep the display connection when ~/out resolves inside the test directory.
+XAUTHORITY="${XAUTHORITY:-${HOME:-}/.Xauthority}" HOME="$work" \
+    CREMA_CONFIG_DIR="$work/config" CREMA_CACHE_DIR="$work/cache" CREMA_DATA_DIR="$work/data" CREMA_WINDOW=1280x860 \
+    CREMA_SCREENSHOT="shots/export-check.png" CREMA_SCRIPT="
         wait-scan key:Home key:4 open wait-render
         edit:tone.exposure=0.7 edit:wb.temperature=6200 edit:enhance.contrast=0.25
         edit:detail.clarity=0.3 edit:crop.straighten=3 edit:vignette.amount=-0.4
         wait-render wait-writes
-        export:open export:folder=$out export:format=jpeg export:quality=90
+        export:open export:folder=~/out export:format=jpeg export:quality=90
         export:size=none export:metadata=strip export:name={name} export:after=none
-        shot:$shots/export-sheet.png
-        export:start wait-export shot:$shots/export-finished.png key:Escape
+        shot:shots/export-sheet.png
+        export:start wait-export shot:shots/export-finished.png key:Escape
         export:open export:metadata=keep export:name={name}-{rating}stars
         export:start wait-export key:Escape
         export:open export:metadata=strip export:name={name} export:start wait-export
         key:Escape
         export:open export:format=png export:size=1600 export:border=2.5
         export:border-color=#336699 export:dpi=150 export:copyright=$copyright
-        export:name={name}-framed shot:$shots/export-sheet-framed.png
+        export:name={name}-framed shot:shots/export-sheet-framed.png
         export:start wait-export key:Escape
         export:open export:format=tiff export:size=1200 export:border=10
         export:border-color=white export:dpi=240 export:start wait-export key:Escape
@@ -52,7 +53,7 @@ CREMA_CONFIG_DIR="$work/config" CREMA_CACHE_DIR="$work/cache" CREMA_DATA_DIR="$w
         export:border-color=black export:dpi=72 export:start wait-export key:Escape
         export:open export:metadata=keep export:border=none export:size=1024
         export:name={name}-kept export:start wait-export
-        key:Escape key:shift+? shot:$shots/help-overlay.png key:Escape" \
+        key:Escape key:shift+? shot:shots/help-overlay.png key:Escape" \
     "$app" "$photos" 2>&1 | tee "$work/log"
 
 grep -q 'crema:Edits' "$photos/DSC00294.xmp" || fail "the edits were not saved to the sidecar"

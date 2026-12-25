@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 if [ "$#" -gt 0 ]; then
     artifacts=$1
-    mkdir "$artifacts"
+    mkdir -m 700 -- "$artifacts"
 else
     artifacts=$(mktemp -d "${TMPDIR:-/tmp}/crema-readiness.XXXXXX")
 fi

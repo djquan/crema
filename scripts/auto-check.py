@@ -13,11 +13,11 @@ import tempfile
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def run(args, log, env=None, timeout=300):
+def run(args, log, env=None, timeout=300, cwd=ROOT):
     with log.open("w") as stream:
         subprocess.run(
             [str(arg) for arg in args],
-            cwd=ROOT,
+            cwd=cwd,
             env=env,
             stdout=stream,
             stderr=subprocess.STDOUT,
@@ -27,7 +27,11 @@ def run(args, log, env=None, timeout=300):
 
 
 def digest(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    checksum = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(256 * 1024), b""):
+            checksum.update(chunk)
+    return checksum.hexdigest()
 
 
 def check_case(name, work):
@@ -54,7 +58,9 @@ def check_case(name, work):
         case / "baseline.log",
     )
     env = os.environ.copy()
+    env.setdefault("XAUTHORITY", str(Path.home() / ".Xauthority"))
     env.update(
+        HOME=str(case),
         CREMA_CONFIG_DIR=str(case / "config"),
         CREMA_CACHE_DIR=str(case / "cache"),
         CREMA_DATA_DIR=str(case / "data"),
@@ -62,20 +68,20 @@ def check_case(name, work):
         CREMA_SCREENSHOT=str(case / "auto.png"),
     )
     export = (
-        f"export:open export:folder={case}/exports export:format=png "
+        "export:open export:folder=~/exports export:format=png "
         "export:size=512 export:metadata=strip export:after=none "
     )
     env["CREMA_SCRIPT"] = (
-        f"wait-scan key:Home wait-thumbs thumb:{case}/thumb-before.png open wait-render "
-        f"shot:{case}/before.png auto wait-auto wait-writes "
-        f"shot:{case}/adjusted.png {export}export:name=adjusted export:start wait-export "
-        f"key:Escape key:cmd+z wait-render wait-writes "
+        "wait-scan key:Home wait-thumbs thumb:thumb-before.png open wait-render "
+        "shot:before.png auto wait-auto wait-writes "
+        f"shot:adjusted.png {export}export:name=adjusted export:start wait-export "
+        "key:Escape key:cmd+z wait-render wait-writes "
         f"{export}export:name=undo export:start wait-export key:Escape "
-        f"key:shift+cmd+z wait-render wait-writes "
+        "key:shift+cmd+z wait-render wait-writes "
         f"{export}export:name=redo export:start wait-export key:Escape "
-        f"key:Escape wait-thumbs thumb:{case}/thumb-auto.png open wait-render"
+        "key:Escape wait-thumbs thumb:thumb-auto.png open wait-render"
     )
-    run([app, photos], case / "window.log", env)
+    run([app, photos], case / "window.log", env, cwd=case)
     run(
         [cli, "render", photo, "--out", case / "saved.png", "--long-edge", "512"],
         case / "saved.log",
@@ -95,7 +101,7 @@ def check_case(name, work):
     saved_sidecar = sidecar.read_bytes()
     env["CREMA_SCREENSHOT"] = str(case / "reopened.png")
     env["CREMA_SCRIPT"] = "wait-scan key:Home wait-thumbs open wait-render auto wait-auto wait-writes"
-    run([app, photos], case / "reopen.log", env)
+    run([app, photos], case / "reopen.log", env, cwd=case)
     assert sidecar.read_bytes() == saved_sidecar, "repeated Auto changed saved edits"
     assert digest(source) == original, "original photo changed"
     assert digest(photo) == original, "working photo changed"
@@ -107,11 +113,9 @@ def main():
     if work is not None:
         if work.is_relative_to((ROOT / "fixtures").resolve()):
             raise ValueError("the artifact directory must be outside fixtures")
-        work.mkdir()
+        work.mkdir(mode=0o700)
     else:
-        work = Path(tempfile.mkdtemp(prefix="crema-auto-check-"))
-    if any(c.isspace() or c in ",;" for c in str(work)):
-        raise ValueError("the app script needs an artifact path without spaces, commas, or semicolons")
+        work = Path(tempfile.mkdtemp(prefix="crema-auto-check-")).resolve()
     print(f"Auto check artifacts in {work}", flush=True)
     run(
         ["cargo", "build", "--release", "-p", "crema-app", "-p", "crema-cli"],

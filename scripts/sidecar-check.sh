@@ -9,20 +9,25 @@
 # usage: scripts/sidecar-check.sh [screenshot-dir]
 set -euo pipefail
 
+unset CDPATH
 root=$(cd "$(dirname "$0")/.." && pwd)
 command -v exiftool >/dev/null || { echo "sidecar-check: needs exiftool" >&2; exit 2; }
 cargo build --quiet --release -p crema-app --manifest-path "$root/Cargo.toml"
 app="$root/target/release/crema-app"
 
-work=$(mktemp -d "${TMPDIR:-/tmp}/crema-sidecar-check.XXXXXX")
-trap 'rm -rf "$work"' EXIT
-shots=${1:-$work}
-photos="$work/photos"
-mkdir -p "$photos" "$work/before" "$work/config" "$work/cache" "$shots"
+source "$root/scripts/check-workdir.sh"
+check_workspace sidecar "${1:-}"
+mkdir "$work/before"
 cp "$root"/fixtures/raw/* "$photos/"
 cp "$photos/DSC00294.xmp" "$photos/P8050110.xmp" "$work/before/"
 exiftool -b -XMP "$photos/IMG_4002.JPG" >"$work/before/IMG_4002.JPG.xmp"
-originals() { (cd "$photos" && shasum -a 256 $(ls | grep -v '\.xmp$')); }
+originals() (
+    cd "$photos"
+    for file in ./*; do
+        case "$file" in *.[xX][mM][pP]) continue ;; esac
+        shasum -a 256 "$file"
+    done
+)
 originals >"$work/originals.sha"
 
 crema() {
@@ -38,8 +43,8 @@ expect_line() {
 
 # Grid order: DSC00294.ARW, IMG_3324.HEIC, IMG_4002.JPG, IMG_4095.DNG, IMG_4103.DNG,
 # P8020007.ORF, P8050110.ORF (+JPG).
-crema "$shots/sidecar-check-culled.png" \
-    "wait-scan key:Home key:3 key:End key:p click:2 key:x wait-writes wait-thumbs dump:$work/culled.txt"
+crema "shots/sidecar-check-culled.png" \
+    "wait-scan key:Home key:3 key:End key:p click:2 key:x wait-writes wait-thumbs dump:culled.txt"
 expect_line "$work/culled.txt" "DSC00294.ARW 3 None"
 expect_line "$work/culled.txt" "P8050110.ORF 0 Picked"
 expect_line "$work/culled.txt" "IMG_4002.JPG 0 Rejected"
@@ -58,8 +63,8 @@ originals | cmp -s - "$work/originals.sha" || fail "an original file changed"
 echo "sidecars: only xmp:Rating and crema: properties changed; originals untouched"
 
 # Another tool rewrites P8050110.xmp while the app runs; focus makes the app look again.
-crema "$shots/sidecar-check-reread.png" \
-    "wait-scan dump:$work/opened.txt wait:8000 focus wait:1500 dump:$work/refocused.txt" &
+crema "shots/sidecar-check-reread.png" \
+    "wait-scan dump:opened.txt wait:8000 focus wait:1500 dump:refocused.txt" &
 pid=$!
 for _ in $(seq 100); do [ -s "$work/opened.txt" ] && break; sleep 0.1; done
 [ -s "$work/opened.txt" ] || fail "the app never finished scanning"
@@ -70,16 +75,16 @@ wait "$pid"
 expect_line "$work/refocused.txt" "P8050110.ORF 2 Picked"
 expect_line "$work/refocused.txt" "DSC00294.ARW 3 None"
 
-crema "$shots/sidecar-check-rescan.png" "wait-scan dump:$work/rescanned.txt"
+crema "shots/sidecar-check-rescan.png" "wait-scan dump:rescanned.txt"
 expect_line "$work/rescanned.txt" "P8050110.ORF 2 Picked"
 expect_line "$work/rescanned.txt" "IMG_4002.JPG 0 Rejected"
 echo "exiftool rewrite: the app reads rating 2 and the flag, on focus and on a fresh scan"
 
 # Keywords: DSC00294 and IMG_3324 get Animals > Dog and Sunset, the P8050110 pair Places > Italy.
 cp "$photos/DSC00294.xmp" "$photos/P8050110.xmp" "$work/before/"
-crema "$shots/sidecar-check-keywords.png" \
+crema "shots/sidecar-check-keywords.png" \
     "wait-scan click:0 key:shift+Right keyword:Animals_>_Dog keyword:Sunset click:6 keyword:Places|Italy wait-writes open:0 wait-render panel:keywords"
-crema "$shots/sidecar-check-keywords-rescan.png" "wait-scan dump:$work/keyworded.txt"
+crema "shots/sidecar-check-keywords-rescan.png" "wait-scan dump:keyworded.txt"
 expect_line "$work/keyworded.txt" "DSC00294.ARW 3 None Animals|Dog,Sunset"
 expect_line "$work/keyworded.txt" "IMG_3324.HEIC 0 None Animals|Dog,Sunset"
 expect_line "$work/keyworded.txt" "P8050110.ORF 2 Picked Places|Italy"
