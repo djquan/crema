@@ -3087,8 +3087,35 @@ fn an_empty_title_preserves_a_creator_and_rights() {
 }
 
 #[test]
+fn adding_the_owner_never_makes_a_sidecar_too_large_to_reopen() {
+    let dir = TempDir::new("sidecar-limit");
+    let path = dir.path().join("a.jpg");
+    image::RgbImage::new(8, 8).save(&path).unwrap();
+    let asset = crema_core::group_into_assets([path]).remove(0);
+    let mut original = ELEMENT_FORM.as_bytes().to_vec();
+    original.resize(64 << 20, b' ');
+    let sidecar = asset.sidecar_path();
+    fs::write(&sidecar, &original).unwrap();
+    assert_eq!(xmp::read(&asset).unwrap().rating, rating(2));
+    let change = SidecarChange {
+        rating: Some(rating(4)),
+        ..Default::default()
+    };
+    let result = xmp::write(&asset, &change);
+    assert!(matches!(result, Err(XmpError::Io { path, source })
+        if path == sidecar && source.kind() == std::io::ErrorKind::FileTooLarge));
+    assert!(fs::read(&sidecar).unwrap() == original);
+    assert_eq!(dir.entries().len(), 2);
+}
+
+#[test]
 fn a_replacement_during_batch_staging_is_not_rated() {
     replace_during_staging(Replacement::Photo);
+}
+
+#[test]
+fn a_cli_rating_does_not_follow_a_name_to_a_different_photo_during_staging() {
+    replace_during_staging(Replacement::UnboundPhoto);
 }
 
 #[test]
@@ -3108,6 +3135,7 @@ fn staging_refuses_a_temporary_that_gained_another_name() {
 
 enum Replacement {
     Photo,
+    UnboundPhoto,
     Sidecar,
     Linked,
     Temporary,
@@ -3132,7 +3160,7 @@ fn replace_during_staging(what: Replacement) {
         let writer = scope.spawn(|| {
             xmp::write_batch(&[
                 Job {
-                    file: Some(original),
+                    file: (!matches!(what, Replacement::UnboundPhoto)).then_some(original),
                     ..Job::unbound(&a, &change)
                 },
                 Job::unbound(&b, &change),
@@ -3152,7 +3180,7 @@ fn replace_during_staging(what: Replacement) {
         };
         let path = a.primary().path();
         match what {
-            Replacement::Photo => {
+            Replacement::Photo | Replacement::UnboundPhoto => {
                 fs::rename(path, dir.path().join("away.jpg")).unwrap();
                 image::RgbImage::new(72, 48).save(path).unwrap();
                 assert_ne!(FileStamp::read(path).unwrap(), original);
@@ -3170,7 +3198,7 @@ fn replace_during_staging(what: Replacement) {
         assert!(result[1].is_ok(), "{result:?}");
         let error = result[0].as_ref().unwrap_err();
         match what {
-            Replacement::Photo => {
+            Replacement::Photo | Replacement::UnboundPhoto => {
                 assert!(matches!(error, XmpError::Replaced(p) if p == path));
                 assert!(!a.sidecar_path().exists());
                 assert!(!temporary.exists());

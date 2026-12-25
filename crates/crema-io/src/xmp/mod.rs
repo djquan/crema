@@ -905,6 +905,7 @@ static STAGED_FILES: AtomicUsize = AtomicUsize::new(0);
 /// A job's patched document in a temporary file beside its sidecar, waiting for [`commit`].
 struct Staged {
     index: usize,
+    photo: FileStamp,
     path: PathBuf,
     tmp: PathBuf,
     lock: fs::File,
@@ -918,7 +919,7 @@ impl Drop for Staged {
     }
 }
 
-fn check_photo(asset: &Asset, file: Option<FileStamp>) -> Result<(), XmpError> {
+fn check_photo(asset: &Asset, file: Option<FileStamp>) -> Result<FileStamp, XmpError> {
     let photo = asset.primary().path();
     let now = FileStamp::opened(photo).map_err(|source| XmpError::Io {
         path: photo.to_path_buf(),
@@ -927,7 +928,7 @@ fn check_photo(asset: &Asset, file: Option<FileStamp>) -> Result<(), XmpError> {
     if file.is_some_and(|expected| now != expected) {
         return Err(XmpError::Replaced(photo.to_path_buf()));
     }
-    Ok(())
+    Ok(now)
 }
 
 /// Patches one job's change into the document at `path`, its asset's sidecar, with the
@@ -944,9 +945,10 @@ fn stage(
     path: PathBuf,
     staged: &mut Vec<Staged>,
 ) -> Option<Result<Sidecar, XmpError>> {
-    if let Err(error) = check_photo(asset, file) {
-        return Some(Err(error));
-    }
+    let photo = match check_photo(asset, file) {
+        Ok(stamp) => stamp,
+        Err(error) => return Some(Err(error)),
+    };
     let original = match sidecar_for_write(asset, EMPTY_WAIT) {
         Ok(original) => original,
         Err(e) => return Some(Err(e)),
@@ -981,10 +983,17 @@ fn stage(
         Ok(patched) => patched,
         Err(e) => return Some(Err(e)),
     };
+    if patched.len() as u64 > MOST_XMP_BYTES {
+        return Some(Err(XmpError::Io {
+            path,
+            source: crate::untrusted::too_large(MOST_XMP_BYTES),
+        }));
+    }
     match write_temp(&path, patched.as_bytes(), 0o666) {
         Ok((tmp, lock)) => {
             STAGED_FILES.fetch_add(1, Ordering::Relaxed);
             staged.push(Staged {
+                photo,
                 original,
                 lock,
                 index,
@@ -1026,22 +1035,24 @@ fn commit(
             if let Err(e) = &flushed {
                 return Err(error(io::Error::new(e.kind(), e.to_string())));
             }
+            let saved = parse(&s.doc)?;
+            if !contents_match(&s.lock, s.doc.as_bytes()).map_err(error)? {
+                return Err(XmpError::Outdated(s.path.clone()));
+            }
             if follow_links(&job.asset.sidecar_path()) != s.path
                 || sidecar_for_write(job.asset, Duration::ZERO)? != s.original
             {
                 return Err(XmpError::Outdated(s.path.clone()));
             }
-            check_photo(job.asset, job.file)?;
-            if !contents_match(&s.lock, s.doc.as_bytes()).map_err(error)? {
-                return Err(XmpError::Outdated(s.path.clone()));
-            }
+            check_photo(job.asset, Some(s.photo))?;
             verify_temp(&s.tmp, &s.lock).map_err(error)?;
-            fs::rename(&s.tmp, &s.path).map_err(error)
+            fs::rename(&s.tmp, &s.path).map_err(error)?;
+            Ok(saved)
         };
         results[s.index] = Some(match publish() {
-            Ok(()) => {
+            Ok(saved) => {
                 written = true;
-                parse(&s.doc)
+                Ok(saved)
             }
             Err(error) => {
                 let _ = remove_temp(&s.tmp, &s.lock);
