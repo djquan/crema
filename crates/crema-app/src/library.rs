@@ -142,6 +142,7 @@ impl Library {
         held: &HashSet<AssetId>,
     ) {
         self.recount_touched();
+        let needs_meta = query.filters_metadata() || rules.is_some_and(Query::filters_metadata);
         let rules = rules.map(Query::filter);
         let keep = query.filter();
         let mut found = 0;
@@ -149,7 +150,11 @@ impl Library {
             .assets
             .iter()
             .filter(|asset| {
-                let meta = self.meta.get(&asset.id());
+                let meta = if needs_meta {
+                    self.meta.get(&asset.id())
+                } else {
+                    None
+                };
                 let in_source = belongs(asset) && rules.as_ref().is_none_or(|r| r(asset, meta));
                 found += usize::from(in_source);
                 in_source && keep(asset, meta) || held.contains(&asset.id())
@@ -321,6 +326,30 @@ mod tests {
                 edits_lock: None,
             },
             sidecar_mtime: None,
+        }
+    }
+
+    #[test]
+    fn a_name_search_inside_a_smart_album_still_checks_its_keywords() {
+        let mut library = Library::default();
+        library.add([
+            arrival("a.jpg", &["Cat"]),
+            arrival("b.jpg", &["Dog"]),
+            arrival("c.png", &["Cat"]),
+        ]);
+        let query = Query {
+            name_contains: "JPG".into(),
+            ..Query::default()
+        };
+        let rules = Query {
+            keywords: [KeywordPath::parse("Cat").unwrap()].into(),
+            ..Query::default()
+        };
+        let a = library.assets()[0].id();
+        for (search, album) in [(&query, &rules), (&rules, &query)] {
+            library.requery(search, Some(album), |_| true, &HashSet::new());
+            assert_eq!(library.shown(), &[a]);
+            assert_eq!(library.source_total, 2);
         }
     }
 

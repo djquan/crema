@@ -2096,11 +2096,7 @@ impl App {
             _ => None,
         };
         // A smart album leaves out what its rules cannot judge.
-        let reads_metadata = rules.as_ref().is_some_and(|rules| {
-            rules.rating != RatingFilter::default()
-                || rules.flag.is_some()
-                || !rules.keywords.is_empty()
-        });
+        let reads_metadata = rules.as_ref().is_some_and(Query::filters_metadata);
         let in_album = matches!(self.source, Some(ActiveSource::Album(_)));
         let belongs = |asset: &Asset| {
             (!in_album || album.is_some_and(|a| a.contains(asset)))

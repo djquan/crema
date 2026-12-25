@@ -1,11 +1,11 @@
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
+use std::ops::Range;
 use std::path::Path;
-use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Asset, AssetId, AssetMeta, CaptureTime, File, Flag, KeywordPath, Metadata, Rating};
+use crate::{Asset, AssetId, AssetMeta, File, Flag, KeywordPath, Metadata, Rating};
 
 /// The rating half of the filter menu. "Unrated or Better" is `AtLeast(Rating::UNRATED)`,
 /// which keeps everything, and "★★★★★" is `AtLeast(Rating::MAX)`.
@@ -80,6 +80,11 @@ pub struct Query {
 }
 
 impl Query {
+    /// Whether rating, flag or keyword data can change which files the filter accepts.
+    pub fn filters_metadata(&self) -> bool {
+        self.rating != RatingFilter::default() || self.flag.is_some() || !self.keywords.is_empty()
+    }
+
     /// A test of whether an asset passes the filters. One with no metadata counts as
     /// unrated, unflagged and without keywords.
     pub fn filter(&self) -> impl Fn(&Asset, Option<&AssetMeta>) -> bool {
@@ -106,12 +111,24 @@ fn lowercase_name(file: &File) -> String {
     file.name().to_string_lossy().to_lowercase()
 }
 
-struct Row<'a> {
+/// Store sort keys together so ASCII camera names need no allocation of their own.
+fn append_name(names: &mut String, file: &File) -> Range<usize> {
+    let start = names.len();
+    let name = file.name().to_string_lossy();
+    if name.is_ascii() {
+        names.push_str(&name);
+        names[start..].make_ascii_lowercase();
+    } else {
+        names.push_str(&name.to_lowercase());
+    }
+    start..names.len()
+}
+
+struct Row<'a, T> {
     id: AssetId,
-    name: String,
+    name: Range<usize>,
     path: &'a Path,
-    captured: Option<CaptureTime>,
-    modified: Option<SystemTime>,
+    date: Option<T>,
 }
 
 /// Filters and sorts `assets`. An asset with no entry in `metadata` is undated.
@@ -120,10 +137,11 @@ pub fn select<'a>(
     metadata: &Metadata,
     query: &Query,
 ) -> Vec<AssetId> {
+    let filter_data = query.filters_metadata().then_some(metadata);
     let keep = query.filter();
     let kept = assets
         .into_iter()
-        .filter(|asset| keep(asset, metadata.get(&asset.id())));
+        .filter(|asset| keep(asset, filter_data.and_then(|data| data.get(&asset.id()))));
     arrange(kept, metadata, query)
 }
 
@@ -135,29 +153,37 @@ pub fn arrange<'a>(
     metadata: &Metadata,
     query: &Query,
 ) -> Vec<AssetId> {
-    let mut rows: Vec<Row> = assets
+    match query.sort {
+        SortKey::Name => ordered(assets, query, |_| None::<()>),
+        SortKey::Captured => ordered(assets, query, |id| metadata.get(&id)?.captured),
+        SortKey::Modified => ordered(assets, query, |id| Some(metadata.get(&id)?.modified)),
+    }
+}
+
+fn ordered<'a, T: Ord>(
+    assets: impl IntoIterator<Item = &'a Asset>,
+    query: &Query,
+    date: impl Fn(AssetId) -> Option<T>,
+) -> Vec<AssetId> {
+    let mut names = String::new();
+    let mut rows: Vec<_> = assets
         .into_iter()
-        .map(|asset| {
-            let id = asset.id();
-            let meta = metadata.get(&id);
-            Row {
-                id,
-                name: lowercase_name(asset.primary()),
-                path: asset.primary().path(),
-                captured: meta.and_then(|m| m.captured),
-                modified: meta.map(|m| m.modified),
-            }
+        .map(|asset| Row {
+            id: asset.id(),
+            name: append_name(&mut names, asset.primary()),
+            path: asset.primary().path(),
+            date: date(asset.id()),
         })
         .collect();
 
+    let name_dir = if query.sort == SortKey::Name {
+        query.dir
+    } else {
+        Direction::Ascending
+    };
     rows.sort_by(|a, b| {
-        let primary = match query.sort {
-            SortKey::Name => query.dir.apply(a.name.cmp(&b.name)),
-            SortKey::Captured => dated(a.captured, b.captured, query.dir),
-            SortKey::Modified => dated(a.modified, b.modified, query.dir),
-        };
-        primary
-            .then_with(|| a.name.cmp(&b.name))
+        dated(a.date.as_ref(), b.date.as_ref(), query.dir)
+            .then_with(|| name_dir.apply(names[a.name.clone()].cmp(&names[b.name.clone()])))
             .then_with(|| a.path.cmp(b.path))
     });
     rows.into_iter().map(|row| row.id).collect()
@@ -175,10 +201,10 @@ fn dated<T: Ord>(a: Option<T>, b: Option<T>, dir: Direction) -> Ordering {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::time::Duration;
+    use std::time::{Duration, SystemTime};
 
     use super::*;
-    use crate::{EditParams, SidecarName};
+    use crate::{CaptureTime, EditParams, SidecarName};
 
     struct Library {
         assets: Vec<Asset>,
@@ -561,6 +587,38 @@ mod tests {
         };
         let ids = select(&library.assets, &library.metadata, &query);
         assert_eq!(ids, [library.assets[1].id(), library.assets[0].id()]);
+    }
+
+    #[test]
+    fn sorting_and_search_agree_on_mixed_case_and_unicode_names() {
+        let mut library = Library::new();
+        for name in [
+            "İzmir.JPG",
+            "Z-1.jpg",
+            "İZMİR.jpg",
+            "2019.jpeg",
+            "été.ARW",
+            "ÉTÉ.arw",
+        ] {
+            library.add(single(name), None);
+        }
+        let mut query = Query::default();
+        assert_eq!(
+            library.names(&query),
+            [
+                "2019.jpeg",
+                "İzmir.JPG",
+                "İZMİR.jpg",
+                "Z-1.jpg",
+                "ÉTÉ.arw",
+                "été.ARW"
+            ]
+        );
+        query.name_contains = "İZ".into();
+        query.dir = Direction::Descending;
+        assert_eq!(library.names(&query), ["İZMİR.jpg", "İzmir.JPG"]);
+        query.name_contains = "Été".into();
+        assert_eq!(library.names(&query), ["ÉTÉ.arw", "été.ARW"]);
     }
 
     #[test]
