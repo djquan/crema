@@ -1254,6 +1254,30 @@ fn cut(image: &LinearImage, rect: Window) -> LinearImage {
 }
 
 #[test]
+fn a_detail_margin_stops_at_the_last_pixel_even_on_the_widest_frame() {
+    let mut edits = EditParams::default();
+    edits.detail.enabled = true;
+    edits.detail.params.clarity = 0.0;
+    edits.detail.params.sharpen = 0.6;
+    let size = (u32::MAX, 53);
+    let edge = Window {
+        x: u32::MAX - 5,
+        y: 37,
+        width: 5,
+        height: 16,
+    };
+    assert_eq!(
+        source_window(size, &edits, size, edge),
+        Window {
+            x: u32::MAX - 7,
+            y: 35,
+            width: 7,
+            height: 18
+        },
+    );
+}
+
+#[test]
 fn a_part_holding_the_source_window_renders_exactly_what_the_whole_source_does() {
     let mut rng = Rng::new(0xD37A);
     let mut smaller = 0;

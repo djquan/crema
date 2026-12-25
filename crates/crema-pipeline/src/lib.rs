@@ -125,8 +125,8 @@ impl Window {
         Window {
             x,
             y,
-            width: (self.x + self.width + margin).min(width) - x,
-            height: (self.y + self.height + margin).min(height) - y,
+            width: (self.x + self.width).saturating_add(margin).min(width) - x,
+            height: (self.y + self.height).saturating_add(margin).min(height) - y,
         }
     }
 }
@@ -259,11 +259,8 @@ fn linear<'a>(
         return Cow::Owned(resample::resize_part(&part, rect, shaped, fw, fh, window));
     }
     let outer = with_margin(edits, frame, window);
-    let whole = src.rect == Window::whole(src.size.0, src.size.1);
     let placed = match geometry {
-        None if whole && shaped == frame && outer == Window::whole(fw, fh) => {
-            Cow::Borrowed(src.image)
-        }
+        None if shaped == frame && outer == src.rect => Cow::Borrowed(src.image),
         None => Cow::Owned(resample::resize_part(
             src.image, src.rect, src.size, fw, fh, outer,
         )),

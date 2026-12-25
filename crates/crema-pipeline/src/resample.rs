@@ -13,6 +13,14 @@ struct Footprints {
     weights: Vec<f32>,
 }
 
+/// The same rounded endpoints must guide both the partial decode and the filter.
+fn footprint(i: usize, scale: f64, src: usize) -> (f64, f64, std::ops::Range<usize>) {
+    let (a, b) = (i as f64 * scale, (i + 1) as f64 * scale);
+    let first = a.floor() as usize;
+    let last = (b.ceil() as usize).min(src).max(first + 1);
+    (a, b, first..last)
+}
+
 impl Footprints {
     /// The footprints of `len` of `dst` output pixels from `start`, over `src` source
     /// pixels. The weights of each sum to 1.
@@ -21,12 +29,10 @@ impl Footprints {
         let mut weights = Vec::with_capacity(len * (scale.ceil() as usize + 1));
         let prints = (start..start + len)
             .map(|i| {
-                let (a, b) = (i as f64 * scale, (i + 1) as f64 * scale);
-                let first = a.floor() as usize;
-                let last = (b.ceil() as usize).min(src).max(first + 1);
+                let (a, b, under) = footprint(i, scale, src);
+                let first = under.start;
                 weights.extend(
-                    (first..last)
-                        .map(|j| ((b.min(j as f64 + 1.0) - a.max(j as f64)) / scale) as f32),
+                    under.map(|j| ((b.min(j as f64 + 1.0) - a.max(j as f64)) / scale) as f32),
                 );
                 (first, weights.len())
             })
@@ -67,14 +73,10 @@ pub fn source_rect(source: (u32, u32), width: u32, height: u32, window: Window) 
         if src == 0 || dst == 0 || len == 0 {
             return (0, 0);
         }
-        let print = |i: u32| {
-            let print = Footprints::new(src as usize, dst as usize, i as usize, 1);
-            let first = print.prints[0].0;
-            (first, first + print.weights.len())
-        };
-        let (first, _) = print(start);
-        let (_, last) = print(start + len - 1);
-        (first as u32, (last - first) as u32)
+        let scale = f64::from(src) / f64::from(dst);
+        let (_, _, first) = footprint(start as usize, scale, src as usize);
+        let (_, _, last) = footprint((start + len - 1) as usize, scale, src as usize);
+        (first.start as u32, (last.end - first.start) as u32)
     };
     let (x, w) = span(source.0, width, window.x, window.width);
     let (y, h) = span(source.1, height, window.y, window.height);
@@ -102,6 +104,16 @@ pub fn resize_part(
         return part
             .with_pixels(window.width, window.height, vec![[0.0; 3]; ww * wh])
             .expect("sized to match");
+    }
+    if source == (width, height) {
+        return crate::trim(
+            part,
+            Window {
+                x: window.x - rect.x,
+                y: window.y - rect.y,
+                ..window
+            },
+        );
     }
     let xs = &Footprints::new(sw, width as usize, window.x as usize, ww);
     let ys = &Footprints::new(sh, height as usize, window.y as usize, wh);
@@ -155,6 +167,15 @@ mod tests {
                 assert!(w.iter().all(|v| *v >= 0.0));
             }
         }
+    }
+
+    #[test]
+    fn requesting_one_pixel_of_a_panorama_needs_no_per_source_pixel_storage() {
+        let pixel = Window::whole(1, 1);
+        assert_eq!(
+            source_rect((u32::MAX, 1), 1, 1, pixel),
+            Window::whole(u32::MAX, 1)
+        );
     }
 
     #[test]

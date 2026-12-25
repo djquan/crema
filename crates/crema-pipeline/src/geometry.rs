@@ -120,6 +120,16 @@ pub fn window_of(part: Part, geometry: &Geometry, window: Window) -> LinearImage
     let angle = shape.angle;
     let window = window.clamp(shape.size.0 as u32, shape.size.1 as u32);
     let (ww, wh) = (window.width as usize, window.height as usize);
+    if angle == 0.0 && geometry.rotation == Rotation::Deg0 && ww > 0 && wh > 0 {
+        return crate::trim(
+            src,
+            Window {
+                x: window.x + cx as u32 - part.rect.x,
+                y: window.y + cy as u32 - part.rect.y,
+                ..window
+            },
+        );
+    }
     let mut pixels = vec![[0.0f32; 3]; ww * wh];
     let (sin, cos) = angle.to_radians().sin_cos();
     pixels
@@ -201,12 +211,25 @@ impl<'a> Turned<'a> {
         let (x0, y0) = (x as usize, y as usize);
         let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
         let (fx, fy) = ((x - x0 as f64) as f32, (y - y0 as f64) as f32);
-        let (a, b, c, d) = (
-            self.at(x0, y0),
-            self.at(x1, y0),
-            self.at(x0, y1),
-            self.at(x1, y1),
-        );
+        let (a, b, c, d) = if self.rotation == Rotation::Deg0
+            && self.src.rect == Window::whole(self.src.size.0, self.src.size.1)
+        {
+            let pixels = &self.src.image.pixels;
+            let (top, bottom) = (y0 * w, y1 * w);
+            (
+                pixels[top + x0],
+                pixels[top + x1],
+                pixels[bottom + x0],
+                pixels[bottom + x1],
+            )
+        } else {
+            (
+                self.at(x0, y0),
+                self.at(x1, y0),
+                self.at(x0, y1),
+                self.at(x1, y1),
+            )
+        };
         std::array::from_fn(|i| {
             let top = a[i] + (b[i] - a[i]) * fx;
             let bottom = c[i] + (d[i] - c[i]) * fx;
