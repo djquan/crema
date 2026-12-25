@@ -1,7 +1,7 @@
-use std::borrow::Cow;
-use std::sync::OnceLock;
+use std::cell::Cell;
+use std::sync::{Arc, LazyLock};
 
-use crema_core::{LinearImage, Referred};
+use crema_core::{BaseLook, LinearImage, Referred};
 use rayon::prelude::*;
 
 use crate::color::encode;
@@ -65,17 +65,26 @@ impl ClipMask {
 
 /// The sRGB-encoded value in 0 to 1 of a display-referred value. Negative and NaN input
 /// give 0, and anything at or above 1 gives 1.
-fn display_lut() -> &'static SqrtLut<1> {
-    static LUT: OnceLock<SqrtLut<1>> = OnceLock::new();
-    LUT.get_or_init(|| SqrtLut::bake(1.0, |x| [encode(x)]))
-}
+static DISPLAY: LazyLock<Arc<SqrtLut<1>>> =
+    LazyLock::new(|| Arc::new(SqrtLut::bake(1.0, |x| [encode(x)])));
 
-/// The output transform the image's referred state calls for, as a table over its values.
-fn transfer(referred: Referred) -> Cow<'static, SqrtLut<1>> {
-    match referred {
-        Referred::Display => Cow::Borrowed(display_lut()),
-        Referred::Scene(look) => Cow::Owned(look::transfer(&look, encode)),
+/// A render worker usually draws many frames of one RAW. Keep only its last curve,
+/// since a DNG can have a different baseline exposure for every photo.
+fn transfer(referred: Referred) -> Arc<SqrtLut<1>> {
+    let Referred::Scene(look) = referred else {
+        return Arc::clone(&DISPLAY);
+    };
+    thread_local! {
+        static LAST: Cell<Option<(BaseLook, Arc<SqrtLut<1>>)>> = const { Cell::new(None) };
     }
+    LAST.with(|last| {
+        let table = match last.take() {
+            Some((previous, table)) if previous == look => table,
+            _ => Arc::new(look::transfer(&look, encode)),
+        };
+        last.set(Some((look, Arc::clone(&table))));
+        table
+    })
 }
 
 /// Encoded values from here up round to 255 in 8 bits.
@@ -87,18 +96,17 @@ pub struct Encoded<T> {
     pub clipped: ClipMask,
 }
 
-/// Encodes to `C` samples per pixel: RGB, then `alpha` when `C` is 4. `paint` gets each
+/// Encodes to `C` samples per pixel. `paint` fills any alpha channel and gets each
 /// encoded pixel and whether it clipped, after the histogram counted it.
-fn finish<T: Copy + Send + Sync, const C: usize>(
+fn finish<T: Copy + Default + Send + Sync, const C: usize>(
     image: &LinearImage,
     quantize: impl Fn(f32) -> T + Sync,
     bin: impl Fn(T) -> usize + Sync,
-    alpha: T,
     paint: impl Fn(&mut [T; C], bool) + Sync,
 ) -> Encoded<T> {
     let (w, h) = (image.width as usize, image.height as usize);
     let words_per_row = w.div_ceil(64);
-    let mut samples = vec![alpha; w * h * C];
+    let mut samples = vec![T::default(); w * h * C];
     let mut bits = vec![0u64; words_per_row * h];
     let transfer = transfer(image.referred);
     // Partial histograms are boxed: rayon nests stolen jobs on a worker's stack, and 3 KB
@@ -106,7 +114,7 @@ fn finish<T: Copy + Send + Sync, const C: usize>(
     let histogram = if w == 0 || h == 0 {
         Histogram::empty()
     } else {
-        let total = samples
+        samples
             .par_chunks_mut(w * C)
             .zip(bits.par_chunks_mut(words_per_row))
             .zip(image.pixels.par_chunks(w))
@@ -127,14 +135,11 @@ fn finish<T: Copy + Send + Sync, const C: usize>(
                     hist
                 },
             )
-            .reduce(
-                || Box::new(Histogram::empty()),
-                |mut a, b| {
-                    a.add(&b);
-                    a
-                },
-            );
-        *total
+            .reduce_with(|mut a, b| {
+                a.add(&b);
+                a
+            })
+            .map_or_else(Histogram::empty, |total| *total)
     };
     Encoded {
         samples,
@@ -169,17 +174,12 @@ fn mark(o: &mut [u8; 4], clipped: bool) {
 
 pub fn rgba8(image: &LinearImage, mark_clipping: bool) -> Encoded<u8> {
     let paint = |o: &mut [u8; 4], clipped: bool| {
+        o[3] = u8::MAX;
         if mark_clipping {
             mark(o, clipped);
         }
     };
-    finish::<u8, 4>(
-        image,
-        |v| (v * 255.0 + 0.5) as u8,
-        usize::from,
-        u8::MAX,
-        paint,
-    )
+    finish::<u8, 4>(image, |v| (v * 255.0 + 0.5) as u8, usize::from, paint)
 }
 
 fn quantize16(v: f32) -> u16 {
@@ -203,7 +203,6 @@ pub fn rgb16(image: &LinearImage) -> Encoded<u16> {
         image,
         quantize16,
         |q| ((u32::from(q) * 255 + 32767) / 65535) as usize,
-        0,
         |_, _| {},
     )
 }
@@ -213,7 +212,7 @@ mod tests {
     use super::*;
 
     fn display(v: f32) -> f32 {
-        display_lut().sample(v)[0]
+        DISPLAY.sample(v)[0]
     }
 
     #[test]
@@ -233,8 +232,40 @@ mod tests {
     }
 
     #[test]
+    fn switching_cameras_and_display_images_keeps_each_photos_own_curve() {
+        let raw = BaseLook::default();
+        let darker = raw.plus_exposure(-1.2);
+        let values = [0.001, 0.18, 0.75];
+        let mut image = LinearImage::new(1, 1, vec![values]).unwrap();
+        for look in [
+            Some(raw),
+            Some(raw),
+            Some(darker),
+            None,
+            Some(darker),
+            Some(raw),
+        ] {
+            image.referred = look.map_or(Referred::Display, Referred::Scene);
+            let expected = values.map(|v| {
+                let x = f64::from(v);
+                let linear = look.map_or(x, |l| look::apply(&l, x));
+                encode(linear)
+            });
+            let out = rgba8(&image, false);
+            let samples = pixels16(&image);
+            assert_eq!(out.samples[3], 255);
+            for (i, x) in expected.into_iter().enumerate() {
+                let byte = (x * 255.0).round() as u8;
+                assert_eq!(out.samples[i], byte);
+                assert_eq!(out.histogram.channels[i][usize::from(byte)], 1);
+                assert!((f64::from(samples[i]) - x * 65535.0).abs() <= 1.0);
+            }
+        }
+    }
+
+    #[test]
     fn a_scene_referred_image_is_encoded_through_its_look() {
-        let look = crema_core::BaseLook::new(1.0, 1.3, 1.1, 1.0).unwrap();
+        let look = BaseLook::new(1.0, 1.3, 1.1, 1.0).unwrap();
         let values = [0.0, 0.01, 0.09, 0.18, 0.5, 1.0, 3.0];
         let img = LinearImage::new(values.len() as u32, 1, values.map(|v| [v; 3]).to_vec())
             .unwrap()
