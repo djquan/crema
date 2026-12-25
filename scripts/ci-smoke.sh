@@ -83,18 +83,32 @@ if [[ ${1:-} == --workspace ]]; then
     raw="$work/fixtures/raw"
     mkdir -p "$raw" "$work/fixtures/heic"
     cp "$work/photos/large.ARW" "$raw/DSC00294.ARW"
-    cp "$work/photos/sample.DNG" "$raw/IMG_4095.DNG"
+    cp "$work/photos/sample.ARW" "$work/fixtures/preview.ARW"
+    exiftool -q -o "$raw/IMG_4095.DNG" -IFD0:Orientation#=1 -XMP-crs:Exposure2012=0 "$work/photos/sample.DNG"
     cp "$work/photos/sample.DNG" "$raw/IMG_4103.DNG"
-    cp "$work/photos/sample.ORF" "$raw/P8020007.ORF"
+    exiftool -q -o "$raw/P8020007.ORF" -IFD0:Orientation#=6 "$work/photos/sample.ORF"
     cp "$work/photos/sample.ORF" "$raw/P8050110.ORF"
     cp "$root/fixtures/synthetic/grid_256.HEIC" "$raw/IMG_3324.HEIC"
+    exiftool -q -overwrite_original -EXIF:DateTimeOriginal='2025:07:26 19:36:22' \
+        -EXIF:OffsetTimeOriginal=-04:00 -EXIF:Make=Apple -EXIF:Model='iPhone 15 Pro Max' "$raw/IMG_3324.HEIC"
     cp "$root/fixtures/synthetic/grid_4032_rot3.HEIC" "$work/fixtures/heic/IMG_3139.HEIC"
-    "$crema" render "$raw/P8020007.ORF" --long-edge 1280 --out "$raw/P8050110.JPG"
+    # Compare the ORF with the camera's rendering of the very same scene.
+    exiftool -b -PreviewImage "$raw/P8050110.ORF" >"$raw/P8050110.JPG"
+    exiftool -q -overwrite_original -TagsFromFile "$raw/P8050110.ORF" \
+        -EXIF:DateTimeOriginal -EXIF:Make -EXIF:Model "$raw/P8050110.JPG"
     # The sky test needs the iPhone scene. Keep its turn in the JPEG's EXIF.
-    exiftool -q -o "$work/level.DNG" -IFD0:Orientation#=1 "$raw/IMG_4095.DNG"
-    "$crema" render "$work/level.DNG" --out "$raw/IMG_4002.JPG"
-    exiftool -q -overwrite_original -EXIF:Orientation#=6 -XMP-dc:Creator=Crema \
-        -XMP-xmp:Rating=0 "$raw/IMG_4002.JPG"
+    "$crema" render "$raw/IMG_4095.DNG" --out "$raw/IMG_4002.JPG"
+    cat >"$work/seed.xmp" <<'XMP'
+<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="-0.05"/>
+ </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>
+XMP
+    exiftool -q -overwrite_original -EXIF:Orientation#=6 -EXIF:DateTimeOriginal='2026:08:30 13:37:17' \
+        "-XMP<=$work/seed.xmp" "$raw/IMG_4002.JPG"
     cp "$root/fixtures/xmp/lightroom-attribute-form.xmp" "$raw/DSC00294.xmp"
     cp "$root/fixtures/xmp/lightroom-attribute-form.xmp" "$raw/P8050110.xmp"
     (cd "$root" && CREMA_TEST_PHOTOS="$raw" scripts/ci-test.sh)

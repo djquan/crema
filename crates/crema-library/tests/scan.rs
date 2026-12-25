@@ -219,11 +219,11 @@ fn reads_sidecar_rating_flag_keywords_and_edits_with_exif_per_asset() {
         "P8050110.xmp",
         "IMG_4002.JPG",
     ] {
-        fs::copy(common::photos::camera(name), dir.path().join(name)).unwrap();
+        fs::copy(common::photos::sample(name), dir.path().join(name)).unwrap();
     }
     fs::create_dir(dir.path().join("phone")).unwrap();
     fs::copy(
-        common::photos::camera("IMG_3324.HEIC"),
+        common::photos::sample("IMG_3324.HEIC"),
         dir.path().join("phone/IMG_3324.HEIC"),
     )
     .unwrap();
@@ -264,12 +264,17 @@ fn reads_sidecar_rating_flag_keywords_and_edits_with_exif_per_asset() {
     assert_eq!(orf.meta.flag, Flag::Picked);
     assert_eq!(orf.meta.keywords, keywords(&["Animals > Dog", "Sunset"]));
     assert_eq!(orf.meta.edits, edits);
-    assert_eq!(
-        orf.meta.captured,
-        CaptureTime::from_civil(2026, 8, 5, 15, 36, 24).and_then(|t| t.at_offset(-480))
-    );
+    let (model, captured) = if common::photos::staged().is_some() {
+        ("E-M10", CaptureTime::from_civil(2017, 3, 18, 15, 54, 1))
+    } else {
+        (
+            "OM-1 Mark II",
+            CaptureTime::from_civil(2026, 8, 5, 15, 36, 24).and_then(|t| t.at_offset(-480)),
+        )
+    };
+    assert_eq!(orf.meta.captured, captured);
     let camera = orf.meta.camera.as_ref().unwrap();
-    assert_eq!(camera.model, "OM-1 Mark II");
+    assert_eq!(camera.model, model);
     assert!(orf.meta.exposure.is_some());
     assert_eq!(
         orf.meta.modified,

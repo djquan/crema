@@ -102,34 +102,49 @@ mod tests {
     use super::*;
 
     fn profile() -> Profile {
-        let source = RawSource::new(&crate::photos::camera("DSC00294.ARW")).unwrap();
+        let source = RawSource::new(&crate::fixture("DSC00294.ARW")).unwrap();
         sony_profile(&source).expect("the fixture carries all three tables")
     }
 
     #[test]
-    fn the_distortion_table_puts_light_about_two_and_a_half_percent_out_at_the_corner() {
+    fn distortion_agrees_with_the_camera_at_the_middle_and_corner() {
         let green = &profile().scale[1];
-        assert!((green.at(1.0) - 1.0254).abs() < 0.001, "{}", green.at(1.0));
-        assert!((1.0..1.01).contains(&green.at(0.5)), "{}", green.at(0.5));
+        if crate::photos::staged().is_some() {
+            // ExifTool reports -255 and -327 either side of halfway, -728 at the edge.
+            assert_eq!(green.at(0.5), 1.0 - 291.0 / 16384.0);
+            assert_eq!(green.at(1.0), 1.0 - 728.0 / 16384.0);
+        } else {
+            assert!((green.at(1.0) - 1.0254).abs() < 0.001, "{}", green.at(1.0));
+            assert!((1.0..1.01).contains(&green.at(0.5)), "{}", green.at(0.5));
+        }
     }
 
     #[test]
-    fn the_shading_table_lifts_the_corner_about_a_fifteenth_and_leaves_the_center() {
+    fn the_shading_table_lifts_the_corner_and_leaves_the_center() {
         let profile = profile();
         let gain = profile.gain.as_ref().unwrap();
         assert_eq!(gain.at(0.0), 1.0);
-        assert!((1.05..1.09).contains(&gain.at(1.0)), "{}", gain.at(1.0));
+        if crate::photos::staged().is_some() {
+            assert!((gain.at(1.0) - (12480.0f64 / 65536.0).exp2()).abs() < 1e-9);
+        } else {
+            assert!((1.05..1.09).contains(&gain.at(1.0)), "{}", gain.at(1.0));
+        }
     }
 
     #[test]
-    fn the_fringing_table_moves_red_out_and_blue_in_by_about_a_pixel_at_the_corner() {
+    fn the_fringing_table_moves_red_out_and_blue_in_at_the_corner() {
         let profile = profile();
         let [red, green, blue] = &profile.scale;
         let far = 3600.0;
         let red_out = (red.at(1.0) / green.at(1.0) - 1.0) * far;
         let blue_in = (blue.at(1.0) / green.at(1.0) - 1.0) * far;
-        assert!((0.1..2.0).contains(&red_out), "{red_out}");
-        assert!((-2.0..-0.1).contains(&blue_in), "{blue_in}");
+        if crate::photos::staged().is_some() {
+            assert!((red_out - 2.63671875).abs() < 1e-9);
+            assert!((blue_in + 0.87890625).abs() < 1e-9);
+        } else {
+            assert!((0.1..2.0).contains(&red_out), "{red_out}");
+            assert!((-2.0..-0.1).contains(&blue_in), "{blue_in}");
+        }
     }
 
     #[test]

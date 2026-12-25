@@ -38,12 +38,6 @@ impl Setup {
         assets.remove(0)
     }
 
-    fn camera(&self, name: &str) -> Asset {
-        let path = self.files.path().join(name);
-        fs::copy(common::photos::camera(name), &path).unwrap();
-        group_into_assets([path]).remove(0)
-    }
-
     fn cached_files(&self) -> Vec<PathBuf> {
         match fs::read_dir(self.cache_dir.path().join("thumbs")) {
             Ok(entries) => entries.map(|e| e.unwrap().path()).collect(),
@@ -147,7 +141,12 @@ fn a_lone_raw_without_a_preview_is_developed() {
 fn a_default_develop_matches_the_embedded_preview() {
     let setup = Setup::new();
     let cache = setup.cache();
-    let asset = setup.camera("DSC00294.ARW");
+    let source = if common::photos::staged().is_some() {
+        "../preview.ARW"
+    } else {
+        "DSC00294.ARW"
+    };
+    let asset = setup.asset(&[(source, "DSC00294.ARW")]);
     let preview = make(&cache, &asset, &EditParams::default());
     assert_eq!(preview.source, ThumbSource::EmbeddedPreview);
     let developed = make(&cache, &asset, &exposure(0.0));
@@ -268,7 +267,7 @@ fn developed_raws_are_turned_upright() {
 #[test]
 fn a_portrait_orf_is_developed_upright() {
     let setup = Setup::new();
-    let asset = setup.camera("P8020007.ORF");
+    let asset = setup.asset(&[("P8020007.ORF", "P8020007.ORF")]);
     let thumb = make(&setup.cache(), &asset, &EditParams::default());
     assert_eq!(thumb.source, ThumbSource::Develop);
     assert_eq!(thumb.image.dimensions(), (384, 512));

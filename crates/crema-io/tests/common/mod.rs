@@ -14,14 +14,24 @@ pub fn repo_root() -> PathBuf {
 pub mod photos;
 pub use photos::sample as raw_fixture;
 
+/// Independent reference values for the original and the public capture respectively.
+pub fn reference<T>(original: T, public: T) -> T {
+    if photos::staged().is_some() {
+        public
+    } else {
+        original
+    }
+}
+
 /// The first 4 MiB of the fixture ARW, with its SubIFD's StripByteCounts set to 1 so the file
 /// looks whole. rawler's tasks slice past the end of it.
 pub fn crashing_arw() -> Vec<u8> {
-    const STRIP_BYTE_COUNTS_VALUE: usize = 138_768;
-    let mut bytes = fs::read(photos::camera("DSC00294.ARW")).unwrap();
+    let value = reference(138_768, 0x20186);
+    // The IFD entry must still be a single LONG holding StripByteCounts.
+    let mut bytes = fs::read(raw_fixture("DSC00294.ARW")).unwrap();
     bytes.truncate(4 << 20);
-    bytes[STRIP_BYTE_COUNTS_VALUE..STRIP_BYTE_COUNTS_VALUE + 4]
-        .copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(&bytes[value - 8..value], &[0x17, 1, 4, 0, 1, 0, 0, 0]);
+    bytes[value..value + 4].copy_from_slice(&1u32.to_le_bytes());
     bytes
 }
 

@@ -3442,7 +3442,7 @@ mod tests {
 
     #[test]
     fn a_rotated_raw_without_a_preview_still_reports_none() {
-        let orf = crate::photos::camera("P8020007.ORF");
+        let orf = fixture("P8020007.ORF");
         assert_eq!(embedded_preview(&orf).unwrap(), None);
     }
 
@@ -3521,15 +3521,22 @@ mod tests {
 
     #[test]
     fn a_raw_whose_half_size_falls_short_is_developed_in_full() {
-        let path = crate::photos::camera("IMG_4095.DNG");
+        // The public DNG is linear and averages before development. Use the Bayer ORF
+        // to exercise the choice between full and half-size demosaicing.
+        let (name, half) = if crate::photos::staged().is_some() {
+            ("P8050110.ORF", (2304, 1728))
+        } else {
+            ("IMG_4095.DNG", (2016, 1512))
+        };
+        let path = fixture(name);
         let full = decode(&path).unwrap();
         let whole = decode_extent(&path, Extent::LongEdge(10_000)).unwrap();
-        assert_eq!(whole.image.pixels, full.image.pixels);
-        let scaled = decode_extent(&path, Extent::LongEdge(2017)).unwrap();
-        assert_eq!((scaled.image.width, scaled.image.height), (2016, 1512));
-        assert_eq!(
-            scaled.image.pixels,
-            box_downsample(&full.image, 2).pixels,
+        assert!(whole.image.pixels == full.image.pixels);
+        drop(whole);
+        let scaled = decode_extent(&path, Extent::LongEdge(half.0 + 1)).unwrap();
+        assert_eq!((scaled.image.width, scaled.image.height), half);
+        assert!(
+            scaled.image.pixels == box_downsample(&full.image, 2).pixels,
             "developed in full, then shrunk"
         );
     }

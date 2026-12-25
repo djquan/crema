@@ -147,7 +147,7 @@ fn a_turned_heic_is_the_same_picture_as_apples() {
 
 #[test]
 fn a_region_of_a_heic_is_that_part_of_the_whole_picture() {
-    let path = camera("../heic/IMG_3139.HEIC");
+    let path = raw_fixture("../heic/IMG_3139.HEIC");
     let whole = decode(&path).unwrap().image;
     let region = Region {
         x: 1000,
@@ -284,11 +284,17 @@ fn what_is_not_read_says_what_it_is() {
 fn a_heic_with_broken_exif_still_reports_its_size() {
     let dir = TempDir::new("heic-exif");
     let path = dir.path().join("x.HEIC");
-    let mut bytes = fs::read(camera("IMG_3324.HEIC")).unwrap();
-    let at = bytes.windows(6).position(|w| w == b"Exif\0\0").unwrap();
+    let mut bytes = fs::read(raw_fixture("IMG_3324.HEIC")).unwrap();
+    let at = bytes
+        .windows(10)
+        .position(|w| matches!(w, b"Exif\0\0MM\0*" | b"Exif\0\0II*\0"))
+        .unwrap();
     bytes[at + 6..at + 14].fill(0xFF);
     fs::write(&path, bytes).unwrap();
-    assert_eq!(read_exif(&path).unwrap().dimensions, Some((4032, 3024)));
+    assert_eq!(
+        read_exif(&path).unwrap().dimensions,
+        Some(common::reference((4032, 3024), (256, 256)))
+    );
 }
 
 #[test]

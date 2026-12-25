@@ -533,20 +533,25 @@ fn number_after(out: &str, prefix: &str, label: &str) -> f64 {
 fn lookcheck_measures_each_raw_against_its_camera_rendering() {
     let photos = TempDir::new("lookcheck-photos");
     let cache = TempDir::new("lookcheck-cache");
+    let (source, model) = if photos::staged().is_some() {
+        ("../preview.ARW", "ILCE-7M3")
+    } else {
+        ("DSC00294.ARW", "ILCE-7RM5")
+    };
+    fs::copy(photos::sample(source), photos.path().join("DSC00294.ARW")).unwrap();
     for name in [
-        "DSC00294.ARW",
         "P8050110.ORF",
         "P8050110.JPG",
         "IMG_4095.DNG",
         "IMG_4002.JPG",
     ] {
-        fs::copy(photos::camera(name), photos.path().join(name)).unwrap();
+        fs::copy(photos::sample(name), photos.path().join(name)).unwrap();
     }
     let cache_dir = cache.path().join("look");
     let out = ok(&["lookcheck", s(photos.path()), "--cache", s(&cache_dir)]);
     let sony = out.lines().find(|l| l.starts_with("DSC00294.ARW")).unwrap();
     assert!(
-        sony.contains("ILCE-7RM5") && sony.ends_with("(preview)"),
+        sony.contains(model) && sony.ends_with("(preview)"),
         "{sony}"
     );
     let orf = out.lines().find(|l| l.starts_with("P8050110.ORF")).unwrap();
@@ -564,7 +569,7 @@ fn lookcheck_measures_each_raw_against_its_camera_rendering() {
     );
     assert!(number_after(&out, "DSC00294.ARW", "emd") < 8.0, "{sony}");
     assert_eq!(
-        number_after(&out, "ILCE-7RM5", "|luma|"),
+        number_after(&out, model, "|luma|"),
         number_after(&out, "DSC00294.ARW", "luma").abs()
     );
     assert_eq!(

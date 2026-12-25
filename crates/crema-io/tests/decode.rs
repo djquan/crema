@@ -4,7 +4,7 @@ use std::fs;
 use std::path::Path;
 
 use common::photos::camera;
-use common::{TempDir, crashing_arw, raw_fixture};
+use common::{TempDir, crashing_arw, raw_fixture, reference};
 use crema_core::{BaseLook, CameraInfo, CaptureTime, Format, LinearImage, Orientation, Referred};
 use crema_io::{
     DecodeError, Extent, ShotInfo, decode, decode_extent, embedded_preview, embedded_xmp,
@@ -111,12 +111,12 @@ fn captured(text: &str) -> Option<CaptureTime> {
 
 #[test]
 fn raws_decode_to_developed_dimensions_and_orientation() {
-    for (name, width, height) in [
-        ("DSC00294.ARW", 9504, 6336),
-        ("IMG_4095.DNG", 4032, 3024),
-        ("P8050110.ORF", 5184, 3888),
+    for (name, (width, height)) in [
+        ("DSC00294.ARW", (9504, 6336)),
+        ("IMG_4095.DNG", (4032, 3024)),
+        ("P8050110.ORF", reference((5184, 3888), (4608, 3456))),
     ] {
-        let decoded = decode(&camera(name)).unwrap();
+        let decoded = decode(&raw_fixture(name)).unwrap();
         assert_eq!(
             (decoded.image.width, decoded.image.height),
             (width, height),
@@ -134,11 +134,15 @@ fn raws_decode_to_developed_dimensions_and_orientation() {
 
 #[test]
 fn jpegs_decode_with_their_orientation() {
-    for (name, width, height, orientation) in [
-        ("P8050110.JPG", 5184, 3888, Orientation::Normal),
-        ("IMG_4002.JPG", 4032, 3024, Orientation::Rotate90),
+    for (name, (width, height), orientation) in [
+        (
+            "P8050110.JPG",
+            reference((5184, 3888), (3200, 2400)),
+            Orientation::Normal,
+        ),
+        ("IMG_4002.JPG", (4032, 3024), Orientation::Rotate90),
     ] {
-        let decoded = decode(&camera(name)).unwrap();
+        let decoded = decode(&raw_fixture(name)).unwrap();
         assert_eq!(
             (decoded.image.width, decoded.image.height),
             (width, height),
@@ -158,8 +162,8 @@ fn jpegs_decode_with_their_orientation() {
 /// camera matrix were skipped, the RAW's green would run about twice its red and blue.
 #[test]
 fn orf_color_balance_matches_its_camera_jpeg() {
-    let raw = mean(&decode(&camera("P8050110.ORF")).unwrap().image);
-    let jpeg = mean(&decode(&camera("P8050110.JPG")).unwrap().image);
+    let raw = mean(&decode(&raw_fixture("P8050110.ORF")).unwrap().image);
+    let jpeg = mean(&decode(&raw_fixture("P8050110.JPG")).unwrap().image);
     for (label, raw_ratio, jpeg_ratio) in [
         ("r/g", raw[0] / raw[1], jpeg[0] / jpeg[1]),
         ("b/g", raw[2] / raw[1], jpeg[2] / jpeg[1]),
@@ -171,25 +175,50 @@ fn orf_color_balance_matches_its_camera_jpeg() {
     }
 }
 
-/// This iPhone DNG stores a BaselineExposure of +2.64 EV, and Apple's own rendering sits
-/// 0.9 EV below the base look on top of it. Both go into the look's exposure, not the pixels,
-/// so 1.0 stays sensor white for the clip mask.
+/// The baseline and the maker's rendering go into the look, leaving 1.0 as
+/// sensor white for the clip mask. ExifTool reports opposite signs for these DNGs.
 #[test]
 fn dng_baseline_exposure_goes_into_the_look() {
-    let decoded = decode(&camera("IMG_4095.DNG")).unwrap();
+    let path = raw_fixture("IMG_4095.DNG");
+    let decoded = decode(&path).unwrap();
     let Referred::Scene(look) = decoded.image.referred else {
         panic!("a DNG is scene-referred");
     };
     let added = look.exposure_ev() - BaseLook::default().exposure_ev();
-    assert!((added - (2.64 - 0.9)).abs() < 0.05, "added {added}");
+    let baseline = reference(2.64, -0.302_216_77);
+    assert!((added - (baseline - 0.9)).abs() < 0.05, "added {added}");
     assert_eq!(
         BaseLook::default().plus_exposure(added),
         look,
         "only the exposure differs from the default look"
     );
-    let [_, g, _] = mean(&decoded.image);
-    assert!(g < 0.05, "green mean {g} is the sensor's, not raised");
-    let sony = decode(&camera("DSC00294.ARW")).unwrap();
+    if common::photos::staged().is_some() {
+        let dir = TempDir::new("baseline");
+        let neutral = dir.path().join("zero.DNG");
+        assert!(
+            std::process::Command::new("exiftool")
+                .args(["-q", "-IFD0:BaselineExposure=0", "-o"])
+                .arg(&neutral)
+                .arg(path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let zero = decode(&neutral).unwrap().image;
+        assert_eq!(
+            zero.referred,
+            Referred::Scene(BaseLook::default().plus_exposure(-0.9))
+        );
+        assert!(
+            zero.pixels == decoded.image.pixels,
+            "baseline changed sensor values"
+        );
+    } else {
+        let [_, g, _] = mean(&decoded.image);
+        assert!(g < 0.05, "green mean {g} is the sensor's, not raised");
+    }
+    drop(decoded);
+    let sony = decode(&raw_fixture("DSC00294.ARW")).unwrap();
     assert_eq!(
         sony.image.referred,
         Referred::Scene(BaseLook::default()),
@@ -199,13 +228,12 @@ fn dng_baseline_exposure_goes_into_the_look() {
 
 #[test]
 fn scaled_decode_bounds_the_long_edge_and_keeps_the_mean() {
-    let path = camera("P8050110.ORF");
+    let path = raw_fixture("P8050110.ORF");
     let full = decode(&path).unwrap();
     let small = decode_extent(&path, Extent::LongEdge(1024)).unwrap();
     assert_eq!(
         (small.image.width, small.image.height),
-        (864, 648),
-        "5184 / 1024 rounds up to a factor of 6"
+        reference((864, 648), (768, 576))
     );
     let (a, b) = (mean(&full.image), mean(&small.image));
     for c in 0..3 {
@@ -218,7 +246,7 @@ fn scaled_decode_bounds_the_long_edge_and_keeps_the_mean() {
     }
     assert_eq!(small.exif.camera, full.exif.camera);
 
-    let untouched = decode_extent(&camera("IMG_4002.JPG"), Extent::LongEdge(10_000)).unwrap();
+    let untouched = decode_extent(&raw_fixture("IMG_4002.JPG"), Extent::LongEdge(10_000)).unwrap();
     assert_eq!(
         (untouched.image.width, untouched.image.height),
         (4032, 3024)
@@ -374,7 +402,7 @@ fn exif_summaries_match_exiftool() {
 
 #[test]
 fn exif_without_camera_tags_still_has_date_and_orientation() {
-    let summary = read_exif(&camera("IMG_4002.JPG")).unwrap();
+    let summary = read_exif(&raw_fixture("IMG_4002.JPG")).unwrap();
     assert_eq!(summary.camera, None);
     assert_eq!(summary.captured, captured("2026:08:30 13:37:17"));
     assert_eq!(summary.orientation, Orientation::Rotate90);
@@ -411,7 +439,7 @@ fn rotated_raws_report_their_exif_orientation() {
         ("IMG_4103.DNG", Orientation::Rotate90),
         ("P8050110.ORF", Orientation::Normal),
     ] {
-        let path = camera(name);
+        let path = raw_fixture(name);
         assert_eq!(read_exif(&path).unwrap().orientation, orientation, "{name}");
         assert_eq!(
             decode(&path).unwrap().exif.orientation,
@@ -441,7 +469,7 @@ fn raw_exif_without_decoding_matches_the_decode() {
 
 #[test]
 fn the_scan_read_agrees_with_the_full_read_on_every_fixture() {
-    let dir = camera("IMG_4002.JPG").parent().unwrap().to_path_buf();
+    let dir = raw_fixture("IMG_4002.JPG").parent().unwrap().to_path_buf();
     let mut images = 0;
     for entry in fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
@@ -550,14 +578,16 @@ fn truncated_and_garbage_raws_never_panic() {
 
 #[test]
 fn embedded_previews() {
-    let arw = embedded_preview(&camera("DSC00294.ARW")).unwrap().unwrap();
+    let arw = embedded_preview(&raw_fixture("DSC00294.ARW"))
+        .unwrap()
+        .unwrap();
     assert_eq!(arw.image.dimensions(), (1616, 1080));
     assert_eq!(arw.orientation, Orientation::Normal);
     for (name, orientation) in [
         ("IMG_4095.DNG", Orientation::Normal),
         ("IMG_4103.DNG", Orientation::Rotate90),
     ] {
-        let path = camera(name);
+        let path = raw_fixture(name);
         let preview = embedded_preview(&path).unwrap().expect(name);
         assert_eq!(
             preview.image.dimensions(),
@@ -571,9 +601,17 @@ fn embedded_previews() {
             .output()
             .unwrap()
             .stdout;
-        let apple = image::load_from_memory(&exiftool).unwrap().to_rgb8();
-        assert_eq!(
-            preview.image, apple,
+        let apple = if common::photos::staged().is_some() {
+            // The public iPhone JPEG carries Display P3. Compare both in sRGB.
+            let dir = TempDir::new("preview");
+            let file = dir.path().join("preview.jpg");
+            fs::write(&file, exiftool).unwrap();
+            crema_io::encoded_preview(&file, 4032).unwrap().image
+        } else {
+            image::load_from_memory(&exiftool).unwrap().to_rgb8()
+        };
+        assert!(
+            preview.image == apple,
             "{name}: the same pixels exiftool extracts"
         );
     }
@@ -583,27 +621,30 @@ fn embedded_previews() {
         "P8050110.JPG",
         "IMG_3324.HEIC",
     ] {
-        assert!(embedded_preview(&camera(name)).unwrap().is_none(), "{name}");
+        assert!(
+            embedded_preview(&raw_fixture(name)).unwrap().is_none(),
+            "{name}"
+        );
     }
 }
 
 #[test]
 fn embedded_xmp_packets() {
-    let jpeg = embedded_xmp(&camera("IMG_4002.JPG")).unwrap().unwrap();
+    let jpeg = embedded_xmp(&raw_fixture("IMG_4002.JPG")).unwrap().unwrap();
     assert!(jpeg.starts_with("<?xpacket begin="), "{}", &jpeg[..40]);
     assert!(jpeg.contains("crs:Exposure2012=\"-0.05\""));
     xmp::parse(&jpeg).unwrap();
 
-    let dng = embedded_xmp(&camera("IMG_4095.DNG")).unwrap().unwrap();
+    let dng = embedded_xmp(&raw_fixture("IMG_4095.DNG")).unwrap().unwrap();
     assert!(dng.contains("http://ns.adobe.com/camera-raw-settings/1.0/"));
     xmp::parse(&dng).unwrap();
 
-    let arw = embedded_xmp(&camera("DSC00294.ARW")).unwrap().unwrap();
+    let arw = embedded_xmp(&raw_fixture("DSC00294.ARW")).unwrap().unwrap();
     assert!(arw.contains("<xmp:Rating>0</xmp:Rating>"));
     assert_eq!(xmp::parse(&arw).unwrap().rating.stars(), 0);
 
     for name in ["P8050110.ORF", "IMG_3324.HEIC"] {
-        assert_eq!(embedded_xmp(&camera(name)).unwrap(), None, "{name}");
+        assert_eq!(embedded_xmp(&raw_fixture(name)).unwrap(), None, "{name}");
     }
 }
 
@@ -753,25 +794,28 @@ fn a_jpeg_cut_short_decodes_what_is_there_and_says_the_rest_is_missing() {
 
 #[test]
 fn a_position_reads_from_a_raw_as_its_file_stores_it() {
-    let gps = read_exif(&camera("IMG_4095.DNG")).unwrap().gps.unwrap();
+    let gps = read_exif(&raw_fixture("IMG_4095.DNG"))
+        .unwrap()
+        .gps
+        .unwrap();
     assert_eq!(gps.latitude.hemisphere, 'N');
     assert_eq!(gps.longitude.hemisphere, 'W');
     let degrees = |angle: [(u32, u32); 3]| {
         let [d, m, s] = angle.map(|(n, d)| f64::from(n) / f64::from(d));
         d + m / 60.0 + s / 3600.0
     };
-    assert!((degrees(gps.latitude.angle) - 33.099631).abs() < 1e-6);
-    assert!((degrees(gps.longitude.angle) - 116.999461).abs() < 1e-6);
+    assert!((degrees(gps.latitude.angle) - reference(33.099631, 34.0596083333333)).abs() < 1e-6);
+    assert!((degrees(gps.longitude.angle) - reference(116.999461, 84.681725)).abs() < 1e-6);
     let altitude = gps.altitude.unwrap();
     assert!(!altitude.below_sea_level);
     assert_eq!(
         f64::from(altitude.meters.0) / f64::from(altitude.meters.1),
-        167.4
+        reference(167.4, 584155.0 / 2238.0)
     );
     assert_eq!(
-        read_exif(&camera("P8020007.ORF")).unwrap().gps,
+        read_exif(&raw_fixture("P8020007.ORF")).unwrap().gps,
         None,
         "a GPS IFD holding only its version is no position"
     );
-    assert_eq!(read_exif(&camera("IMG_4002.JPG")).unwrap().gps, None);
+    assert_eq!(read_exif(&raw_fixture("IMG_4002.JPG")).unwrap().gps, None);
 }

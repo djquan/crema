@@ -1,11 +1,15 @@
 use std::path::{Path, PathBuf};
 
+pub fn staged() -> Option<PathBuf> {
+    std::env::var_os("CREMA_TEST_PHOTOS").map(PathBuf::from)
+}
+
 /// Use a staged public photo only when the test does not require a particular capture.
 pub fn sample(name: &str) -> PathBuf {
-    let Some(raw) = std::env::var_os("CREMA_TEST_PHOTOS") else {
+    let Some(raw) = staged() else {
         return camera(name);
     };
-    let path = PathBuf::from(raw).join(name);
+    let path = raw.join(name);
     assert!(
         present(&path, name),
         "missing public test input {}",
