@@ -29,6 +29,7 @@ pub use config::{
     AfterExport, Config, ConfigError, ConfigLease, Dirs, ExportDefaults, ExportKind, Loaded,
     MetadataPolicy, UnknownSettings, WindowPlacement, default_export_folder,
 };
+pub use crema_io::image_orientation;
 pub use crema_vision::{Cutter, Species};
 pub use culling::{Burst, BurstSource, Culler, Faces};
 pub use export::{
@@ -53,6 +54,6 @@ pub use scan::{
     assets_in, scan, scan_photos, walk,
 };
 pub use sightings::{PhotoKey, PhotoKeys, Sightings, Subject};
-pub use thumbs::{THUMB_EDGE, ThumbCache, ThumbError, ThumbSource, Thumbnail, image_orientation};
+pub use thumbs::{THUMB_EDGE, ThumbCache, ThumbError, ThumbSource, Thumbnail};
 
 pub use organization::{ActiveSource, Album, AlbumId, AlbumKind, Organization, SmartRules};

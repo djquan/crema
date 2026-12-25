@@ -10,10 +10,11 @@ use std::time::UNIX_EPOCH;
 use crema_core::{Asset, EditParams, File, Format, Orientation};
 use crema_io::{
     DecodeError, Extent, LensCorrection, decode_lens, embedded_preview, encoded_preview,
+    image_orientation,
 };
 use crema_pipeline::{OutputSpec, orient, render};
 use image::codecs::jpeg::JpegEncoder;
-use image::{DynamicImage, RgbImage, RgbaImage, metadata};
+use image::{DynamicImage, RgbImage, RgbaImage};
 
 use crate::pool::Work;
 use crate::{private_dir, thumb_files};
@@ -334,20 +335,6 @@ fn upright(image: DynamicImage, orientation: Orientation) -> RgbImage {
     let mut image = image;
     image.apply_orientation(image_orientation(orientation));
     image.into_rgb8()
-}
-
-/// The `image` crate's name for an EXIF orientation.
-pub fn image_orientation(orientation: Orientation) -> metadata::Orientation {
-    match orientation {
-        Orientation::Normal => metadata::Orientation::NoTransforms,
-        Orientation::FlipHorizontal => metadata::Orientation::FlipHorizontal,
-        Orientation::Rotate180 => metadata::Orientation::Rotate180,
-        Orientation::FlipVertical => metadata::Orientation::FlipVertical,
-        Orientation::Transpose => metadata::Orientation::Rotate90FlipH,
-        Orientation::Rotate90 => metadata::Orientation::Rotate90,
-        Orientation::Transverse => metadata::Orientation::Rotate270FlipH,
-        Orientation::Rotate270 => metadata::Orientation::Rotate270,
-    }
 }
 
 #[cfg(test)]

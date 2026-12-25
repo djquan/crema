@@ -1659,9 +1659,33 @@ fn decode_encoded(path: &Path, extent: Extent) -> Result<(Decoded, Permit), Deco
     })
 }
 
+/// The `image` crate's name for an EXIF orientation.
+pub fn image_orientation(orientation: Orientation) -> image::metadata::Orientation {
+    match orientation {
+        Orientation::Normal => image::metadata::Orientation::NoTransforms,
+        Orientation::FlipHorizontal => image::metadata::Orientation::FlipHorizontal,
+        Orientation::Rotate180 => image::metadata::Orientation::Rotate180,
+        Orientation::FlipVertical => image::metadata::Orientation::FlipVertical,
+        Orientation::Transpose => image::metadata::Orientation::Rotate90FlipH,
+        Orientation::Rotate90 => image::metadata::Orientation::Rotate90,
+        Orientation::Transverse => image::metadata::Orientation::Rotate270FlipH,
+        Orientation::Rotate270 => image::metadata::Orientation::Rotate270,
+    }
+}
+
 /// A bounded, stored-orientation preview of an encoded image. Decoding and resizing share
 /// the viewer's memory budget, and incomplete JPEGs are refused rather than cached.
 pub fn encoded_preview(path: &Path, edge: u32) -> Result<Preview, DecodeError> {
+    read_preview(path, edge, false)
+}
+
+/// For measurements, orient before resampling so the first averaging cell starts at
+/// the top left of the upright picture, even when the dimensions are not divisible.
+pub fn encoded_reference(path: &Path, edge: u32) -> Result<RgbImage, DecodeError> {
+    read_preview(path, edge, true).map(|p| p.image)
+}
+
+fn read_preview(path: &Path, edge: u32, upright: bool) -> Result<Preview, DecodeError> {
     contain(path, || {
         let file = Encoded::open(path)?;
         if let Some(reason) = file.damage() {
@@ -1670,7 +1694,12 @@ pub fn encoded_preview(path: &Path, edge: u32) -> Result<Preview, DecodeError> {
                 reason,
             });
         }
-        with_encoded(path, &file, None, |decoded, colour| {
+        with_encoded(path, &file, None, |mut decoded, colour| {
+            let mut orientation = file.exif(path).orientation;
+            if upright {
+                decoded.apply_orientation(image_orientation(orientation));
+                orientation = Orientation::Normal;
+            }
             let edge = edge.max(1);
             let image = if decoded.width().max(decoded.height()) > edge {
                 decoded.thumbnail(edge, edge)
@@ -1679,7 +1708,7 @@ pub fn encoded_preview(path: &Path, edge: u32) -> Result<Preview, DecodeError> {
             };
             Ok(Preview {
                 image: to_srgb8(image, &colour),
-                orientation: file.exif(path).orientation,
+                orientation,
             })
         })
         .map(|(preview, _)| preview)
@@ -1868,8 +1897,23 @@ pub fn cached_jpeg(path: &Path, bytes: &[u8], edge: u32) -> Option<RgbImage> {
                 .saturating_mul(ENCODED_BYTES_PER_PIXEL + 4),
         );
     let _permit = CACHE.admit(cost, 64 << 20);
+    cached_image(path, bytes, edge, ImageFormat::Jpeg)
+}
+
+/// Unscaled RGB samples from a bounded, lossless lookcheck reference.
+pub fn cached_png(path: &Path, bytes: &[u8], edge: u32) -> Option<RgbImage> {
+    let cost = u64::from(edge)
+        .pow(2)
+        .saturating_mul(ENCODED_BYTES_PER_PIXEL + 8)
+        .saturating_add(bytes.len() as u64)
+        .saturating_add(METADATA_ROOM);
+    let _permit = GATE.admit(cost, DECODE_BUDGET);
+    cached_image(path, bytes, edge, ImageFormat::Png)
+}
+
+fn cached_image(path: &Path, bytes: &[u8], edge: u32, format: ImageFormat) -> Option<RgbImage> {
     contain(path, || {
-        let reader = ImageReader::with_format(io::Cursor::new(bytes), ImageFormat::Jpeg);
+        let reader = ImageReader::with_format(io::Cursor::new(bytes), format);
         let decoder = sized_decoder(path, reader)?;
         let (width, height) = decoder.dimensions();
         if width.max(height) > edge {
@@ -1878,7 +1922,18 @@ pub fn cached_jpeg(path: &Path, bytes: &[u8], edge: u32) -> Option<RgbImage> {
                 reason: TOO_LARGE,
             });
         }
-        Ok(strict_jpeg(path, bytes, decoder)?.into_rgb8())
+        match format {
+            ImageFormat::Jpeg => Ok(strict_jpeg(path, bytes, decoder)?.into_rgb8()),
+            ImageFormat::Png if decoder.color_type() == image::ColorType::Rgb8 => {
+                DynamicImage::from_decoder(decoder)
+                    .map_err(|e| image_error(path, e))
+                    .map(DynamicImage::into_rgb8)
+            }
+            _ => Err(DecodeError::Damaged {
+                path: path.to_owned(),
+                reason: "unexpected cache format",
+            }),
+        }
     })
     .ok()
 }

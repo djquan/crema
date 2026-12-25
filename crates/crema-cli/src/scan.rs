@@ -47,7 +47,8 @@ struct LibraryScan {
 }
 
 pub fn scan(root: &Path) -> io::Result<Report> {
-    let root = fs::canonicalize(root)?;
+    let root = fs::canonicalize(root)
+        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", root.display())))?;
     let mut report = Report {
         root: root.clone(),
         formats: BTreeMap::new(),
@@ -68,6 +69,7 @@ pub fn scan(root: &Path) -> io::Result<Report> {
     for listing in walk(&roots) {
         match listing {
             Ok(listing) => report.add(&listing.files),
+            Err(warning) if warning.path == report.root => return Err(io::Error::other(warning)),
             Err(warning) => report.unreadable.push(warning.to_string()),
         }
     }

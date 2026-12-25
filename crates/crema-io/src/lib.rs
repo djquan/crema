@@ -19,8 +19,9 @@ pub mod xmp;
 
 pub use decode::{
     DecodeError, Decoded, Extent, LensCorrection, Parts, Permit as ExportPermit, Preview, Region,
-    cached_jpeg, decode, decode_extent, decode_for_export, decode_lens, embedded_preview,
-    encoded_preview, raw_cut_short, silence_contained_panics,
+    cached_jpeg, cached_png, decode, decode_extent, decode_for_export, decode_lens,
+    embedded_preview, encoded_preview, encoded_reference, image_orientation, raw_cut_short,
+    silence_contained_panics,
 };
 pub use embedded::embedded_xmp;
 pub use exif::{

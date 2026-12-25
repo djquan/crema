@@ -1,20 +1,18 @@
+mod cache;
+
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::fs;
-use std::io::{self, Read};
-use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::path::Path;
 
-use crema_core::{Asset, BaseLook, EditParams, LinearImage, Referred, group_into_assets};
-use crema_io::{Extent, decode_extent, embedded_preview, write_atomically};
-use crema_library::image_orientation;
+use crema_core::{Asset, BaseLook, EditParams, LinearImage, Referred};
+use crema_io::{Extent, decode_extent, embedded_preview, encoded_reference};
+use crema_library::{assets_in, image_orientation};
 use crema_pipeline::{OutputSpec, orient, render, render_linear};
-use image::{DynamicImage, ImageReader, RgbImage};
+use image::{DynamicImage, RgbImage};
 
 /// Long edge of the compared images. A camera preview is 1616 wide on a Sony; shrinking
 /// both sides to this keeps a cached develop at 2 MB.
 const EDGE: u32 = 512;
-const CACHE_MAGIC: &[u8] = b"crema-lookcheck-3\n";
 
 /// The output transform to measure: the default base look, another look to try, or none,
 /// which shows a RAW as if it were display-referred.
@@ -72,13 +70,8 @@ pub fn run(
     cache: Option<&Path>,
     look: Look,
 ) -> Result<(), String> {
-    let mut paths: Vec<PathBuf> = fs::read_dir(dir)
+    let raws: Vec<Asset> = assets_in(dir)
         .map_err(|e| format!("{}: {e}", dir.display()))?
-        .filter_map(|entry| entry.ok().map(|e| e.path()))
-        .filter(|p| p.is_file())
-        .collect();
-    paths.sort();
-    let raws: Vec<Asset> = group_into_assets(paths)
         .into_iter()
         .filter(|asset| asset.primary().format().is_raw())
         .collect();
@@ -86,6 +79,7 @@ pub fn run(
 
     let mut rows = Vec::new();
     let mut without_reference = 0;
+    let mut failed = 0;
     for asset in sample {
         let primary = asset.primary().path();
         let name = primary
@@ -99,6 +93,7 @@ pub fn run(
                 continue;
             }
             Err(e) => {
+                failed += 1;
                 eprintln!("crema: {name}: {e}");
                 continue;
             }
@@ -129,6 +124,12 @@ pub fn run(
             Look::Custom(look) => format!("{look:?}"),
         }
     );
+    if failed > 0 {
+        if rows.is_empty() {
+            return Err(format!("no comparisons succeeded ({failed} failed)"));
+        }
+        println!("failures {failed}");
+    }
     Ok(())
 }
 
@@ -158,10 +159,11 @@ struct Pair {
 
 fn reference(asset: &Asset, cache: Option<&Path>) -> Result<Option<Pair>, String> {
     let primary = asset.primary().path();
-    let key = cache.map(|dir| cache_key(dir, asset)).transpose()?;
+    let key = cache.map(|dir| cache::key(dir, asset)).transpose()?;
     if let Some(key) = &key
-        && let Some(pair) = load_cached(key)?
+        && let Some(pair) = cache::load(key)?
     {
+        cache::check(key, asset)?;
         return Ok(Some(pair));
     }
     let (reference, source) = match embedded_preview(primary).map_err(|e| e.to_string())? {
@@ -171,7 +173,10 @@ fn reference(asset: &Asset, cache: Option<&Path>) -> Result<Option<Pair>, String
             (shrink(image), ReferenceSource::Preview)
         }
         None => match asset {
-            Asset::Pair { jpeg, .. } => (encoded(jpeg.path())?, ReferenceSource::PairedJpeg),
+            Asset::Pair { jpeg, .. } => (
+                encoded_reference(jpeg.path(), EDGE).map_err(|e| e.to_string())?,
+                ReferenceSource::PairedJpeg,
+            ),
             Asset::Single { .. } => return Ok(None),
         },
     };
@@ -184,7 +189,8 @@ fn reference(asset: &Asset, cache: Option<&Path>) -> Result<Option<Pair>, String
         baseline_ev,
     };
     if let Some(key) = &key {
-        store_cached(key, &pair)?;
+        cache::check(key, asset)?;
+        cache::store(key, &pair)?;
     }
     Ok(Some(pair))
 }
@@ -209,24 +215,9 @@ fn develop(path: &Path, size: (u32, u32)) -> Result<(LinearImage, String, f32), 
     let camera = decoded
         .exif
         .camera
-        .map(|c| c.model)
+        .map(|c| c.model.replace(char::is_control, " "))
         .unwrap_or_else(|| "unknown".to_string());
     Ok((develop, camera, baseline_ev))
-}
-
-/// A JPEG decoded with its own EXIF orientation applied.
-fn encoded(path: &Path) -> Result<RgbImage, String> {
-    let error = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
-    let mut decoder = ImageReader::open(path)
-        .map_err(|e| error(&e))?
-        .with_guessed_format()
-        .map_err(|e| error(&e))?
-        .into_decoder()
-        .map_err(|e| error(&e))?;
-    let orientation = image::ImageDecoder::orientation(&mut decoder).map_err(|e| error(&e))?;
-    let mut image = DynamicImage::from_decoder(decoder).map_err(|e| error(&e))?;
-    image.apply_orientation(orientation);
-    Ok(shrink(image))
 }
 
 fn shrink(image: DynamicImage) -> RgbImage {
@@ -235,114 +226,6 @@ fn shrink(image: DynamicImage) -> RgbImage {
     } else {
         image.into_rgb8()
     }
-}
-
-/// `dir/<blake3 of the asset's paths, sizes, and mtimes>`, the stem of its two cache files.
-fn cache_key(dir: &Path, asset: &Asset) -> Result<PathBuf, String> {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(CACHE_MAGIC);
-    hasher.update(&EDGE.to_le_bytes());
-    for file in asset.files() {
-        let meta =
-            fs::metadata(file.path()).map_err(|e| format!("{}: {e}", file.path().display()))?;
-        let mtime = meta
-            .modified()
-            .map_err(|e| format!("{}: {e}", file.path().display()))?
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default();
-        hasher.update(file.path().as_os_str().as_encoded_bytes());
-        hasher.update(&meta.len().to_le_bytes());
-        hasher.update(&mtime.as_nanos().to_le_bytes());
-    }
-    Ok(dir.join(hasher.finalize().to_hex().as_str()))
-}
-
-fn reference_path(key: &Path) -> PathBuf {
-    key.with_extension("png")
-}
-
-fn develop_path(key: &Path) -> PathBuf {
-    key.with_extension("linear")
-}
-
-/// The `.linear` file: the magic, the source kind, the camera model, the baseline exposure
-/// and size, then f32 little-endian RGB samples, scene-linear with no look applied.
-fn store_cached(key: &Path, pair: &Pair) -> Result<(), String> {
-    let dir = key.parent().unwrap_or(Path::new(""));
-    fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(CACHE_MAGIC);
-    bytes.push(match pair.source {
-        ReferenceSource::Preview => b'p',
-        ReferenceSource::PairedJpeg => b'j',
-    });
-    bytes.extend_from_slice(pair.camera.as_bytes());
-    bytes.push(b'\n');
-    bytes.extend_from_slice(&pair.baseline_ev.to_le_bytes());
-    bytes.extend_from_slice(&pair.develop.width.to_le_bytes());
-    bytes.extend_from_slice(&pair.develop.height.to_le_bytes());
-    for v in pair.develop.pixels.iter().flatten() {
-        bytes.extend_from_slice(&v.to_le_bytes());
-    }
-    let io_error = |e: io::Error| format!("{}: {e}", key.display());
-    write_atomically(&develop_path(key), &bytes).map_err(io_error)?;
-    let mut png = Vec::new();
-    pair.reference
-        .write_to(&mut io::Cursor::new(&mut png), image::ImageFormat::Png)
-        .map_err(|e| format!("{}: {e}", key.display()))?;
-    write_atomically(&reference_path(key), &png).map_err(io_error)
-}
-
-fn load_cached(key: &Path) -> Result<Option<Pair>, String> {
-    let Ok(mut file) = fs::File::open(develop_path(key)) else {
-        return Ok(None);
-    };
-    let bad = || format!("{}: not a lookcheck cache file", key.display());
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .map_err(|e| format!("{}: {e}", key.display()))?;
-    let rest = bytes.strip_prefix(CACHE_MAGIC).ok_or_else(bad)?;
-    let (source, rest) = rest.split_first().ok_or_else(bad)?;
-    let source = match source {
-        b'p' => ReferenceSource::Preview,
-        b'j' => ReferenceSource::PairedJpeg,
-        _ => return Err(bad()),
-    };
-    let newline = rest.iter().position(|b| *b == b'\n').ok_or_else(bad)?;
-    let camera = String::from_utf8(rest[..newline].to_vec()).map_err(|_| bad())?;
-    let rest = &rest[newline + 1..];
-    let (header, samples) = rest.split_at_checked(12).ok_or_else(bad)?;
-    let baseline_ev = f32::from_le_bytes(header[..4].try_into().expect("four bytes"));
-    let width = u32::from_le_bytes(header[4..8].try_into().expect("four bytes"));
-    let height = u32::from_le_bytes(header[8..].try_into().expect("four bytes"));
-    let (chunks, tail) = samples.as_chunks::<12>();
-    if !tail.is_empty() {
-        return Err(bad());
-    }
-    let pixels = chunks
-        .iter()
-        .map(|c| {
-            [
-                f32::from_le_bytes(c[0..4].try_into().expect("four bytes")),
-                f32::from_le_bytes(c[4..8].try_into().expect("four bytes")),
-                f32::from_le_bytes(c[8..12].try_into().expect("four bytes")),
-            ]
-        })
-        .collect();
-    let develop = LinearImage::new(width, height, pixels).ok_or_else(bad)?;
-    let reference = image::open(reference_path(key))
-        .map_err(|e| format!("{}: {e}", key.display()))?
-        .into_rgb8();
-    if reference.dimensions() != (width, height) {
-        return Err(bad());
-    }
-    Ok(Some(Pair {
-        camera,
-        source,
-        reference,
-        develop,
-        baseline_ev,
-    }))
 }
 
 /// How a develop differs from its reference, in 8-bit code values.
@@ -466,6 +349,7 @@ fn summary(rows: &[Row], without_reference: usize) -> String {
 mod tests {
     use super::*;
     use crema_core::Orientation;
+    use std::{fs, path::PathBuf};
 
     #[test]
     fn stride_spreads_the_sample_over_the_whole_list() {

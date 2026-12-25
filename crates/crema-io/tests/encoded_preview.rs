@@ -158,3 +158,39 @@ fn a_jpeg_missing_half_its_scan_is_refused_even_with_an_end_marker() {
     }
     assert_eq!(fs::read(path).unwrap(), data);
 }
+
+#[test]
+fn a_camera_reference_is_measured_from_its_upright_top_left() {
+    use crema_io::{encoded_reference, image_orientation};
+    use image::ImageEncoder;
+    let dir = common::TempDir::new("upright-reference");
+    let path = dir.path().join("turned.jpg");
+    let source = image::RgbImage::from_fn(79, 47, |x, y| {
+        image::Rgb([(x * 7) as u8, (y * 11) as u8, (x * y) as u8])
+    });
+    for tag in 1..=8 {
+        let field = exif::Field {
+            tag: exif::Tag::Orientation,
+            ifd_num: exif::In::PRIMARY,
+            value: exif::Value::Short(vec![tag]),
+        };
+        let mut fields = std::io::Cursor::new(Vec::new());
+        let mut writer = exif::experimental::Writer::new();
+        writer.push_field(&field);
+        writer.write(&mut fields, false).unwrap();
+        let mut jpeg = Vec::new();
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new(&mut jpeg);
+        encoder.set_exif_metadata(fields.into_inner()).unwrap();
+        encoder.encode_image(&source).unwrap();
+        fs::write(&path, jpeg).unwrap();
+        let mut upright =
+            image::DynamicImage::ImageRgb8(encoded_preview(&path, 100).unwrap().image);
+        let orientation = crema_core::Orientation::from_exif(u32::from(tag));
+        upright.apply_orientation(image_orientation(orientation));
+        let expected = upright.thumbnail(17, 17).into_rgb8();
+        assert!(
+            encoded_reference(&path, 17).unwrap() == expected,
+            "orientation {tag}"
+        );
+    }
+}

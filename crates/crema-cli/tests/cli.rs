@@ -729,3 +729,113 @@ fn concurrent_processes_tagging_one_asset_keep_both_changes() {
         );
     }
 }
+
+#[test]
+fn a_folder_command_names_an_unlistable_root_and_fails() {
+    let dir = TempDir::new("roots");
+    let file = dir.path().join("one.jpg");
+    fs::write(&file, b"just a file").unwrap();
+    for path in [file, dir.path().join("missing")] {
+        for command in ["thumbs", "scan", "lookcheck"] {
+            let out = crema(&[command, s(&path)]);
+            assert!(!out.status.success(), "{command} {}", path.display());
+            let message = String::from_utf8(out.stderr).unwrap();
+            assert!(message.contains(s(&path)), "{message}");
+            assert!(out.stdout.is_empty());
+        }
+    }
+}
+
+#[path = "../../crema-io/tests/common/dng.rs"]
+mod dng;
+
+#[test]
+fn lookcheck_rebuilds_incomplete_or_mismatched_pairs_and_leaves_the_photo_alone() {
+    let photos = TempDir::new("lookcheck-dng");
+    let cache = TempDir::new("lookcheck");
+    let photo = photos.path().join("source.dng");
+    let raw = dng::with_preview(dng::Photometric::Linear, 1);
+    fs::write(&photo, &raw).unwrap();
+    let run = || ok(&["lookcheck", s(photos.path()), "--cache", s(cache.path())]);
+    let expected = run();
+    assert!(expected.contains("(preview)"), "{expected}");
+    let linear = fs::read_dir(cache.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().unwrap() == "linear")
+        .unwrap();
+    let png = linear.with_extension("png");
+    let pixels = fs::read(&linear).unwrap();
+    let reference = fs::read(&png).unwrap();
+    let mut changed = pixels.clone();
+    *changed.last_mut().unwrap() ^= 1;
+    fs::write(&linear, changed).unwrap();
+    assert_eq!(run(), expected);
+    assert_eq!(
+        blake3::hash(&fs::read(&linear).unwrap()),
+        blake3::hash(&pixels)
+    );
+    fs::remove_file(&png).unwrap();
+    assert_eq!(run(), expected);
+    assert_eq!(fs::read(&png).unwrap(), reference);
+    let (width, height) = image::image_dimensions(&png).unwrap();
+    image::RgbImage::new(width, height).save(&png).unwrap();
+    assert_eq!(run(), expected);
+    assert_eq!(fs::read(&png).unwrap(), reference);
+    fs::File::create(&linear).unwrap().set_len(5 << 20).unwrap();
+    assert_eq!(run(), expected);
+    assert_eq!(
+        blake3::hash(&fs::read(&linear).unwrap()),
+        blake3::hash(&pixels)
+    );
+    let original = cache.path().join("keep.png");
+    fs::rename(&png, &original).unwrap();
+    std::os::unix::fs::symlink(&original, &png).unwrap();
+    let out = crema(&["lookcheck", s(photos.path()), "--cache", s(cache.path())]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8(out.stderr).unwrap().contains(s(&png)));
+    assert!(png.is_symlink());
+    assert_eq!(fs::read(original).unwrap(), reference);
+    assert_eq!(fs::read(&photo).unwrap(), raw);
+}
+
+#[test]
+fn lookcheck_follows_a_replaced_jpeg_and_refuses_a_short_one_by_name() {
+    let photos = TempDir::new("lookcheck-pair");
+    let cache = TempDir::new("lookcheck");
+    let raw = photos.path().join("pair.dng");
+    let jpeg = photos.path().join("pair.jpg");
+    let make = |c| {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(32, 24, image::Rgb(c))
+            .write_to(&mut bytes, image::ImageFormat::Jpeg)
+            .unwrap();
+        bytes.into_inner()
+    };
+    let tags = dng::tags(64, 48, dng::Photometric::Bayer);
+    fs::write(&raw, dng::file(tags, &[12345; 64 * 48])).unwrap();
+    let args = ["lookcheck", s(photos.path()), "--cache", s(cache.path())];
+    let mut dark = make([10; 3]);
+    let mut light = make([220; 3]);
+    let length = dark.len().max(light.len());
+    for bytes in [&mut dark, &mut light] {
+        let end = bytes.split_off(bytes.len() - 2);
+        bytes.resize(length - 2, 0xff);
+        bytes.extend(end);
+    }
+    fs::write(&jpeg, dark).unwrap();
+    let stamp = fs::metadata(&jpeg).unwrap().modified().unwrap();
+    let first = ok(&args);
+    assert!(first.contains("(paired jpeg)"), "{first}");
+    let next = photos.path().join("next");
+    fs::write(&next, &light).unwrap();
+    fs::File::open(&next).unwrap().set_modified(stamp).unwrap();
+    fs::rename(&next, &jpeg).unwrap();
+    let second = ok(&args);
+    assert_ne!(first, second);
+    assert_eq!(second, ok(&["lookcheck", s(photos.path())]));
+    fs::write(&jpeg, &light[..light.len() - 2]).unwrap();
+    let out = crema(&args);
+    assert!(!out.status.success());
+    assert!(String::from_utf8(out.stderr).unwrap().contains("pair.jpg"));
+}

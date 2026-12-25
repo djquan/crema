@@ -62,14 +62,22 @@ pub fn run(dir: &Path, cache: Option<&Path>) -> Result<(), String> {
         subfolders: true,
     }];
     let mut first_batch = None;
+    let mut root_error = None;
     scan(&roots, |batch| {
         first_batch.get_or_insert_with(|| started.elapsed());
         for warning in &batch.warnings {
+            if warning.path == dir && matches!(warning.problem, Problem::Unlistable(_)) {
+                root_error = Some(warning.to_string());
+                return ControlFlow::Break(());
+            }
             *warnings.entry(problem_label(&warning.problem)).or_default() += 1;
         }
         jobs.extend(batch.assets.into_iter().map(|s| (s.asset, s.meta.edits)));
         ControlFlow::Continue(())
     });
+    if let Some(error) = root_error {
+        return Err(error);
+    }
     let scanned = started.elapsed();
 
     let edited = jobs.iter().filter(|(_, edits)| edits.any_enabled()).count();
