@@ -9,19 +9,31 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 samples="$root/.ci-samples"
 work=$(mktemp -d "${TMPDIR:-/tmp}/crema-ci-smoke.XXXXXX")
-trap 'rm -rf "$work"' EXIT
+download=
+trap 'rm -rf "$work"; if [ -n "$download" ]; then rm -f "$download"; fi' EXIT
 fail() { echo "ci-smoke: FAIL: $*" >&2; exit 1; }
 sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
 
 cargo build --quiet --release --locked -p crema-cli --manifest-path "$root/Cargo.toml"
 crema="$root/target/release/crema"
 
+[ ! -L "$samples" ] || fail "the sample cache is a symlink"
 mkdir -p "$samples" "$work/photos"
 fetch() {
     local name=$1 url=$2 want=$3
-    [ -f "$samples/$name" ] || curl -fsSL --retry 3 -o "$samples/$name" "$url"
-    [ "$(sha "$samples/$name")" = "$want" ] || fail "$name does not match its hash"
-    cp "$samples/$name" "$work/photos/$name"
+    local sample="$samples/$name" copy="$work/photos/$name"
+    if [ -L "$sample" ] || { [ -e "$sample" ] && [ ! -f "$sample" ]; }; then
+        fail "$sample is not a regular file"
+    fi
+    if [ ! -f "$sample" ]; then
+        download=$(mktemp "$samples/.download.XXXXXX")
+        curl -fsSL --retry 3 -o "$download" "$url"
+        [ "$(sha "$download")" = "$want" ] || fail "$name does not match its hash"
+        mv -f "$download" "$sample"
+        download=
+    fi
+    cp "$sample" "$copy"
+    [ "$(sha "$copy")" = "$want" ] || fail "$name does not match its hash"
 }
 fetch sample.ARW 'https://raw.pixls.us/data/Sony/ILCE-7M3/_DSC0009.ARW' \
     250784580ea527442c09004417bb0eead484f2bf3ee8f9121a776ac65bb50d0f
