@@ -683,16 +683,20 @@ fn the_viewer_says_why_each_other_picture_cannot_be_edited() {
 #[cfg(target_os = "macos")]
 #[test]
 fn a_failed_trash_keeps_the_photos_pending_changes() {
-    let mut h = Harness::fixtures();
-    let path = h.path(A);
-    assert!(
-        std::process::Command::new("chflags")
-            .arg("uchg")
+    let dir = TempDir::new("trash-locked");
+    let path = dir.path().join(A);
+    image::RgbImage::new(8, 8).save(&path).unwrap();
+    let chflags = |flag: &str| {
+        let status = std::process::Command::new("chflags")
+            .arg(flag)
             .arg(&path)
             .status()
-            .unwrap()
-            .success()
-    );
+            .unwrap();
+        assert!(status.success());
+    };
+    // Lock before scanning because chflags changes the photo's status time.
+    chflags("uchg");
+    let mut h = Harness::open(dir);
     rate(&mut h, &[A], "4");
     let id = h.id(A);
     h.key("Delete");
@@ -706,19 +710,20 @@ fn a_failed_trash_keeps_the_photos_pending_changes() {
     assert_eq!(rating_on_disk(&h, A), 4);
     h.send(Message::Closing);
     assert_eq!(h.exits, 0);
-    for assets in std::mem::take(&mut h.trash) {
-        let result = disk::trash(assets);
-        assert!(result.iter().all(|(_, r)| r.is_err()));
-        h.send(Message::Trashed(result));
-    }
-    assert!(
-        std::process::Command::new("chflags")
-            .arg("nouchg")
-            .arg(&path)
-            .status()
-            .unwrap()
-            .success()
+    assert_eq!(h.trash.len(), 1);
+    let result = disk::trash(h.trash.pop().unwrap());
+    chflags("nouchg");
+    assert_eq!(
+        result,
+        [(
+            id,
+            Err(TrashFailure {
+                reason: format!("{} is locked", path.display()),
+                rescan: false,
+            })
+        )]
     );
+    h.send(Message::Trashed(result));
     assert!(path.is_file());
     assert_eq!(h.exits, 0, "a failed move cancels the pending quit");
     assert_eq!(h.meta(A).rating.stars(), 4);
