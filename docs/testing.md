@@ -67,7 +67,7 @@ of Iced and image that their current releases still require. Each exception name
 its dependency path. Vulnerability checks remain enabled; remove the exceptions
 when upstream releases stop using those crates.
 
-The photo fixtures stay off GitHub because they are personal and many carry GPS positions. `scripts/ci-test.sh` therefore treats a test that stops at "missing fixture" as skipped, and fails on anything else or if fewer than 700 tests pass. It also fails when a test binary dies or never reports its result. This floor is `MIN_PASSED` in the script, not the full suite's expected count. Run `cargo test --workspace` with fixtures locally before you trust a change to decoding or the app.
+The photo fixtures stay off GitHub because they are personal and many carry GPS positions. `scripts/ci-test.sh` skips only tests that report a missing private photo under `fixtures/raw/` or `fixtures/heic/` and name the fetch script. Other failures, interrupted runs and incomplete logs fail the check. The script requires at least 1,800 passes (`MIN_PASSED`) to catch large gaps in coverage. Run `cargo test --workspace` with fixtures locally before you trust a change to decoding or the app.
 
 `scripts/ci-smoke.sh` covers part of that gap. It downloads three public RAW samples from raw.pixls.us, checks their hashes, and drives `crema` through render, rate, flag, scan, and thumbnails. It also confirms that hostile HEICs are refused. The app window and the frame-rate scripts do not run on CI.
 
