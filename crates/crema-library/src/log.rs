@@ -7,7 +7,8 @@
 
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -35,28 +36,18 @@ impl Log {
     pub(crate) fn open(
         path: &Path,
         magic: &[u8; NAME],
-        mut read: impl FnMut(&[u8]) -> Option<()>,
+        read: impl FnMut(&[u8]) -> Option<()>,
     ) -> io::Result<Log> {
         if let Some(dir) = path.parent() {
             private_dir::create(dir)?;
         }
         let mut file = crema_io::open_private(path)?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        let mut end = 0;
-        if let Some(mut rest) = bytes.strip_prefix(magic) {
-            while let Some((record, after)) = next_record(rest)
-                && read(record).is_some()
-            {
-                rest = after;
-            }
-            end = bytes.len() - rest.len();
+        let len = file.metadata()?.len();
+        let end = read_since(&mut file, magic, 0..len, read)?;
+        if end < len {
+            file.set_len(end)?;
         }
-        let mut log = Log {
-            file,
-            end: end as u64,
-        };
-        log.file.set_len(log.end)?;
+        let mut log = Log { file, end };
         if log.end == 0 {
             log.write(magic)?;
         }
@@ -209,6 +200,9 @@ fn checksum(record: &[u8]) -> [u8; 4] {
 fn next_record(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     let mut rest = Record(bytes);
     let len = u32::from_le_bytes(rest.take()?) as usize;
+    if len > MOST_RECORD {
+        return None;
+    }
     let sum = rest.take()?;
     let record = rest.slice(len)?;
     (checksum(record) == sum).then_some((record, rest.0))
@@ -240,26 +234,48 @@ impl<'a> Record<'a> {
 pub(crate) fn read_since(
     file: &mut File,
     magic: &[u8; NAME],
-    start: u64,
+    range: Range<u64>,
     mut read: impl FnMut(&[u8]) -> Option<()>,
 ) -> io::Result<u64> {
-    file.seek(SeekFrom::Start(start))?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    let mut rest = if start == 0 {
-        let Some(rest) = bytes.strip_prefix(magic) else {
+    let mut at = range.start;
+    file.seek(SeekFrom::Start(at))?;
+    let mut input = BufReader::with_capacity(64 << 10, file);
+    if at == 0 {
+        if range.end < Log::START {
             return Ok(0);
-        };
-        rest
-    } else {
-        &bytes
-    };
-    while let Some((record, after)) = next_record(rest)
-        && read(record).is_some()
-    {
-        rest = after;
+        }
+        let mut name = [0; NAME];
+        input.read_exact(&mut name)?;
+        if &name != magic {
+            return Ok(0);
+        }
+        at = Log::START;
     }
-    Ok(start + (bytes.len() - rest.len()) as u64)
+    let mut scratch = Vec::new();
+    while range.end.saturating_sub(at) >= FRAME as u64 {
+        let mut header = [[0; 4]; 2];
+        input.read_exact(header.as_flattened_mut())?;
+        let [length, sum] = header;
+        let len = u32::from_le_bytes(length) as usize;
+        if len > MOST_RECORD || Log::taken(len) > range.end - at {
+            break;
+        }
+        let mut accept = |record: &[u8]| checksum(record) == sum && read(record).is_some();
+        let accepted = if let Some(record) = input.buffer().get(..len) {
+            let accepted = accept(record);
+            input.consume(len);
+            accepted
+        } else {
+            scratch.resize(len, 0);
+            input.read_exact(&mut scratch)?;
+            accept(&scratch)
+        };
+        if !accepted {
+            break;
+        }
+        at += Log::taken(len);
+    }
+    Ok(at)
 }
 
 /// Hands each whole record of the file to `read` until one is damaged or `read` refuses it.
@@ -267,21 +283,14 @@ pub(crate) fn read_since(
 pub(crate) fn read_all(
     path: &Path,
     magic: &[u8; NAME],
-    mut read: impl FnMut(&[u8]) -> Option<()>,
+    read: impl FnMut(&[u8]) -> Option<()>,
 ) -> io::Result<bool> {
-    let bytes = match fs::read(path) {
+    let mut file = match crema_io::open_regular(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
         read => read?,
     };
-    let Some(mut rest) = bytes.strip_prefix(magic) else {
-        return Ok(bytes.is_empty());
-    };
-    while let Some((record, after)) = next_record(rest)
-        && read(record).is_some()
-    {
-        rest = after;
-    }
-    Ok(rest.is_empty())
+    let len = file.metadata()?.len();
+    Ok(read_since(&mut file, magic, 0..len, read)? == len)
 }
 
 /// What [`salvage`] comes upon.
@@ -298,10 +307,11 @@ pub(crate) enum Piece<T> {
 pub(crate) fn salvage<T>(
     path: &Path,
     magic: &[u8; NAME],
+    max_bytes: u64,
     parse: impl Fn(&[u8]) -> Option<T>,
     mut read: impl FnMut(Piece<T>),
 ) -> io::Result<bool> {
-    let bytes = match fs::read(path) {
+    let bytes = match crema_io::read_regular(path, max_bytes) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
         read => read?,
     };
@@ -364,6 +374,27 @@ fn set_aside(path: &Path) -> io::Result<PathBuf> {
 mod tests {
     use super::*;
     use crate::sightings::tests::Folder;
+
+    #[test]
+    fn reopening_a_complete_log_does_not_change_its_timestamp() {
+        let folder = Folder::new("log-unchanged");
+        let path = folder.0.join("photos.log");
+        let magic = b"sixteen of these";
+        let records = [vec![1; 3], vec![2; 128 * 1024], vec![3; 5]];
+        let log = Log::replace(&path, magic, records.iter().cloned().map(Ok)).unwrap();
+        log.file.set_modified(std::time::UNIX_EPOCH).unwrap();
+        let before = log.file.metadata().unwrap().modified().unwrap();
+        drop(log);
+
+        let mut found = Vec::new();
+        let log = Log::open(&path, magic, |record| {
+            found.push(record.to_vec());
+            Some(())
+        })
+        .unwrap();
+        assert_eq!(found, records);
+        assert_eq!(log.file.metadata().unwrap().modified().unwrap(), before);
+    }
 
     #[test]
     fn opening_a_log_never_rewrites_a_linked_file() {

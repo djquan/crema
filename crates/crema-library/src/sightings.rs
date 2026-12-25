@@ -155,7 +155,7 @@ impl Places {
                 self.end = 0;
             }
         }
-        self.end = read_since(&mut file, MAGIC, self.end, |record| {
+        self.end = read_since(&mut file, MAGIC, self.end..now.len(), |record| {
             let (key, rects) = read_look(record, |_, rect, _, _| rect)?;
             self.rects.insert(key, rects);
             Some(())

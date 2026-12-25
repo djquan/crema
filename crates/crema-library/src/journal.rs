@@ -591,7 +591,7 @@ fn read(path: &Path) -> io::Result<(BTreeMap<u64, Kept>, Places, Option<Log>)> {
     if fs::metadata(path).is_ok_and(|meta| meta.len() > MOST_BYTES) {
         return Ok((live, places, None));
     }
-    let whole = salvage(path, MAGIC, Entry::of, |piece| match piece {
+    let whole = salvage(path, MAGIC, MOST_BYTES, Entry::of, |piece| match piece {
         Piece::Record(Entry::Keep(kept), at, len) => {
             places.entry(kept.id).or_default().push(Place { at, len });
             live.insert(kept.id, *kept);
