@@ -1,6 +1,8 @@
 //! The viewer's three drawn widgets: the image stage, the histogram, and the curve editor.
 //! Each turns mouse input into `Message`s and leaves every decision to `App::update`.
 
+use std::cell::Cell;
+
 use crema_core::CurvePoint;
 use crema_pipeline::Histogram;
 use crema_pipeline::crop::Handle;
@@ -82,6 +84,7 @@ impl Tool {
 /// shapes, so drawn into the stage's frame it would sit under the picture. It must not
 /// shape the pointer, which is the stage's to do: iced takes the mouse away from every
 /// layer under one that does.
+#[derive(Clone, Copy, PartialEq)]
 pub struct CropOverlay {
     pub rect: Rectangle,
     /// The tilted picture's corners. Past them is empty canvas, drawn in a tone of its
@@ -171,20 +174,31 @@ impl CropOverlay {
     }
 }
 
+/// One damage region for the whole overlay. Otherwise the software renderer
+/// repaints the picture under each changed handle as well as under the shade.
+#[derive(Default)]
+pub struct CropLayer {
+    overlay: Cell<Option<CropOverlay>>,
+    cache: Cache,
+}
+
 impl Program<Message> for CropOverlay {
-    type State = ();
+    type State = CropLayer;
 
     fn draw(
         &self,
-        _state: &(),
+        state: &CropLayer,
         renderer: &Renderer,
         _theme: &Theme,
         bounds: Rectangle,
         _cursor: Cursor,
     ) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        self.paint(&mut frame, bounds.size());
-        vec![frame.into_geometry()]
+        if state.overlay.replace(Some(*self)) != Some(*self) {
+            state.cache.clear();
+        }
+        vec![state.cache.draw(renderer, bounds.size(), |frame| {
+            self.paint(frame, bounds.size());
+        })]
     }
 }
 
@@ -614,6 +628,54 @@ impl Program<Message> for CurveEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_crop_overlay_follows_each_change_without_leaving_old_marks() {
+        use iced::advanced::Renderer as _;
+        use iced::advanced::graphics::geometry::Renderer as _;
+        use iced::advanced::renderer::Headless;
+
+        let mut renderer = crate::testing::renderer();
+        let layer = CropLayer::default();
+        let mut crop = CropOverlay {
+            rect: Rectangle::new(Point::new(16.0, 12.0), Size::new(72.0, 48.0)),
+            picture: [
+                Point::ORIGIN,
+                Point::new(120.0, 0.0),
+                Point::new(120.0, 80.0),
+                Point::new(0.0, 80.0),
+            ],
+            guides: Guides::Thirds,
+            pressed: false,
+        };
+        let mut previous = Vec::new();
+        let mut check = |crop: CropOverlay, width: u32| {
+            let bounds = Rectangle::with_size(Size::new(width as f32, 80.0));
+            let mut pixels = |state: &CropLayer| {
+                renderer.reset(bounds);
+                for shape in crop.draw(state, &renderer, &Theme::Dark, bounds, Cursor::Unavailable)
+                {
+                    renderer.draw_geometry(shape);
+                }
+                renderer.screenshot(Size::new(width, 80), 1.0, Color::from_rgb8(80, 90, 100))
+            };
+            let shown = pixels(&layer);
+            assert!(shown != previous, "the change must be visible");
+            assert!(shown == pixels(&layer), "redrawing changes nothing");
+            assert!(shown == pixels(&CropLayer::default()), "stale overlay");
+            previous = shown;
+        };
+        check(crop, 120);
+        crop.pressed = true;
+        check(crop, 120);
+        crop.rect.x += 8.0;
+        check(crop, 120);
+        crop.guides = Guides::Grid;
+        check(crop, 120);
+        crop.picture[0].y = 10.0;
+        check(crop, 120);
+        check(crop, 140);
+    }
 
     #[test]
     fn dots_on_a_crop_filling_the_stage_draw_whole() {
