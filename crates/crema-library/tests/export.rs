@@ -921,8 +921,26 @@ fn an_encode_error_fails_only_its_item_and_leaves_nothing() {
     assert_eq!(names(&out), ["a.jpg", "c.jpg"]);
 }
 
-/// A cancel in the middle of a long batch drops every temporary file in flight or waiting
-/// for its turn, and a later batch reuses the free names.
+/// While publication is paused, wait for the encoders to finish identical copies.
+/// Other tests in this binary can hold the decode budget for several seconds.
+fn staged_copies(published: &std::path::Path, count: usize) -> Option<Vec<PathBuf>> {
+    let bytes = fs::read(published).unwrap();
+    let dir = published.parent().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline {
+        let files: Vec<_> = names(dir)
+            .into_iter()
+            .filter(|name| name.starts_with(".crema-export."))
+            .map(|name| dir.join(name))
+            .collect();
+        if files.len() == count && files.iter().all(|path| fs::read(path).unwrap() == bytes) {
+            return Some(files);
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    None
+}
+
 #[test]
 fn cancelling_leaves_no_temporary_file() {
     let dir = TempDir::new("batch-cancel-temps");
@@ -948,18 +966,20 @@ fn cancelling_leaves_no_temporary_file() {
         .collect();
     let cancel = AtomicBool::new(false);
     let mut done = Vec::new();
-    assert!(export_batch(&items, &settings, &cancel, |i, r| {
-        assert!(r.is_ok());
+    let stopped = export_batch(&items, &settings, &cancel, |i, result| {
+        let path = result.unwrap();
         done.push(i);
-        if i == 1 {
-            let deadline = Instant::now() + Duration::from_secs(60);
-            while names(&out).iter().filter(|n| n.starts_with('.')).count() < 5 {
-                assert!(Instant::now() < deadline, "later items encode meanwhile");
-                thread::yield_now();
-            }
+        // The current item holds one of the four slots until this callback returns.
+        if i == 1 && staged_copies(&path, 3).is_some() {
             cancel.store(true, Ordering::Relaxed);
         }
-    }));
+    });
+    // The batch catches callback panics. Check that the test itself requested cancellation.
+    assert!(
+        cancel.load(Ordering::Relaxed),
+        "three later exports were never staged"
+    );
+    assert!(stopped);
     assert_eq!(done, [0, 1]);
     assert_eq!(names(&out), ["n0.tif", "n1.tif"]);
 }
@@ -1229,7 +1249,7 @@ fn an_export_changed_in_place_is_not_published() {
     let cancel = AtomicBool::new(false);
     let mut changed = false;
     let mut second = None;
-    export_batch(
+    let stopped = export_batch(
         &[item.clone(), item],
         &settings,
         &cancel,
@@ -1238,25 +1258,15 @@ fn an_export_changed_in_place_is_not_published() {
                 second = Some(result);
                 return;
             }
-            let bytes = fs::read(result.unwrap()).unwrap();
-            for _ in 0..300 {
-                for entry in fs::read_dir(&settings.folder).unwrap().flatten() {
-                    if entry
-                        .file_name()
-                        .to_string_lossy()
-                        .starts_with(".crema-export.")
-                        && fs::read(entry.path()).unwrap() == bytes
-                    {
-                        let data = vec![b'Z'; bytes.len()];
-                        fs::write(entry.path(), &data).unwrap();
-                        changed = true;
-                        return;
-                    }
-                }
-                thread::sleep(Duration::from_millis(10));
+            if let Some(files) = staged_copies(&result.unwrap(), 1) {
+                let temp = &files[0];
+                let length = fs::metadata(temp).unwrap().len() as usize;
+                fs::write(temp, vec![b'Z'; length]).unwrap();
+                changed = true;
             }
         },
     );
+    assert!(!stopped, "both export outcomes must be reported");
     assert!(changed, "the second encoder must finish before publication");
     let error = second.unwrap().unwrap_err();
     assert!(error.contains("temporary export changed"), "{error}");
