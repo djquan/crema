@@ -113,13 +113,7 @@ impl ConfigLease {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         private_dir::create(dir).map_err(io_error)?;
-        let lock = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(dir.join(".crema-config.lock"))
-            .map_err(io_error)?;
+        let lock = crema_io::open_private(&dir.join(".crema-config.lock")).map_err(io_error)?;
         match lock.try_lock() {
             Ok(()) => Ok(Self {
                 path: path.clone(),

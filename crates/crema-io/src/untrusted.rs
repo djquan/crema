@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 /// Makes opening a FIFO return at once instead of waiting for a writer. It does nothing to a
@@ -34,6 +34,38 @@ pub fn open_regular(path: &Path) -> io::Result<fs::File> {
         .custom_flags(O_NONBLOCK)
         .open(path)?;
     refuse_special(file.metadata()?)?;
+    Ok(file)
+}
+
+/// Opens or creates a local state file for in-place updates. It must have one name,
+/// since truncating a linked log or download would also change the other file.
+pub fn open_private(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::File::options();
+    options
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(O_NONBLOCK);
+    match options.create_new(true).open(path) {
+        Ok(file) => return Ok(file),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let refuse = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular file with no other links",
+        )
+    };
+    let named = fs::symlink_metadata(path)?;
+    if !named.is_file() || named.nlink() != 1 {
+        return Err(refuse());
+    }
+    let file = options.create_new(false).open(path)?;
+    let opened = file.metadata()?;
+    if opened.nlink() != 1 || (opened.dev(), opened.ino()) != (named.dev(), named.ino()) {
+        return Err(refuse());
+    }
     Ok(file)
 }
 

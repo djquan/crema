@@ -34,7 +34,7 @@ pub use export::{
 pub use export_temp::ExportTemp;
 pub use image::RgbImage;
 pub use stamp::FileStamp;
-pub use untrusted::{open_regular, read_regular};
+pub use untrusted::{open_private, open_regular, read_regular};
 pub use xmp::write_atomically;
 
 #[cfg(test)]

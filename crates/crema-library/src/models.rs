@@ -1,9 +1,8 @@
 //! The recognition models: which there are, whether they are here, and fetching them. This is
 //! the only code in Crema that uses the network, and it runs only when the user asks.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -199,9 +198,9 @@ impl ModelStore {
             source,
         };
         let mut bytes = Vec::new();
-        File::open(&path)
+        crema_io::open_regular(&path)
             .map_err(io_error)?
-            .take(file.bytes + 1)
+            .take(file.bytes.saturating_add(1))
             .read_to_end(&mut bytes)
             .map_err(io_error)?;
         if blake3::hash(&bytes).to_hex().as_str() != file.blake3 {
@@ -255,16 +254,10 @@ impl ModelStore {
             source,
         };
         private_dir::create(&self.dir).map_err(io_error)?;
-        let mut out = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&part)
-            .map_err(io_error)?;
+        let mut out = crema_io::open_private(&part).map_err(io_error)?;
         let mut hasher = blake3::Hasher::new();
-        let mut have = io::copy(&mut out, &mut hasher).map_err(io_error)?;
+        let mut prefix = (&mut out).take(file.bytes.saturating_add(1));
+        let mut have = io::copy(&mut prefix, &mut hasher).map_err(io_error)?;
         if have > file.bytes {
             out.set_len(0).map_err(io_error)?;
             io::Seek::rewind(&mut out).map_err(io_error)?;
@@ -490,6 +483,20 @@ mod tests {
     }
 
     static GO: AtomicBool = AtomicBool::new(false);
+
+    #[test]
+    fn a_download_never_truncates_a_linked_file() {
+        let folder = Folder::new("linked-part");
+        let store = folder.store();
+        fs::create_dir_all(store.dir()).unwrap();
+        let file = model(String::from("https://example.invalid"), b"model");
+        let other = folder.0.join("other");
+        fs::write(&other, b"unrelated data").unwrap();
+        fs::hard_link(&other, store.part(&file)).unwrap();
+        let result = store.download(&file, &AtomicBool::new(true), |_| {});
+        assert_eq!(fs::read(&other).unwrap(), b"unrelated data");
+        assert!(matches!(result, Err(ModelError::Io { .. })));
+    }
 
     #[test]
     fn a_download_arrives_whole_and_reports_its_progress() {

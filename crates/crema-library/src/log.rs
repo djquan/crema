@@ -6,9 +6,9 @@
 //! set aside before a sound one takes its place, as [`Log::start_over`] does.
 
 use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::private_dir;
@@ -40,13 +40,7 @@ impl Log {
         if let Some(dir) = path.parent() {
             private_dir::create(dir)?;
         }
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(path)?;
+        let mut file = crema_io::open_private(path)?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
         let mut end = 0;
@@ -370,6 +364,29 @@ fn set_aside(path: &Path) -> io::Result<PathBuf> {
 mod tests {
     use super::*;
     use crate::sightings::tests::Folder;
+
+    #[test]
+    fn opening_a_log_never_rewrites_a_linked_file() {
+        let folder = Folder::new("log-links");
+        let other = folder.0.join("other");
+        let path = folder.0.join("photos.log");
+        fs::write(&other, b"unrelated data").unwrap();
+        for hard in [false, true] {
+            if hard {
+                fs::hard_link(&other, &path).unwrap();
+            } else {
+                std::os::unix::fs::symlink(&other, &path).unwrap();
+            }
+            let result = Log::open(&path, b"sixteen of these", |_| Some(()));
+            assert_eq!(fs::read(&other).unwrap(), b"unrelated data");
+            assert!(result.is_err());
+            fs::remove_file(&path).unwrap();
+        }
+        fs::remove_file(&other).unwrap();
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+        assert!(Log::open(&path, b"sixteen of these", |_| Some(())).is_err());
+        assert!(!other.exists());
+    }
 
     /// A folder cannot have a second name on any file system, as a file on some.
     #[test]

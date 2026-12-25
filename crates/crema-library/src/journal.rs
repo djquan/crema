@@ -3,7 +3,7 @@
 //! left the next time the journal is opened never reached its sidecar.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -311,12 +311,7 @@ impl Journal {
     /// Opens the journal in `dir`, starting one if there is none.
     pub fn open(dir: &Path) -> io::Result<OpenedJournal> {
         private_dir::create(dir)?;
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(dir.join("recovery.lock"))?;
+        let lock = crema_io::open_private(&dir.join("recovery.lock"))?;
         match lock.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
