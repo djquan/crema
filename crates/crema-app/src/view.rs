@@ -759,6 +759,8 @@ impl App {
     fn status_bar(&self) -> Element<'_, Message> {
         let activity = if let Some(words) = self.album_drag_words() {
             words
+        } else if self.recognition.deleting {
+            settings::DELETING.to_owned()
         } else if let Some(Quit::Saving) = self.quit() {
             format!("Saving {}…", changes(self.writes_pending()))
         } else if self.scanning {
@@ -1024,6 +1026,10 @@ impl App {
             Some(Quit::Settings) => (
                 "Saving albums and settings…".to_owned(),
                 "Crema closes once they are saved.",
+            ),
+            Some(Quit::Saving) if self.recognition.deleting => (
+                settings::DELETING.to_owned(),
+                "Crema closes once cleanup and saving finish.",
             ),
             _ => (
                 format!("Saving {}…", changes(self.writes_pending())),

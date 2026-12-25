@@ -14,6 +14,8 @@ use crate::style;
 
 use super::small_button;
 
+pub(super) const DELETING: &str = "Deleting models and recognition data…";
+
 /// A model for people, as the menu lists it.
 #[derive(Clone, Copy, PartialEq)]
 struct Choice(PeopleModel);
@@ -44,6 +46,9 @@ impl App {
     /// What recognition is doing, for the status bar, the page, and the settings.
     pub(super) fn recognition_words(&self) -> Option<String> {
         let recognition = &self.recognition;
+        if recognition.deleting {
+            return Some(DELETING.into());
+        }
         if let Some((here, total)) = recognition.download {
             return Some(format!(
                 "Downloading models… {} of {}",
@@ -162,7 +167,7 @@ impl App {
 
         let models = self.config.models();
         let missing = recognition.missing(models.clone());
-        if recognition.download.is_none() && !missing.is_empty() {
+        if !recognition.deleting && recognition.download.is_none() && !missing.is_empty() {
             card = card.push(
                 row![
                     note(format!("{} to download", megabytes(size(&missing)))).width(Fill),

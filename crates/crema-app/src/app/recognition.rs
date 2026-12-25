@@ -10,7 +10,7 @@ use crema_library::{
 };
 use iced::widget::image::Handle;
 
-use super::{App, Dialog, Effect, Route, Severity};
+use super::{App, Dialog, Effect, Quit, Route, Severity};
 use crate::recognizer::{Heard, Names, Order};
 
 /// How many of a long list the page shows.
@@ -87,6 +87,8 @@ pub struct Recognizing {
     /// The model files that are here.
     here: Vec<ModelFile>,
     stored: bool,
+    pub deleting: bool,
+    download_turn: u64,
     /// Bytes here and in all of the download under way.
     pub download: Option<(u64, u64)>,
     /// What the look under way looks for, and where.
@@ -139,7 +141,7 @@ impl Recognizing {
 
     /// Whether there is anything to delete.
     pub fn has_data(&self) -> bool {
-        self.stored || !self.cast.paths.is_empty()
+        !self.deleting && (self.stored || !self.cast.paths.is_empty())
     }
 
     pub fn is_looking(&self) -> bool {
@@ -159,7 +161,7 @@ impl Recognizing {
     pub fn settled(&self, wanted: &Recognition) -> bool {
         let looked = self.progress.is_some() || !wanted.any();
         let ended = self.failed.is_some() || self.not_downloaded.is_some();
-        self.download.is_none() && (ended || (self.looking.is_none() && looked))
+        !self.deleting && self.download.is_none() && (ended || (self.looking.is_none() && looked))
     }
 
     /// The faces asked for have arrived.
@@ -324,13 +326,20 @@ impl App {
             }
             Ask::Download => {
                 let files = self.recognition.missing(self.config.models());
-                if files.is_empty() || self.recognition.download.is_some() {
+                if files.is_empty()
+                    || self.recognition.download.is_some()
+                    || self.recognition.deleting
+                {
                     return Vec::new();
                 }
                 self.recognition.not_downloaded = None;
                 let total = files.iter().map(|file| file.bytes).sum();
                 self.recognition.download = Some((0, total));
-                vec![Effect::Recognize(Order::Download(files))]
+                self.recognition.download_turn += 1;
+                vec![Effect::Recognize(Order::Download {
+                    turn: self.recognition.download_turn,
+                    files,
+                })]
             }
             Ask::CancelDownload => {
                 self.recognition.download = None;
@@ -338,6 +347,11 @@ impl App {
             }
             Ask::TryAgain => self.look(),
             Ask::DeleteData => {
+                if self.recognition.deleting {
+                    return Vec::new();
+                }
+                self.recognition.deleting = true;
+                self.recognition.here.clear();
                 self.config.recognition.people = None;
                 self.config.recognition.pets = false;
                 self.config.select_subject = false;
@@ -430,6 +444,9 @@ impl App {
     pub(super) fn heard(&mut self, heard: Heard) -> Vec<Effect> {
         match heard {
             Heard::Models { here, stored } => {
+                if self.recognition.deleting {
+                    return Vec::new();
+                }
                 self.recognition.stored = stored;
                 let wanted = self.config.recognition.files();
                 let lacked = !self.recognition.missing(wanted.clone()).is_empty();
@@ -439,20 +456,24 @@ impl App {
                     return self.look();
                 }
             }
-            Heard::Downloading(bytes) => {
-                if let Some((here, _)) = &mut self.recognition.download {
+            Heard::Downloading { turn, bytes } => {
+                if turn == self.recognition.download_turn
+                    && let Some((here, _)) = &mut self.recognition.download
+                {
                     *here = bytes;
                 }
             }
-            Heard::Downloaded(result) => {
-                // A cancelled one may end after the next one started.
-                if result != Err(None) {
-                    self.recognition.download = None;
+            Heard::Downloaded { turn, result } => {
+                if turn != self.recognition.download_turn || self.recognition.deleting {
+                    return Vec::new();
                 }
-                if let Err(Some(reason)) = result {
+                if self.recognition.download.take().is_some()
+                    && let Err(reason) = result
+                {
                     self.recognition.not_downloaded = Some(reason.clone());
                     self.tell(Severity::Error, format!("No models yet: {reason}"));
                 }
+                return vec![Effect::Recognize(Order::CheckModels)];
             }
             Heard::Looking { turn, progress } => {
                 if turn == self.recognition.turn {
@@ -502,11 +523,19 @@ impl App {
                     *face = picture.map_or(Face::Unavailable, Face::Ready);
                 }
             }
-            Heard::Deleted(Ok(())) => {
-                self.tell(Severity::Info, "Models and recognition data deleted");
-            }
-            Heard::Deleted(Err(reason)) => {
-                self.tell(Severity::Error, format!("Not everything deleted: {reason}"));
+            Heard::Deleted(result) => {
+                self.recognition.deleting = false;
+                let mut effects = vec![Effect::Recognize(Order::CheckModels)];
+                match result {
+                    Ok(()) => self.tell(Severity::Info, "Models and recognition data deleted"),
+                    Err(reason) => {
+                        if self.quit() == Some(Quit::Saving) {
+                            effects.extend(self.stay());
+                        }
+                        self.tell(Severity::Error, format!("Not everything deleted: {reason}"))
+                    }
+                }
+                return effects;
             }
             Heard::NamesSaved(Ok(())) => {}
             Heard::NamesSaved(Err(reason)) => {

@@ -818,7 +818,7 @@ impl App {
             self.quit,
             Some(Quit::Saving | Quit::Asking | Quit::Recording)
         );
-        if waits && self.all_saved() {
+        if waits && self.ready_to_quit() {
             return self.exit();
         }
         let tried = self.saves.unsaved.values().all(|u| u.failure.is_some());
@@ -858,10 +858,10 @@ impl App {
         effects
     }
 
-    /// Whether nothing the person asked for still has to reach a sidecar, or the journal where
-    /// it cannot reach that.
-    pub(super) fn all_saved(&self) -> bool {
-        self.saves.is_empty()
+    /// A normal quit must finish deleting recognition data as well as saving edits.
+    fn ready_to_quit(&self) -> bool {
+        !self.recognition.deleting
+            && self.saves.is_empty()
             && self.picks_asked() == 0
             && self.recovering.at_risk().next().is_none()
     }
@@ -884,7 +884,7 @@ impl App {
             });
             return Vec::new();
         }
-        if self.all_saved() {
+        if self.ready_to_quit() {
             return self.exit();
         }
         self.dialog = None;

@@ -12,8 +12,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crema_library::{
-    Cast, Dirs, Index, ModelError, ModelFile, ModelStore, People, Progress, Recognition, Root,
-    Sightings, Spot, cut_out, look_through, open_eyes, panic_message, photos, unseen,
+    Cast, Dirs, Index, ModelFile, ModelStore, People, Progress, Recognition, Root, Sightings, Spot,
+    cut_out, look_through, open_eyes, panic_message, photos, unseen,
 };
 use iced::futures::channel::oneshot;
 use iced::widget::image::Handle;
@@ -46,7 +46,10 @@ pub enum Order {
         names: Names,
     },
     CheckModels,
-    Download(Vec<ModelFile>),
+    Download {
+        turn: u64,
+        files: Vec<ModelFile>,
+    },
     CancelDownload,
     /// Delete the models and everything seen with them. Names stay.
     DeleteData,
@@ -69,9 +72,14 @@ pub enum Heard {
         stored: bool,
     },
     /// How many bytes of a download are here.
-    Downloading(u64),
-    /// A download ended, with the reason if it failed and `None` for one cancelled.
-    Downloaded(Result<(), Option<String>>),
+    Downloading {
+        turn: u64,
+        bytes: u64,
+    },
+    Downloaded {
+        turn: u64,
+        result: Result<(), String>,
+    },
     Looking {
         turn: u64,
         progress: Progress,
@@ -174,9 +182,9 @@ impl Recognizer {
             Order::StopLooking => renew(&mut self.look),
             Order::Regroup { turn, names } => self.send(Job::Regroup { turn, names }),
             Order::CheckModels => (self.tell)(inventory(&self.models, &self.sightings)),
-            Order::Download(files) => {
+            Order::Download { turn, files } => {
                 renew(&mut self.download);
-                self.fetch(files);
+                self.fetch(turn, files);
             }
             Order::CancelDownload => renew(&mut self.download),
             Order::DeleteData => {
@@ -200,13 +208,12 @@ impl Recognizer {
         let _ = self.jobs.send(job);
     }
 
-    fn fetch(&self, files: Vec<ModelFile>) {
+    fn fetch(&self, turn: u64, files: Vec<ModelFile>) {
         let (tell, models, cancel) = (
             self.tell.clone(),
             self.models.clone(),
             self.download.clone(),
         );
-        let sightings = self.sightings.clone();
         thread::spawn(move || {
             const EVERY: Duration = Duration::from_millis(100);
             let mut told: Option<Instant> = None;
@@ -216,7 +223,10 @@ impl Recognizer {
                 result = models.download(&file, &cancel, |bytes| {
                     if told.is_none_or(|at| at.elapsed() >= EVERY) {
                         told = Some(Instant::now());
-                        tell(Heard::Downloading(before + bytes));
+                        tell(Heard::Downloading {
+                            turn,
+                            bytes: before + bytes,
+                        });
                     }
                 });
                 if result.is_err() {
@@ -224,11 +234,10 @@ impl Recognizer {
                 }
                 before += file.bytes;
             }
-            tell(Heard::Downloaded(result.map_err(|e| match e {
-                ModelError::Cancelled => None,
-                e => Some(e.to_string()),
-            })));
-            tell(inventory(&models, &sightings));
+            tell(Heard::Downloaded {
+                turn,
+                result: result.map_err(|e| e.to_string()),
+            });
         });
     }
 
@@ -339,7 +348,6 @@ impl Looker {
                 Job::Delete => {
                     seen = None;
                     (self.tell)(Heard::Deleted(self.delete()));
-                    (self.tell)(inventory(&self.models, &self.sightings));
                 }
             }
         }

@@ -296,6 +296,10 @@ impl ModelStore {
             .downloading
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        // A request cancelled while waiting never owned the partial file.
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ModelError::Cancelled);
+        }
         let part = self.part(file);
         let io_error = |source| ModelError::Io {
             path: part.clone(),
@@ -568,6 +572,18 @@ mod tests {
     static GO: AtomicBool = AtomicBool::new(false);
 
     #[test]
+    fn a_download_cancelled_before_it_starts_leaves_another_attempts_progress_alone() {
+        let folder = Folder::new("already-cancelled");
+        let store = folder.store();
+        let file = model("https://example.invalid".into(), b"complete");
+        fs::create_dir_all(store.dir()).unwrap();
+        fs::write(store.part(&file), b"prefix").unwrap();
+        let result = store.download(&file, &AtomicBool::new(true), |_| {});
+        assert!(matches!(result, Err(ModelError::Cancelled)));
+        assert_eq!(fs::read(store.part(&file)).unwrap(), b"prefix");
+    }
+
+    #[test]
     fn a_download_never_truncates_a_linked_file() {
         let folder = Folder::new("linked-part");
         let store = folder.store();
@@ -576,7 +592,7 @@ mod tests {
         let other = folder.0.join("other");
         fs::write(&other, b"unrelated data").unwrap();
         fs::hard_link(&other, store.part(&file)).unwrap();
-        let result = store.download(&file, &AtomicBool::new(true), |_| {});
+        let result = store.download(&file, &GO, |_| {});
         assert_eq!(fs::read(&other).unwrap(), b"unrelated data");
         assert!(matches!(result, Err(ModelError::Io { .. })));
     }

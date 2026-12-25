@@ -102,14 +102,13 @@ impl Recognized {
 
     /// Carries out what the app ordered, and hands it the answers until it is quiet.
     fn settle(&mut self) {
-        let mut deleting = false;
         loop {
             for order in std::mem::take(&mut self.h.orders) {
-                deleting |= matches!(order, Order::DeleteData);
                 self.recognizer.run(order);
             }
-            let busy =
-                deleting || self.recognition().is_looking() || !self.recognition().faces_settled();
+            let busy = self.recognition().deleting
+                || self.recognition().is_looking()
+                || !self.recognition().faces_settled();
             let wait = if busy {
                 Duration::from_secs(30)
             } else {
@@ -117,13 +116,19 @@ impl Recognized {
             };
             match self.heard.recv_timeout(wait) {
                 Ok(word) => {
-                    deleting &= !matches!(word, Heard::Deleted(_));
                     self.h.send(Message::Heard(word));
                 }
                 Err(RecvTimeoutError::Timeout) if !busy => return,
                 Err(e) => panic!("the look never ended: {e}"),
             }
         }
+    }
+
+    fn download_turn(&self) -> u64 {
+        let Some(Order::Download { turn, .. }) = self.h.orders.last() else {
+            panic!("expected a download, got {:?}", self.h.orders);
+        };
+        *turn
     }
 
     fn turn_on(&mut self) {
@@ -202,17 +207,23 @@ fn without_the_models_nothing_starts_and_the_download_covers_just_what_is_missin
     assert!(r.h.orders.is_empty(), "{:?}", r.h.orders);
     r.h.send(Message::Recognize(Ask::Download));
     r.h.send(Message::Recognize(Ask::Download));
-    let [Order::Download(files)] = r.h.orders.as_slice() else {
+    let [Order::Download { files, .. }] = r.h.orders.as_slice() else {
         panic!("one download, not {:?}", r.h.orders);
     };
     let face_model = PeopleModel::Small.files()[1];
     assert_eq!(files, &[face_model]);
     assert_eq!(r.recognition().download, Some((0, face_model.bytes)));
 
+    let turn = r.download_turn();
     r.h.orders.clear();
-    r.h.send(Message::Heard(Heard::Downloading(1_000)));
+    r.h.send(Message::Heard(Heard::Downloading { turn, bytes: 1_000 }));
     assert_eq!(r.recognition().download, Some((1_000, face_model.bytes)));
-    r.h.send(Message::Heard(Heard::Downloaded(Ok(()))));
+    r.h.send(Message::Heard(Heard::Downloaded {
+        turn,
+        result: Ok(()),
+    }));
+    assert!(matches!(r.h.orders.as_slice(), [Order::CheckModels]));
+    r.h.orders.clear();
     r.has_models();
     assert!(
         matches!(r.h.orders.as_slice(), [Order::Look { .. }]),
@@ -230,9 +241,11 @@ fn a_failed_download_says_why_and_can_be_started_again() {
     }));
     r.h.send(Message::Recognize(Ask::Pets(true)));
     r.h.send(Message::Recognize(Ask::Download));
-    r.h.send(Message::Heard(Heard::Downloaded(Err(Some(
-        "no route to host".into(),
-    )))));
+    let turn = r.download_turn();
+    r.h.send(Message::Heard(Heard::Downloaded {
+        turn,
+        result: Err("no route to host".into()),
+    }));
     assert_eq!(r.recognition().download, None);
     assert_eq!(
         r.recognition().not_downloaded.as_deref(),
@@ -240,24 +253,77 @@ fn a_failed_download_says_why_and_can_be_started_again() {
     );
     r.h.orders.clear();
     r.h.send(Message::Recognize(Ask::Download));
-    assert!(matches!(r.h.orders.as_slice(), [Order::Download(_)]));
+    assert!(matches!(r.h.orders.as_slice(), [Order::Download { .. }]));
     assert_eq!(r.recognition().not_downloaded, None);
 }
 
 #[test]
-fn a_cancelled_download_does_not_end_the_one_started_after_it() {
+fn a_previous_download_cannot_report_progress_success_or_failure_for_its_replacement() {
+    for result in [
+        Ok(()),
+        Err("cancelled".into()),
+        Err("connection reset".into()),
+    ] {
+        let mut r = family();
+        r.h.send(Message::Recognize(Ask::Subjects(true)));
+        r.h.send(Message::Recognize(Ask::Download));
+        let turn = r.download_turn();
+        r.h.send(Message::Recognize(Ask::CancelDownload));
+        assert!(r.recognition().download.is_none());
+        r.h.send(Message::Recognize(Ask::Download));
+        let expected = Some((0, SUBJECT.bytes));
+        assert_eq!(r.recognition().download, expected);
+        r.h.send(Message::Heard(Heard::Downloading { turn, bytes: 500 }));
+        assert_eq!(r.recognition().download, expected);
+        r.h.send(Message::Heard(Heard::Downloaded { turn, result }));
+        assert_eq!(r.recognition().download, expected);
+        assert_eq!(r.recognition().not_downloaded, None);
+    }
+}
+
+#[test]
+fn deleting_data_finishes_only_when_the_files_are_gone() {
     let mut r = family();
-    r.h.send(Message::Heard(Heard::Models {
-        here: Vec::new(),
-        stored: false,
-    }));
-    r.h.send(Message::Recognize(Ask::Pets(true)));
+    let settled = |r: &Recognized| r.recognition().settled(&r.h.app.config.recognition);
+    r.h.send(Message::Recognize(Ask::DeleteData));
+    assert!(r.dirs.sightings().exists());
+    assert!(!settled(&r));
+    r.h.send(Message::Recognize(Ask::DeleteData));
+    r.h.send(Message::Recognize(Ask::Subjects(true)));
     r.h.send(Message::Recognize(Ask::Download));
-    r.h.send(Message::Recognize(Ask::CancelDownload));
-    assert_eq!(r.recognition().download, None);
+    assert!(matches!(r.h.orders.as_slice(), [Order::DeleteData]));
+    r.settle();
+    assert!(settled(&r));
+    assert!(!r.dirs.sightings().exists());
     r.h.send(Message::Recognize(Ask::Download));
-    r.h.send(Message::Heard(Heard::Downloaded(Err(None))));
     assert!(r.recognition().download.is_some());
+}
+
+#[test]
+fn a_normal_quit_waits_until_recognition_data_is_gone() {
+    let mut r = family();
+    r.h.send(Message::Recognize(Ask::DeleteData));
+    r.h.send(Message::Closing);
+    assert_eq!(r.h.exits, 0);
+    r.settle();
+    assert!(!r.dirs.sightings().exists());
+    assert_eq!(r.h.exits, 1);
+}
+
+#[test]
+fn a_failed_deletion_stays_visible_when_quitting() {
+    let mut r = family();
+    let other = r.dirs.data.join("other");
+    fs::hard_link(r.dirs.sightings().join("photos.log"), &other).unwrap();
+    let before = fs::read(&other).unwrap();
+    r.h.send(Message::Recognize(Ask::DeleteData));
+    r.h.send(Message::Closing);
+    r.settle();
+    assert_eq!(r.h.exits, 0);
+    assert_eq!(r.h.app.quit(), None);
+    assert_eq!(fs::read(other).unwrap(), before);
+    assert!(r.h.app.notice_words().unwrap().contains("photos.log"));
+    assert!(r.recognition().has_data());
 }
 
 #[test]
@@ -693,7 +759,7 @@ fn selecting_subjects_downloads_its_own_model_and_looks_at_no_photo() {
     assert!(r.h.orders.is_empty(), "{:?}", r.h.orders);
     assert!(r.h.saved.last().unwrap().select_subject);
     r.h.send(Message::Recognize(Ask::Download));
-    let [Order::Download(files)] = r.h.orders.as_slice() else {
+    let [Order::Download { files, .. }] = r.h.orders.as_slice() else {
         panic!("one download, not {:?}", r.h.orders);
     };
     assert_eq!(files, &[SUBJECT]);
@@ -726,7 +792,11 @@ fn a_look_that_lacked_its_model_starts_again_once_that_is_downloaded() {
     let mut r = stopped_look();
     r.h.orders.clear();
     r.h.send(Message::Recognize(Ask::Download));
-    r.h.send(Message::Heard(Heard::Downloaded(Ok(()))));
+    let turn = r.download_turn();
+    r.h.send(Message::Heard(Heard::Downloaded {
+        turn,
+        result: Ok(()),
+    }));
     r.h.orders.clear();
     r.has_models();
     assert!(
