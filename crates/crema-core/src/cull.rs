@@ -420,7 +420,11 @@ fn face_score(frame: &Contender) -> Result<f32, Skip> {
             area += weight;
         }
     }
-    (area > 0.0).then(|| sum / area).ok_or(Skip::NoFace)
+    if area > 0.0 {
+        Ok(sum / area)
+    } else {
+        Err(Skip::NoFace)
+    }
 }
 
 /// The sharpness of the cells that `face` mostly covers, the sharper half of them, in

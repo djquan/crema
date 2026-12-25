@@ -1483,16 +1483,14 @@ fn a_window_without_neighbourhood_ops_is_exact() {
         let ours =
             &part.rgba8[(py * window.width * 4) as usize..((py + 1) * window.width * 4) as usize];
         assert_eq!(ours, row, "row {py}");
+        for px in 0..window.width {
+            assert_eq!(
+                part.clipped.is_clipped(px, py),
+                whole.clipped.is_clipped(px + window.x, py + window.y),
+                "clipping at ({px}, {py})"
+            );
+        }
     }
-    let clipped = (0..window.height)
-        .flat_map(|y| (0..window.width).map(move |x| (x, y)))
-        .filter(|&(x, y)| part.clipped.is_clipped(x, y))
-        .count();
-    let whole_clipped = (window.y..window.y + window.height)
-        .flat_map(|y| (window.x..window.x + window.width).map(move |x| (x, y)))
-        .filter(|&(x, y)| whole.clipped.is_clipped(x, y))
-        .count();
-    assert_eq!(clipped, whole_clipped);
 }
 
 #[test]
