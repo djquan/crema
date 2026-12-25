@@ -24,7 +24,7 @@ use image::{DynamicImage, RgbImage};
 
 use crate::app::{Doomed, Recheck, Rechecked, Reread, ScanNote, ThumbImage};
 use crate::library::Arrival;
-use crate::viewer::Info;
+use crate::viewer::{Info, sample_pixel};
 
 pub fn canonical_folder(path: &Path) -> Result<PathBuf, String> {
     let canonical = fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -323,8 +323,8 @@ fn average_around(image: &LinearImage, point: [f32; 2], radius: i64) -> [f32; 3]
     if w == 0 || h == 0 {
         return [0.0; 3];
     }
-    let cx = ((point[0] * w as f32) as i64).clamp(0, w - 1);
-    let cy = ((point[1] * h as f32) as i64).clamp(0, h - 1);
+    let cx = sample_pixel(point[0], image.width);
+    let cy = sample_pixel(point[1], image.height);
     let mut sum = [0.0f64; 3];
     let mut n = 0.0;
     for y in (cy - radius).max(0)..=(cy + radius).min(h - 1) {
@@ -874,6 +874,28 @@ mod tests {
             info.exif.dimensions.map(|(w, h)| w * h > 60_000_000),
             Some(true)
         );
+    }
+
+    #[test]
+    fn fitting_a_picture_keeps_the_eyedropper_on_the_same_row_at_a_color_boundary() {
+        use crate::viewer::{Zoom, view};
+
+        let size = (1440, 1920);
+        let port = (735.0, 708.0);
+        let shown = view(Zoom::Fit, size, port);
+        let aim = [0.85, 0.85];
+        let click = shown
+            .point((
+                shown.offset.0 + aim[0] * shown.frame.0 as f32,
+                shown.offset.1 + aim[1] * shown.frame.1 as f32,
+            ))
+            .unwrap();
+        let mut card = vec![[0.3, 0.3, 0.3]; 180 * 240];
+        card[..204 * 180].fill([0.6, 0.3, 0.2]);
+        let proxy = LinearImage::new(180, 240, card).unwrap();
+        let sample = |point| average_around(&proxy, point, 2);
+        assert_ne!(sample(aim), sample([0.85, 203.99 / 240.0]));
+        assert_eq!(sample(click), sample(aim));
     }
 
     #[test]

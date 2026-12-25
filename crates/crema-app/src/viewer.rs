@@ -1150,11 +1150,19 @@ impl Viewer {
         let Placement::At { frame: whole, x, y } = frame.placement else {
             return None;
         };
-        let px = (point[0] * whole.0 as f32) as i64 - i64::from(x);
-        let py = (point[1] * whole.1 as f32) as i64 - i64::from(y);
+        let px = sample_pixel(point[0], whole.0) - i64::from(x);
+        let py = sample_pixel(point[1], whole.1) - i64::from(y);
         let rgb = rgb_at(&frame.image, px, py)?;
         hue(rgb).map(nearest_band)
     }
+}
+
+/// A frame fraction can land one floating-point step below a pixel boundary
+/// after the trip through viewport coordinates. The far edge belongs to the last pixel.
+pub(crate) fn sample_pixel(fraction: f32, size: u32) -> i64 {
+    let at = fraction * size as f32;
+    let pixel = at.next_up().min(at.ceil()) as u32;
+    i64::from(pixel.min(size.saturating_sub(1)))
 }
 
 /// The pixel of an RGBA handle at `(x, y)`.

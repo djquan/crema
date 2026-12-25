@@ -235,6 +235,17 @@ fn cursor_at(h: &Harness, at: [f32; 2]) -> (f32, f32) {
 }
 
 #[test]
+fn the_color_picker_samples_the_last_pixel_at_the_bottom_and_right_edges() {
+    let mut h = Harness::generated(&["card.jpg"]);
+    h.view("card.jpg");
+    h.render_all();
+    let band = h.viewer().band_at([0.5, 0.5]).unwrap();
+    for point in [[0.5, 1.0], [1.0, 0.5], [1.0, 1.0]] {
+        assert_eq!(h.viewer().band_at(point), Some(band), "{point:?}");
+    }
+}
+
+#[test]
 fn the_eyedropper_samples_the_spot_clicked_while_the_original_shows() {
     let mut h = Harness::fixtures();
     h.view(JPEG);
