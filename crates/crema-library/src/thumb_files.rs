@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::io::{self, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,27 +15,50 @@ use crate::thumbs::THUMB_EDGE;
 /// No entry comes near this. A larger file is something else.
 const MAX_ENTRY_BYTES: u64 = 2 << 20;
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Entry {
+    used: SystemTime,
+    bytes: u64,
+    device: u64,
+    inode: u64,
+}
+
+impl Entry {
+    /// Refreshing a hard link's timestamp would also change the file outside the cache.
+    fn of(meta: &fs::Metadata) -> Option<Self> {
+        if !meta.is_file() || meta.nlink() != 1 {
+            return None;
+        }
+        Some(Self {
+            used: meta.modified().ok()?,
+            bytes: meta.len(),
+            device: meta.dev(),
+            inode: meta.ino(),
+        })
+    }
+}
+
 /// The thumbnail stored at `path`, or `None` when it is missing or damaged. A few hundred
 /// kilobytes at most, it does not queue for memory with whole photos, so a cached cell stays
 /// quick while a RAW develops. Its modification time is when it was last used, to the day,
 /// which is what [`sweep`] goes by.
 pub fn read(path: &Path) -> Option<RgbImage> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_ENTRY_BYTES {
+    let stamp = Entry::of(&fs::symlink_metadata(path).ok()?)?;
+    if stamp.bytes > MAX_ENTRY_BYTES {
         return None;
     }
     let file = crema_io::open_regular(path).ok()?;
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    let mut bytes = Vec::with_capacity(stamp.bytes as usize);
     (&file)
         .take(MAX_ENTRY_BYTES + 1)
         .read_to_end(&mut bytes)
         .ok()?;
-    if bytes.len() as u64 > MAX_ENTRY_BYTES {
+    if bytes.len() as u64 != stamp.bytes || Entry::of(&file.metadata().ok()?)? != stamp {
         return None;
     }
     let image = crema_io::cached_jpeg(path, &bytes, THUMB_EDGE)?;
-    let used = meta.modified().ok()?;
-    if used
+    if stamp
+        .used
         .elapsed()
         .is_ok_and(|ago| ago >= Duration::from_secs(24 * 60 * 60))
     {
@@ -51,6 +75,9 @@ const TEMP_MARKER: &str = ".crema-";
 /// takes a torn one for missing.
 pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
+    if fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && meta.nlink() > 1) {
+        return Err(io::Error::other("the cache entry has another hard link"));
+    }
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let (temp, mut file) = loop {
         let temp = path.with_file_name(format!(
@@ -58,7 +85,12 @@ pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
             process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
-        match fs::File::create_new(&temp) {
+        match fs::File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)
+        {
             Ok(file) => break (temp, file),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
@@ -82,36 +114,44 @@ pub fn sweep(dir: &Path, budget: u64) {
         return;
     };
     let mut entries = Vec::new();
-    let mut total = 0;
+    let mut total = 0u128;
     for file in listed.flatten() {
         let name = file.file_name();
-        let Some(name) = name.to_str().filter(|n| is_entry(n) || is_temp(n)) else {
+        let Some(name) = name.to_str() else {
             continue;
         };
+        let cached = is_entry(name);
+        if !cached && !is_temp(name) {
+            continue;
+        }
         // Not followed, so a link is no file here.
         let Ok(meta) = file.metadata() else {
             continue;
         };
-        let Ok(modified) = meta.modified() else {
+        let Some(stamp) = Entry::of(&meta) else {
             continue;
         };
-        if !meta.is_file() {
-            continue;
-        }
-        if is_entry(name) {
-            total += meta.len();
-            entries.push((modified, meta.len(), file.path()));
-        } else if modified.elapsed().is_ok_and(|age| age >= STALE_TEMP) {
+        if cached {
+            total += u128::from(stamp.bytes);
+            entries.push((stamp, file.path()));
+        } else if stamp.used.elapsed().is_ok_and(|age| age >= STALE_TEMP) {
             let _ = fs::remove_file(file.path());
         }
     }
+    let budget = u128::from(budget);
+    if total <= budget {
+        return;
+    }
     entries.sort_unstable();
-    for (_, bytes, path) in entries {
+    for (stamp, path) in entries {
         if total <= budget {
             return;
         }
-        if fs::remove_file(path).is_ok() {
-            total -= bytes;
+        // Another worker may have used or replaced this entry during the sweep.
+        if fs::symlink_metadata(&path).is_ok_and(|meta| Entry::of(&meta) == Some(stamp))
+            && fs::remove_file(path).is_ok()
+        {
+            total -= u128::from(stamp.bytes);
         }
     }
 }

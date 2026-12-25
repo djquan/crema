@@ -540,8 +540,11 @@ fn the_cache_folder_is_private_and_an_existing_one_keeps_its_mode() {
     fs::create_dir(&shared).unwrap();
     fs::set_permissions(&shared, fs::Permissions::from_mode(0o750)).unwrap();
     for dir in [made.join("thumbs"), shared.clone()] {
-        let made = make(&ThumbCache::new(dir), &asset, &EditParams::default());
+        let cache = ThumbCache::new(dir);
+        let edits = EditParams::default();
+        let made = make(&cache, &asset, &edits);
         assert_eq!(made.not_cached, None);
+        assert_eq!(mode(&cache.path_for(&asset, &edits).unwrap()) & 0o077, 0);
     }
     assert_eq!(mode(&made), 0o700);
     assert_eq!(mode(&made.join("thumbs")), 0o700);
@@ -613,7 +616,9 @@ fn a_cache_over_its_budget_drops_the_entries_used_longest_ago_and_nothing_else()
     fs::create_dir(&folder).unwrap();
     let link = at(&format!("{}.jpg", hash("e")));
     std::os::unix::fs::symlink(&others[0], &link).unwrap();
-    others.extend([live_temp, folder, link]);
+    let hard_link = at(&format!("{}.jpg", hash("0")));
+    fs::hard_link(&others[0], &hard_link).unwrap();
+    others.extend([live_temp, folder, link, hard_link]);
 
     let photo = &small_photos(&setup, 1)[0];
     make(&cache, photo, &EditParams::default());
@@ -628,6 +633,33 @@ fn a_cache_over_its_budget_drops_the_entries_used_longest_ago_and_nothing_else()
     for path in others {
         assert!(fs::symlink_metadata(&path).is_ok(), "{}", path.display());
     }
+}
+
+#[test]
+fn a_hard_link_in_the_cache_neither_supplies_pixels_nor_changes_the_other_photo() {
+    let setup = Setup::new();
+    let cache = setup.cache();
+    let photos = small_photos(&setup, 1);
+    let edits = EditParams::default();
+    let path = cache.path_for(&photos[0], &edits).unwrap();
+    fs::create_dir_all(cache.dir()).unwrap();
+    let other = setup.files.path().join("other.jpg");
+    RgbImage::from_pixel(10, 10, image::Rgb([250, 20, 20]))
+        .save(&other)
+        .unwrap();
+    fs::File::open(&other)
+        .unwrap()
+        .set_modified(SystemTime::UNIX_EPOCH)
+        .unwrap();
+    fs::hard_link(&other, &path).unwrap();
+    let before = crema_io::FileStamp::read(&other).unwrap();
+
+    let thumbnail = make(&cache, &photos[0], &edits);
+    assert_eq!(crema_io::FileStamp::read(&other).unwrap(), before);
+    assert_eq!(thumbnail.source, ThumbSource::Encoded);
+    assert_eq!(thumbnail.image.dimensions(), (30, 20));
+    assert!(thumbnail.not_cached.is_some());
+    assert_eq!(crema_io::FileStamp::read(&path).unwrap(), before);
 }
 
 #[test]
