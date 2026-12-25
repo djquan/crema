@@ -9,9 +9,7 @@ use crema_io::xmp::SidecarChange;
 use crema_pipeline::wanted_noise;
 
 use super::cropping::{set_knob, shown_geometry};
-use super::{
-    App, Effect, FILM_H, Message, PANEL_W, RAIL_W, Route, STATUS_H, Severity, TOOLBAR_H, Thumb,
-};
+use super::{App, Effect, FILM_H, Message, PANEL_W, RAIL_W, Route, STATUS_H, Severity, TOOLBAR_H};
 use crate::compare::Pane;
 use crate::panel::Section;
 use crate::viewer::{
@@ -499,13 +497,7 @@ impl App {
             self.histories.resume(id, &meta.edits),
             self.panel_layout,
         );
-        if let Some(
-            Thumb::Ready(thumb)
-            | Thumb::Pending {
-                stale: Some(thumb), ..
-            },
-        ) = self.thumbs.get(&id)
-        {
+        if let Some(thumb) = self.thumbs.picture(&id) {
             viewer.frame = Some(stand_in(thumb.clone()));
         }
         let lens = viewer.wanted_lens();

@@ -17,7 +17,6 @@ use crema_library::{
 };
 use crema_pipeline::crop::Field;
 use crema_pipeline::{AutoAdjustments, Pyramid};
-use iced::widget::image::Handle;
 use iced::{Point, Size};
 
 use crate::compare::{Compare, Pane};
@@ -68,6 +67,9 @@ use recovering::Recovering;
 mod relocating;
 pub use relocating::Relocation;
 mod saving;
+mod thumbnails;
+use thumbnails::Thumbnails;
+pub use thumbnails::{Thumb, ThumbImage, ThumbRequest};
 mod trashing;
 pub use trashing::Doomed;
 use trashing::Trashing;
@@ -89,38 +91,6 @@ pub const STATUS_H: f32 = 30.0;
 pub const RAIL_W: f32 = 44.0;
 pub const PANEL_W: f32 = 300.0;
 pub const FILM_H: f32 = 84.0;
-
-/// A decoded thumbnail, ready for the GPU.
-#[derive(Clone, Debug)]
-pub struct ThumbImage {
-    pub handle: Handle,
-    pub width: u32,
-    pub height: u32,
-}
-
-#[derive(Clone, Debug)]
-pub enum Thumb {
-    /// Asked for with this ticket. A thumbnail being redone after an edit keeps showing
-    /// the old picture until the new one arrives.
-    Pending {
-        ticket: u64,
-        stale: Option<ThumbImage>,
-    },
-    Ready(ThumbImage),
-    /// Why there is no thumbnail, shown on hover. A change to what it was made from asks
-    /// again.
-    Failed {
-        reason: String,
-        from: Box<ThumbSource>,
-    },
-}
-
-/// What a thumbnail is made from.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ThumbSource {
-    pub asset: Asset,
-    pub edits: EditParams,
-}
 
 pub enum Route {
     Grid,
@@ -627,15 +597,6 @@ pub enum CropEdit {
 }
 
 #[derive(Clone, Debug)]
-pub struct ThumbRequest {
-    pub ticket: u64,
-    pub id: AssetId,
-    pub index: usize,
-    pub asset: Asset,
-    pub edits: EditParams,
-}
-
-#[derive(Clone, Debug)]
 pub struct Recheck {
     pub id: AssetId,
     pub revision: u64,
@@ -807,13 +768,7 @@ pub struct App {
     album_pointer: Option<Point>,
     pub(crate) route: Route,
     pub(crate) dialog: Option<Dialog>,
-    pub(crate) thumbs: HashMap<AssetId, Thumb>,
-    /// When each thumbnail was last wanted, for eviction, on `thumb_clock`.
-    thumb_seen: HashMap<AssetId, u64>,
-    thumb_clock: u64,
-    /// Recent offscreen requests can still finish. Jobs dropped from the queue never reply.
-    abandoned_thumbs: HashMap<AssetId, u64>,
-    requested_visible: Option<Range<usize>>,
+    pub(crate) thumbs: Thumbnails,
     pub(crate) window: Size,
     position: Option<Point>,
     pub(crate) grid_size: Size,
@@ -833,7 +788,7 @@ pub struct App {
     next_notice: u64,
     /// The newest notice whose lifetime has been asked for.
     timed_notice: u64,
-    next_ticket: u64,
+    next_pick_ticket: u64,
     next_session: u64,
     /// Where in the shown list the viewer last opened.
     last_opened: Option<usize>,
@@ -907,11 +862,7 @@ impl App {
             album_pointer: None,
             route: Route::Grid,
             dialog: None,
-            thumbs: HashMap::new(),
-            thumb_seen: HashMap::new(),
-            thumb_clock: 0,
-            abandoned_thumbs: HashMap::new(),
-            requested_visible: None,
+            thumbs: Thumbnails::default(),
             window,
             position: None,
             grid_size: Size::ZERO,
@@ -928,7 +879,7 @@ impl App {
             notice: None,
             next_notice: 0,
             timed_notice: 0,
-            next_ticket: 0,
+            next_pick_ticket: 0,
             next_session: 0,
             last_opened: None,
             panel_layout: PanelLayout::default(),
@@ -1226,32 +1177,7 @@ impl App {
                 Vec::new()
             }
             Message::Thumb { ticket, id, result } => {
-                let abandoned = self.abandoned_thumbs.get(&id) == Some(&ticket);
-                if abandoned {
-                    self.abandoned_thumbs.remove(&id);
-                    if let Ok(image) = result
-                        && self.thumbs.len() < THUMBS_HELD
-                    {
-                        self.thumbs.entry(id).or_insert(Thumb::Ready(image));
-                    }
-                    return Vec::new();
-                }
-                if let Some(thumb) = self.thumbs.get_mut(&id)
-                    && matches!(thumb, Thumb::Pending { ticket: t, .. } if *t == ticket)
-                    && let (Some(asset), Some(meta)) =
-                        (self.library.asset(id), self.library.meta(id))
-                {
-                    *thumb = match result {
-                        Ok(image) => Thumb::Ready(image),
-                        Err(reason) => Thumb::Failed {
-                            reason,
-                            from: Box::new(ThumbSource {
-                                asset: asset.clone(),
-                                edits: meta.edits.clone(),
-                            }),
-                        },
-                    };
-                }
+                self.thumbs.deliver(&self.library, id, ticket, result);
                 Vec::new()
             }
             Message::Written(written) => self.written(written),
@@ -1793,17 +1719,6 @@ impl App {
         &self.config
     }
 
-    /// Every shown asset whose thumbnail the grid or filmstrip shows has arrived or failed.
-    pub fn visible_thumbs_settled(&self) -> bool {
-        self.visible_range().all(|i| {
-            let id = self.library.shown()[i];
-            matches!(
-                self.thumbs.get(&id),
-                Some(Thumb::Ready(_) | Thumb::Failed { .. })
-            )
-        })
-    }
-
     /// `Item 3,358 of 3,456; 1 Selected; Sort: Name ↑`
     pub fn status(&self) -> String {
         let query = &self.config.last_query;
@@ -1877,33 +1792,6 @@ impl App {
             self.main_width(),
             (self.window.height - TOOLBAR_H - FILTER_BAR_H - STATUS_H).max(0.0),
         )
-    }
-
-    pub(crate) fn visible_range(&self) -> Range<usize> {
-        let count = self.library.shown().len();
-        match &self.route {
-            Route::Grid => {
-                let layout = self.layout();
-                let rows = layout.visible_rows(self.scroll_y, self.grid_size.height, count);
-                layout.indices(rows, count)
-            }
-            Route::People(_) => 0..0,
-            Route::Cull => {
-                let wanted = self.burst_thumbs();
-                match (wanted.first(), wanted.last()) {
-                    (Some(&first), Some(&last)) => first..last + 1,
-                    _ => 0..0,
-                }
-            }
-            Route::Viewer(viewer) => match self.library.position(viewer.asset) {
-                Some(focus) => crate::viewer::film_range(focus, count, self.main_width()),
-                None => 0..0,
-            },
-            Route::Compare(compare) => match self.library.position(compare.right.asset) {
-                Some(focus) => crate::viewer::film_range(focus, count, self.main_width()),
-                None => 0..0,
-            },
-        }
     }
 
     /// The width right of the sidebar.
@@ -2013,8 +1901,7 @@ impl App {
             self.rereads_due = self.rereads_due.saturating_sub(1);
         }
         if returned {
-            self.thumbs
-                .retain(|_, thumb| !matches!(thumb, Thumb::Failed { .. }));
+            self.thumbs.retry_failed();
             effects.extend(self.refresh_thumbs());
             self.recheck_recovery();
         }
@@ -2059,12 +1946,9 @@ impl App {
         self.library = Library::default();
         self.relocation.close_source();
         self.thumbs.clear();
-        self.thumb_seen.clear();
-        self.abandoned_thumbs.clear();
         self.selection.clear();
         self.dialog = None;
         self.scroll_y = 0.0;
-        self.requested_visible = None;
         effects.extend([Effect::CancelThumbs, Effect::ScrollTo(0.0)]);
         effects
     }
@@ -2124,10 +2008,7 @@ impl App {
                 None => self.close_viewer(),
             });
         }
-        // Waiting jobs carry their old grid positions; ask again with the new ones.
-        let stale = self.take_pending();
-        self.requested_visible = None;
-        effects.extend(self.refresh_with(stale));
+        effects.extend(self.reorder_thumbs());
         effects.extend(self.measure_arrivals());
         effects
     }
@@ -2178,150 +2059,6 @@ impl App {
         }
         let count = self.library.shown().len();
         (self.layout().content_height(count) - self.grid_size.height).max(0.0)
-    }
-
-    /// Requests thumbnails for the visible cells and one screen around them, reorders the
-    /// pool around the visible ones, and evicts the decoded thumbnails seen longest ago past
-    /// `THUMBS_HELD`, so a sweep back finds its tiles while memory stays bounded.
-    fn refresh_thumbs(&mut self) -> Vec<Effect> {
-        self.refresh_with(HashMap::new())
-    }
-
-    /// Drops pending requests, keeping the pictures they were redoing.
-    fn take_pending(&mut self) -> HashMap<AssetId, ThumbImage> {
-        let mut stale = HashMap::new();
-        self.thumbs.retain(|&id, thumb| match thumb {
-            Thumb::Pending { stale: picture, .. } => {
-                if let Some(picture) = picture.take() {
-                    stale.insert(id, picture);
-                }
-                false
-            }
-            _ => true,
-        });
-        stale
-    }
-
-    /// Asks again for these assets' thumbnails, as after their edits change. The old
-    /// pictures stay on screen until the new ones arrive.
-    pub(crate) fn forget_thumbs(&mut self, ids: &[AssetId]) -> Vec<Effect> {
-        if ids.is_empty() {
-            return Vec::new();
-        }
-        let mut stale = HashMap::new();
-        for id in ids {
-            self.abandoned_thumbs.remove(id);
-            if let Some(
-                Thumb::Ready(picture)
-                | Thumb::Pending {
-                    stale: Some(picture),
-                    ..
-                },
-            ) = self.thumbs.remove(id)
-            {
-                stale.insert(*id, picture);
-            }
-        }
-        self.refresh_with(stale)
-    }
-
-    fn refresh_with(&mut self, mut stale: HashMap<AssetId, ThumbImage>) -> Vec<Effect> {
-        let visible = self.visible_range();
-        let count = self.library.shown().len();
-        let (want, wanted): (Vec<usize>, usize) = if self.bursts_page() {
-            let want = self.burst_thumbs();
-            let held = want.len();
-            (want, held)
-        } else {
-            let margin = visible.len();
-            let want = visible.start.saturating_sub(margin)..(visible.end + margin).min(count);
-            (want.collect(), margin * 3)
-        };
-        self.thumb_clock += 1;
-        let clock = self.thumb_clock;
-        for &index in &want {
-            self.thumb_seen.insert(self.library.shown()[index], clock);
-        }
-        let library = &self.library;
-        let abandoned = &mut self.abandoned_thumbs;
-        self.thumbs.retain(|&id, thumb| {
-            let Some(index) = library.position(id) else {
-                return false;
-            };
-            match thumb {
-                Thumb::Ready(_) => true,
-                Thumb::Pending { ticket, .. } => {
-                    let kept = want.binary_search(&index).is_ok();
-                    if !kept {
-                        abandoned.insert(id, *ticket);
-                    }
-                    kept
-                }
-                Thumb::Failed { from, .. } => {
-                    library.asset(id) == Some(&from.asset)
-                        && library.meta(id).is_some_and(|m| m.edits == from.edits)
-                }
-            }
-        });
-        let library = &self.library;
-        let mut requests = Vec::new();
-        for index in want {
-            let id = library.shown()[index];
-            if self.thumbs.contains_key(&id) {
-                continue;
-            }
-            let (Some(asset), Some(meta)) = (library.asset(id), library.meta(id)) else {
-                continue;
-            };
-            self.next_ticket += 1;
-            let ticket = self.next_ticket;
-            self.abandoned_thumbs.remove(&id);
-            self.thumbs.insert(
-                id,
-                Thumb::Pending {
-                    ticket,
-                    stale: stale.remove(&id),
-                },
-            );
-            requests.push(ThumbRequest {
-                ticket,
-                id,
-                index,
-                asset: asset.clone(),
-                edits: meta.edits.clone(),
-            });
-        }
-        self.evict_thumbs(wanted);
-        if requests.is_empty() && self.requested_visible.as_ref() == Some(&visible) {
-            return Vec::new();
-        }
-        self.requested_visible = Some(visible.clone());
-        vec![Effect::Thumbs { requests, visible }]
-    }
-
-    /// Reserve space for pending tiles before they arrive. Failed tiles hold a copy
-    /// of their edits, so they share the same limit. All wanted tiles have the newest clock.
-    fn evict_thumbs(&mut self, wanted: usize) {
-        let oldest = self.next_ticket.saturating_sub(THUMBS_HELD as u64);
-        self.abandoned_thumbs
-            .retain(|id, ticket| *ticket > oldest && self.library.position(*id).is_some());
-        self.thumb_seen
-            .retain(|id, _| self.thumbs.contains_key(id) || self.abandoned_thumbs.contains_key(id));
-        let held = THUMBS_HELD.max(wanted);
-        if self.thumbs.len() <= held {
-            return;
-        }
-        let mut tiles: Vec<_> = self
-            .thumbs
-            .keys()
-            .map(|&id| (self.thumb_seen.get(&id).copied().unwrap_or(0), id))
-            .collect();
-        let over = tiles.len() - held;
-        tiles.select_nth_unstable(over - 1);
-        for (_, id) in &tiles[..over] {
-            self.thumbs.remove(id);
-            self.thumb_seen.remove(id);
-        }
     }
 
     fn recheck(&mut self) -> Vec<Effect> {
@@ -2935,10 +2672,6 @@ pub fn thousands(n: usize) -> String {
     }
     out
 }
-
-/// Decoded thumbnails held at most, about 500 MB at 512 pixels: some twenty screens of the
-/// default grid, for a sweep back to find its tiles.
-pub(crate) const THUMBS_HELD: usize = 720;
 
 /// How long a photo has to stay as it is before it counts as wholly written.
 const SETTLED: Duration = Duration::from_secs(10);

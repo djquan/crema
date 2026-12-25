@@ -480,7 +480,7 @@ fn every_tile_of_a_burst_keeps_its_picture_after_the_filter_leaves_it_out() {
     }
     for name in ["a.jpg", "b.jpg", "c.jpg"] {
         let id = h.id(name);
-        assert!(h.app.thumbs.contains_key(&id), "{name} has no thumbnail");
+        assert!(h.app.thumbs.get(&id).is_some(), "{name} has no thumbnail");
         assert!(h.app.library.position(id).is_some(), "{name}");
     }
 }
@@ -884,6 +884,24 @@ fn the_page_asks_for_the_thumbnails_of_the_bursts_and_not_of_the_photos_that_are
     let burst: BTreeSet<AssetId> = [h.id("b.jpg"), h.id("c.jpg")].into();
     assert!(burst.is_subset(&asked));
     assert!(!asked.contains(&h.id("e.jpg")), "{asked:?}");
+}
+
+#[test]
+fn waiting_for_burst_thumbnails_ignores_photos_between_the_groups() {
+    let mut h = bursting(vec![
+        burst(&[0, 1], Verdict::Suggest(0)),
+        burst(&[4, 5], Verdict::Suggest(1)),
+    ]);
+    assert!(!h.app.visible_thumbs_settled());
+    for name in ["a.jpg", "b.jpg", "e.jpg", "f.jpg"] {
+        let id = h.id(name);
+        h.send(Message::Thumb {
+            ticket: ticket(&h.app, id),
+            id,
+            result: Ok(picture(0)),
+        });
+    }
+    assert!(h.app.visible_thumbs_settled());
 }
 
 #[test]

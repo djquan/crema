@@ -594,8 +594,8 @@ impl App {
             return Vec::new();
         };
         let group = &self.culling.groups[group];
-        self.next_ticket += 1;
-        let ticket = self.next_ticket;
+        self.next_pick_ticket += 1;
+        let ticket = self.next_pick_ticket;
         let check = Effect::CheckPick {
             ticket,
             asset: asset.clone(),

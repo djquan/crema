@@ -5,13 +5,13 @@ use crema_pipeline::{BAND_CENTERS, curve_values};
 use iced::widget::text::Wrapping;
 use iced::widget::tooltip::Position;
 use iced::widget::{
-    Column, Row, Space, button, canvas, center, checkbox, column, container, image, mouse_area,
-    row, scrollable, slider, stack, text, text_input,
+    Column, Row, Space, button, canvas, center, checkbox, column, container, mouse_area, row,
+    scrollable, slider, stack, text, text_input,
 };
-use iced::{Alignment, Color, ContentFit, Element, Fill, Point, Rectangle};
+use iced::{Alignment, Color, Element, Fill, Point, Rectangle};
 
 use crate::app::{
-    App, CropEdit, FILM_H, MaskEdit, Message, PANEL_W, RAIL_W, STATUS_H, SpotEdit, TOOLBAR_H, Thumb,
+    App, CropEdit, FILM_H, MaskEdit, Message, PANEL_W, RAIL_W, STATUS_H, SpotEdit, TOOLBAR_H,
 };
 use crate::canvas::{
     CropOverlay, CurveEditor, HistogramChart, MaskOverlay, SpotOverlay, Stage, Tool,
@@ -855,16 +855,9 @@ impl App {
             film_range(focus, shown.len(), self.main_width())
         });
         let cells = shown[range].iter().map(|&id| {
-            let picture: Element<'_, Message> = match self.thumbs.get(&id) {
-                Some(Thumb::Ready(thumb))
-                | Some(Thumb::Pending {
-                    stale: Some(thumb), ..
-                }) => image(thumb.handle.clone())
-                    .content_fit(ContentFit::Contain)
-                    .width(Fill)
-                    .height(Fill)
-                    .into(),
-                _ => center(
+            let picture = match self.thumbnail(id) {
+                Some(image) => image,
+                None => center(
                     text(
                         self.library
                             .asset(id)

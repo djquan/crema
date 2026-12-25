@@ -284,7 +284,7 @@ fn hiding_the_sidebar_and_showing_it_again_keeps_the_pictures_in_view() {
     assert_ne!(screen.app.layout().columns, columns);
     screen.assert_in_step();
     let at = screen.app.library.position(first).unwrap();
-    assert!(screen.app.visible_range().contains(&at));
+    assert!(screen.app.grid_range().contains(&at));
     screen.act(Action::ToggleSidebar);
     screen.assert_in_step();
     assert!((screen.app.scroll_y - y).abs() < 1.0);
@@ -305,7 +305,7 @@ fn resizing_the_window_step_by_step_keeps_the_pictures_in_view() {
         screen.draw();
         screen.assert_in_step();
         let at = screen.app.library.position(first).unwrap();
-        assert!(screen.app.visible_range().contains(&at), "{width} wide");
+        assert!(screen.app.grid_range().contains(&at), "{width} wide");
     }
     let moved = (screen.app.scroll_y - y).abs();
     assert!(moved < screen.app.layout().row_h, "moved by {moved}");
@@ -322,7 +322,7 @@ fn a_new_thumbnail_size_keeps_the_pictures_in_view_wherever_the_focus_is() {
     screen.draw();
     screen.assert_in_step();
     let at = screen.app.library.position(first).unwrap();
-    assert!(screen.app.visible_range().contains(&at));
+    assert!(screen.app.grid_range().contains(&at));
 }
 
 #[test]
@@ -667,7 +667,7 @@ fn the_button_of_a_burst_picks_its_suggested_frame_and_the_toolbar_takes_it_back
     };
     // No file is behind this library, so the word that the disk takes the pick is given here.
     screen.send(Message::PickChecked {
-        ticket: screen.app.next_ticket,
+        ticket: screen.app.next_pick_ticket,
         result: Ok(()),
     });
     screen.draw();

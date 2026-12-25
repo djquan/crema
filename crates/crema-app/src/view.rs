@@ -629,19 +629,27 @@ impl App {
         center(body).style(style::fill(style::GRID_BG)).into()
     }
 
+    fn thumbnail(&self, id: AssetId) -> Option<Element<'static, Message>> {
+        let thumb = self.thumbs.picture(&id)?;
+        Some(
+            image(thumb.handle.clone())
+                .content_fit(ContentFit::Contain)
+                .width(Fill)
+                .height(Fill)
+                .into(),
+        )
+    }
+
     fn cell(&self, id: AssetId, layout: &Layout) -> Element<'_, Message> {
         let Some(asset) = self.library.asset(id) else {
             return Space::new().width(layout.cell_w).into();
         };
         let meta = self.library.meta(id);
         let selected = self.selection.contains(id);
-        let picture: Element<'_, Message> = match self.thumbs.get(&id) {
-            Some(Thumb::Ready(thumb)) => image(thumb.handle.clone())
-                .content_fit(ContentFit::Contain)
-                .width(Fill)
-                .height(Fill)
-                .into(),
-            Some(Thumb::Failed { reason, .. }) => tooltip(
+        let picture = if let Some(image) = self.thumbnail(id) {
+            image
+        } else if let Some(Thumb::Failed { reason, .. }) = self.thumbs.get(&id) {
+            tooltip(
                 center(
                     column![
                         text(format_label(asset)).size(14).color(style::MUTED),
@@ -655,15 +663,9 @@ impl App {
                     .style(style::tooltip),
                 tooltip::Position::FollowCursor,
             )
-            .into(),
-            Some(Thumb::Pending {
-                stale: Some(thumb), ..
-            }) => image(thumb.handle.clone())
-                .content_fit(ContentFit::Contain)
-                .width(Fill)
-                .height(Fill)
-                .into(),
-            Some(Thumb::Pending { .. }) | None => Space::new().into(),
+            .into()
+        } else {
+            Space::new().into()
         };
 
         let mut left: Vec<Element<'_, Message>> = Vec::new();

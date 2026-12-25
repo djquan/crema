@@ -544,8 +544,6 @@ impl App {
     pub(super) fn drop_photos(&mut self, gone: &[AssetId]) {
         for id in gone {
             self.thumbs.remove(id);
-            self.thumb_seen.remove(id);
-            self.abandoned_thumbs.remove(id);
         }
         self.library.remove(gone);
     }
