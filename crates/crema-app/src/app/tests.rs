@@ -1612,6 +1612,21 @@ fn a_malformed_sidecar_names_its_file_and_marks_its_tile_until_it_is_fixed() {
     let dir = TempDir::new("app-malformed");
     let raw = dir.path().join("P1.ORF");
     fs::copy(crate::testing::fixture("P8020007.ORF"), &raw).unwrap();
+    assert_repaired(dir, "P1.ORF");
+}
+
+#[test]
+fn a_bare_xmp_wrapper_keeps_the_warning_until_the_raw_sidecar_is_repaired() {
+    let dir = TempDir::new("app-repaired");
+    fs::write(
+        dir.path().join("P1.DNG"),
+        dng::with_preview(dng::Photometric::Linear, 1),
+    )
+    .unwrap();
+    assert_repaired(dir, "P1.DNG");
+}
+
+fn assert_repaired(dir: TempDir, picture: &str) {
     let sidecar = dir.path().join("P1.xmp");
     fs::write(
         &sidecar,
@@ -1619,7 +1634,7 @@ fn a_malformed_sidecar_names_its_file_and_marks_its_tile_until_it_is_fixed() {
     )
     .unwrap();
     let mut h = Harness::open(dir);
-    let id = h.id("P1.ORF");
+    let id = h.id(picture);
     assert_eq!(h.app.scan_warnings.len(), 1);
     assert_eq!(h.app.scan_warnings[0].path, sidecar);
     assert!(h.app.warned[&id].contains("aux"), "{:?}", h.app.warned);
@@ -1630,17 +1645,27 @@ fn a_malformed_sidecar_names_its_file_and_marks_its_tile_until_it_is_fixed() {
     assert_eq!(h.app.dialog, None);
 
     fs::write(&sidecar, "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"/>").unwrap();
-    h.send(Message::Reread {
-        generation: h.app.scan_generation,
-        read: disk::recheck(vec![Recheck {
-            id,
-            revision: h.app.library.revision(id).unwrap(),
-            asset: h.app.library.asset(id).unwrap().clone(),
-            file: h.app.library.file(id).unwrap(),
-            known: None,
-        }]),
-    });
-    assert!(h.app.warned.is_empty(), "the badge goes with the fault");
+    h.send(Message::WindowFocused);
+    assert_eq!(h.app.scan_warnings.len(), 1);
+    assert!(h.app.warned[&id].contains("rdf:Description"));
+
+    fs::remove_file(&sidecar).unwrap();
+    let rating = Rating::new(3).unwrap();
+    xmp::write(
+        h.app.library.asset(id).unwrap(),
+        &SidecarChange {
+            rating: Some(rating),
+            ..SidecarChange::default()
+        },
+    )
+    .unwrap();
+    h.send(Message::WindowFocused);
+    assert_eq!(h.meta(picture).rating, rating);
+    assert!(
+        h.app.warned.is_empty(),
+        "the badge goes with the fault: {:?}",
+        h.app.scan_warnings
+    );
     assert!(h.app.scan_warnings.is_empty());
     h.send(Message::ShowScanWarnings);
     assert_eq!(h.app.dialog, None, "nothing left to list");

@@ -245,12 +245,13 @@ fn what_the_panel_says_is_in_words_for_one_two_and_three_parts() {
     assert_eq!(LensState::default().line(), "");
 }
 
-/// A picture whose decode for the switch failed: its file is moved away meanwhile, and is
-/// back when this returns.
+/// Move the folder while decoding. Renaming the RAW itself can change its file stamp
+/// and turn a retry into a replacement.
 fn failed_switch(h: &mut Harness) {
     small(h);
     h.view(RAW);
-    let (here, away) = (h.path(RAW), h.path("elsewhere"));
+    let elsewhere = TempDir::new("lens-offline");
+    let (here, away) = (h.dir.path().to_owned(), elsewhere.path().join("photos"));
     fs::rename(&here, &away).unwrap();
     h.send(Message::ToggleSection(Section::Lens));
     h.load();
@@ -286,9 +287,14 @@ fn a_switch_whose_decode_fails_keeps_the_picture_and_says_what_it_shows() {
 fn a_switch_whose_decode_failed_is_tried_again_when_the_window_is_focused() {
     let mut h = Harness::fixtures();
     failed_switch(&mut h);
+    let session = h.viewer().session;
     h.send(Message::WindowFocused);
+    assert_eq!(h.viewer().session, session);
     assert_eq!(lenses(&h), [LensCorrection::Off]);
     h.load();
+    h.flush_writes();
+    let asset = h.app.library.asset(h.id(RAW)).unwrap();
+    assert!(!xmp::read(asset).unwrap().edits.unwrap().lens.enabled);
     assert_eq!(shown_lens(&h), Some(LensCorrection::Off));
     assert!(h.viewer().lens.line().starts_with("Not applied."));
     assert!(!h.viewer().lens.line().contains("could not"));

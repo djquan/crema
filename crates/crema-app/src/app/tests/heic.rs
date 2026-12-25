@@ -46,10 +46,37 @@ fn paste_reaches_a_heic_with_no_complaint() {
 
 #[test]
 fn a_heic_exports_upright_as_a_jpeg() {
-    let mut h = Harness::fixtures();
-    let out = h.dir.path().join("out");
     let turned = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/heic/IMG_3139.HEIC");
-    fs::copy(turned, h.path(HEIC)).unwrap();
+    assert!(
+        turned.exists(),
+        "missing fixture {}: run scripts/fetch-fixtures.sh",
+        turned.display()
+    );
+    assert_eq!(export_heic(&turned).dimensions(), (3024, 4032));
+}
+
+#[test]
+fn a_turned_and_mirrored_heic_keeps_each_corner_in_the_export() {
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/synthetic/tr_rot1mir0.HEIC");
+    let picture = export_heic(&source);
+    assert_eq!(picture.dimensions(), (64, 96));
+    // The same corners as ImageIO, sampled clear of JPEG block boundaries.
+    let corner = |x, y| {
+        let [r, g, _] = picture.get_pixel(x, y).0;
+        (r > 128, g > 128)
+    };
+    assert_eq!(corner(4, 4), (true, true));
+    assert_eq!(corner(59, 4), (true, false));
+    assert_eq!(corner(4, 91), (false, true));
+    assert_eq!(corner(59, 91), (false, false));
+}
+
+fn export_heic(source: &Path) -> image::RgbImage {
+    let dir = TempDir::new("heic-export");
+    fs::copy(source, dir.path().join(HEIC)).unwrap();
+    let mut h = Harness::open(dir);
+    let out = h.dir.path().join("out");
     h.send(Message::CellPressed(h.id(HEIC)));
     h.key("cmd+e");
     h.send(Message::ExportForm(FormEdit::Folder(
@@ -57,9 +84,8 @@ fn a_heic_exports_upright_as_a_jpeg() {
     )));
     h.key("Enter");
     h.run_exports();
-    let written = fs::read_dir(&out).unwrap().next().unwrap().unwrap().path();
-    let picture = image::open(&written).unwrap();
-    assert_eq!((picture.width(), picture.height()), (3024, 4032));
+    let written = out.join("IMG_3324.jpg");
     let exif = crema_io::read_exif(&written).unwrap();
     assert_eq!(exif.orientation, crema_core::Orientation::Normal);
+    image::open(&written).unwrap().into_rgb8()
 }
