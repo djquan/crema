@@ -695,6 +695,70 @@ fn a_stem_named_after_another_file_never_shares_its_sidecar() {
 }
 
 #[test]
+fn rescanning_selected_photos_reports_a_folder_that_cannot_be_listed() {
+    let dir = TempDir::new("rescan-missing");
+    let photo = dir.write("here/frame.jpg", b"photo");
+    let missing = dir.path().join("gone");
+    let selected = BTreeSet::from([photo.clone(), missing.join("other.jpg")]);
+    let batches = crema_library::scan_photos(&selected);
+    assert_eq!(batches.len(), 2);
+    assert!(batches[0].assets.is_empty());
+    assert!(
+        batches[0].warnings.iter().any(|warning| {
+            warning.path == missing && matches!(warning.problem, Problem::Unlistable(_))
+        }),
+        "{:?}",
+        batches[0].warnings
+    );
+    assert_eq!(batches[1].assets[0].asset.primary().path(), photo);
+}
+
+#[test]
+fn looking_up_one_photo_agrees_with_the_whole_folder_about_its_sidecars() {
+    #[cfg(target_os = "linux")]
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = TempDir::new("look-up-one");
+    for name in [
+        "X.tif",
+        "x.tif.jpg",
+        "X.tif.XMP",
+        "x.tif.JPG.xmp",
+        "Sunset.ARW",
+        "sunset.jpg",
+        "SUNSET.JPG.XMP",
+        "pair.orf",
+        "PAIR.jpeg",
+        "pair.Xmp",
+        "pair.png",
+        "Café.arw",
+        "Cafe\u{301}.jpg",
+        "CAFÉ.jpg.XMP",
+        "Lake.NEF",
+        "LAKE.DNG",
+        "lake.xmp",
+        "lake.nef.xmp",
+        "unrelated.png",
+        "xavier.tif",
+        "xavier.xmp",
+    ] {
+        dir.write(name, b"x");
+    }
+    #[cfg(target_os = "linux")]
+    for bytes in [b"a\xff.jpg".as_slice(), b"a\xff.jpg.xmp"] {
+        fs::write(dir.path().join(std::ffi::OsStr::from_bytes(bytes)), b"x").unwrap();
+    }
+    for asset in crema_library::assets_in(dir.path()).unwrap() {
+        for file in asset.files() {
+            let found = crema_library::asset_of(file.path()).unwrap().unwrap();
+            assert_eq!(found, asset);
+            assert_eq!(found.sidecar_path(), asset.sidecar_path());
+            assert_eq!(found.old_sidecar_path(), asset.old_sidecar_path());
+        }
+    }
+}
+
+#[test]
 fn asset_of_finds_the_whole_pair_from_either_file() {
     let dir = TempDir::new("asset-of");
     let raw = dir.write("sub/P1.ORF", b"x");

@@ -492,6 +492,9 @@ pub fn group_into_assets(paths: impl IntoIterator<Item = PathBuf>) -> Vec<Asset>
 /// folding, and NFC makes `Café` typed on macOS (NFD) and `Café` from Windows or a zip (NFC)
 /// one name, as APFS and HFS+ do. Names that are not UTF-8 fold only their ASCII letters.
 pub fn fold_name(name: &OsStr) -> Vec<u8> {
+    if name.is_ascii() {
+        return name.as_encoded_bytes().to_ascii_lowercase();
+    }
     match name.to_str() {
         Some(name) => name.nfc().collect::<String>().to_lowercase().into_bytes(),
         None => name.as_encoded_bytes().to_ascii_lowercase(),

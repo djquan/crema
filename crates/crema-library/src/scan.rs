@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, HashSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::ops::ControlFlow;
@@ -123,7 +124,7 @@ impl Iterator for Walk {
             if !first && !descend {
                 continue;
             }
-            let (files, subdirs) = match list(&dir) {
+            let (files, subdirs) = match list(&dir, |_| true) {
                 Ok(entries) => entries,
                 Err(e) => return Some(Err(unlistable(e))),
             };
@@ -140,15 +141,16 @@ impl Iterator for Walk {
 
 /// The regular files and the folders in `dir`, sorted, with symlinks followed. A pipe, socket,
 /// or device is neither, whatever its name, and opening one could wait forever.
-fn list(dir: &Path) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+fn list(dir: &Path, include: impl Fn(&OsStr) -> bool) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     let mut files = Vec::new();
     let mut subdirs = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        if entry.file_name().as_encoded_bytes().starts_with(b".") {
+        let name = entry.file_name();
+        if name.as_encoded_bytes().starts_with(b".") || !include(&name) {
             continue;
         }
-        let path = entry.path();
+        let path = dir.join(name);
         let mut kind = entry.file_type()?;
         if kind.is_symlink() {
             match fs::metadata(&path) {
@@ -186,7 +188,20 @@ pub fn asset_of(path: &Path) -> io::Result<Option<Asset>> {
     if !path.is_file() {
         return Err(io::Error::new(io::ErrorKind::NotFound, "no such file"));
     }
-    let (files, _) = list(&dir)?;
+    // Only the stem itself, its siblings and their sidecars can affect this group.
+    // Leave non-ASCII names to the full Unicode comparison in group_into_assets.
+    let stem = path.file_stem().unwrap_or_default().as_encoded_bytes();
+    let (files, _) = list(&dir, |candidate| {
+        let bytes = candidate.as_encoded_bytes();
+        !stem.is_ascii()
+            || !bytes.is_ascii()
+            || bytes
+                .split_at_checked(stem.len())
+                .is_some_and(|(prefix, suffix)| {
+                    prefix.eq_ignore_ascii_case(stem)
+                        && (suffix.is_empty() || suffix.starts_with(b"."))
+                })
+    })?;
     let assets = group_into_assets(files);
     let holds = |asset: &Asset, same: &dyn Fn(&Path) -> bool| asset.files().any(|f| same(f.path()));
     let folded = fold_name(name);
@@ -205,7 +220,7 @@ pub fn asset_of(path: &Path) -> io::Result<Option<Asset>> {
 
 /// Every asset of the folder `dir` itself.
 pub fn assets_in(dir: &Path) -> io::Result<Vec<Asset>> {
-    Ok(group_into_assets(list(dir)?.0))
+    Ok(group_into_assets(list(dir, |_| true)?.0))
 }
 
 /// The assets that hold any of `photos`, with their metadata, a batch for each folder. A
@@ -214,7 +229,16 @@ pub fn scan_photos(photos: &BTreeSet<PathBuf>) -> Vec<DirBatch> {
     let folders: BTreeSet<&Path> = photos.iter().filter_map(|photo| photo.parent()).collect();
     let mut batches = Vec::new();
     for dir in folders {
-        let mut assets = assets_in(dir).unwrap_or_default();
+        let mut assets = match assets_in(dir) {
+            Ok(assets) => assets,
+            Err(error) => {
+                batches.push(DirBatch::unreadable(ScanWarning {
+                    path: dir.to_path_buf(),
+                    problem: Problem::Unlistable(error),
+                }));
+                continue;
+            }
+        };
         assets.retain(|asset| asset.files().any(|file| photos.contains(file.path())));
         batches.push(read_assets(dir, assets));
     }
@@ -229,14 +253,20 @@ pub fn scan(roots: &[Root], mut on_batch: impl FnMut(DirBatch) -> ControlFlow<()
     for listing in walk(roots) {
         let next = match listing {
             Ok(listing) => scan_dir(listing, &mut on_batch),
-            Err(warning) => on_batch(DirBatch {
-                dir: warning.path.clone(),
-                assets: Vec::new(),
-                warnings: vec![warning],
-            }),
+            Err(warning) => on_batch(DirBatch::unreadable(warning)),
         };
         if next.is_break() {
             return;
+        }
+    }
+}
+
+impl DirBatch {
+    fn unreadable(warning: ScanWarning) -> Self {
+        Self {
+            dir: warning.path.clone(),
+            assets: Vec::new(),
+            warnings: vec![warning],
         }
     }
 }
