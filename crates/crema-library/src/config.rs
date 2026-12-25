@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crema_core::Query;
-use crema_io::{Copyright, Dpi, ExportFormat, JpegQuality, write_atomically};
+use crema_io::{Copyright, Dpi, ExportFormat, JpegQuality};
 use serde::{Deserialize, Serialize};
 
 use crate::Organization;
@@ -97,7 +97,7 @@ impl ConfigLease {
         let path = match fs::symlink_metadata(path) {
             Ok(meta) if meta.is_symlink() => {
                 let target = fs::canonicalize(path).map_err(io_error)?;
-                let text = fs::read_to_string(&target).map_err(io_error)?;
+                let text = private_dir::read_text(&target).map_err(io_error)?;
                 toml::from_str::<Config>(&text).map_err(|error| io_error(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("the configuration symlink does not point to a valid Crema config; its target was left unchanged: {error}"),
@@ -313,7 +313,7 @@ impl Config {
     /// `config.toml.bad-<time>`, the sections that do parse are kept, the rest take defaults,
     /// and the notice says so.
     pub fn load(path: &Path) -> Loaded {
-        let (config, reset, why) = match fs::read_to_string(path) {
+        let (config, reset, why) = match private_dir::read_text(path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 return Loaded {
                     config: Config::default(),
@@ -376,17 +376,49 @@ impl Config {
         (config, reset)
     }
 
-    /// Renames the unreadable file to `<name>.bad-<unix seconds>` beside itself, so the
-    /// next save cannot overwrite the only copy of what a person or a newer Crema wrote.
+    /// Reserve a fresh backup name even when two recoveries share a timestamp.
     fn keep_aside(path: &Path) -> io::Result<PathBuf> {
+        let kind = fs::symlink_metadata(path)?.file_type();
+        if !(kind.is_file() || (kind.is_dir() && fs::read_dir(path)?.next().is_none())) {
+            return Err(io::Error::other(
+                "expected a settings file or an empty folder",
+            ));
+        }
         let seconds = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let mut name = path.file_name().unwrap_or_default().to_os_string();
-        name.push(format!(".bad-{seconds}"));
-        let aside = path.with_file_name(name);
-        fs::rename(path, &aside)?;
-        Ok(aside)
+        let mut base = path.file_name().unwrap_or_default().to_os_string();
+        base.push(format!(".bad-{seconds}"));
+        let mut n = 0;
+        loop {
+            let mut name = base.clone();
+            if n != 0 {
+                name.push(format!("-{n}"));
+            }
+            let aside = path.with_file_name(name);
+            let reserve = if kind.is_dir() {
+                fs::create_dir(&aside)
+            } else {
+                fs::File::create_new(&aside).map(drop)
+            };
+            match reserve {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    n += 1;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+            if let Err(error) = fs::rename(path, &aside) {
+                if kind.is_dir() {
+                    let _ = fs::remove_dir(&aside);
+                } else {
+                    let _ = fs::remove_file(&aside);
+                }
+                return Err(error);
+            }
+            return Ok(aside);
+        }
     }
 
     /// Writes atomically, creating the directory if needed.
@@ -396,9 +428,6 @@ impl Config {
             path: path.to_path_buf(),
             source,
         };
-        if let Some(dir) = path.parent() {
-            private_dir::create(dir).map_err(io_error)?;
-        }
-        write_atomically(path, text.as_bytes()).map_err(io_error)
+        private_dir::write_text(path, &text).map_err(io_error)
     }
 }

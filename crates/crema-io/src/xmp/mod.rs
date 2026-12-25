@@ -26,7 +26,7 @@ use scan::{Children, InsertionPoint, Item, Prop, RDF_NS, Site, Value, indent_at}
 
 use crate::FileStamp;
 use crate::embedded::embedded_xmp;
-use crate::untrusted::{O_NONBLOCK, read_regular};
+use crate::untrusted::{open_regular_with, read_regular};
 
 /// The most bytes of XMP Crema reads from a sidecar or a photo. The largest real packets,
 /// with masks painted in another editor, take a few megabytes.
@@ -981,7 +981,7 @@ fn stage(
         Ok(patched) => patched,
         Err(e) => return Some(Err(e)),
     };
-    match write_temp(&path, patched.as_bytes()) {
+    match write_temp(&path, patched.as_bytes(), 0o666) {
         Ok((tmp, lock)) => {
             STAGED_FILES.fetch_add(1, Ordering::Relaxed);
             staged.push(Staged {
@@ -1379,13 +1379,13 @@ fn embedded_seed(asset: &Asset) -> Result<Option<String>, XmpError> {
 
 /// Writes to a temporary file beside `path`, flushes it to the drive, renames it into place,
 /// and flushes the directory, so a crash leaves either the old file or the new one. An
-/// existing file keeps its permissions, and one that is read-only is left alone with an
+/// existing file keeps its permissions, a new one is private, and a read-only file returns an
 /// error. A final symlink is replaced at `path`; its target is never replaced. Sidecar
 /// writes resolve their intentional links before reaching this boundary.
 pub fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let dir = parent_dir(path);
     sweep_stale_temps(dir);
-    let (tmp, lock) = write_temp(path, bytes)?;
+    let (tmp, lock) = write_temp(path, bytes, 0o600)?;
     let renamed = flush_drive(dir)
         .and_then(|()| {
             if contents_match(&lock, bytes)? {
@@ -1428,15 +1428,11 @@ const O_SYNC: i32 = 0x80;
 
 /// Writes `bytes` to a new temporary file beside `path`, through to the drive, and returns
 /// its path and lock. Refuses when `path` exists and is read-only.
-fn write_temp(path: &Path, bytes: &[u8]) -> io::Result<(PathBuf, fs::File)> {
+fn write_temp(path: &Path, bytes: &[u8], mode: u32) -> io::Result<(PathBuf, fs::File)> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let dir = parent_dir(path);
-    let existing = match fs::OpenOptions::new()
-        .write(true)
-        .custom_flags(O_NONBLOCK)
-        .open(path)
-    {
-        Ok(_) => Some(fs::metadata(path)?),
+    let existing = match open_regular_with(path, fs::File::options().write(true)) {
+        Ok(file) => Some(file.metadata()?),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
@@ -1457,6 +1453,7 @@ fn write_temp(path: &Path, bytes: &[u8]) -> io::Result<(PathBuf, fs::File)> {
             .write(true)
             .read(true)
             .create_new(true)
+            .mode(mode)
             .custom_flags(O_SYNC)
             .open(&tmp)
         {

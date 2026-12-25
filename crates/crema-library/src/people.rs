@@ -4,6 +4,7 @@
 //! A face is remembered as a place in a photo, not by a model's vector, so names outlive a
 //! change of model.
 
+#[cfg(test)]
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -136,7 +137,7 @@ impl People {
             path: path.to_path_buf(),
             reason,
         };
-        let text = match fs::read_to_string(path) {
+        let text = match private_dir::read_text(path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(People::default()),
             read => read.map_err(|e| unreadable(e.to_string()))?,
         };
@@ -153,10 +154,7 @@ impl People {
             path: path.to_path_buf(),
             source,
         };
-        if let Some(dir) = path.parent() {
-            private_dir::create(dir).map_err(io_error)?;
-        }
-        crema_io::write_atomically(path, text.as_bytes()).map_err(io_error)
+        private_dir::write_text(path, &text).map_err(io_error)
     }
 
     pub fn all(&self) -> &[Person] {
@@ -265,6 +263,7 @@ mod tests {
 
     #[test]
     fn names_are_there_after_a_restart() {
+        use std::os::unix::fs::PermissionsExt;
         let folder = Folder::new("names");
         let path = folder.0.join("data/people.toml");
         assert_eq!(People::load(&path).unwrap(), People::default());
@@ -275,10 +274,24 @@ mod tests {
         people.refuse(ana, spot(3, 0.3));
         people.name(Being::Dog, "Ana", &[spot(4, 0.1)]).unwrap();
         people.save(&path).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
         let loaded = People::load(&path).unwrap();
         assert_eq!(loaded, people);
         assert_eq!(loaded.all().len(), 2, "a dog may share a person's name");
         assert_eq!(loaded.get(ana).unwrap().name, "Ana");
+    }
+
+    #[test]
+    fn an_oversized_file_of_names_is_left_in_place() {
+        let folder = Folder::new("large-list");
+        let path = folder.0.join("people.toml");
+        fs::File::create_new(&path)
+            .unwrap()
+            .set_len(1 << 30)
+            .unwrap();
+        let error = People::load(&path).unwrap_err();
+        assert!(error.to_string().contains("larger than"));
+        assert_eq!(fs::metadata(path).unwrap().len(), 1 << 30);
     }
 
     #[test]

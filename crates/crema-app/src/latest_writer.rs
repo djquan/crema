@@ -39,6 +39,9 @@ impl<T: Send + 'static> LatestWriter<T> {
                 }
                 if let Some(version) = &latest {
                     result = save(version);
+                    if result.is_ok() {
+                        latest = None;
+                    }
                 }
                 if submitted {
                     saved(result.clone());
@@ -103,6 +106,24 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(Config::load(&path).config, config);
+    }
+
+    #[test]
+    fn flushing_saved_settings_does_not_overwrite_later_disk_changes() {
+        let dir = TempDir::new("saved-settings");
+        let path = dir.path().join("config.toml");
+        let writer = LatestWriter::settings(ConfigLease::acquire(&path).unwrap(), |_| {});
+        let flush = || {
+            iced::futures::executor::block_on(writer.flush())
+                .unwrap()
+                .unwrap()
+        };
+        writer.submit(Box::default());
+        flush();
+        assert_eq!(Config::load(&path).config, Config::default());
+        std::fs::write(&path, "thumbnail_size = 300\n").unwrap();
+        flush();
+        assert_eq!(Config::load(&path).config.thumbnail_size, 300);
     }
 
     #[test]

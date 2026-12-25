@@ -130,7 +130,9 @@ Albums describe a collection across photos, so they live in `config.toml` rather
 
 `app/organization.rs` owns source changes, album dialogs, membership changes, and drag state. Removal recovery records the affected album and exact removed paths, then merges those paths into its current membership. That record is session-only and separate from photo edit history.
 
-`LatestWriter` serializes snapshots through one channel so an older save cannot finish after a newer one. The writer retains the latest snapshot and retries it on flush. `Config::save` uses an atomic file write, and the shell waits for the flush before normal exit. Failures return to the reducer as messages for a visible retry.
+`LatestWriter` serializes snapshots through one channel so an older save cannot finish after a newer one. It retains an unsaved snapshot for retry on flush and releases it once the save succeeds. `Config::save` uses an atomic file write, and the shell waits for the flush before normal exit. Failures return to the reducer as messages for a visible retry.
+
+Crema creates `config.toml` and `people.toml` with owner-only access and preserves existing file permissions. Each file has a 128 MiB limit on both reads and writes. Unreadable settings get a separate backup on each recovery. An unreadable list of names stays in place.
 
 Unknown settings and album fields survive a save. An unsupported or invalid organization section is retained as raw TOML and protected from album changes. This protection is separate from the XMP edit-version lock. The last active source also lives in the organization section, and an explicit launch folder overrides it.
 

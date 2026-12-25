@@ -150,6 +150,8 @@ fn the_settings_folder_is_private_whichever_way_it_is_created() {
     let base = TempDir::new("config-private");
     let saved = base.path().join("saved/crema");
     Config::default().save(&saved.join("config.toml")).unwrap();
+    let file = fs::metadata(saved.join("config.toml")).unwrap();
+    assert_eq!(file.permissions().mode() & 0o077, 0);
     let leased = base.path().join("leased/crema");
     let _lease = ConfigLease::acquire(&leased.join("config.toml")).unwrap();
     for dir in [saved, leased] {
@@ -335,6 +337,58 @@ fn an_unreadable_file_is_kept_aside_and_the_rest_loads() {
             fs::remove_file(dirs.config.join(kept)).unwrap();
         }
     }
+}
+
+#[test]
+fn recovering_settings_keeps_every_earlier_backup() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let dir = TempDir::new("config-backups");
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut previous = Vec::new();
+    for stamp in seconds..seconds + 10 {
+        previous.push(dir.write(&format!("config.toml.bad-{stamp}"), b"previous"));
+    }
+    let file = dir.write("config.toml", b"invalid = [");
+    let notice = Config::load(&file).notice.unwrap();
+    for backup in previous {
+        assert_eq!(fs::read_to_string(backup).unwrap(), "previous");
+    }
+    assert!(!file.exists());
+    assert!(bad_files(dir.path()).iter().any(|name| {
+        let path = dir.path().join(name);
+        notice.contains(path.to_str().unwrap()) && fs::read(path).unwrap() == b"invalid = ["
+    }));
+}
+
+#[test]
+fn oversized_settings_are_kept_without_parsing_them() {
+    let dir = TempDir::new("config-size");
+    let path = dir.path().join("config.toml");
+    fs::File::create_new(&path)
+        .unwrap()
+        .set_len(1 << 30)
+        .unwrap();
+    let loaded = Config::load(&path);
+    assert!(loaded.notice.unwrap().contains("larger than"));
+    let backups = bad_files(dir.path());
+    assert_eq!(backups.len(), 1);
+    assert_eq!(
+        fs::metadata(dir.path().join(&backups[0])).unwrap().len(),
+        1 << 30
+    );
+}
+
+#[test]
+fn settings_recovery_does_not_move_a_nonempty_directory() {
+    let dir = TempDir::new("config-folder");
+    let other = dir.write("config.toml/other", b"keep this here");
+    let loaded = Config::load(&dir.path().join("config.toml"));
+    assert!(loaded.notice.is_some());
+    assert!(other.is_file());
+    assert_eq!(fs::read(other).unwrap(), b"keep this here");
 }
 
 #[test]

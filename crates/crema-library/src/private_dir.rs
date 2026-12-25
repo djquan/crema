@@ -12,3 +12,21 @@ pub fn create(dir: &Path) -> io::Result<()> {
         .mode(0o700)
         .create(dir)
 }
+
+/// Room for large manual albums and recognition lists. Never save a file we cannot reload.
+const MAX_TEXT_BYTES: u64 = 128 << 20;
+
+pub fn read_text(path: &Path) -> io::Result<String> {
+    let bytes = crema_io::read_regular(path, MAX_TEXT_BYTES)?;
+    String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.utf8_error()))
+}
+
+pub fn write_text(path: &Path, text: &str) -> io::Result<()> {
+    if text.len() as u64 > MAX_TEXT_BYTES {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    if let Some(dir) = path.parent() {
+        create(dir)?;
+    }
+    crema_io::write_atomically(path, text.as_bytes())
+}

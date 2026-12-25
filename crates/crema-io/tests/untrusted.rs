@@ -31,6 +31,34 @@ fn fifo(path: &Path) {
     assert!(Command::new("mkfifo").arg(path).status().unwrap().success());
 }
 
+#[test]
+fn a_regular_file_can_be_read_with_the_largest_byte_limit() {
+    let dir = TempDir::new("large-limit");
+    let path = dir.path().join("input");
+    fs::write(&path, b"abcd").unwrap();
+    assert_eq!(read_regular(&path, u64::MAX).unwrap(), b"abcd");
+    assert_eq!(read_regular(&path, 4).unwrap(), b"abcd");
+    assert_eq!(
+        read_regular(&path, 3).unwrap_err().kind(),
+        ErrorKind::FileTooLarge
+    );
+}
+
+#[test]
+fn saving_settings_never_replaces_a_pipe_even_when_a_reader_is_waiting() {
+    use std::os::unix::fs::FileTypeExt;
+    let dir = TempDir::new("settings-pipe");
+    let path = dir.path().join("config.toml");
+    fifo(&path);
+    let _reader = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    assert!(crema_io::write_atomically(&path, b"settings").is_err());
+    assert!(fs::metadata(path).unwrap().file_type().is_fifo());
+}
+
 fn asset(path: PathBuf) -> Asset {
     Asset::Single {
         file: File::new(path).unwrap(),
