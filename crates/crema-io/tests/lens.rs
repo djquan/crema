@@ -586,11 +586,13 @@ fn a_part_of_a_corrected_sony_picture_is_the_same_pixels_as_in_the_whole() {
     let whole = decode_lens(&path, Extent::Full, LensCorrection::On)
         .unwrap()
         .image;
+    let (w, h) = (whole.width, whole.height);
     for (x, y, width, height) in [
         (0, 0, 300, 200),
-        (5700, 3800, 300, 200),
-        (2900, 1900, 200, 200),
-        (0, 3800, 150, 200),
+        (w - 300, 0, 300, 200),
+        (w - 300, h - 200, 300, 200),
+        (w / 2 - 100, h / 2 - 100, 200, 200),
+        (0, h - 200, 150, 200),
     ] {
         let region = Region {
             x,
@@ -621,14 +623,18 @@ fn a_reduced_decode_of_a_corrected_sony_picture_is_the_full_one_shrunk() {
     let full = decode_lens(&path, Extent::Full, LensCorrection::On)
         .unwrap()
         .image;
-    let small = decode_lens(&path, Extent::LongEdge(1500), LensCorrection::On)
+    let quarter = full.width.max(full.height) / 4;
+    let small = decode_lens(&path, Extent::LongEdge(quarter), LensCorrection::On)
         .unwrap()
         .image;
-    assert_eq!((small.width, small.height), (1500, 1000));
+    assert_eq!(
+        (small.width * 4, small.height * 4),
+        (full.width, full.height)
+    );
     let (sw, fw) = (small.width as usize, full.width as usize);
     let mut sum = 0.0f64;
-    for j in 0..1000 {
-        for i in 0..1500 {
+    for j in 0..small.height as usize {
+        for i in 0..sw {
             let mut shrunk = 0.0;
             for dy in 0..4 {
                 for dx in 0..4 {
@@ -638,7 +644,7 @@ fn a_reduced_decode_of_a_corrected_sony_picture_is_the_full_one_shrunk() {
             sum += f64::from((small.pixels[j * sw + i][1] - shrunk).abs());
         }
     }
-    let mean = sum / 1.5e6;
+    let mean = sum / small.pixels.len() as f64;
     assert!(mean < 0.005, "mean difference {mean}");
 }
 

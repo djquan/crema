@@ -541,41 +541,57 @@ fn assert_well_formed(doc: &str) {
     );
 }
 
-/// Every document shape the tests know, patched with every property, is well-formed XML.
+#[test]
+fn camera_packets_and_sidecars_keep_valid_xml_through_edits_and_keyword_changes() {
+    for name in ["P8050110.xmp", "DSC00294.xmp"] {
+        let original = fs::read_to_string(raw_fixture(name)).unwrap();
+        check_property_changes(&original);
+        check_keyword_changes(&original);
+    }
+    for name in ["IMG_4002.JPG", "DSC00294.ARW", "IMG_4095.DNG"] {
+        let original = embedded_xmp(&raw_fixture(name))
+            .unwrap()
+            .unwrap_or_else(|| panic!("expected embedded XMP in {name}"));
+        check_property_changes(&original);
+        check_keyword_changes(&original);
+    }
+}
+
+fn check_property_changes(original: &str) {
+    assert_well_formed(original);
+    let once = xmp::patch(original, &full_change()).unwrap();
+    assert_well_formed(&once);
+    let read = xmp::parse(&once).unwrap();
+    assert_eq!((read.rating, read.flag), (rating(4), Flag::Picked));
+    assert_eq!(read.edits.unwrap(), sample_edits());
+    let again = xmp::patch(
+        &once,
+        &SidecarChange {
+            rating: Some(rating(1)),
+            flag: Some(Flag::Rejected),
+            edits: Some(EditParams::default()),
+            ..SidecarChange::default()
+        },
+    )
+    .unwrap();
+    assert_well_formed(&again);
+}
+
 #[test]
 fn every_patched_document_is_well_formed() {
-    let mut originals = vec![
+    for original in [
         xmp_fixture(LIGHTROOM),
         ELEMENT_FORM.to_string(),
         DEFAULT_NAMESPACE.to_string(),
         format!("\u{FEFF}{ELEMENT_FORM}"),
         r#"<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><rdf:Description rdf:about='' xmlns:xmp='http://ns.adobe.com/xap/1.0/' xmp:Rating='1'/></rdf:RDF></x:xmpmeta>"#.to_string(),
         r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="urn:not-xmp" xmlns:crema="urn:not-crema"/></rdf:RDF></x:xmpmeta>"#.to_string(),
-    ];
-    for name in ["P8050110.xmp", "DSC00294.xmp"] {
-        originals.push(fs::read_to_string(raw_fixture(name)).unwrap());
-    }
-    for name in ["IMG_4002.JPG", "DSC00294.ARW", "IMG_4095.DNG"] {
-        originals.push(embedded_xmp(&raw_fixture(name)).unwrap().unwrap());
-    }
-    for original in &originals {
-        assert_well_formed(original);
-        let once = xmp::patch(original, &full_change()).unwrap();
-        assert_well_formed(&once);
-        let read = xmp::parse(&once).unwrap();
-        assert_eq!((read.rating, read.flag), (rating(4), Flag::Picked));
-        assert_eq!(read.edits.unwrap(), sample_edits());
-        let again = xmp::patch(
-            &once,
-            &SidecarChange {
-                rating: Some(rating(1)),
-                flag: Some(Flag::Rejected),
-                edits: Some(EditParams::default()),
-                ..SidecarChange::default()
-            },
-        )
-        .unwrap();
-        assert_well_formed(&again);
+        KEYWORDED.to_string(),
+        format!("\u{FEFF}{KEYWORDED}"),
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:dc="urn:not-dc" xmlns:lr="urn:not-lr"/></rdf:RDF></x:xmpmeta>"#.to_string(),
+    ] {
+        check_property_changes(&original);
+        check_keyword_changes(&original);
     }
 
     let dir = TempDir::new("well-formed");
@@ -2420,38 +2436,20 @@ fn a_bom_document_takes_keywords_without_shifting() {
     }
 }
 
-#[test]
-fn every_document_shape_takes_keywords_and_stays_well_formed() {
-    let mut originals = vec![
-        xmp_fixture(LIGHTROOM),
-        ELEMENT_FORM.to_string(),
-        DEFAULT_NAMESPACE.to_string(),
-        KEYWORDED.to_string(),
-        format!("\u{FEFF}{KEYWORDED}"),
-        r#"<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><rdf:Description rdf:about='' xmlns:xmp='http://ns.adobe.com/xap/1.0/' xmp:Rating='1'/></rdf:RDF></x:xmpmeta>"#.to_string(),
-        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:dc="urn:not-dc" xmlns:lr="urn:not-lr"/></rdf:RDF></x:xmpmeta>"#.to_string(),
-    ];
-    for name in ["P8050110.xmp", "DSC00294.xmp"] {
-        originals.push(fs::read_to_string(raw_fixture(name)).unwrap());
-    }
-    for name in ["IMG_4002.JPG", "DSC00294.ARW", "IMG_4095.DNG"] {
-        originals.push(embedded_xmp(&raw_fixture(name)).unwrap().unwrap());
-    }
-    for original in &originals {
-        let once = xmp::patch(original, &full_change_with_keywords()).unwrap();
-        assert_well_formed(&once);
-        let read = xmp::parse(&once).unwrap();
-        assert_eq!(shown(&read), ["Animals > Dog", "Sunset"]);
-        assert_eq!((read.rating, read.flag), (rating(4), Flag::Picked));
-        assert_eq!(
-            once,
-            xmp::patch(&once, &full_change_with_keywords()).unwrap()
-        );
-        for set in [&["Beach"][..], &[][..], &["A > B > C", "A > D"][..]] {
-            let again = xmp::patch(&once, &keywords(set)).unwrap();
-            assert_well_formed(&again);
-            assert_eq!(xmp::parse(&again).unwrap().keywords, paths(set), "{set:?}");
-        }
+fn check_keyword_changes(original: &str) {
+    let once = xmp::patch(original, &full_change_with_keywords()).unwrap();
+    assert_well_formed(&once);
+    let read = xmp::parse(&once).unwrap();
+    assert_eq!(shown(&read), ["Animals > Dog", "Sunset"]);
+    assert_eq!((read.rating, read.flag), (rating(4), Flag::Picked));
+    assert_eq!(
+        once,
+        xmp::patch(&once, &full_change_with_keywords()).unwrap()
+    );
+    for set in [&["Beach"][..], &[][..], &["A > B > C", "A > D"][..]] {
+        let again = xmp::patch(&once, &keywords(set)).unwrap();
+        assert_well_formed(&again);
+        assert_eq!(xmp::parse(&again).unwrap().keywords, paths(set), "{set:?}");
     }
 }
 
@@ -2583,18 +2581,39 @@ fn keywords_exiftool_writes_read_and_patch_in_place() {
 #[test]
 fn keywords_read_from_the_embedded_packet_without_a_sidecar() {
     let dir = TempDir::new("embedded-keywords");
-    let jpeg = dir.copy_raw_fixture("IMG_4002.JPG");
+    let jpeg = dir.path().join("embedded.jpg");
+    image::RgbImage::new(8, 8).save(&jpeg).unwrap();
     exiftool(
         &[
             "-overwrite_original",
+            "-XMP-xmp:Rating=1",
             "-XMP-dc:Subject=Embedded",
             "-XMP-lr:HierarchicalSubject=Trips|Embedded",
         ],
         &jpeg,
     );
-    let asset = single(jpeg);
+    let bytes = fs::read(&jpeg).unwrap();
+    let asset = crema_core::group_into_assets([jpeg.clone()]).remove(0);
     assert!(!asset.sidecar_path().exists());
-    assert_eq!(shown(&xmp::read(&asset).unwrap()), ["Trips > Embedded"]);
+    let original = xmp::read(&asset).unwrap();
+    assert_eq!(shown(&original), ["Trips > Embedded"]);
+    assert_eq!(original.rating, rating(1));
+
+    let change = SidecarChange {
+        rating: Some(rating(4)),
+        ..SidecarChange::default()
+    };
+    xmp::write(&asset, &change).unwrap();
+    let saved = dir.path().join("embedded.jpg.xmp");
+    let sidecar = fs::read_to_string(&saved).unwrap();
+    assert_well_formed(&sidecar);
+    let read = xmp::parse(&sidecar).unwrap();
+    assert_eq!(read.rating, rating(4));
+    assert_eq!(read.keywords, original.keywords);
+    xmp::write(&asset, &change).unwrap();
+    assert_eq!(fs::read_to_string(saved).unwrap(), sidecar);
+    assert!(!dir.path().join("embedded.xmp").exists());
+    assert_eq!(fs::read(jpeg).unwrap(), bytes);
 }
 
 #[test]

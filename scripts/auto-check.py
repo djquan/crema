@@ -42,15 +42,18 @@ def check_case(name, work):
     photos.mkdir(parents=True)
     photo = photos / name
     shutil.copy2(source, photo)
-    sidecar = photo.with_suffix(".xmp")
+    initial = photo.with_suffix(".xmp")
+    # A lone JPEG reads the legacy name and saves to the full filename.
+    sidecar = photos / f"{name}.xmp" if photo.suffix.lower() == ".jpg" else initial
     foreign = 'review:Keep="written-by-another-app"'
-    sidecar.write_text(
+    initial.write_text(
         '<x:xmpmeta xmlns:x="adobe:ns:meta/">'
         '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
         '<rdf:Description xmlns:review="urn:crema:auto-check" '
         'xmlns:xmp="http://ns.adobe.com/xap/1.0/" '
         f'xmp:Rating="4" {foreign}/></rdf:RDF></x:xmpmeta>'
     )
+    initial_bytes = initial.read_bytes()
     cli = ROOT / "target" / "release" / "crema"
     app = ROOT / "target" / "release" / "crema-app"
     run(
@@ -96,6 +99,7 @@ def check_case(name, work):
         "Auto did not reach the thumbnail"
     )
     text = sidecar.read_text()
+    assert "crema:Edits=" in text, "Auto did not save its edits"
     assert foreign in text, "Auto removed another app's sidecar field"
     assert 'xmp:Rating="4"' in text, "Auto changed the rating"
     saved_sidecar = sidecar.read_bytes()
@@ -103,6 +107,8 @@ def check_case(name, work):
     env["CREMA_SCRIPT"] = "wait-scan key:Home wait-thumbs open wait-render auto wait-auto wait-writes"
     run([app, photos], case / "reopen.log", env, cwd=case)
     assert sidecar.read_bytes() == saved_sidecar, "repeated Auto changed saved edits"
+    if initial != sidecar:
+        assert initial.read_bytes() == initial_bytes, "Auto changed the legacy sidecar"
     assert digest(source) == original, "original photo changed"
     assert digest(photo) == original, "working photo changed"
     print(f"PASS {name}, undo, redo, reopen, stable repeat, thumbnail, export bytes, original, XMP")
