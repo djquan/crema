@@ -166,19 +166,14 @@ impl Face<'_> {
 // comparisons once per block, keeping the lock out of the inner loop.
 const BLOCK: usize = 128;
 
-fn nearest<'a>(
-    strangers: &[usize],
-    seen: &[&'a Embedding],
-    scales: &[f32],
-    limit: f32,
-) -> Vec<Face<'a>> {
+fn nearest<'a>(strangers: &[usize], seen: &[&'a Embedding], limit: f32) -> Vec<Face<'a>> {
     use std::sync::Mutex;
     let block = |n: usize| {
         let start = n * BLOCK;
         (start..(start + BLOCK).min(strangers.len()))
             .map(|at| Face {
                 values: seen[strangers[at]].values(),
-                scale: scales[at],
+                scale: seen[strangers[at]].scale(),
                 at,
                 near: Vec::new(),
             })
@@ -219,8 +214,7 @@ fn nearest<'a>(
 /// Joins the closest first, as long as the two groups are alike on average, so one blurred
 /// face between two people does not chain them together.
 fn join(strangers: &[usize], seen: &[&Embedding], limit: f32) -> Vec<Vec<usize>> {
-    let scales: Vec<f32> = strangers.iter().map(|&i| seen[i].scale()).collect();
-    let mut faces = nearest(strangers, seen, &scales, limit);
+    let mut faces = nearest(strangers, seen, limit);
     let mut pairs: Vec<_> = faces
         .iter_mut()
         .flat_map(|face| {
@@ -334,9 +328,8 @@ mod tests {
             .collect();
         let seen: Vec<_> = vectors.iter().collect();
         let strangers: Vec<_> = (0..seen.len()).filter(|i| i % 13 != 1).collect();
-        let scales: Vec<_> = strangers.iter().map(|&i| seen[i].scale()).collect();
         for limit in [0.45, 0.999, -0.5] {
-            let found = nearest(&strangers, &seen, &scales, limit);
+            let found = nearest(&strangers, &seen, limit);
             for (a, face) in found.iter().enumerate() {
                 let one = seen[strangers[a]];
                 let mut all: Vec<_> = strangers

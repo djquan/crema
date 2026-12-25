@@ -1,41 +1,66 @@
 /// A unit vector that is close to those of the same individual and far from others', in 8
 /// bits a component. That takes a quarter of the memory of floats, and moves a similarity by
 /// less than 0.01.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Embedding(Box<[i8]>);
+#[derive(Clone, Debug, PartialEq)]
+pub struct Embedding {
+    values: Box<[i8]>,
+    scale: f32,
+}
+
+// A nonzero integer squared length always gives a finite scale.
+impl Eq for Embedding {}
+
+// Fits the stored component count and keeps even a dot product of all -128s in i32.
+const MOST_COMPONENTS: usize = u16::MAX as usize;
 
 impl Embedding {
-    /// The direction of `vector`. `None` when it has none: empty, all zero, or not finite.
+    /// The direction of `vector`, unless it has none or is too long to store.
     pub fn new(vector: &[f32]) -> Option<Embedding> {
+        if vector.len() > MOST_COMPONENTS {
+            return None;
+        }
         let length = vector.iter().map(|v| v * v).sum::<f32>().sqrt();
         let peak = vector.iter().fold(0.0f32, |peak, v| peak.max(v.abs()));
         if !length.is_finite() || peak <= 0.0 {
             return None;
         }
-        Some(Embedding(
+        Self::quantized(
             vector
                 .iter()
                 .map(|v| (v / peak * 127.0).round() as i8)
                 .collect(),
-        ))
+        )
     }
 
     /// One stored earlier with [`bytes`](Self::bytes).
     pub fn from_bytes(bytes: &[u8]) -> Option<Embedding> {
-        let values: Box<[i8]> = bytes.iter().map(|&b| b as i8).collect();
-        values.iter().any(|&v| v != 0).then_some(Embedding(values))
+        if bytes.len() > MOST_COMPONENTS {
+            return None;
+        }
+        Self::quantized(bytes.iter().map(|&b| b as i8).collect())
+    }
+
+    fn quantized(values: Box<[i8]>) -> Option<Embedding> {
+        let squared = dot(&values, &values);
+        if squared == 0 {
+            return None;
+        }
+        Some(Embedding {
+            values,
+            scale: 1.0 / (squared as f32).sqrt(),
+        })
     }
 
     pub fn bytes(&self) -> Vec<u8> {
-        self.0.iter().map(|&v| v as u8).collect()
+        self.values.iter().map(|&v| v as u8).collect()
     }
 
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.values.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.values.is_empty()
     }
 
     /// The cosine between the two: 1 for the same direction, near 0 for strangers. 0 when
@@ -44,16 +69,16 @@ impl Embedding {
         if self.len() != other.len() {
             return 0.0;
         }
-        dot(&self.0, &other.0) as f32 * self.scale() * other.scale()
+        dot(&self.values, &other.values) as f32 * self.scale() * other.scale()
     }
 
     pub(crate) fn values(&self) -> &[i8] {
-        &self.0
+        &self.values
     }
 
     /// What the stored values are multiplied by to make a unit vector.
     pub(crate) fn scale(&self) -> f32 {
-        1.0 / (dot(&self.0, &self.0) as f32).sqrt()
+        self.scale
     }
 }
 
@@ -108,6 +133,17 @@ mod tests {
         assert!(Embedding::new(&[1.0, f32::NAN]).is_none());
         assert!(Embedding::new(&[f32::INFINITY, 1.0]).is_none());
         assert!(Embedding::from_bytes(&[0; 8]).is_none());
+    }
+
+    #[test]
+    fn the_largest_stored_vector_can_still_be_compared_without_overflow() {
+        let limit = usize::from(u16::MAX);
+        let small = Embedding::from_bytes(&vec![128; limit]).unwrap();
+        let large = Embedding::new(&vec![1.0; limit]).unwrap();
+        assert!((small.similarity(&large) + 1.0).abs() < 0.00001);
+        assert_eq!(Embedding::from_bytes(&large.bytes()), Some(large));
+        assert!(Embedding::new(&vec![1.0; limit + 1]).is_none());
+        assert!(Embedding::from_bytes(&vec![1; limit + 1]).is_none());
     }
 
     #[test]
