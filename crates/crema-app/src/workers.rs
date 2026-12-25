@@ -32,34 +32,27 @@ use crema_pipeline::{NoiseProfile, Pyramid, Window, clean, clean_part};
 
 use crate::app::Message;
 use crate::disk;
-use crate::mailbox::Mailbox;
+use crate::mailbox::{self, Mailbox};
 use crate::viewer::{Detail, DetailAsk, Opened, RenderJob};
 
 pub struct Renderer {
-    waiting: Arc<Mailbox<Box<RenderJob>>>,
+    waiting: Mailbox<Box<RenderJob>>,
 }
 
 impl Renderer {
     /// Starts the worker; it reports through `send`.
     pub fn new(send: impl Fn(Message) + Send + 'static) -> Renderer {
-        let waiting = Arc::new(Mailbox::default());
-        let renderer = Renderer {
-            waiting: Arc::clone(&waiting),
-        };
-        thread::spawn(move || {
-            loop {
-                let (_, job) = waiting.take();
-                // A panic must still answer, or the viewer waits on this render forever.
-                let result = panic::catch_unwind(AssertUnwindSafe(|| job.run()))
-                    .map_err(|_| "the render crashed".to_string());
-                send(Message::Rendered {
-                    session: job.session,
-                    generation: job.generation,
-                    result,
-                });
-            }
+        let waiting = Mailbox::worker(move |session, job: Box<RenderJob>| {
+            // A panic must still answer, or the viewer waits on this render forever.
+            let result = panic::catch_unwind(AssertUnwindSafe(|| job.run()))
+                .map_err(|_| "the render crashed".to_string());
+            send(Message::Rendered {
+                session,
+                generation: job.generation,
+                result,
+            });
         });
-        renderer
+        Self { waiting }
     }
 
     /// Asks for `job`, in place of any render its session still has waiting.
@@ -75,31 +68,24 @@ impl Renderer {
 
 /// Takes the noise out of pictures, one at a time: each keeps every core busy for seconds.
 pub struct Cleaner {
-    waiting: Arc<Mailbox<Arc<Pyramid>>>,
+    waiting: Mailbox<Arc<Pyramid>>,
 }
 
 impl Cleaner {
     /// Starts the worker; it reports through `send`.
     pub fn new(send: impl Fn(Message) + Send + 'static) -> Cleaner {
-        let waiting = Arc::new(Mailbox::default());
-        let cleaner = Cleaner {
-            waiting: Arc::clone(&waiting),
-        };
-        thread::spawn(move || {
-            loop {
-                let (session, source): (u64, Arc<Pyramid>) = waiting.take();
-                let cleaned = || Pyramid::shrunk(clean(source.top()), source.size());
-                let result = panic::catch_unwind(AssertUnwindSafe(cleaned))
-                    .map(Arc::new)
-                    .map_err(|_| "reducing the noise crashed".to_string());
-                send(Message::Cleaned {
-                    session,
-                    source,
-                    result,
-                });
-            }
+        let waiting = Mailbox::worker(move |session, source: Arc<Pyramid>| {
+            let cleaned = || Pyramid::shrunk(clean(source.top()), source.size());
+            let result = panic::catch_unwind(AssertUnwindSafe(cleaned))
+                .map(Arc::new)
+                .map_err(|_| "reducing the noise crashed".to_string());
+            send(Message::Cleaned {
+                session,
+                source,
+                result,
+            });
         });
-        cleaner
+        Self { waiting }
     }
 
     /// Asks for `source`, the picture `session` shows, without its noise.
@@ -123,37 +109,30 @@ pub struct Search {
 
 /// Looks for skies and subjects, one at a time: a subject takes 2 GB while it is looked for.
 pub struct Finder {
-    waiting: Arc<Mailbox<Search>>,
+    waiting: Mailbox<Search>,
 }
 
 impl Finder {
     /// Starts the worker; it reports through `send`.
     pub fn new(models: ModelStore, send: impl Fn(Message) + Send + 'static) -> Finder {
-        let waiting = Arc::new(Mailbox::default());
-        let finder = Finder {
-            waiting: Arc::clone(&waiting),
-        };
-        thread::spawn(move || {
-            loop {
-                let (session, search): (u64, Search) = waiting.take();
-                let Search {
-                    request,
-                    of,
-                    source,
-                    edits,
-                } = search;
-                let find = || disk::find_area(of, &models, &source, &edits);
-                let found = panic::catch_unwind(AssertUnwindSafe(find))
-                    .unwrap_or_else(|_| Err("image analysis failed".to_string()));
-                send(Message::AreaFound {
-                    session,
-                    request,
-                    of,
-                    found,
-                });
-            }
+        let waiting = Mailbox::worker(move |session, search: Search| {
+            let Search {
+                request,
+                of,
+                source,
+                edits,
+            } = search;
+            let find = || disk::find_area(of, &models, &source, &edits);
+            let found = panic::catch_unwind(AssertUnwindSafe(find))
+                .unwrap_or_else(|_| Err("image analysis failed".to_string()));
+            send(Message::AreaFound {
+                session,
+                request,
+                of,
+                found,
+            });
         });
-        finder
+        Self { waiting }
     }
 
     /// Asks for `search`, in place of any its session still has waiting.
@@ -225,7 +204,7 @@ pub enum Request {
 }
 
 pub struct Decoder {
-    waiting: Arc<Mailbox<Request>>,
+    waiting: Mailbox<Request>,
     /// The sessions on screen.
     live: Arc<Mutex<Vec<u64>>>,
     shelf: Arc<Mutex<Shelf>>,
@@ -359,11 +338,11 @@ impl Decoder {
     /// Starts the worker; it reports through `send`.
     pub fn new(send: impl Fn(Message) + Send + Sync + 'static) -> Decoder {
         let send = Arc::new(send);
-        let waiting = Arc::new(Mailbox::default());
+        let (waiting, inbox) = mailbox::channel();
         let live = Arc::new(Mutex::new(Vec::new()));
         let shelf = Arc::new(Mutex::new(Shelf::default()));
         let decoder = Decoder {
-            waiting: Arc::clone(&waiting),
+            waiting,
             live: Arc::clone(&live),
             shelf: Arc::clone(&shelf),
         };
@@ -373,7 +352,7 @@ impl Decoder {
             let mut details = DetailReader::default();
             loop {
                 if let Some(path) = wanted.take()
-                    && waiting.is_empty()
+                    && inbox.is_idle()
                     && !sessions.lock().unwrap().is_empty()
                 {
                     // Nobody asked for this file, so a failure costs only the guess, and
@@ -387,7 +366,9 @@ impl Decoder {
                         drop(unwanted);
                     }
                 }
-                let (session, request) = waiting.take();
+                let Some((session, request)) = inbox.take() else {
+                    break;
+                };
                 let live = || sessions.lock().unwrap().contains(&session);
                 if !live() {
                     continue;
@@ -535,6 +516,23 @@ mod tests {
         fn release(&mut self) {
             self.go = None;
         }
+    }
+
+    #[test]
+    fn closing_the_viewer_workers_releases_their_report_channel() {
+        let (reports, receive) = mpsc::channel::<Message>();
+        let send = move |message| {
+            let _ = reports.send(message);
+        };
+        let decoder = Decoder::new(send.clone());
+        let renderer = Renderer::new(send.clone());
+        let cleaner = Cleaner::new(send.clone());
+        let finder = Finder::new(ModelStore::new(PathBuf::from("no models")), send);
+        drop((decoder, renderer, cleaner, finder));
+        assert!(matches!(
+            receive.recv_timeout(Duration::from_secs(5)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
     }
 
     fn decoder() -> (Decoder, Held) {
@@ -1137,6 +1135,20 @@ mod tests {
     fn no_render_was_left_waiting(renderer: &Renderer, held: &Held) {
         renderer.render(job_for(99, 1, 4));
         assert_eq!(rendered(held, 1), [(99, 1)]);
+    }
+
+    #[test]
+    fn closing_a_busy_renderer_discards_the_next_frame() {
+        let (renderer, mut held) = renderer();
+        renderer.render(job(1, 4));
+        assert_eq!(rendered(&held, 1), [(1, 1)]);
+        renderer.render(job(2, 4));
+        drop(renderer);
+        held.release();
+        assert!(matches!(
+            held.reports.recv_timeout(Duration::from_secs(5)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
     }
 
     #[test]
