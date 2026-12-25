@@ -4,6 +4,7 @@
 #
 # usage: scripts/release-linux.sh [OUT_DIR]   (target/dist by default)
 set -euo pipefail
+unset CDPATH
 
 fail() { echo "release-linux: $*" >&2; exit 1; }
 [ "$(uname -s)" = Linux ] || fail 'this script requires Linux'
@@ -47,11 +48,19 @@ Try it without installing it:    ./crema-app ~/Pictures
 Installing a newer version over an older one keeps your settings. Removing Crema leaves your
 photos, their sidecars, and its settings alone. The settings are in ~/.config/crema,
 thumbnails in ~/.cache/crema, and names and models in ~/.local/share/crema.
+If an installed file has changed, move it aside before updating or removing Crema.
+Use ./install.sh --force only if you intend to replace conflicting files.
 EOF
 
 archive=$out/$name.tar.gz
+for output in "$archive" "$archive.sha256"; do
+    if [ -L "$output" ] || { [ -e "$output" ] && [ ! -f "$output" ]; }; then
+        fail "expected a regular file at $output"
+    fi
+done
 tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$(git log -1 --format=%ct)" \
-    -C "$work" -cf - "$name" | gzip -9n > "$work/archive"
-mv "$work/archive" "$archive"
-(cd "$out" && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+    -C "$work" -cf - "$name" | gzip -9n > "$work/$name.tar.gz"
+(cd "$work" && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+mv -fT -- "$work/$name.tar.gz" "$archive"
+mv -fT -- "$work/$name.tar.gz.sha256" "$archive.sha256"
 echo "$archive"

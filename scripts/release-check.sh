@@ -4,6 +4,7 @@
 #
 # usage: scripts/release-check.sh ARCHIVE.tar.gz
 set -euo pipefail
+unset CDPATH
 
 fail() { echo "release-check: FAIL: $*" >&2; exit 1; }
 [ "$#" -eq 1 ] || fail 'usage: scripts/release-check.sh ARCHIVE.tar.gz'
@@ -11,12 +12,17 @@ archive=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 work=$(mktemp -d "${TMPDIR:-/tmp}/crema-release-check.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
-(cd "$(dirname "$archive")" && sha256sum --quiet -c "$(basename "$archive").sha256") ||
-    fail 'the checksum does not match'
-tar -C "$work" -xzf "$archive"
 name=$(basename "$archive" .tar.gz)
-from=$work/$name
-[ "$(ls "$work")" = "$name" ] || fail 'the archive holds more than its folder'
+[ -f "$archive" ] && [ -f "$archive.sha256" ] || fail 'missing archive or checksum'
+mkdir "$work/input"
+cp -- "$archive" "$work/input/$name.tar.gz"
+(cd "$work/input" && sha256sum -- "$name.tar.gz") | cmp -s - "$archive.sha256" ||
+    fail 'the checksum does not match'
+mkdir "$work/unpacked"
+tar -C "$work/unpacked" -xzf "$work/input/$name.tar.gz"
+from=$work/unpacked/$name
+[ -d "$from" ] && [ ! -L "$from" ] && [ "$(ls -A "$work/unpacked")" = "$name" ] ||
+    fail 'the archive must hold just its folder'
 for file in README.txt CHANGELOG.md LICENSE THIRD-PARTY-LICENSES.txt; do
     [ -s "$from/$file" ] || fail "$file is missing"
 done
@@ -78,6 +84,53 @@ as_user "$installed/bin/crema" --version >/dev/null || fail '--force does not re
 
 # A home of its own for each way things go wrong.
 new_home() { home=$work/$1; mkdir -p "$home/.local/bin"; installed=$home/.local; }
+
+new_home records
+record=$installed/lib/crema/prefix
+mkdir -p "$(dirname "$record")"
+echo unrelated > "$record"
+if as_user "$from/install.sh" >/dev/null 2>&1; then fail 'it overwrote an unrelated record'; fi
+[ "$(cat "$record")" = unrelated ] || fail 'a refused install changed the record'
+rm "$record"
+echo mine > "$installed/bin/crema"
+echo "$installed" > "$home/other"
+ln -s "$home/other" "$record"
+if as_user "$from/install.sh" >/dev/null 2>&1; then fail 'a linked record allowed an update'; fi
+if as_user "$from/install.sh" --uninstall >/dev/null 2>&1; then fail 'a linked record allowed removal'; fi
+[ -L "$record" ] && [ "$(cat "$installed/bin/crema")" = mine ] || fail 'a linked record changed files'
+rm "$record"
+ln "$home/other" "$record"
+if as_user "$from/install.sh" --uninstall >/dev/null 2>&1; then fail 'a hard link allowed removal'; fi
+
+new_home changed
+as_user "$from/install.sh" >/dev/null
+# Upgrade from the older single-line record.
+printf '%s\n' "$installed" > "$installed/lib/crema/prefix"
+as_user "$from/install.sh" >/dev/null
+echo mine > "$installed/bin/crema"
+held=$(state "$home")
+if as_user "$from/install.sh" >/dev/null 2>&1; then fail 'it updated a replacement program'; fi
+if as_user "$installed/lib/crema/install.sh" --uninstall >/dev/null 2>&1; then
+    fail 'it removed a replacement program'
+fi
+[ "$(state "$home")" = "$held" ] || fail 'it changed files before checking every program'
+as_user "$from/install.sh" --force >/dev/null
+as_user "$installed/lib/crema/install.sh" --uninstall >/dev/null
+
+new_home redirected
+as_user "$from/install.sh" >/dev/null
+mv "$installed/bin" "$home/original"
+mkdir "$home/other"
+echo mine > "$home/other/crema"
+ln -s "$home/other" "$installed/bin"
+if as_user "$from/install.sh" >/dev/null 2>&1; then fail 'it updated through a changed link'; fi
+if as_user "$installed/lib/crema/install.sh" --uninstall >/dev/null 2>&1; then
+    fail 'it uninstalled through a changed link'
+fi
+[ "$(cat "$home/other/crema")" = mine ] || fail 'it touched a program in another folder'
+rm "$installed/bin"
+mv "$home/original" "$installed/bin"
+as_user "$installed/lib/crema/install.sh" --uninstall >/dev/null
 
 new_home links
 mkdir -p "$home/disk/lib" "$home/disk/bin"

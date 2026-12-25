@@ -58,7 +58,9 @@ tar -xzf target/dist/crema-0.1.0-linux-x86_64.tar.gz -C target/dist
 target/dist/crema-0.1.0-linux-x86_64/install.sh
 ```
 
-It installs to `~/.local`, or to the folder you name after `install.sh`. `~/.local/lib/crema/install.sh --uninstall` removes it and leaves your photos, sidecars, and settings alone. The archive runs on systems with the glibc of the one it was built on, or a newer one. The script builds only from a clean checkout, so commit first.
+It installs to `~/.local`, or to the folder you name after `install.sh`. `~/.local/lib/crema/install.sh --uninstall` removes it and leaves your photos, sidecars, and settings alone. If an installed file has changed, move it aside before updating or removing Crema. Use `install.sh --force` only if you intend to replace conflicting files.
+
+The archive runs on systems with the glibc of the one it was built on, or a newer one. The script builds only from a clean checkout, so commit first.
 
 You can also launch without a folder to restore the last source. Each folder you name on the command line becomes a root. Inside the app, click **Add Folder…** in the empty window, or **+ Add** beside **My Folders**, to choose a folder in the native file manager. **All Photos** shows every configured folder, and **Refresh** rescans the current source.
 

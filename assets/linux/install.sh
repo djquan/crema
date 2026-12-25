@@ -48,12 +48,28 @@ refresh_menu() {
     fi
 }
 
-# Whether an install to $prefix put the record there. A link can make one folder seen from two.
-ours() { [ -f "$prefix/$record" ] && [ "$(cat -- "$prefix/$record")" = "$prefix" ]; }
+# A linked folder can point somewhere else by the next update.
+locations() {
+    for file in $files; do
+        realpath -m -- "$prefix/${file%/*}" || return 1
+    done
+}
+
+single_record() {
+    [ ! -L "$1" ] && [ -f "$1" ] && [ "$(stat -c %h -- "$1")" = 1 ] &&
+        [ "$(stat -c %s -- "$1")" -le 16384 ]
+}
+
+# Only inspect names from the fixed file list, never paths read from a record.
+fingerprint() {
+    digest=$(sha256sum < "$2") || return 1
+    printf '%s %s\n' "$1" "${digest%% *}"
+}
 
 if [ -z "$prefix" ]; then
-    if [ -n "$uninstall" ] && [ -f "$here/prefix" ]; then
-        prefix=$(cat -- "$here/prefix")
+    if [ -n "$uninstall" ] && { [ -e "$here/prefix" ] || [ ! -f "$here/crema-app" ]; }; then
+        single_record "$here/prefix" || fail "cannot identify the installation in $here"
+        IFS= read -r prefix < "$here/prefix" || fail "cannot read $here/prefix"
         [ "$prefix/$record" -ef "$here/prefix" ] ||
             fail "this was installed as $prefix/lib/crema and moved since. Install it here again first"
     else
@@ -63,12 +79,53 @@ if [ -z "$prefix" ]; then
 fi
 [ -n "$uninstall" ] || mkdir -p -- "$prefix"
 [ -d "$prefix" ] || fail "there is no folder $prefix"
-prefix=$(CDPATH='' cd -- "$prefix" && pwd -P)
+physical=$(CDPATH='' cd -- "$prefix" && pwd -P)
+[ "$prefix" -ef "$physical" ] || fail "cannot resolve $prefix"
+prefix=$physical
+layout=$(locations) || fail "cannot resolve the installation folders in $prefix"
+header=$(say "$prefix"; say "$layout" | sha256sum)
+receipt=$prefix/$record
+[ ! -d "$receipt" ] || fail "$receipt is a folder"
+owned=
+if single_record "$receipt"; then
+    if [ "$(head -n 2 -- "$receipt")" = "$header" ]; then
+        owned=checked
+    elif say "$prefix" | cmp -s - "$receipt"; then
+        # Older releases recorded only the prefix. They cannot vouch for redirected folders.
+        for file in $files; do
+            parent=$prefix/${file%/*}
+            [ "$(realpath -m -- "$parent")" = "$parent" ] || fail "cannot verify $parent"
+        done
+        owned=legacy
+    fi
+fi
+if [ -n "$uninstall" ]; then
+    [ -n "$owned" ] || fail "cannot verify the installation in $prefix"
+elif [ -z "$force$owned" ] && { [ -e "$receipt" ] || [ -L "$receipt" ]; }; then
+    fail "$receipt is not the record of this installation"
+fi
+
+# Check every destination before replacing or removing the first one.
+check_destinations() {
+    for file in $files; do
+        path=$prefix/$file
+        [ -e "$path" ] || [ -L "$path" ] || continue
+        [ ! -d "$path" ] || fail "$path is a folder, where a file has to go"
+        if [ -n "$force" ] && [ -z "$uninstall" ]; then continue; fi
+        [ -n "$owned" ] || fail "$path was not put there by this script. --force replaces it"
+        [ -f "$path" ] && [ ! -L "$path" ] || fail "$path is no longer a regular file"
+        line=$(fingerprint "$file" "$path") || fail "cannot check $path"
+        if [ "$owned" = checked ] && ! grep -Fqx -- "$line" "$receipt"; then
+            fail "$path changed since installation. Move it aside first"
+        fi
+        say "$line"
+    done
+}
+previous=$(check_destinations)
 
 if [ -n "$uninstall" ]; then
-    ours || fail "Crema is not installed in $prefix"
-    say "$files" | while IFS= read -r file; do
-        [ -d "$prefix/$file" ] || rm -f -- "$prefix/$file"
+    for file in $files; do
+        rm -f -- "$prefix/$file"
     done
     rm -f -- "$prefix/$record"
     rmdir -- "$prefix/lib/crema" "$prefix/share/doc/crema" 2>/dev/null || :
@@ -84,18 +141,14 @@ case $prefix in
 "*) fail "a menu entry cannot name a program in $prefix" ;;
 esac
 
+for file in $files; do
+    source=$here/${file##*/}
+    [ -f "$source" ] && [ ! -L "$source" ] || fail "missing or linked package file $source"
+done
+
 # A program that cannot start here is better found out now than from the menu.
 version=$("$here/crema-app" --version) ||
     fail 'this build does not run on this system. It needs the glibc named in README.txt or newer'
-
-own=$force
-if ours; then own=1; fi
-say "$files" | while IFS= read -r file; do
-    [ ! -d "$prefix/$file" ] || fail "$prefix/$file is a folder, where a file has to go"
-    if [ -z "$own" ] && { [ -e "$prefix/$file" ] || [ -L "$prefix/$file" ]; }; then
-        fail "$prefix/$file is there and was not put there by this script. --force replaces it"
-    fi
-done
 
 # Beside its place first and then moved, so a running Crema keeps the program it started from.
 beside=
@@ -103,25 +156,43 @@ put() {
     mkdir -p -- "$(dirname -- "$prefix/$3")"
     beside=$(mktemp "$prefix/$3.XXXXXX")
     cat -- "$2" > "$beside"
+    if [ "$3" != "$record" ]; then
+        line=$(fingerprint "$3" "$beside") || fail "cannot verify $3"
+        grep -Fqx -- "$line" "$work/current" || fail "$3 changed during installation"
+    fi
     chmod "$1" "$beside"
-    mv -f -- "$beside" "$prefix/$3"
+    mv -fT -- "$beside" "$prefix/$3"
     beside=
 }
-entry=$(mktemp)
-trap 'rm -f -- "$entry" ${beside:+"$beside"}' EXIT
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"; if [ -n "$beside" ]; then rm -f -- "$beside"; fi' EXIT
 trap 'exit 1' HUP INT TERM
-say "$prefix" > "$entry"
-put 644 "$entry" "$record"
+entry=$work/photo.crema.app.desktop
 sed "s|^Exec=.*|Exec=\"$(printf '%s' "$prefix" | sed 's/[&|]/\\&/g')/bin/crema-app\"|" \
     "$here/photo.crema.app.desktop" > "$entry"
-put 755 "$here/crema-app" bin/crema-app
-put 755 "$here/crema" bin/crema
-put 644 "$entry" share/applications/photo.crema.app.desktop
-put 644 "$here/photo.crema.app.png" share/icons/hicolor/256x256/apps/photo.crema.app.png
-for file in CHANGELOG.md LICENSE THIRD-PARTY-LICENSES.txt; do
-    put 644 "$here/$file" "share/doc/crema/$file"
+source_of() {
+    case $1 in
+        share/applications/*) say "$entry" ;;
+        *) say "$here/${1##*/}" ;;
+    esac
+}
+
+# Until the last rename, an interrupted upgrade can hold either version of each file.
+say "$header" > "$work/current"
+for file in $files; do
+    fingerprint "$file" "$(source_of "$file")" >> "$work/current"
 done
-put 755 "$here/install.sh" lib/crema/install.sh
+cp "$work/current" "$work/pending"
+[ -z "$previous" ] || say "$previous" >> "$work/pending"
+put 644 "$work/pending" "$record"
+for file in $files; do
+    case $file in
+        bin/*|lib/crema/install.sh) mode=755 ;;
+        *) mode=644 ;;
+    esac
+    put "$mode" "$(source_of "$file")" "$file"
+done
+put 644 "$work/current" "$record"
 refresh_menu
 
 data=${XDG_DATA_HOME:-${HOME:-}/.local/share}:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}
