@@ -117,12 +117,17 @@ fn run() -> Result<(), String> {
     };
     let script = match std::env::var_os("CREMA_SCREENSHOT") {
         Some(path) => {
-            let steps = parse_script(&std::env::var("CREMA_SCRIPT").unwrap_or_default())?;
+            let text = std::env::var_os("CREMA_SCRIPT")
+                .unwrap_or_default()
+                .into_string()
+                .map_err(|_| "CREMA_SCRIPT must be valid UTF-8")?;
+            let steps = parse_script(&text)?;
             Some(Script::new(steps, PathBuf::from(path)))
         }
         None => None,
     };
 
+    let failure = script.as_ref().map(Script::failure);
     let options = Options {
         open,
         config_lease,
@@ -155,7 +160,11 @@ fn run() -> Result<(), String> {
         ..window::Settings::default()
     })
     .run()
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    if let Some(reason) = failure.as_ref().and_then(|error| error.get()) {
+        return Err(format!("script failed: {reason}"));
+    }
+    Ok(())
 }
 
 fn icon() -> Result<window::Icon, String> {

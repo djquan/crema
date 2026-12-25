@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crema_io::Dpi;
@@ -28,8 +29,10 @@ use crate::mask::Kind;
 use crate::panel::{Knob, Section};
 use crate::viewer::{Channel, Panel, Picker, Pointer, Quality, Source, Viewer, ZoomTo};
 
-/// How long a `wait-*` step may wait before the run fails.
+/// How long a step may wait for a result.
 const TIMEOUT: Duration = Duration::from_secs(180);
+/// A gesture keeps a timing sample and sometimes a pointer position per frame.
+const MAX_FRAMES: u32 = 180_000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Step {
@@ -237,7 +240,13 @@ fn count<T: std::str::FromStr>(word: &str, value: &str) -> Result<T, String> {
 fn parse_step(word: &str) -> Result<Step, String> {
     let (name, arg) = word.split_once(':').unwrap_or((word, ""));
     let number = |arg: &str| finite(word, arg);
-    let frame_count = |arg: &str| count::<u32>(word, arg).map(|n| n.max(1));
+    let frame_count = |arg: &str| {
+        let n = count::<u32>(word, arg)?;
+        if n > MAX_FRAMES {
+            return Err(format!("{word}: at most {MAX_FRAMES} frames"));
+        }
+        Ok(n.max(1))
+    };
     Ok(match name {
         "organization-dump" if !arg.is_empty() => Step::OrganizationDump(arg.into()),
         "all-photos"
@@ -301,10 +310,14 @@ fn parse_step(word: &str) -> Result<Step, String> {
             let (name, rest) = arg.split_once('=').ok_or_else(bad)?;
             let (span, frames) = rest.split_once('/').ok_or_else(bad)?;
             let (from, to) = span.split_once("..").ok_or_else(bad)?;
+            let (from, to) = (number(from)?, number(to)?);
+            if !(to - from).is_finite() {
+                return Err(format!("{word}: the drag range is too large"));
+            }
             Step::Drag {
                 knob: knob(word, name)?,
-                from: number(from)?,
-                to: number(to)?,
+                from,
+                to,
                 frames: frame_count(frames)?,
             }
         }
@@ -679,7 +692,8 @@ pub struct Script {
     steps: VecDeque<Step>,
     finale: PathBuf,
     step_started: Option<Instant>,
-    awaiting_shot: bool,
+    awaiting_shot: Option<Instant>,
+    failure: Arc<OnceLock<String>>,
     done: bool,
     sweep: Option<SweepLog>,
     drag: Option<DragLog>,
@@ -725,7 +739,8 @@ impl Script {
             steps: steps.into(),
             finale,
             step_started: None,
-            awaiting_shot: false,
+            awaiting_shot: None,
+            failure: Arc::default(),
             done: false,
             sweep: None,
             drag: None,
@@ -733,20 +748,36 @@ impl Script {
         }
     }
 
+    /// The first failure, retained for the caller after the window has closed.
+    pub fn failure(&self) -> Arc<OnceLock<String>> {
+        Arc::clone(&self.failure)
+    }
+
+    pub(crate) fn fail(&self, reason: String) {
+        let _ = self.failure.set(reason);
+    }
+
     pub fn shot_saved(&mut self) {
-        self.awaiting_shot = false;
+        self.awaiting_shot = None;
     }
 
     /// Called once per frame with how long the last `view` took.
     pub fn tick(&mut self, app: &App, now: Instant, view_time: Duration) -> Vec<Op> {
-        if self.awaiting_shot {
-            return Vec::new();
+        if self.failure.get().is_some() {
+            return vec![Op::Exit];
+        }
+        if let Some(started) = self.awaiting_shot {
+            return if now - started > TIMEOUT {
+                vec![Op::Fail("timed out saving a screenshot".into())]
+            } else {
+                Vec::new()
+            };
         }
         if self.done {
             return vec![Op::Exit];
         }
         let Some(step) = self.steps.front().cloned() else {
-            self.awaiting_shot = true;
+            self.awaiting_shot = Some(now);
             self.done = true;
             return vec![Op::Screenshot(self.finale.clone())];
         };
@@ -818,7 +849,7 @@ impl Script {
             Step::Submit(TextField::AddFolder) => vec![Op::Dispatch(Message::AddFolder)],
             Step::Submit(TextField::Search) => Vec::new(),
             Step::Shot(path) => {
-                self.awaiting_shot = true;
+                self.awaiting_shot = Some(now);
                 vec![Op::Screenshot(path)]
             }
             Step::Dump(path) => vec![Op::Dump(path, dump(app))],
@@ -929,7 +960,13 @@ impl Script {
             self.advance();
             return vec![Op::Log(report), Op::Dispatch(Message::ScrollTo(0.0))];
         }
-        log.y = (log.y + speed).min(end);
+        let next = (log.y + speed).min(end);
+        if log.intervals.len() >= MAX_FRAMES as usize || (next == log.y && log.y < end) {
+            return vec![Op::Fail(
+                "sweep: too many frames, increase the scroll speed".into(),
+            )];
+        }
+        log.y = next;
         vec![Op::Dispatch(Message::ScrollTo(log.y))]
     }
 }
@@ -965,12 +1002,12 @@ impl Script {
             let t = log.sent as f32 / frames as f32;
             return vec![Op::Dispatch(Message::Slide(knob, from + (to - from) * t))];
         }
-        if log.released.is_none() {
+        let Some(released) = log.released else {
             log.released = Some(now);
             return vec![Op::Dispatch(Message::SlideReleased)];
-        }
+        };
         if !viewer.settled() {
-            return if now - log.started > TIMEOUT {
+            return if now - released > TIMEOUT {
                 vec![Op::Fail("drag: the final render never arrived".into())]
             } else {
                 Vec::new()
@@ -1163,6 +1200,13 @@ fn stage_drag(
         }))
     };
     if log.sent < log.path.len() {
+        let (x, y) = log.path[log.sent];
+        if !x.is_finite() || !y.is_finite() {
+            return (
+                vec![Op::Fail(format!("{name}: pointer out of range"))],
+                true,
+            );
+        }
         if log.sent > 0 {
             log.ticks.push(now);
         }
@@ -1176,6 +1220,12 @@ fn stage_drag(
         return (vec![Op::Dispatch(message(Pointer::Released))], false);
     };
     if !app.settled() {
+        if now - released > TIMEOUT {
+            return (
+                vec![Op::Fail(format!("{name}: the final render never arrived"))],
+                true,
+            );
+        }
         return (Vec::new(), false);
     }
     (vec![Op::Log(stage_report(log, released, name))], true)
@@ -2044,12 +2094,34 @@ mod tests {
             "wait:-5",
             "edit:tone.exposure=NaN",
             "drag:tone.exposure=0..1/1.5",
+            "drag:tone.exposure=-3e38..3e38/30",
+            "drag:tone.exposure=0..1/4294967295",
+            "pan:left=1:1/4294967295",
+            "crop-drag:move=1:1/4294967295",
+            "spot-drag:0:0=1:1/4294967295",
+            "mask-drag:0:0=1:1/4294967295",
             "scroll:1e100",
             "crop:angle=NaN",
             "spot:size=-inf",
             "zoom:inf",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_unanswered_screenshot_times_out_without_playing_the_next_edit() {
+        let (app, _) = App::new(Default::default(), vec![], iced::Size::new(640.0, 400.0));
+        for steps in ["shot:middle.png key:5", ""] {
+            let mut script = Script::new(parse(steps).unwrap(), "final.png".into());
+            let now = Instant::now();
+            let mut tick = |at| script.tick(&app, at, Duration::ZERO);
+            assert!(matches!(tick(now).as_slice(), [Op::Screenshot(_)]));
+            assert!(tick(now + TIMEOUT).is_empty());
+            assert!(matches!(
+                tick(now + TIMEOUT + Duration::from_secs(1)).as_slice(),
+                [Op::Fail(_)]
+            ));
         }
     }
 
