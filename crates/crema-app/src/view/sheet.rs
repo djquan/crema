@@ -316,7 +316,8 @@ impl App {
             Column::with_children(left).spacing(16).width(Fill),
             Column::with_children(right).spacing(16).width(Fill),
         ]
-        .spacing(28);
+        .spacing(28)
+        .padding(iced::Padding::default().right(14));
         container(
             column![
                 row![

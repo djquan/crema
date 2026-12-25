@@ -220,12 +220,24 @@ pub fn parse(text: &str) -> Result<Vec<Step>, String> {
         .collect()
 }
 
+fn finite(word: &str, value: &str) -> Result<f32, String> {
+    value
+        .parse::<f32>()
+        .ok()
+        .filter(|n| n.is_finite())
+        .ok_or_else(|| format!("{word}: expected a finite number, got {value}"))
+}
+
+fn count<T: std::str::FromStr>(word: &str, value: &str) -> Result<T, String> {
+    value
+        .parse()
+        .map_err(|_| format!("{word}: expected a nonnegative integer, got {value}"))
+}
+
 fn parse_step(word: &str) -> Result<Step, String> {
     let (name, arg) = word.split_once(':').unwrap_or((word, ""));
-    let number = |arg: &str| {
-        arg.parse::<f32>()
-            .map_err(|_| format!("{word}: {arg} is not a number"))
-    };
+    let number = |arg: &str| finite(word, arg);
+    let frame_count = |arg: &str| count::<u32>(word, arg).map(|n| n.max(1));
     Ok(match name {
         "organization-dump" if !arg.is_empty() => Step::OrganizationDump(arg.into()),
         "all-photos"
@@ -259,13 +271,13 @@ fn parse_step(word: &str) -> Result<Step, String> {
         "wait-scan" => Step::WaitScan,
         "wait-thumbs" => Step::WaitThumbs,
         "wait-writes" => Step::WaitWrites,
-        "wait" => Step::Wait(Duration::from_millis(number(arg)? as u64)),
+        "wait" => Step::Wait(Duration::from_millis(count(word, arg)?)),
         "key" => {
             let (key, mods) = keymap::parse_chord(arg)?;
             Step::Key(key, mods)
         }
-        "click" => Step::Click(number(arg)? as usize),
-        "menu" => Step::Menu(number(arg)? as usize),
+        "click" => Step::Click(count(word, arg)?),
+        "menu" => Step::Menu(count(word, arg)?),
         "scroll" => Step::Scroll(number(arg)?),
         "scroll-help" => Step::ScrollHelp(number(arg)?),
         "sweep" => Step::Sweep(number(arg)?.max(1.0)),
@@ -274,7 +286,7 @@ fn parse_step(word: &str) -> Result<Step, String> {
         "dump" if !arg.is_empty() => Step::Dump(arg.into()),
         "thumb" if !arg.is_empty() => Step::Thumb(arg.into()),
         "open" if arg.is_empty() => Step::Open(None),
-        "open" => Step::Open(Some(number(arg)? as usize)),
+        "open" => Step::Open(Some(count(word, arg)?)),
         "wait-render" => Step::WaitRender,
         "auto" => Step::Auto,
         "wait-auto" => Step::WaitAuto,
@@ -293,7 +305,7 @@ fn parse_step(word: &str) -> Result<Step, String> {
                 knob: knob(word, name)?,
                 from: number(from)?,
                 to: number(to)?,
-                frames: (number(frames)? as u32).max(1),
+                frames: frame_count(frames)?,
             }
         }
         "toggle" => Step::Toggle(match arg {
@@ -392,7 +404,7 @@ fn parse_step(word: &str) -> Result<Step, String> {
             Step::Pan {
                 pane,
                 by: (number(dx)?, number(dy)?),
-                frames: (number(frames)? as u32).max(1),
+                frames: frame_count(frames)?,
             }
         }
         "mask" => Step::Mask(mask_edit(word, arg)?),
@@ -414,14 +426,14 @@ fn parse_step(word: &str) -> Result<Step, String> {
                 },
                 from: point(from)?,
                 to: point(to)?,
-                frames: (number(frames)? as u32).max(1),
+                frames: frame_count(frames)?,
             }
         }
         "crop-drag" => {
             let bad = || format!("{word}: expected GRIP=DX:DY/FRAMES or rotate=DEGREES/FRAMES");
             let (name, rest) = arg.split_once('=').ok_or_else(bad)?;
             let (amount, frames) = rest.split_once('/').ok_or_else(bad)?;
-            let frames = (number(frames)? as u32).max(1);
+            let frames = frame_count(frames)?;
             let grip = if name == "rotate" {
                 CropGrip::Turn(f64::from(number(amount)?))
             } else {
@@ -467,7 +479,7 @@ fn spot_edit(word: &str, arg: &str) -> Result<SpotEdit, String> {
     Ok(match (name, value) {
         ("open", "") => SpotEdit::Panel(true),
         ("close", "") => SpotEdit::Panel(false),
-        ("size", _) => SpotEdit::Size(value.parse::<f32>().map_err(|_| bad())? / 100.0),
+        ("size", _) => SpotEdit::Size(finite(word, value)? / 100.0),
         ("circles", "on") => SpotEdit::Circles(true),
         ("circles", "off") => SpotEdit::Circles(false),
         ("remove", _) => SpotEdit::Remove(value.parse().map_err(|_| bad())?),
@@ -588,10 +600,7 @@ fn crop_edit(word: &str, arg: &str) -> Result<CropEdit, String> {
             .find(|g| g.label().eq_ignore_ascii_case(name))
             .map(CropEdit::Guides)
             .ok_or_else(bad),
-        ("angle", value) => value
-            .parse()
-            .map(CropEdit::Angle)
-            .map_err(|_| format!("{word}: {value} is not a number")),
+        ("angle", value) => finite(word, value).map(CropEdit::Angle),
         _ => Err(bad()),
     }
 }
@@ -2023,6 +2032,25 @@ mod tests {
                 Step::Key(KeySpec::Char('-'), Mods::COMMAND)
             ]
         );
+    }
+
+    #[test]
+    fn scripts_reject_invalid_numbers_before_any_edit_runs() {
+        for bad in [
+            "click:-1",
+            "menu:0.5",
+            "open:NaN",
+            "wait:inf",
+            "wait:-5",
+            "edit:tone.exposure=NaN",
+            "drag:tone.exposure=0..1/1.5",
+            "scroll:1e100",
+            "crop:angle=NaN",
+            "spot:size=-inf",
+            "zoom:inf",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

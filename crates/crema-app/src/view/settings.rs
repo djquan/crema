@@ -69,10 +69,10 @@ impl App {
             )),
             None if looking => Some("Recognizing…".into()),
             Some(at) if at.failed > 0 => Some(format!(
-                "Done, except {} that could not be read.",
+                "Recognition finished. Crema could not read {}.",
                 super::photos(at.failed)
             )),
-            Some(_) => Some("Every photo has been looked at.".into()),
+            Some(_) => Some("Recognition complete.".into()),
             None => None,
         }
     }
@@ -126,8 +126,8 @@ impl App {
         if wanted.pets {
             pets = pets.push(
                 container(note(
-                    "Less sure than faces, so you confirm each match. Birds, horses, and other \
-                     animals are found by kind.",
+                    "Confirm each pet match. Crema identifies birds, horses, and other \
+                     animals by kind.",
                 ))
                 .padding(iced::Padding::default().left(24)),
             );
@@ -151,9 +151,8 @@ impl App {
         let mut card = column![
             text("Settings").size(15),
             note(
-                "Crema can find who is in your photos, and cut out what a photo is of. It runs on \
-                 this computer, and your photos never leave it. Only the models are downloaded, \
-                 from huggingface.co."
+                "Recognition and subject selection run on this computer. \
+                 Crema downloads models from huggingface.co and never uploads your photos."
             ),
             people,
             pets,
@@ -166,7 +165,7 @@ impl App {
         if recognition.download.is_none() && !missing.is_empty() {
             card = card.push(
                 row![
-                    note(format!("Needs {} of models.", megabytes(size(&missing)))).width(Fill),
+                    note(format!("{} to download", megabytes(size(&missing)))).width(Fill),
                     button(text("Download").size(13))
                         .on_press(ask(Ask::Download))
                         .padding([5, 14])
@@ -216,7 +215,7 @@ impl App {
                     .on_press_maybe(recognition.has_data().then(|| ask(Ask::DeleteData)))
                     .padding([5, 10])
                     .style(style::secondary),
-                note("Names stay.").width(Fill),
+                note("Saved names are kept.").width(Fill),
                 button(text("Done").size(13))
                     .on_press(Message::Action(Action::Cancel))
                     .padding([5, 14])

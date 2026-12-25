@@ -382,6 +382,33 @@ fn a_search_shows_the_button_that_clears_it() {
 }
 
 #[test]
+fn shortcut_descriptions_stay_clear_of_the_scrollbar() {
+    let mut screen = Screen::new(big_library(1));
+    screen.act(Action::Help);
+    for width in [640.0, 700.0, 960.0, 1280.0] {
+        screen.send(Message::WindowResized(Size::new(width, 400.0)));
+        screen.draw();
+        let done = screen.find("Done");
+        let labels = screen.labels();
+        let body = labels
+            .iter()
+            .skip_while(|(label, _)| label != "Done")
+            .skip(1);
+        let mut descriptions = 0;
+        for (label, bounds) in body {
+            // The Done button has 14 px of padding and the scrollbar takes 10 px.
+            assert!(
+                bounds.x + bounds.width <= done.x + done.width + 4.0,
+                "{label:?} reaches the scrollbar at width {width}: {bounds:?}"
+            );
+            descriptions += 1;
+        }
+        let rows: usize = keymap::help().iter().map(|s| s.rows.len()).sum();
+        assert!(descriptions >= rows * 2);
+    }
+}
+
+#[test]
 fn the_toolbar_fits_the_smallest_window_and_keeps_its_way_into_export_and_help() {
     let mut screen = Screen::new(big_library(20));
     for width in (640..=1280).step_by(40) {
@@ -562,10 +589,7 @@ fn the_subject_button_leads_to_the_switch_that_offers_its_download() {
     assert!(!words.iter().any(|w| w == "Download"), "{words:?}");
     screen.send(Message::Recognize(Ask::Subjects(true)));
     let words = screen.texts();
-    assert!(
-        words.iter().any(|w| w == "Needs 115 MB of models."),
-        "{words:?}"
-    );
+    assert!(words.iter().any(|w| w == "115 MB to download"), "{words:?}");
     assert!(
         words.iter().any(|w| w.contains("BiRefNet lite, MIT")),
         "{words:?}"

@@ -2,12 +2,13 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use crema_app::{Options, Script, Shell, parse_script};
-use crema_library::{Config, ConfigLease, Dirs, Loaded};
+use crema_library::{Config, ConfigLease, Dirs, Loaded, WindowPlacement};
 use iced::window::{self, Position};
 use iced::{Point, Size};
 
 /// The smallest the window gets.
 const MIN: Size = Size::new(640.0, 400.0);
+const MAX_DIMENSION: f32 = 16_384.0;
 /// The window's icon on Linux. A macOS bundle brings its own.
 const ICON: &[u8] = include_bytes!("../../../assets/crema-256.png");
 
@@ -107,18 +108,12 @@ fn run() -> Result<(), String> {
 
     let (size, position) = match std::env::var("CREMA_WINDOW") {
         Ok(text) => (
-            parse_size(&text).ok_or_else(|| format!("CREMA_WINDOW: {text} is not WIDTHxHEIGHT"))?,
+            parse_size(&text).ok_or_else(|| {
+                format!("CREMA_WINDOW: expected WIDTHxHEIGHT from 1 to {MAX_DIMENSION} per side, got {text}")
+            })?,
             Position::Default,
         ),
-        Err(_) => match config.window {
-            Some(placed) => (
-                Size::new(placed.width.max(MIN.width), placed.height.max(MIN.height)),
-                placed.x.zip(placed.y).map_or(Position::Default, |(x, y)| {
-                    Position::Specific(Point::new(x, y))
-                }),
-            ),
-            None => (Size::new(1280.0, 860.0), Position::Default),
-        },
+        Err(_) => restored_window(config.window),
     };
     let script = match std::env::var_os("CREMA_SCREENSHOT") {
         Some(path) => {
@@ -171,7 +166,66 @@ fn icon() -> Result<window::Icon, String> {
     window::icon::from_rgba(image.into_raw(), width, height).map_err(|e| e.to_string())
 }
 
+// Limit the backing surface before the renderer allocates it.
+fn window_size(width: f32, height: f32) -> Option<Size> {
+    let sizes = 1.0..=MAX_DIMENSION;
+    (sizes.contains(&width) && sizes.contains(&height))
+        .then(|| Size::new(width.max(MIN.width), height.max(MIN.height)))
+}
+
+fn restored_window(placement: Option<WindowPlacement>) -> (Size, Position) {
+    let default = (Size::new(1280.0, 860.0), Position::Default);
+    let Some(placed) = placement else {
+        return default;
+    };
+    let Some(size) = window_size(placed.width, placed.height) else {
+        return default;
+    };
+    let position = match placed.x.zip(placed.y) {
+        Some((x, y)) if x.abs() <= 65_536.0 && y.abs() <= 65_536.0 => {
+            Position::Specific(Point::new(x, y))
+        }
+        _ => Position::Default,
+    };
+    (size, position)
+}
+
 fn parse_size(text: &str) -> Option<Size> {
     let (w, h) = text.split_once('x')?;
-    Some(Size::new(w.parse().ok()?, h.parse().ok()?))
+    window_size(w.parse().ok()?, h.parse().ok()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_saved_window_values_fall_back_without_losing_a_valid_size() {
+        let mut placed = WindowPlacement {
+            width: 960.0,
+            height: 620.0,
+            x: Some(f32::INFINITY),
+            y: Some(5.0),
+        };
+        let (size, position) = restored_window(Some(placed));
+        assert_eq!(size, Size::new(960.0, 620.0));
+        assert!(matches!(position, Position::Default));
+        placed.x = Some(-960.0);
+        assert!(
+            matches!(restored_window(Some(placed)).1, Position::Specific(p) if p == Point::new(-960.0, 5.0))
+        );
+        placed.height = f32::NAN;
+        assert_eq!(restored_window(Some(placed)).0, restored_window(None).0);
+    }
+
+    #[test]
+    fn unusable_window_sizes_are_refused_before_starting_the_renderer() {
+        for bad in [
+            "NaNx900", "800xinf", "0x800", "900x-15", "1e30x900", "640x1e90",
+        ] {
+            assert!(parse_size(bad).is_none(), "{bad}");
+        }
+        assert_eq!(parse_size("640x400"), Some(MIN));
+        assert_eq!(parse_size("3840x2160"), Some(Size::new(3840.0, 2160.0)));
+    }
 }
