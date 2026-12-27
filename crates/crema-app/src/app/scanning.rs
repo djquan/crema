@@ -181,13 +181,24 @@ impl App {
     pub(super) fn roots_checked(
         &mut self,
         generation: u64,
-        folders: Vec<(PathBuf, bool)>,
+        folders: Result<Vec<(PathBuf, bool)>, String>,
         by: RootCheck,
     ) -> Vec<Effect> {
         if generation != self.scan.generation {
             return Vec::new();
         }
         let mut effects = Vec::new();
+        match by {
+            RootCheck::Timer => self.scan.root_timer = false,
+            RootCheck::Focus => self.scan.rereads_due = self.scan.rereads_due.saturating_sub(1),
+        }
+        let folders = match folders {
+            Ok(folders) => folders,
+            Err(reason) => {
+                self.tell(Severity::Error, reason);
+                return self.check_roots(RootCheck::Timer);
+            }
+        };
         let mut returned = false;
         for (folder, present) in folders {
             if !present {
@@ -200,16 +211,12 @@ impl App {
         if returned || by == RootCheck::Focus {
             effects.extend(self.recheck());
         }
-        if by == RootCheck::Focus {
-            self.scan.rereads_due = self.scan.rereads_due.saturating_sub(1);
-        }
         if returned {
             self.thumbs.retry_failed();
             effects.extend(self.refresh_thumbs());
             self.recheck_recovery();
         }
         if by == RootCheck::Timer {
-            self.scan.root_timer = false;
             effects.extend(self.check_roots(RootCheck::Timer));
         }
         effects
@@ -353,11 +360,22 @@ impl App {
         effects
     }
 
-    pub(super) fn rechecked(&mut self, generation: u64, read: Rechecked) -> Vec<Effect> {
+    pub(super) fn rechecked(
+        &mut self,
+        generation: u64,
+        read: Result<Rechecked, String>,
+    ) -> Vec<Effect> {
         if generation != self.scan.generation {
             return Vec::new();
         }
         self.scan.rereads_due = self.scan.rereads_due.saturating_sub(1);
+        let read = match read {
+            Ok(read) => read,
+            Err(reason) => {
+                self.tell(Severity::Error, reason);
+                return Vec::new();
+            }
+        };
         self.recovery_caught_up();
         let others: Vec<_> = read
             .others

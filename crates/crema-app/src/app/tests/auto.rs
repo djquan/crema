@@ -502,3 +502,31 @@ fn a_white_balance_sample_stays_cancelled_after_comparing() {
     assert!(h.app.settled());
     assert!(h.writes.is_empty());
 }
+
+#[test]
+fn a_failed_white_balance_sample_leaves_the_viewer_ready_to_edit() {
+    let mut h = Harness::generated(&["a.jpg"]);
+    h.view("a.jpg");
+    let effects = h.app.update(Message::AutoWhiteBalance);
+    let [
+        Effect::SampleWhite {
+            request, session, ..
+        },
+    ] = &effects[..]
+    else {
+        panic!("expected white balance analysis")
+    };
+    h.send(Message::Sampled {
+        request: *request,
+        session: *session,
+        white_balance: Err("sampling white balance crashed: boom".into()),
+    });
+    assert_eq!(
+        h.app.notice_words(),
+        Some("sampling white balance crashed: boom")
+    );
+    assert!(h.viewer().settled(), "the sample is no longer pending");
+    assert!(h.writes.is_empty());
+    h.send(Message::AutoWhiteBalance);
+    assert!(edits(&h).white_balance.enabled);
+}

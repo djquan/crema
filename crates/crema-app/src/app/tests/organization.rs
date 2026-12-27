@@ -222,7 +222,7 @@ fn an_offline_folder_does_not_hold_back_changes_in_another_folder() {
     fs::rename(&missing, &away).unwrap();
     h.send(Message::RootsChecked {
         generation: h.app.scan.generation,
-        folders: vec![(missing.clone(), false)],
+        folders: Ok(vec![(missing.clone(), false)]),
         by: RootCheck::Focus,
     });
     let one = h.id("one.jpg");
@@ -247,7 +247,7 @@ fn an_offline_folder_does_not_hold_back_changes_in_another_folder() {
     fs::rename(&away, &missing).unwrap();
     h.send(Message::RootsChecked {
         generation: h.app.scan.generation,
-        folders: vec![(missing, true)],
+        folders: Ok(vec![(missing, true)]),
         by: RootCheck::Focus,
     });
     h.flush_writes();

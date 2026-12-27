@@ -1010,7 +1010,10 @@ fn a_delayed_sidecar_reread_cannot_undo_newer_saved_edits() {
             .exposure_ev,
         3.0
     );
-    h.send(Message::Reread { generation, read });
+    h.send(Message::Reread {
+        generation,
+        read: Ok(read),
+    });
     h.send(Message::SetKnob(Knob::Contrast, 0.2));
     h.flush_writes();
     assert_eq!(
@@ -1076,7 +1079,10 @@ fn a_delayed_failed_reread_cannot_hide_a_later_successful_save() {
     fs::write(&path, valid).unwrap();
     rate(&mut h, &[A], "4");
     h.flush_writes();
-    h.send(Message::Reread { generation, read });
+    h.send(Message::Reread {
+        generation,
+        read: Ok(read),
+    });
     assert!(!h.app.unknown_metadata.contains(&id));
     assert!(!h.app.warned.contains_key(&id));
     assert_eq!(h.meta(A).rating.stars(), 4);
@@ -1091,7 +1097,7 @@ fn a_panicked_trash_cancels_quit_and_releases_the_library() {
     h.key("Enter");
     h.send(Message::Closing);
     assert_eq!(h.exits, 0);
-    let panic = std::panic::catch_unwind(|| panic!("the file operation panicked"));
+    let panic = crema_library::caught(|| panic!("the file operation panicked"));
     h.send(crate::shell::trash_end(vec![id], panic));
     assert!(h.app.trash_progress().is_none());
     assert_eq!(h.exits, 0);
@@ -1261,4 +1267,112 @@ fn a_folder_picked_behind_a_dialog_opens_once_the_dialog_closes() {
     assert_eq!(h.app.source, Some(ActiveSource::Folder(first)));
     h.key("Escape");
     assert_eq!(h.app.source, Some(ActiveSource::Folder(path)));
+}
+
+#[test]
+fn a_failed_folder_timer_still_finds_a_drive_that_disconnects() {
+    let mut h = Harness::generated(&["a.jpg"]);
+    let (generation, _) = h.root_timers.pop().unwrap();
+    assert_eq!(generation, h.app.scan.generation);
+    h.send(Message::RootsChecked {
+        generation,
+        by: RootCheck::Timer,
+        folders: Err("checking the folders crashed: boom".into()),
+    });
+    assert_eq!(
+        h.app.notice_words(),
+        Some("checking the folders crashed: boom")
+    );
+    assert_eq!(h.root_timers.len(), 1, "the folder timer must run again");
+    let root = h.dir.path().to_owned();
+    let away = TempDir::new("disconnected");
+    let moved = away.path().join("drive");
+    fs::rename(&root, &moved).unwrap();
+    h.tick_root();
+    assert!(h.app.saves.missing_folders.contains(&root));
+    fs::rename(&moved, &root).unwrap();
+    h.tick_root();
+    assert!(h.app.saves.missing_folders.is_empty());
+}
+
+#[test]
+fn a_failed_focus_check_does_not_turn_an_unchanged_rating_into_a_write() {
+    let mut h = Harness::generated(&["a.jpg"]);
+    rate(&mut h, &["a.jpg"], "4");
+    h.flush_writes();
+    let check = h.app.update(Message::WindowFocused);
+    assert!(check.iter().any(|e| matches!(
+        e,
+        Effect::CheckRoots {
+            by: RootCheck::Focus,
+            ..
+        }
+    )));
+    h.send(Message::RootsChecked {
+        generation: h.app.scan.generation,
+        by: RootCheck::Focus,
+        folders: Err("checking the folders crashed: boom".into()),
+    });
+    h.key("4");
+    assert!(
+        h.writes.is_empty(),
+        "there is no longer a focus check in flight"
+    );
+}
+
+#[test]
+fn a_failed_metadata_refresh_preserves_the_photo_and_finishes_the_read() {
+    let mut h = Harness::generated(&["a.jpg"]);
+    rate(&mut h, &["a.jpg"], "4");
+    h.flush_writes();
+    let read = h.app.recheck();
+    assert!(matches!(&read[..], [Effect::Recheck { .. }]));
+    h.send(Message::Reread {
+        generation: h.app.scan.generation,
+        read: Err("rereading sidecars crashed: boom".into()),
+    });
+    assert_eq!(h.meta("a.jpg").rating.stars(), 4);
+    h.key("4");
+    assert!(
+        h.writes.is_empty(),
+        "there is no longer a sidecar read in flight"
+    );
+}
+
+#[test]
+fn late_failures_from_a_closed_folder_leave_the_current_checks_alone() {
+    let mut h = Harness::generated(&["a.jpg"]);
+    let generation = h.app.scan.generation;
+    let _other = with_another_folder(&mut h);
+    assert_ne!(generation, h.app.scan.generation);
+    rate(&mut h, &["a.jpg"], "4");
+    h.flush_writes();
+    let current = h.app.recheck();
+    let previous = h.app.notice_words().map(str::to_owned);
+    let timers = h.root_timers.len();
+    h.send(Message::RootsChecked {
+        generation,
+        by: RootCheck::Timer,
+        folders: Err("old timer".into()),
+    });
+    h.send(Message::RootsChecked {
+        generation,
+        by: RootCheck::Focus,
+        folders: Err("old focus".into()),
+    });
+    h.send(Message::Reread {
+        generation,
+        read: Err("old metadata".into()),
+    });
+    assert_eq!(h.app.notice_words(), previous.as_deref());
+    assert_eq!(h.root_timers.len(), timers);
+    h.key("4");
+    assert_eq!(
+        h.writes.len(),
+        1,
+        "the newer reread can still change the rating"
+    );
+    h.perform(current);
+    h.flush_writes();
+    assert_eq!(rating_on_disk(&h, "a.jpg"), 4);
 }

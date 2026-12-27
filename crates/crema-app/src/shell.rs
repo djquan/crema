@@ -2,11 +2,11 @@
 //! `Shell::run` carries the decision out and turns results back into messages.
 
 mod capture;
+mod timers;
 
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::ControlFlow;
-use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crema_core::{Asset, AssetId, EditParams};
 use crema_library::{
     Config, ConfigLease, Dirs, JobPanicked, ModelStore, People, PriorityPool, Root, Scanned,
-    ThumbCache, ThumbError, Thumbnail, Work, export_batch, panic_message, thumb_workers,
+    ThumbCache, ThumbError, Thumbnail, Work, export_batch, thumb_workers,
 };
 use iced::futures::channel::{mpsc, oneshot};
 use iced::widget::operation::{AbsoluteOffset, focus, scroll_to};
@@ -134,6 +134,7 @@ pub struct Shell {
     /// The generation `App` still wants batches of; a scan of another one stops.
     wanted_scan: Arc<AtomicU64>,
     folder_checks: disk::FolderChecks,
+    timers: timers::Timers,
     /// Counts the exits asked for. One called off may still be answered later.
     exits: u64,
 }
@@ -250,6 +251,7 @@ impl Shell {
             exports: HashMap::new(),
             wanted_scan,
             folder_checks: disk::FolderChecks::default(),
+            timers: timers::Timers::new(),
             exits: 0,
         };
         let mut tasks = vec![
@@ -326,11 +328,14 @@ impl Shell {
             Event::Frame(now) => self.tick(now),
             Event::Shot(path, shot) => {
                 let capture = Capture::new(&self.app, path);
-                background("saving the screenshot", move || {
-                    let result = capture
-                        .and_then(|out| out.image(shot.size.width, shot.size.height, &shot.rgba));
-                    Some(Event::ShotSaved(result))
-                })
+                Task::perform(
+                    background("saving the screenshot", move || {
+                        capture.and_then(|out| {
+                            out.image(shot.size.width, shot.size.height, &shot.rgba)
+                        })
+                    }),
+                    |result| Event::ShotSaved(result.flatten()),
+                )
             }
             Event::ShotSaved(result) => {
                 if let Some(script) = &mut self.script {
@@ -376,28 +381,29 @@ impl Shell {
         Task::batch(effects.into_iter().map(|e| self.run(e)))
     }
 
+    fn timer(&self, after: Duration, message: Message) -> Task<Event> {
+        Task::perform(self.timers.wait(after), move |_| Event::App(message))
+    }
+
     fn run(&mut self, effect: Effect) -> Task<Event> {
         match effect {
             Effect::Scan { generation, roots } => {
-                let (tx, rx) = mpsc::unbounded();
                 let wanted = self.wanted_scan.clone();
-                thread::spawn(move || {
-                    let scanned = panic::catch_unwind(AssertUnwindSafe(|| {
-                        scan_batches(&roots, generation, &wanted, &tx)
-                    }));
-                    if let Err(payload) = scanned {
-                        let message = panic_message(payload.as_ref());
-                        let _ = tx.unbounded_send(Message::ScanFailed {
+                stream(
+                    "The photo scan",
+                    move |tx| scan_batches(&roots, generation, &wanted, tx),
+                    move |result| {
+                        let mut finished = Vec::new();
+                        if let Err(reason) = result {
+                            finished.push(Message::ScanFailed { generation, reason });
+                        }
+                        finished.push(Message::ScanFinished {
                             generation,
-                            reason: format!("The photo scan crashed: {message}"),
+                            at: SystemTime::now(),
                         });
-                    }
-                    let _ = tx.unbounded_send(Message::ScanFinished {
-                        generation,
-                        at: SystemTime::now(),
-                    });
-                });
-                Task::run(rx, Event::App)
+                        finished
+                    },
+                )
             }
             Effect::Thumbs { requests, visible } => {
                 self.pool.reprioritize(visible);
@@ -435,19 +441,14 @@ impl Shell {
                 generation,
                 ids,
                 after,
-            } => background("waiting for copies", move || {
-                thread::sleep(after);
-                Some(Event::App(Message::CheckCopies { generation, ids }))
-            }),
+            } => self.timer(after, Message::CheckCopies { generation, ids }),
             Effect::Recheck {
                 generation,
                 entries,
-            } => background("rereading sidecars", move || {
-                Some(Event::App(Message::Reread {
-                    generation,
-                    read: disk::recheck(entries),
-                }))
-            }),
+            } => Task::perform(
+                background("rereading sidecars", move || disk::recheck(entries)),
+                move |read| Event::App(Message::Reread { generation, read }),
+            ),
             Effect::FlushWrites => {
                 if let Some(writer) = &self.writer {
                     writer.flush();
@@ -460,19 +461,26 @@ impl Shell {
                 by,
             } => {
                 let checks = self.folder_checks.clone();
-                background("checking the folders", move || {
-                    thread::sleep(by.delay());
+                let wanted = self.wanted_scan.clone();
+                let wait = self.timers.wait(by.delay());
+                Task::future(async move {
+                    wait.await.ok()?;
+                    if generation != wanted.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    let folders =
+                        background("checking the folders", move || checks.present(folders))
+                            .await
+                            .flatten();
                     Some(Event::App(Message::RootsChecked {
                         generation,
-                        folders: checks.present(folders),
                         by,
+                        folders,
                     }))
                 })
+                .and_then(Task::done)
             }
-            Effect::RetryWrites { round, after } => background("the retry timer", move || {
-                thread::sleep(after);
-                Some(Event::App(Message::RetryWrites(round)))
-            }),
+            Effect::RetryWrites { round, after } => self.timer(after, Message::RetryWrites(round)),
             Effect::Exit => {
                 self.exits += 1;
                 let exit = self.exits;
@@ -493,50 +501,68 @@ impl Shell {
             Effect::PickFolder => Task::perform(pick_folder(), |result| {
                 Event::App(Message::FolderPicked(result))
             }),
-            Effect::ProbeFolder(path) => {
-                background(
-                    "checking the folder",
-                    move || match disk::canonical_folder(&path) {
-                        Ok(path) => Some(Event::App(Message::FolderProbed {
-                            is_folder: path.is_dir(),
-                            path,
-                        })),
-                        Err(error) => Some(Event::App(Message::FolderPicked(Err(error)))),
-                    },
-                )
-            }
+            Effect::ProbeFolder(path) => Task::perform(
+                background("checking the folder", move || {
+                    let path = disk::canonical_folder(&path)?;
+                    Ok(Message::FolderProbed {
+                        is_folder: path.is_dir(),
+                        path,
+                    })
+                }),
+                |result| {
+                    Event::App(
+                        result
+                            .flatten()
+                            .unwrap_or_else(|error| Message::FolderPicked(Err(error))),
+                    )
+                },
+            ),
             Effect::Journal(notes) => {
                 self.journaler.note(notes);
                 Task::none()
             }
-            Effect::CheckKept(kept) => background("checking recovered changes", move || {
-                Some(Event::App(Message::KeptChecked(crema_library::check_kept(
-                    &kept,
-                ))))
-            }),
-            Effect::TimeLooks(after) => background("the timer for recovered changes", move || {
-                thread::sleep(after);
-                Some(Event::App(Message::LooksTimed))
-            }),
+            Effect::CheckKept(kept) => {
+                let ids: Vec<_> = kept.iter().map(|entry| entry.id).collect();
+                Task::perform(
+                    background("checking recovered changes", move || {
+                        crema_library::check_kept(&kept)
+                    }),
+                    move |checked| {
+                        let verdicts = checked.unwrap_or_else(|reason| {
+                            ids.into_iter()
+                                .map(|id| (id, crema_library::Verdict::Waiting(reason.clone())))
+                                .collect()
+                        });
+                        Event::App(Message::KeptChecked(verdicts))
+                    },
+                )
+            }
+            Effect::TimeLooks(after) => self.timer(after, Message::LooksTimed),
             Effect::CheckPick {
                 ticket,
                 asset,
                 file,
                 sources,
-            } => background("checking the suggested frame", move || {
-                let result = disk::check_pick(&asset, file, &sources);
-                Some(Event::App(Message::PickChecked { ticket, result }))
-            }),
-            Effect::ExpireNotice { serial, after } => background("the notice timer", move || {
-                thread::sleep(after);
-                Some(Event::App(Message::NoticeExpired(serial)))
-            }),
+            } => Task::perform(
+                background("checking the suggested frame", move || {
+                    disk::check_pick(&asset, file, &sources)
+                }),
+                move |result| {
+                    Event::App(Message::PickChecked {
+                        ticket,
+                        result: result.flatten(),
+                    })
+                },
+            ),
+            Effect::ExpireNotice { serial, after } => {
+                self.timer(after, Message::NoticeExpired(serial))
+            }
             Effect::Trash(assets) => {
                 let ids = assets.iter().map(|photo| photo.id).collect();
-                background("moving to the Trash", move || {
-                    let result = panic::catch_unwind(AssertUnwindSafe(|| disk::trash(assets)));
-                    Some(Event::App(trash_end(ids, result)))
-                })
+                Task::perform(
+                    background("moving to the Trash", move || disk::trash(assets)),
+                    move |result| Event::App(trash_end(ids, result)),
+                )
             }
             Effect::SaveConfig(config) => {
                 if let Some(writer) = &self.config_writer {
@@ -584,21 +610,22 @@ impl Shell {
                 request,
                 source,
                 edits,
-            } => background("Auto adjustment", move || {
-                let result =
-                    panic::catch_unwind(AssertUnwindSafe(|| disk::auto_adjust(&source, &edits)))
-                        .map_err(|_| "image analysis failed".to_string())
-                        .and_then(|result| {
-                            result.ok_or_else(|| {
+            } => Task::perform(
+                background("Auto adjustment", move || {
+                    disk::auto_adjust(&source, &edits)
+                }),
+                move |result| {
+                    Event::App(Message::AutoAdjusted {
+                        session,
+                        request,
+                        result: result.and_then(|adjustments| {
+                            adjustments.ok_or_else(|| {
                                 "the picture has no usable tonal range for Auto".to_string()
                             })
-                        });
-                Some(Event::App(Message::AutoAdjusted {
-                    session,
-                    request,
-                    result,
-                }))
-            }),
+                        }),
+                    })
+                },
+            ),
             Effect::FindArea {
                 request,
                 of,
@@ -623,13 +650,18 @@ impl Shell {
                 source,
                 edits,
                 point,
-            } => background("sampling white balance", move || {
-                Some(Event::App(Message::Sampled {
-                    request,
-                    session,
-                    white_balance: disk::sample_white(&source, &edits, point),
-                }))
-            }),
+            } => Task::perform(
+                background("sampling white balance", move || {
+                    disk::sample_white(&source, &edits, point)
+                }),
+                move |white_balance| {
+                    Event::App(Message::Sampled {
+                        request,
+                        session,
+                        white_balance,
+                    })
+                },
+            ),
             Effect::Export {
                 batch,
                 items,
@@ -637,21 +669,18 @@ impl Shell {
             } => {
                 let cancel = Arc::new(AtomicBool::new(false));
                 self.exports.insert(batch, cancel.clone());
-                let (tx, rx) = mpsc::unbounded();
-                thread::spawn(move || {
-                    let ran = panic::catch_unwind(AssertUnwindSafe(|| {
+                stream(
+                    "the export",
+                    move |tx| {
                         export_batch(&items, &settings, &cancel, |index, result| {
                             let result = result.map_err(|reason| {
                                 failure_text(items[index].source(), &settings.folder, &reason)
                             });
                             let _ = tx.unbounded_send(Message::Exported { batch, result });
                         })
-                    }));
-                    for message in export_end(batch, ran) {
-                        let _ = tx.unbounded_send(message);
-                    }
-                });
-                Task::run(rx, Event::App)
+                    },
+                    move |ran| export_end(batch, ran),
+                )
             }
             Effect::CancelExport(batch) => {
                 if let Some(cancel) = self.exports.remove(&batch) {
@@ -659,10 +688,12 @@ impl Shell {
                 }
                 Task::none()
             }
-            Effect::Reveal(paths) => background("revealing the export", move || {
+            Effect::Reveal(paths) => Task::future(background("revealing the export", move || {
                 disk::reveal(&paths)
-                    .err()
-                    .map(|e| Event::App(Message::Failed(e)))
+            }))
+            .then(|result| match result.flatten() {
+                Ok(()) => Task::none(),
+                Err(reason) => Task::done(Event::App(Message::Failed(reason))),
             }),
             Effect::Recognize(order) => {
                 self.recognizer.run(order);
@@ -756,14 +787,11 @@ impl Shell {
 }
 
 /// How a batch ends, panic or not: the sheet and a waiting quit both need its `ExportDone`.
-fn export_end(batch: u64, ran: thread::Result<bool>) -> Vec<Message> {
+fn export_end(batch: u64, ran: Result<bool, String>) -> Vec<Message> {
     match ran {
         Ok(cancelled) => vec![Message::ExportDone { batch, cancelled }],
-        Err(payload) => vec![
-            Message::Failed(format!(
-                "the export crashed: {}",
-                panic_message(payload.as_ref())
-            )),
+        Err(reason) => vec![
+            Message::Failed(reason),
             Message::ExportDone {
                 batch,
                 cancelled: true,
@@ -772,15 +800,8 @@ fn export_end(batch: u64, ran: thread::Result<bool>) -> Vec<Message> {
     }
 }
 
-pub(crate) fn trash_end(
-    ids: Vec<AssetId>,
-    result: thread::Result<Vec<(AssetId, Result<(), disk::TrashFailure>)>>,
-) -> Message {
-    Message::Trashed(result.unwrap_or_else(|payload| {
-        let reason = format!(
-            "moving to the Trash crashed: {}",
-            panic_message(payload.as_ref())
-        );
+pub(crate) fn trash_end(ids: Vec<AssetId>, result: Result<disk::TrashResults, String>) -> Message {
+    Message::Trashed(result.unwrap_or_else(|reason| {
         ids.into_iter()
             .map(|id| {
                 (
@@ -829,30 +850,40 @@ fn scan_batches(
     }
 }
 
-/// Runs `work` on a thread of its own and delivers what it returns. A panic arrives as a
-/// notice that `what` failed, so a message the app waits for is never silently lost.
-fn background(
+/// The caller delivers the same completion message on success and failure so that
+/// only the matching request is retired.
+fn background<T: Send + 'static>(
     what: &'static str,
-    work: impl FnOnce() -> Option<Event> + Send + 'static,
-) -> Task<Event> {
+    work: impl FnOnce() -> T + Send + 'static,
+) -> impl Future<Output = Result<T, String>> {
     let (tx, rx) = oneshot::channel();
-    thread::spawn(move || {
-        let _ = tx.send(contained(what, work));
-    });
-    Task::future(rx).then(|result| match result {
-        Ok(Some(event)) => Task::done(event),
-        Ok(None) | Err(_) => Task::none(),
-    })
+    let started = thread::Builder::new()
+        .spawn(move || {
+            let result =
+                crema_library::caught(work).map_err(|reason| format!("{what} crashed: {reason}"));
+            let _ = tx.send(result);
+        })
+        .map_err(|error| format!("Cannot start {what}: {error}"));
+    async move {
+        started?;
+        rx.await
+            .map_err(|_| format!("{what} stopped without a result"))?
+    }
 }
 
-/// `work`'s result, or a notice that `what` crashed when it panics.
-fn contained(what: &str, work: impl FnOnce() -> Option<Event>) -> Option<Event> {
-    panic::catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|payload| {
-        let message = panic_message(payload.as_ref());
-        Some(Event::App(Message::Failed(format!(
-            "{what} crashed: {message}"
-        ))))
-    })
+/// Start the worker before draining its progress messages. Deliver its final answer
+/// only once the last progress message has reached the app.
+fn stream<T: Send + 'static>(
+    what: &'static str,
+    work: impl FnOnce(&mpsc::UnboundedSender<Message>) -> T + Send + 'static,
+    finish: impl FnOnce(Result<T, String>) -> Vec<Message> + Send + 'static,
+) -> Task<Event> {
+    let (tx, rx) = mpsc::unbounded();
+    let finished = background(what, move || work(&tx));
+    Task::run(rx, Event::App).chain(
+        Task::future(async move { finish(finished.await) })
+            .then(|messages| Task::run(iced::futures::stream::iter(messages), Event::App)),
+    )
 }
 
 /// What a scan found, held back so that the app takes it in a few times a second. Each
@@ -1040,17 +1071,11 @@ mod tests {
     }
 
     #[test]
-    fn background_work_that_panics_arrives_as_a_notice() {
-        let crashed = contained("rereading sidecars", || panic!("boom"));
-        let Some(Event::App(Message::Failed(notice))) = crashed else {
-            panic!("{crashed:?}");
-        };
-        assert_eq!(notice, "rereading sidecars crashed: boom");
-        let done = contained("the retry timer", || {
-            Some(Event::App(Message::RetryWrites(3)))
-        });
-        assert!(matches!(done, Some(Event::App(Message::RetryWrites(3)))));
-        assert!(contained("saving settings", || None).is_none());
+    fn background_failures_reach_the_caller_with_the_job_name() {
+        use iced::futures::executor::block_on;
+        let crashed = block_on(background("rereading sidecars", || panic!("boom")));
+        assert_eq!(crashed.unwrap_err(), "rereading sidecars crashed: boom");
+        assert_eq!(block_on(background("a successful job", || 3)), Ok(3));
     }
 
     #[test]
@@ -1283,7 +1308,10 @@ mod tests {
 
     #[test]
     fn a_batch_that_panics_still_ends() {
-        let ended = export_end(7, panic::catch_unwind(|| panic!("boom")));
+        let ended = export_end(
+            7,
+            iced::futures::executor::block_on(background("the export", || panic!("boom"))),
+        );
         let [
             Message::Failed(notice),
             Message::ExportDone {

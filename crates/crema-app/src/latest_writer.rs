@@ -38,7 +38,9 @@ impl<T: Send + 'static> LatestWriter<T> {
                     }
                 }
                 if let Some(version) = &latest {
-                    result = save(version);
+                    result = crema_library::caught(|| save(version))
+                        .map_err(|reason| format!("Saving crashed: {reason}"))
+                        .flatten();
                     if result.is_ok() {
                         latest = None;
                     }
@@ -220,6 +222,38 @@ mod tests {
                 Err(error) => panic!("{error}"),
             }
         };
+        assert_eq!(Config::load(&path).config, config);
+    }
+
+    #[test]
+    fn a_save_that_panics_reports_the_problem_and_retries_the_same_settings() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = TempDir::new("settings-panic");
+        let path = dir.path().join("config.toml");
+        let lease = ConfigLease::acquire(&path).unwrap();
+        let first = AtomicBool::new(true);
+        let (saved, observed) = mpsc::channel();
+        let writer = LatestWriter::new(
+            move |config: &Config| {
+                assert!(!first.swap(false, Ordering::Relaxed), "interrupted save");
+                config.save(lease.path()).map_err(|e| e.to_string())
+            },
+            move |result| saved.send(result).unwrap(),
+        );
+        let config = Config {
+            thumbnail_size: 310,
+            ..Config::default()
+        };
+        writer.submit(Box::new(config.clone()));
+        let error = observed
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .unwrap_err();
+        assert!(error.contains("interrupted save"));
+        assert!(!path.exists());
+        iced::futures::executor::block_on(writer.flush())
+            .unwrap()
+            .unwrap();
         assert_eq!(Config::load(&path).config, config);
     }
 }

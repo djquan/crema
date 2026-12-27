@@ -11,6 +11,7 @@ use iced::widget::image::Handle;
 
 use super::*;
 use crate::disk;
+use crate::disk::TrashFailure;
 use crate::keymap::{KeySpec, Mods};
 use crate::relocator;
 use crate::shell::{ThumbJob, thumb_messages};
@@ -277,7 +278,7 @@ impl Harness {
                     self.rechecks.push(entries.len());
                     let answer = Message::Reread {
                         generation,
-                        read: disk::recheck(entries),
+                        read: Ok(disk::recheck(entries)),
                     };
                     match &mut self.rereads {
                         Some(held) => held.push(answer),
@@ -331,7 +332,7 @@ impl Harness {
                 } => self.send(Message::Sampled {
                     request,
                     session,
-                    white_balance: disk::sample_white(&source, &edits, point),
+                    white_balance: Ok(disk::sample_white(&source, &edits, point)),
                 }),
                 Effect::Export {
                     batch,

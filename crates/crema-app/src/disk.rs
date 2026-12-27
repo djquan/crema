@@ -92,27 +92,46 @@ pub struct FolderChecks {
     unanswered: Arc<Mutex<HashSet<PathBuf>>>,
 }
 
+/// A probe owns its reservation even if starting the thread fails.
+struct FolderProbe {
+    folder: PathBuf,
+    checks: FolderChecks,
+}
+
+impl Drop for FolderProbe {
+    fn drop(&mut self) {
+        self.checks.unanswered.lock().unwrap().remove(&self.folder);
+    }
+}
+
 impl FolderChecks {
     const PATIENCE: Duration = Duration::from_secs(2);
 
     /// Each folder that answers in time, with whether it is there now.
-    pub fn present(&self, folders: Vec<PathBuf>) -> Vec<(PathBuf, bool)> {
+    pub fn present(&self, folders: Vec<PathBuf>) -> Result<Vec<(PathBuf, bool)>, String> {
         let (tx, rx) = mpsc::channel();
         for folder in folders {
             if !self.unanswered.lock().unwrap().insert(folder.clone()) {
                 continue;
             }
-            let (tx, unanswered) = (tx.clone(), Arc::clone(&self.unanswered));
-            thread::spawn(move || {
-                let present = folder.is_dir();
-                unanswered.lock().unwrap().remove(&folder);
-                let _ = tx.send((folder, present));
-            });
+            let tx = tx.clone();
+            let check = FolderProbe {
+                folder,
+                checks: self.clone(),
+            };
+            thread::Builder::new()
+                .spawn(move || {
+                    let present = check.folder.is_dir();
+                    let folder = check.folder.clone();
+                    drop(check);
+                    let _ = tx.send((folder, present));
+                })
+                .map_err(|error| format!("Cannot start a folder check: {error}"))?;
         }
         drop(tx);
         let deadline = Instant::now() + Self::PATIENCE;
         let left = || deadline.saturating_duration_since(Instant::now());
-        iter::from_fn(|| rx.recv_timeout(left()).ok()).collect()
+        Ok(iter::from_fn(|| rx.recv_timeout(left()).ok()).collect())
     }
 }
 
@@ -421,8 +440,10 @@ pub struct TrashFailure {
     pub rescan: bool,
 }
 
+pub type TrashResults = Vec<(AssetId, Result<(), TrashFailure>)>;
+
 /// Resolves one folder per bounded group, then checks each member just before moving it.
-pub fn trash(photos: Vec<Doomed>) -> Vec<(AssetId, Result<(), TrashFailure>)> {
+pub fn trash(photos: Vec<Doomed>) -> TrashResults {
     const GROUP: usize = 64;
     let context = trash_context();
     let mut folders = std::collections::BTreeMap::<_, Vec<_>>::new();
@@ -577,7 +598,9 @@ mod tests {
         let checks = FolderChecks::default();
         checks.unanswered.lock().unwrap().insert(stuck.clone());
         for _ in 0..2 {
-            let mut answers = checks.present(vec![stuck.clone(), here.clone(), gone.clone()]);
+            let mut answers = checks
+                .present(vec![stuck.clone(), here.clone(), gone.clone()])
+                .unwrap();
             answers.sort();
             assert_eq!(answers, [(here.clone(), true), (gone.clone(), false)]);
         }

@@ -352,7 +352,7 @@ fn an_unavailable_folder_does_not_hide_an_error() {
     let generation = app.scan.generation;
     app.update(Message::RootsChecked {
         generation,
-        folders: vec![("/big".into(), false)],
+        folders: Ok(vec![("/big".into(), false)]),
         by: RootCheck::Focus,
     });
     let mut screen = Screen::new(app);

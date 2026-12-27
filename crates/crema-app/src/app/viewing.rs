@@ -205,6 +205,13 @@ impl App {
                     return Vec::new();
                 };
                 viewer.sample_request = None;
+                let white_balance = match white_balance {
+                    Ok(balance) => balance,
+                    Err(reason) => {
+                        self.tell(Severity::Error, reason);
+                        return Vec::new();
+                    }
+                };
                 self.change(|e| {
                     e.white_balance.enabled = true;
                     e.white_balance.params = white_balance;

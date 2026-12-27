@@ -27,7 +27,7 @@ use std::thread;
 
 use crema_core::{AreaKind, EditParams};
 use crema_io::{FileStamp, LensCorrection, Parts};
-use crema_library::ModelStore;
+use crema_library::{ModelStore, caught};
 use crema_pipeline::{NoiseProfile, Pyramid, Window, clean, clean_part};
 
 use crate::app::Message;
@@ -312,11 +312,20 @@ impl Shelf {
     }
 }
 
+/// Image processing after decoding also runs on the shared viewer worker. A failed
+/// picture must leave the worker available for the next one.
+fn picture_work<T>(path: &Path, work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    caught(work)
+        .map_err(|reason| format!("{}: image processing crashed: {reason}", path.display()))?
+}
+
 /// `path` decoded with `lens`, and as a picture to hold, unless its file has no date to know
 /// it by.
 fn read(path: PathBuf, lens: LensCorrection) -> Result<(Opened, Option<Picture>), String> {
     let stamp = FileStamp::read(&path).ok();
-    let (pyramid, parts) = disk::decode_pyramid(&path, disk::HELD_PIXELS, lens)?;
+    let (pyramid, parts) = picture_work(&path, || {
+        disk::decode_pyramid(&path, disk::HELD_PIXELS, lens)
+    })?;
     check_unchanged(&path, stamp)?;
     let pyramid = Arc::new(pyramid);
     let opened = Opened {
@@ -357,9 +366,7 @@ impl Decoder {
                 {
                     // Nobody asked for this file, so a failure costs only the guess, and
                     // the open that follows decodes it again and reports for itself.
-                    let decoded =
-                        panic::catch_unwind(AssertUnwindSafe(|| read(path, LensCorrection::On)));
-                    if let Ok(Ok((_, Some(picture)))) = decoded {
+                    if let Ok((_, Some(picture))) = read(path, LensCorrection::On) {
                         let mut shelf = shelf.lock().unwrap();
                         let unwanted = shelf.expect(&sessions.lock().unwrap(), picture);
                         drop(shelf);
@@ -384,19 +391,32 @@ impl Decoder {
                         let previewed = taken.picture.is_none();
                         let (aside, send_aside) = (path.clone(), Arc::clone(&send));
                         let shown = Arc::clone(&sessions);
-                        thread::spawn(move || {
+                        let helper = thread::Builder::new().spawn(move || {
                             let live = || shown.lock().unwrap().contains(&session);
-                            if previewed
-                                && let Some(preview) = disk::preview(&aside)
-                                && live()
-                            {
-                                send_aside(Message::Previewed { session, preview });
-                            }
-                            let result = disk::info(&aside);
+                            let result = picture_work(&aside, || {
+                                if previewed
+                                    && let Some(preview) = disk::preview(&aside)
+                                    && live()
+                                {
+                                    send_aside(Message::Previewed { session, preview });
+                                }
+                                disk::info(&aside)
+                            });
                             if live() {
                                 send_aside(Message::Info { session, result });
                             }
                         });
+                        if let Err(error) = helper
+                            && live()
+                        {
+                            send(Message::Info {
+                                session,
+                                result: Err(format!(
+                                    "{}: cannot start reading photo information: {error}",
+                                    path.display()
+                                )),
+                            });
+                        }
                         drop(taken.dropped);
                         let opened = match taken.picture {
                             Some(held) => Ok((
@@ -424,7 +444,8 @@ impl Decoder {
                         send(Message::Decoded { session, result });
                     }
                     Request::Detail(path, ask, lens) => {
-                        let result = details.read(&path, ask, lens).map(Arc::new);
+                        let result =
+                            picture_work(&path, || details.read(&path, ask, lens)).map(Arc::new);
                         if live() {
                             send(Message::Detailed {
                                 session,
@@ -457,7 +478,7 @@ impl Decoder {
         self.waiting.retain(live);
         let dropped = self.shelf.lock().unwrap().leave(live);
         if !dropped.is_empty() {
-            thread::spawn(move || drop(dropped));
+            let _ = thread::Builder::new().spawn(move || drop(dropped));
         }
     }
 }
@@ -533,6 +554,23 @@ mod tests {
             receive.recv_timeout(Duration::from_secs(5)),
             Err(mpsc::RecvTimeoutError::Disconnected)
         ));
+    }
+
+    #[test]
+    fn a_crash_after_decoding_names_the_photo_and_the_next_picture_still_opens() {
+        let dir = TempDir::new("processing-failure");
+        let path = dir.path().join("picture.jpg");
+        image::RgbImage::new(24, 16).save(&path).unwrap();
+        let failed: Result<(), String> = picture_work(&path, || {
+            disk::decode_pyramid(&path, disk::HELD_PIXELS, LensCorrection::On)?;
+            panic!("processing stopped")
+        });
+        let reason = failed.unwrap_err();
+        assert!(reason.contains("picture.jpg") && reason.contains("processing stopped"));
+        assert_eq!(
+            read(path, LensCorrection::On).unwrap().0.pyramid.size(),
+            (24, 16)
+        );
     }
 
     fn decoder() -> (Decoder, Held) {

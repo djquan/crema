@@ -22,7 +22,7 @@ use iced::{Point, Size};
 use crate::compare::{Compare, Pane};
 use crate::crop::{Guides, Preset};
 use crate::culler;
-use crate::disk::TrashFailure;
+use crate::disk::TrashResults;
 use crate::export::{ExportSheet, FormEdit, Phase};
 use crate::grid::{self, Layout};
 use crate::identities::Identities;
@@ -344,9 +344,9 @@ pub enum Message {
     },
     Reread {
         generation: u64,
-        read: Rechecked,
+        read: Result<Rechecked, String>,
     },
-    Trashed(Vec<(AssetId, Result<(), TrashFailure>)>),
+    Trashed(TrashResults),
     Failed(String),
     Key(KeySpec, Mods),
     Modifiers(Mods),
@@ -373,7 +373,7 @@ pub enum Message {
     /// Whether each folder, an open one or a part of one found missing, is there.
     RootsChecked {
         generation: u64,
-        folders: Vec<(PathBuf, bool)>,
+        folders: Result<Vec<(PathBuf, bool)>, String>,
         by: RootCheck,
     },
     /// The window lost focus, so a drag in progress can no longer be finished in it.
@@ -472,7 +472,7 @@ pub enum Message {
     Sampled {
         request: u64,
         session: u64,
-        white_balance: WhiteBalance,
+        white_balance: Result<WhiteBalance, String>,
     },
     /// A slider moved; the edit shows but is not recorded until release.
     Slide(Knob, f32),
