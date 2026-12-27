@@ -249,6 +249,22 @@ fn scrolled_to(row: usize) -> Screen {
 }
 
 #[test]
+fn clicking_a_rating_in_a_scrolled_row_targets_its_photo() {
+    let mut screen = scrolled_to(300);
+    let rated = screen.app.selection.focus().unwrap();
+    screen.act(Action::Rate(5));
+    let next = screen.app.library.position(rated).unwrap() + 1;
+    screen.send(Message::CellPressed(screen.app.library.shown()[next]));
+    assert_ne!(screen.app.selection.focus(), Some(rated));
+
+    let at = screen.find("5★").center() - Vector::new(0.0, screen.grid_offset());
+    screen.drag_with(mouse::Button::Right, at, at);
+    assert_eq!(screen.app.selection.focus(), Some(rated));
+    assert_eq!(screen.app.dialog, Some(Dialog::PhotoContext { at }));
+    screen.assert_in_step();
+}
+
+#[test]
 fn the_grid_is_where_it_was_after_the_viewer_and_after_compare() {
     let mut screen = scrolled_to(300);
     let y = screen.app.scroll_y;

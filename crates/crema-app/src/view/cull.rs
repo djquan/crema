@@ -10,7 +10,7 @@ use crate::shelf::{BLOCK_GAP, CAPTION_H, HEADER_H, Shelf};
 use crate::style;
 use crate::widget::scrolled_to;
 
-use super::{GRID, photos};
+use super::{GRID, photos, tile_row};
 
 impl App {
     pub(super) fn bursts_view(&self) -> Element<'_, Message> {
@@ -18,8 +18,7 @@ impl App {
             return self.no_bursts();
         }
         let shelf = self.shelf();
-        let seen = self.burst_range();
-        let built = seen.start.saturating_sub(1)..(seen.end + 1).min(shelf.groups());
+        let built = shelf.buffered(self.scroll_y, self.grid_size.height);
         let first = built.start;
         let above = if first < shelf.groups() {
             shelf.top(first)
@@ -71,24 +70,15 @@ impl App {
             );
         }
         let mut body = Column::new().spacing(GAP);
-        let mut cells: Vec<Element<'a, Message>> = group
-            .frames
-            .iter()
-            .enumerate()
-            .map(|(at, &id)| {
+        for (row, frames) in group.frames.chunks(layout.columns).enumerate() {
+            let cells = frames.iter().enumerate().map(|(column, &id)| {
+                let at = row * layout.columns + column;
                 let words = caption(group.ranking.marks[at], group.ranking.basis);
                 column![self.cell(id, layout), caption_line(words)]
                     .width(layout.cell_w)
                     .into()
-            })
-            .collect();
-        while !cells.is_empty() {
-            let rest = cells.split_off(layout.columns.min(cells.len()));
-            body = body.push(
-                Row::with_children(std::mem::replace(&mut cells, rest))
-                    .spacing(GAP)
-                    .height(layout.row_h - GAP),
-            );
+            });
+            body = body.push(tile_row(Row::with_children(cells), layout.row_h - GAP));
         }
         let height = HEADER_H + shelf.rows(index) as f32 * layout.row_h - GAP + BLOCK_GAP;
         container(column![container(header).height(HEADER_H), body].padding([0.0, PADDING]))

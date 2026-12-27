@@ -3,7 +3,6 @@
 //! person asks, and every such change can be taken back.
 
 use std::collections::HashSet;
-use std::ops::Range;
 
 use crema_core::cull::{Basis, Mark, Ranking, Skip, Verdict};
 use crema_core::{Asset, AssetId, Flag, Rating};
@@ -719,8 +718,7 @@ impl App {
     /// burst either side, as positions in the grid's list.
     pub(super) fn burst_thumbs(&self) -> Vec<usize> {
         let shelf = self.shelf();
-        let seen = shelf.visible(self.scroll_y, self.grid_size.height);
-        let wanted = seen.start.saturating_sub(1)..(seen.end + 1).min(shelf.groups());
+        let wanted = shelf.buffered(self.scroll_y, self.grid_size.height);
         let mut positions: Vec<usize> = self.culling.groups[wanted]
             .iter()
             .flat_map(|group| group.frames.iter())
@@ -728,11 +726,6 @@ impl App {
             .collect();
         positions.sort_unstable();
         positions
-    }
-
-    /// The bursts a screen shows.
-    pub(crate) fn burst_range(&self) -> Range<usize> {
-        self.shelf().visible(self.scroll_y, self.grid_size.height)
     }
 }
 

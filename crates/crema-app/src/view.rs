@@ -43,6 +43,17 @@ pub const PRESET_NAME: &str = "preset-name";
 /// Average advance of an 11 px label character, for shortening names that would not fit.
 const LABEL_CHAR_W: f32 = 6.3;
 
+fn tile_row(row: Row<'_, Message>, height: f32) -> Element<'_, Message> {
+    // Iced draws a stack's overlays in separate layers. One clip per row lets the
+    // software renderer repaint moving pictures, badges and labels together.
+    stack![
+        Space::new().width(Fill).height(height),
+        row.spacing(GAP).height(height)
+    ]
+    .clip(true)
+    .into()
+}
+
 impl App {
     pub fn view(&self) -> Element<'_, Message> {
         let content = match &self.route {
@@ -530,13 +541,8 @@ impl App {
             let cells = shown[start..(start + layout.columns).min(count)]
                 .iter()
                 .map(|&id| self.cell(id, &layout));
-            children.push(
-                Row::with_children(cells)
-                    .spacing(GAP)
-                    .height(layout.row_h)
-                    .padding([0.0, PADDING])
-                    .into(),
-            );
+            let row = Row::with_children(cells).padding([0.0, PADDING]);
+            children.push(tile_row(row, layout.row_h));
         }
         children.push(Space::new().height(below.max(0.0)).into());
 
@@ -721,17 +727,23 @@ impl App {
             );
         }
         let stars = meta.map_or(0, |m| m.rating.stars());
-        let rating: Element<'_, Message> = if stars > 0 {
-            badge(&format!("{stars}★"), Badge::Plain)
-        } else {
-            Space::new().into()
-        };
-        let badges = row![
-            Row::with_children(left).spacing(3),
-            Space::new().width(Fill),
-            rating
-        ]
-        .padding(7);
+        let mut preview = stack![
+            container(picture)
+                .padding(5)
+                .width(Fill)
+                .height(layout.tile_h)
+        ];
+        // Each overlay creates a separate renderer layer, even an empty one.
+        if !left.is_empty() || stars > 0 {
+            let mut badges = row![
+                Row::with_children(left).spacing(3),
+                Space::new().width(Fill)
+            ];
+            if stars > 0 {
+                badges = badges.push(badge(&format!("{stars}★"), Badge::Plain));
+            }
+            preview = preview.push(badges.padding(7));
+        }
 
         let fits = ((layout.cell_w - 12.0) / LABEL_CHAR_W).max(4.0) as usize;
         let name = text(fit(&asset.primary().name().to_string_lossy(), fits))
@@ -739,13 +751,7 @@ impl App {
             .color(style::LABEL)
             .wrapping(Wrapping::None);
         let tile = container(column![
-            stack![
-                container(picture)
-                    .padding(5)
-                    .width(Fill)
-                    .height(layout.tile_h),
-                badges,
-            ],
+            preview,
             container(name).center_x(Fill).height(LABEL).clip(true),
         ])
         .width(layout.cell_w)

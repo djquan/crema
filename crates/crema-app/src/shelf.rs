@@ -90,6 +90,12 @@ impl Shelf {
         first..last.max(first)
     }
 
+    /// Build tiles and request thumbnails for one extra burst on each side.
+    pub fn buffered(&self, scroll_y: f32, viewport_h: f32) -> Range<usize> {
+        let seen = self.visible(scroll_y, viewport_h);
+        seen.start.saturating_sub(1)..(seen.end + 1).min(self.groups())
+    }
+
     /// The scroll offset that brings the tile of `frame` in `group` into view, or `None`
     /// when it already is fully visible. Where the burst's header fits too, it shows too.
     pub fn reveal(
