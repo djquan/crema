@@ -1,85 +1,69 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
-use std::ops::Range;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use crema_core::{
-    Area, AreaKind, Asset, AssetId, Direction, EditParams, Flag, KeywordPath, Query, Rating,
-    RatingFilter, SortKey, WhiteBalance,
+    Asset, AssetId, Direction, Flag, KeywordPath, Query, Rating, RatingFilter, SortKey,
 };
 use crema_io::xmp::{EditsLock, SidecarChange, SidecarStamp};
-use crema_io::{FileStamp, LensCorrection};
-use crema_library::{
-    ActiveSource, AlbumId, AlbumKind, Config, ExportItem, ExportSettings, Kept, Note, Root,
-    Scanned, Verdict, WindowPlacement,
-};
-use crema_pipeline::crop::Field;
-use crema_pipeline::{AutoAdjustments, Pyramid};
+use crema_library::{ActiveSource, AlbumId, AlbumKind, Config, Root, Scanned, WindowPlacement};
 use iced::{Point, Size};
 
-use crate::compare::{Compare, Pane};
-use crate::crop::{Guides, Preset};
-use crate::culler;
-use crate::disk::TrashResults;
-use crate::export::{ExportSheet, FormEdit, Phase};
+use crate::compare::Compare;
+use crate::export::{ExportSheet, Phase};
 use crate::grid::{self, Layout};
 use crate::identities::Identities;
-use crate::journaler;
 use crate::keymap::{self, Action, KeySpec, Mods, Scope, Step};
 use crate::library::{Library, Recheck};
-use crate::mask::Tip;
-use crate::panel::{Knob, Section};
-use crate::recognizer::{Heard, Order};
-use crate::relocator;
 use crate::selection::Selection;
-use crate::viewer::{
-    Channel, Detail, DetailAsk, Frame, Info, Opened, Panel, PanelLayout, Picker, Pointer,
-    RenderJob, Viewer, ZoomTo,
-};
-use crate::writer::Written;
+use crate::viewer::{PanelLayout, Viewer};
 
+mod actions;
 mod comparing;
-
-pub use comparing::{CAPTION_H, COMPARE_BAR_H, PANE_GAP};
 mod cropping;
 mod culling;
-pub(crate) use culling::not_measured;
-pub use culling::{Culling, Pass, Tone, caption, verdict_words};
 mod exporting;
 mod keywording;
 mod masking;
-mod spotting;
-pub use masking::MaskEdit;
-pub use spotting::SpotEdit;
+mod messages;
 mod organization;
-pub(crate) use organization::AlbumUndo;
-pub use organization::{AlbumEdit, AlbumSheet, RuleFlag, RuleRating};
 mod pasting;
 mod presets;
 mod recognition;
 pub mod recovering;
+mod relocating;
+mod saving;
+mod scanning;
+mod sources;
+mod spotting;
+mod thumbnails;
+mod trashing;
+mod undoing;
+mod viewing;
+mod warnings;
+
+pub use messages::{CropEdit, Effect, Message};
+
+pub use comparing::{CAPTION_H, COMPARE_BAR_H, PANE_GAP};
+pub(crate) use culling::not_measured;
+pub use culling::{Culling, Pass, Tone, caption, verdict_words};
+pub use masking::MaskEdit;
+pub(crate) use organization::AlbumUndo;
+pub use organization::{AlbumEdit, AlbumSheet, RuleFlag, RuleRating};
 pub use recognition::{
     Ask, Naming, PeoplePage, Recognizing, Who, cover, faces_shown, species_name, stranger_faces,
 };
 use recovering::Recovering;
-mod relocating;
 pub use relocating::Relocation;
-mod saving;
-mod scanning;
 use scanning::Scan;
 pub use scanning::{Rechecked, Reread, RootCheck};
-mod thumbnails;
+pub use spotting::SpotEdit;
 use thumbnails::Thumbnails;
 pub use thumbnails::{Thumb, ThumbImage, ThumbRequest};
-mod trashing;
 pub use trashing::Doomed;
 use trashing::Trashing;
-mod undoing;
 use undoing::{Tag, Tagged};
-mod viewing;
-mod warnings;
 
 pub use keywording::{KEYWORD_FIELD, KeywordEdit, KeywordSheet};
 pub use pasting::{Copied, PasteSheet};
@@ -277,425 +261,6 @@ impl fmt::Display for SortChoice {
             SortKey::Modified => "Modified Date",
         })
     }
-}
-
-#[derive(Clone, Debug)]
-pub enum Message {
-    Scanned {
-        generation: u64,
-        arrivals: Vec<Scanned>,
-        warnings: Vec<ScanNote>,
-    },
-    ScanFailed {
-        generation: u64,
-        reason: String,
-    },
-    SettingsSaved(Result<(), String>),
-    /// `Effect::Exit` could not write albums and settings, so the window stays open.
-    ExitFailed(String),
-    RetrySettings,
-    SelectSource(ActiveSource),
-    Refresh,
-    NewAlbum {
-        smart: bool,
-        from_selection: bool,
-    },
-    EditAlbum(AlbumId),
-    AlbumEdit(AlbumEdit),
-    DeleteAlbum(AlbumId),
-    ChooseAlbum,
-    AlbumSearch(String),
-    AddToAlbum(AlbumId),
-    RemoveFromAlbum,
-    /// Undoes the newest album change that has an undo: a removal of photos or a repair.
-    UndoAlbumChange,
-    PickFolder,
-    OpenFolderSettings(PathBuf),
-    FolderSettingsSubfolders(bool),
-    RemoveFolderSetting,
-    FolderPicked(Result<Option<PathBuf>, String>),
-    ScanFinished {
-        generation: u64,
-        at: SystemTime,
-    },
-    /// A thumbnail for the request with this ticket.
-    Thumb {
-        ticket: u64,
-        id: AssetId,
-        result: Result<ThumbImage, String>,
-    },
-    Written(Written),
-    /// The thumbnail cache could not store a thumbnail, for this reason. Sent once until
-    /// it stores one again.
-    NotCached(String),
-    /// The retry timer for failed writes of this round went off.
-    RetryWrites(u32),
-    /// Retry from the Unsaved dialog.
-    Retry,
-    /// Shows the Unsaved dialog.
-    ShowUnsaved,
-    QuitAnyway,
-    /// At the question a quit during an export asks.
-    KeepExporting,
-    StopExportAndQuit,
-    CheckCopies {
-        generation: u64,
-        ids: Vec<AssetId>,
-    },
-    Reread {
-        generation: u64,
-        read: Result<Rechecked, String>,
-    },
-    Trashed(TrashResults),
-    Failed(String),
-    Key(KeySpec, Mods),
-    Modifiers(Mods),
-    /// A text field gained or lost the keyboard focus. While one has it, keys are its own.
-    TextFocus(bool),
-    Action(Action),
-    CellPressed(AssetId),
-    CellContextCandidate(AssetId),
-    PhotoContext {
-        asset: AssetId,
-        at: Point,
-    },
-    AlbumPointer(crate::widget::AlbumPointer),
-    AlbumTargetCandidate(AlbumId),
-    CellOpened(AssetId),
-    Scrolled {
-        offset_y: f32,
-        viewport: Size,
-    },
-    /// Scrolls the grid to an offset, as a script or the scrollbar would.
-    ScrollTo(f32),
-    WindowResized(Size),
-    WindowFocused,
-    /// Whether each folder, an open one or a part of one found missing, is there.
-    RootsChecked {
-        generation: u64,
-        folders: Result<Vec<(PathBuf, bool)>, String>,
-        by: RootCheck,
-    },
-    /// The window lost focus, so a drag in progress can no longer be finished in it.
-    WindowUnfocused,
-    Sort(SortChoice),
-    ToggleDirection,
-    Filter(FilterItem),
-    /// Resets the rating, flag, and keyword filters.
-    ClearFilter,
-    Search(String),
-    Keyword(KeywordEdit),
-    /// Checks or unchecks a section in Paste Special.
-    PasteSection(Section),
-    Preset(PresetEdit),
-    ThumbSize(u32),
-    SelectFolder(usize),
-    ToggleSubfolders(usize),
-    RemoveFolder(usize),
-    FolderInput(String),
-    AddFolder,
-    /// Whether the path typed to add is a folder.
-    FolderProbed {
-        path: PathBuf,
-        is_folder: bool,
-    },
-    ToggleSidebar,
-    DismissNotice,
-    /// The notice with this serial has been up for its lifetime.
-    NoticeExpired(u64),
-    ShowScanWarnings,
-    Recognize(Ask),
-    /// Word from the recognizer.
-    Heard(Heard),
-    /// Word from the pass that measures photos for culling.
-    Culled(culler::Heard),
-    /// Word from the recovery journal.
-    Journal(journaler::Heard),
-    /// What can be done with changes an earlier session left.
-    KeptChecked(Vec<(u64, Verdict)>),
-    /// The time of `Effect::TimeLooks` is up.
-    LooksTimed,
-    ShowRecovered,
-    Recovered(recovering::Choice),
-    /// Word from the look for album photos that moved.
-    Relocated(relocator::Heard),
-    /// The button of a burst that picks its suggested frame and rejects the rest.
-    PickSuggested(AssetId),
-    /// Whether the suggested frame for `ticket` can take the pick just asked for.
-    PickChecked {
-        ticket: u64,
-        result: Result<(), String>,
-    },
-    ScrollHelp(f32),
-    ScaleFactor(f32),
-    /// A held key, one `keymap::held` names, came up.
-    KeyReleased(KeySpec),
-    /// A filmstrip cell: open that asset in the viewer.
-    FilmPressed(AssetId),
-    Previewed {
-        session: u64,
-        preview: ThumbImage,
-    },
-    Decoded {
-        session: u64,
-        result: Result<Opened, String>,
-    },
-    Info {
-        session: u64,
-        result: Result<Info, String>,
-    },
-    /// The full-resolution part of a shrunk picture that was asked for.
-    Detailed {
-        session: u64,
-        ask: DetailAsk,
-        /// What the part was decoded with, which must be what the picture was.
-        lens: LensCorrection,
-        result: Result<Arc<Detail>, String>,
-    },
-    /// `source` without its noise.
-    Cleaned {
-        session: u64,
-        source: Arc<Pyramid>,
-        result: Result<Arc<Pyramid>, String>,
-    },
-    Rendered {
-        session: u64,
-        generation: u64,
-        result: Result<Frame, String>,
-    },
-    /// A rendered frame or preview is in the renderer's memory, ready to draw.
-    Presented {
-        session: u64,
-        frame: Box<Frame>,
-    },
-    /// The White Balance an eyedropper click or Auto measured.
-    Sampled {
-        request: u64,
-        session: u64,
-        white_balance: Result<WhiteBalance, String>,
-    },
-    /// A slider moved; the edit shows but is not recorded until release.
-    Slide(Knob, f32),
-    SlideReleased,
-    /// Sets a value and records it, as a stepper or a script does.
-    SetKnob(Knob, f32),
-    /// A stepper: one step down (-1) or up (1).
-    Nudge(Knob, i8),
-    ToggleSection(Section),
-    ResetSection(Section),
-    ResetAll,
-    Expand(Section),
-    Crop(CropEdit),
-    Mask(MaskEdit),
-    Spot(SpotEdit),
-    /// What a search for a part of the picture came to, `None` when it shows none.
-    AreaFound {
-        request: u64,
-        session: u64,
-        of: AreaKind,
-        found: Result<Option<Area>, String>,
-    },
-    AutoWhiteBalance,
-    Auto,
-    AutoAdjusted {
-        session: u64,
-        request: u64,
-        result: Result<AutoAdjustments, String>,
-    },
-    Pick(Picker),
-    HslBand(u8),
-    CurveChannel(Channel),
-    /// A press, move, or release on the curve, in curve coordinates (0 to 1, y up).
-    CurvePressed([f32; 2]),
-    CurveMoved([f32; 2]),
-    CurveReleased,
-    /// Removes the curve point nearest this position, if one is close.
-    CurveRemove([f32; 2]),
-    HistogramChannel(usize),
-    Panel(Panel),
-    ToggleClipping,
-    ToggleSide,
-    Zoom(ZoomTo),
-    Pointer(Pointer),
-    /// The mouse over one side of compare.
-    PanePointer(Pane, Pointer),
-    Before(bool),
-    ExportForm(FormEdit),
-    /// The preset the Export sheet puts over the edits, by name.
-    ExportPreset(Option<String>),
-    /// One file of an export batch finished.
-    Exported {
-        batch: u64,
-        result: Result<PathBuf, String>,
-    },
-    /// An export batch ran out of files or was cancelled.
-    ExportDone {
-        batch: u64,
-        cancelled: bool,
-    },
-    /// The window's outer position, in logical pixels.
-    WindowMoved(Point),
-    /// The window was asked to close. A drag in progress is recorded, and the window
-    /// closes once every change is saved.
-    Closing,
-}
-
-/// A control of the crop tool's panel.
-#[derive(Clone, Debug, PartialEq)]
-pub enum CropEdit {
-    Preset(Preset),
-    Swap,
-    Guides(Guides),
-    /// The angle set at once, as a stepper does.
-    Angle(f32),
-    /// The angle slider moved; the picture shows it as a draft until `AngleReleased`.
-    AngleSlid(f32),
-    AngleReleased,
-    /// A field's text changed; it applies on `Submit`.
-    Type(Field, String),
-    Submit(Field),
-}
-
-/// Work `update` asks the shell to do. `update` never touches the disk or a thread itself.
-#[derive(Clone, Debug)]
-pub enum Effect {
-    Scan {
-        generation: u64,
-        roots: Vec<Root>,
-    },
-    /// Queue `requests` and order the queue by distance from `visible`, dropping waiting
-    /// jobs further than one screen away.
-    Thumbs {
-        requests: Vec<ThumbRequest>,
-        visible: Range<usize>,
-    },
-    CancelThumbs,
-    Write {
-        id: AssetId,
-        asset: Asset,
-        change: Box<SidecarChange>,
-        /// Refuse it if the photo is not this file by then.
-        file: FileStamp,
-        seq: u64,
-        /// The change waited: refuse it if its sidecar was changed since.
-        waited: Option<Box<Kept>>,
-    },
-    WaitForCopies {
-        generation: u64,
-        ids: Vec<AssetId>,
-        after: Duration,
-    },
-    Recheck {
-        generation: u64,
-        entries: Vec<Recheck>,
-    },
-    /// Write what is waiting now instead of after the debounce, as when quitting.
-    FlushWrites,
-    /// Send `Message::RootsChecked` saying which of `folders` are there, after `by`'s delay.
-    CheckRoots {
-        generation: u64,
-        folders: Vec<PathBuf>,
-        by: RootCheck,
-    },
-    /// Send `Message::RetryWrites(round)` after `after`.
-    RetryWrites {
-        round: u32,
-        after: Duration,
-    },
-    /// Tell the recovery journal what is unsaved and what no longer is.
-    Journal(Vec<Note>),
-    /// Send `Message::KeptChecked` for these changes, all to photos of one folder.
-    CheckKept(Vec<Kept>),
-    /// Send `Message::LooksTimed` after this long.
-    TimeLooks(Duration),
-    /// Send `Message::FolderProbed` saying whether this is a folder.
-    ProbeFolder(PathBuf),
-    PickFolder,
-    /// Send `Message::NoticeExpired(serial)` after `after`.
-    ExpireNotice {
-        serial: u64,
-        after: Duration,
-    },
-    /// Write albums and settings, then close the window and end the program.
-    Exit,
-    /// End the program without waiting for anything.
-    ExitNow,
-    Trash(Vec<Doomed>),
-    SaveConfig(Box<Config>),
-    ScrollTo(f32),
-    /// Scroll the help overlay.
-    ScrollHelp(f32),
-    /// Decode a file for the viewer, showing its embedded preview and info meanwhile, then
-    /// the file likely to be opened after it.
-    Open {
-        session: u64,
-        path: PathBuf,
-        next: Option<PathBuf>,
-        lens: LensCorrection,
-    },
-    Render(Box<RenderJob>),
-    /// Take the noise out of `source`, the picture `session` shows.
-    Clean {
-        session: u64,
-        source: Arc<Pyramid>,
-    },
-    /// Decode a part of the upright picture at full resolution for the viewer.
-    Detail {
-        session: u64,
-        path: PathBuf,
-        ask: DetailAsk,
-        lens: LensCorrection,
-    },
-    /// Have the renderer take `frame`'s image into memory, then hand it back to show.
-    Present {
-        session: u64,
-        frame: Box<Frame>,
-    },
-    /// Measure the White Balance that neutralizes `point` (a fraction of the frame) of the
-    /// image under `edits`' geometry, or the whole image's average when `None`.
-    SampleWhite {
-        request: u64,
-        session: u64,
-        source: Arc<Pyramid>,
-        edits: Box<EditParams>,
-        point: Option<[f32; 2]>,
-    },
-    AutoAdjust {
-        session: u64,
-        request: u64,
-        source: Arc<Pyramid>,
-        edits: Box<EditParams>,
-    },
-    /// Look for a part of the picture, for a mask of it.
-    FindArea {
-        request: u64,
-        of: AreaKind,
-        session: u64,
-        source: Arc<Pyramid>,
-        edits: Box<EditParams>,
-    },
-    /// Write `items` one at a time, reporting each, until done or cancelled.
-    Export {
-        batch: u64,
-        items: Vec<ExportItem>,
-        settings: ExportSettings,
-    },
-    CancelExport(u64),
-    /// Show these files in the file manager.
-    Reveal(Vec<PathBuf>),
-    Recognize(Order),
-    Cull(culler::Order),
-    Relocate(relocator::Order),
-    /// Send `Message::PickChecked` saying whether `asset` can take a pick.
-    CheckPick {
-        sources: Vec<crema_library::BurstSource>,
-        ticket: u64,
-        asset: Asset,
-        file: FileStamp,
-    },
-    /// Put the keyboard focus in the text field with this id.
-    Focus(&'static str),
-    Unfocus,
 }
 
 pub struct App {
@@ -1153,48 +718,7 @@ impl App {
             Message::StopExportAndQuit => self.stop_export_and_quit(),
             Message::CheckCopies { generation, ids } => self.check_copies(generation, ids),
             Message::Reread { generation, read } => self.rechecked(generation, read),
-            Message::Trashed(results) => {
-                let quit_after = self.trashing.take().is_some_and(|trash| trash.quit_after);
-                let mut gone = Vec::new();
-                let mut failures = Vec::new();
-                let mut stayed = BTreeSet::new();
-                for (id, result) in results {
-                    match result {
-                        Ok(()) => gone.push(id),
-                        Err(failure) => {
-                            stayed.insert(id);
-                            failures.push(failure);
-                        }
-                    }
-                }
-                self.saves.forget(&gone);
-                self.forget_changes(&gone);
-                self.forget_recovered(&gone);
-                self.drop_photos(&gone);
-                if let Some(first) = failures.first() {
-                    let words = match failures.len() {
-                        1 => format!("Not moved to the Trash: {}", first.reason),
-                        n => format!(
-                            "{} items not moved to the Trash: {}",
-                            thousands(n),
-                            first.reason
-                        ),
-                    };
-                    self.tell(Severity::Error, words);
-                }
-                let mut effects = match self.source.clone() {
-                    Some(source) if failures.iter().any(|f| f.rescan) => self.open_source(source),
-                    _ => self.requery(),
-                };
-                effects.extend(self.recheck_photos(stayed));
-                effects.extend(self.look_for_moves());
-                // Leaving the viewer of a trashed picture keeps its history.
-                self.histories.forget(&gone);
-                if quit_after && failures.is_empty() {
-                    effects.extend(self.request_quit());
-                }
-                effects
-            }
+            Message::Trashed(results) => self.trashed(results),
             Message::Failed(reason) => {
                 self.tell(Severity::Error, reason);
                 Vec::new()
@@ -1494,12 +1018,12 @@ impl App {
     }
 
     /// The viewer sessions on screen, whose decodes and renders are still wanted.
-    pub fn live_sessions(&self) -> Vec<u64> {
-        match &self.route {
-            Route::Grid | Route::People(_) | Route::Cull => Vec::new(),
-            Route::Viewer(viewer) => vec![viewer.session],
-            Route::Compare(compare) => vec![compare.left.session, compare.right.session],
-        }
+    pub fn live_sessions(&self) -> impl Iterator<Item = u64> {
+        self.sessions().map(|viewer| viewer.session)
+    }
+
+    pub fn render_failure(&self) -> Option<&str> {
+        self.sessions().find_map(Viewer::render_failure)
     }
 
     /// Whatever the viewer or compare shows is decoded and on screen at full quality.
@@ -1577,46 +1101,6 @@ impl App {
         }
     }
 
-    fn set_subfolders(&mut self, index: usize, subfolders: bool) -> Vec<Effect> {
-        let Some(root) = self.config.roots.get_mut(index) else {
-            return Vec::new();
-        };
-        if root.subfolders == subfolders {
-            return Vec::new();
-        }
-        root.subfolders = subfolders;
-        let mut effects = vec![self.save()];
-        if let Some(source) = self.source.clone() {
-            effects.extend(self.open_source(source));
-        }
-        effects
-    }
-
-    fn remove_folder(&mut self, index: usize) -> Vec<Effect> {
-        if index >= self.config.roots.len() {
-            return Vec::new();
-        }
-        self.config.roots.remove(index);
-        let mut effects = Vec::new();
-        if let Some(ActiveSource::Folder(path)) = &self.source {
-            if !self.config.roots.iter().any(|r| &r.path == path) {
-                self.config.last_folder = None;
-                if self.config.roots.is_empty() {
-                    self.source = None;
-                    self.config.organization.last_source = None;
-                    effects.extend(self.close_folder());
-                } else {
-                    effects.extend(self.open_folder(0));
-                }
-            }
-        } else if let Some(source) = self.source.clone() {
-            effects.extend(self.open_source(source));
-        }
-        effects.push(self.save());
-        effects.extend(self.look());
-        effects
-    }
-
     /// The grid's size in this window, until its scrollable reports the one it has.
     fn expected_grid_size(&self) -> Size {
         Size::new(
@@ -1633,83 +1117,6 @@ impl App {
 
     fn save(&self) -> Effect {
         Effect::SaveConfig(Box::new(self.config.clone()))
-    }
-
-    pub(crate) fn folder_index(&self) -> Option<usize> {
-        match &self.source {
-            Some(ActiveSource::Folder(path)) => {
-                self.config.roots.iter().position(|r| &r.path == path)
-            }
-            _ => None,
-        }
-    }
-
-    fn open_folder(&mut self, index: usize) -> Vec<Effect> {
-        self.open_source(ActiveSource::Folder(self.config.roots[index].path.clone()))
-    }
-
-    fn open_source(&mut self, source: ActiveSource) -> Vec<Effect> {
-        if let ActiveSource::Album(id) = source
-            && self.config.organization.album(id).is_none()
-        {
-            return Vec::new();
-        }
-        let mut effects = self.close_folder();
-        self.recognition.who = None;
-        if let ActiveSource::Folder(path) = &source {
-            self.config.last_folder = Some(path.clone());
-        }
-        if !self.config.organization.protected() {
-            self.config.organization.last_source = Some(source.clone());
-        }
-        let roots = self.config.organization.roots(&source, &self.config.roots);
-        self.source = Some(source);
-        self.scan.active = true;
-        effects.push(Effect::Scan {
-            generation: self.scan.generation,
-            roots,
-        });
-        effects.extend(self.check_roots(RootCheck::Timer));
-        effects.extend(self.look_for_moves());
-        effects
-    }
-
-    /// Adds the folder at `path` to the sidebar unless it is there, and opens it.
-    fn add_folder(&mut self, path: PathBuf) -> Vec<Effect> {
-        self.folder_input.clear();
-        let index = match self.config.roots.iter().position(|r| r.path == path) {
-            Some(index) => index,
-            None => {
-                self.config.roots.push(Root {
-                    path,
-                    subfolders: true,
-                });
-                self.config.roots.len() - 1
-            }
-        };
-        let mut effects = self.open_folder(index);
-        effects.push(self.save());
-        effects
-    }
-
-    fn close_folder(&mut self) -> Vec<Effect> {
-        self.album_drag = None;
-        self.album_pointer = None;
-        let mut effects = self.close_viewer();
-        effects.extend(self.running_batch().map(Effect::CancelExport));
-        self.scan.close();
-        self.scan_warnings.clear();
-        self.warned.clear();
-        self.unknown_metadata.clear();
-        self.saves.close_source();
-        self.library = Library::default();
-        self.relocation.close_source();
-        self.thumbs.clear();
-        self.selection.clear();
-        self.dialog = None;
-        self.scroll_y = 0.0;
-        effects.extend([Effect::CancelThumbs, Effect::ScrollTo(0.0)]);
-        effects
     }
 
     fn query_changed(&mut self) -> Vec<Effect> {
@@ -1852,236 +1259,6 @@ impl App {
         let mut effects = self.reopen(&heirs);
         effects.extend(self.measure_heirs(&heirs));
         effects
-    }
-
-    fn act(&mut self, action: Action) -> Vec<Effect> {
-        if action == Action::Cancel {
-            self.album_drag = None;
-            self.album_pointer = None;
-        }
-        if !matches!(
-            action,
-            Action::Confirm | Action::Cancel | Action::ChooseAlbum
-        ) {
-            self.dismiss_photo_context();
-        }
-        match action {
-            Action::Rate(stars) => match Rating::new(stars) {
-                Some(rating) => self.tag(SidecarChange {
-                    rating: Some(rating),
-                    ..SidecarChange::default()
-                }),
-                None => Vec::new(),
-            },
-            Action::SetFlag(flag) => self.tag(SidecarChange {
-                flag: Some(flag),
-                ..SidecarChange::default()
-            }),
-            Action::Move(step) => self.step(step, false),
-            Action::Extend(step) => self.step(step, true),
-            Action::SelectAll => {
-                self.selection.select_all(self.library.shown());
-                Vec::new()
-            }
-            Action::DeselectAll => {
-                self.selection.clear();
-                Vec::new()
-            }
-            Action::ChooseAlbum => self.choose_album(),
-            Action::FocusSearch => vec![Effect::Focus(crate::view::SEARCH)],
-            Action::NextFilter => {
-                let next = FilterItem::next_quick(&self.config.last_query);
-                (self.config.last_query.rating, self.config.last_query.flag) = next.criteria();
-                self.tell(Severity::Info, format!("Filter: {next}"));
-                self.query_changed()
-            }
-            Action::Open => match self.selection.focus() {
-                Some(id) => self.open_viewer(id),
-                None => Vec::new(),
-            },
-            Action::Close => {
-                if let Some(effects) = self.back_to_everyone() {
-                    return effects;
-                }
-                if self.bursts_page() {
-                    return self.close_bursts();
-                }
-                if self.culling.from_bursts && self.viewer().is_some() {
-                    let mut effects = self.release_viewer();
-                    effects.extend(self.return_to_bursts());
-                    return effects;
-                }
-                let mut effects = self.close_viewer();
-                effects.extend(self.reveal_focus());
-                effects.extend(self.refresh_thumbs());
-                effects
-            }
-            Action::ShowBursts => self.show_bursts(),
-            Action::NextBurst => self.burst_jump(1),
-            Action::PreviousBurst => self.burst_jump(-1),
-            Action::AcceptSuggestion => self.accept_suggestion(),
-            Action::Trash => {
-                let ids = self.targets();
-                if !ids.is_empty() {
-                    self.dialog = Some(Dialog::Trash(ids));
-                }
-                Vec::new()
-            }
-            Action::Confirm => match self.dialog.take() {
-                Some(Dialog::Trash(ids)) => self.begin_trash(ids),
-                Some(Dialog::Export(sheet)) => self.confirm_export(sheet),
-                Some(Dialog::Keywords(sheet)) => self.close_keyword_sheet(*sheet, true),
-                Some(Dialog::PasteSpecial(sheet)) => self.confirm_paste_special(*sheet),
-                Some(Dialog::Presets(sheet)) => self.confirm_presets(*sheet),
-                Some(Dialog::Unsaved) => self.retry_now(),
-                Some(Dialog::SettingsUnsaved) => self.exit(),
-                Some(Dialog::Album(sheet)) => self.confirm_album(*sheet),
-                Some(Dialog::FolderSettings { root, subfolders }) => self
-                    .config
-                    .roots
-                    .iter()
-                    .position(|r| r.path == root)
-                    .map_or_else(Vec::new, |index| self.set_subfolders(index, subfolders)),
-                Some(Dialog::DeleteAlbum(id)) => self.delete_album(id),
-                Some(Dialog::PhotoContext { .. }) => self.act(Action::Open),
-                Some(Dialog::AddToAlbum { query }) => {
-                    let matches = self.matching_manual_albums(&query);
-                    let id = (matches.len() == 1).then(|| matches[0].id);
-                    self.dialog = Some(Dialog::AddToAlbum { query });
-                    id.map_or_else(Vec::new, |id| self.add_to_album(id))
-                }
-                Some(Dialog::Recovered) => {
-                    self.dialog = Some(Dialog::Recovered);
-                    Vec::new()
-                }
-                Some(Dialog::Help | Dialog::Settings | Dialog::ScanWarnings) | None => Vec::new(),
-            },
-            Action::Cancel => match self.dialog.take() {
-                Some(Dialog::Export(sheet)) => self.cancel_export(sheet),
-                Some(Dialog::Keywords(sheet)) => self.close_keyword_sheet(*sheet, false),
-                Some(Dialog::Presets(sheet)) => self.cancel_presets(*sheet),
-                Some(Dialog::Unsaved | Dialog::SettingsUnsaved) => self.stay(),
-                Some(
-                    Dialog::Trash(_)
-                    | Dialog::PasteSpecial(_)
-                    | Dialog::Help
-                    | Dialog::Settings
-                    | Dialog::ScanWarnings
-                    | Dialog::Recovered
-                    | Dialog::Album(_)
-                    | Dialog::FolderSettings { .. }
-                    | Dialog::AddToAlbum { .. }
-                    | Dialog::PhotoContext { .. }
-                    | Dialog::DeleteAlbum(_),
-                ) => Vec::new(),
-                None if self.quit_card() => self.stay(),
-                None => Vec::new(),
-            },
-            Action::Export => self.open_export(),
-            Action::FocusKeywords => self.focus_keywords(),
-            Action::EditKeywords => self.open_keyword_sheet(),
-            Action::CopyKeywords => {
-                self.copy_keywords();
-                Vec::new()
-            }
-            Action::PasteKeywords => self.paste_keywords(),
-            Action::Quit => self.handle(Message::Closing),
-            Action::QuitAnyway => self.quit_anyway(),
-            Action::Help => {
-                match self.dialog {
-                    None => self.dialog = Some(Dialog::Help),
-                    Some(Dialog::Help) => self.dialog = None,
-                    Some(_) => {}
-                }
-                Vec::new()
-            }
-            Action::Larger => {
-                self.set_thumb_size(self.config.thumbnail_size.saturating_add(grid::THUMB_STEP))
-            }
-            Action::Smaller => {
-                self.set_thumb_size(self.config.thumbnail_size.saturating_sub(grid::THUMB_STEP))
-            }
-            Action::Auto => self.update_viewer(Message::Auto),
-            Action::Undo => self.undo(),
-            Action::UndoChange => self.undo_change(),
-            Action::Redo => self.redo(),
-            Action::CopyEdits => {
-                self.copy_edits();
-                Vec::new()
-            }
-            Action::PasteEdits => self.paste_edits(),
-            Action::PasteSpecial => self.open_paste_special(),
-            Action::Presets => self.open_presets(),
-            Action::PasteRecent => self.paste_recent(),
-            Action::ShowOriginal => self.update_viewer(Message::Before(true)),
-            Action::Zoom(to) if self.compare().is_some() => self.compare_zoom(to),
-            Action::Zoom(to) => self.update_viewer(Message::Zoom(to)),
-            Action::ToggleCompare => self.toggle_compare(),
-            Action::LeaveCompare => self.toggle_compare(),
-            Action::ToggleSidebar => self.update(Message::ToggleSidebar),
-            Action::ToggleSide => self.update_viewer(Message::ToggleSide),
-            Action::ClearFilter => self.clear_filter(),
-            Action::NextSort => {
-                let next = match self.config.last_query.sort {
-                    SortKey::Name => SortKey::Captured,
-                    SortKey::Captured => SortKey::Modified,
-                    SortKey::Modified => SortKey::Name,
-                };
-                self.update(Message::Sort(SortChoice(next)))
-            }
-            Action::ReverseSort => self.update(Message::ToggleDirection),
-            Action::SwapCompare => self.swap_compare(),
-            Action::SelectLeft => self.select_left(),
-            Action::SyncPan => self.toggle_sync(),
-            Action::SwitchPane => self.switch_pane(),
-            Action::ToggleClipping => self.update_viewer(Message::ToggleClipping),
-            Action::OpenCrop => self.start_crop(),
-            Action::FinishCrop => self.finish_crop(),
-            Action::OpenMasks => self.update_mask(MaskEdit::Panel(true)),
-            Action::CloseMasks => self.update_mask(MaskEdit::Panel(false)),
-            Action::DeleteMask => match self.viewer().and_then(Viewer::selected_mask) {
-                Some((index, _)) => self.update_mask(MaskEdit::Remove(index)),
-                None => Vec::new(),
-            },
-            Action::ShowMask => match self.viewer() {
-                Some(viewer) => self.update_mask(MaskEdit::Show(!viewer.show_mask)),
-                None => Vec::new(),
-            },
-            Action::ToggleEraser | Action::ResizeBrush { .. } => match self.viewer() {
-                Some(viewer) => {
-                    let tip = match action {
-                        Action::ResizeBrush { larger } => viewer.tip.resized(larger),
-                        _ => Tip {
-                            erase: !viewer.tip.erase,
-                            ..viewer.tip
-                        },
-                    };
-                    self.update_mask(MaskEdit::Tip(tip))
-                }
-                None => Vec::new(),
-            },
-            Action::OpenSpots => self.update_spot(SpotEdit::Panel(true)),
-            Action::CloseSpots => self.update_spot(SpotEdit::Panel(false)),
-            Action::DeleteSpot => match self.viewer().and_then(Viewer::selected_spot) {
-                Some((index, _)) => self.update_spot(SpotEdit::Remove(index)),
-                None => Vec::new(),
-            },
-            Action::ShowSpots => match self.viewer() {
-                Some(viewer) => self.update_spot(SpotEdit::Circles(!viewer.spot_tip.circles)),
-                None => Vec::new(),
-            },
-            Action::ResizeSpot { larger } => self.step_spot_size(larger),
-            Action::CancelCrop => self.cancel_crop(),
-            Action::Rotate { clockwise } => self.rotate(clockwise),
-            Action::SwapAspect => self.update_viewer(Message::Crop(CropEdit::Swap)),
-            Action::ToggleInfo => {
-                let panel = match self.viewer().map(|v| v.panel) {
-                    Some(Panel::Info) => Panel::Edit,
-                    _ => Panel::Info,
-                };
-                self.update_viewer(Message::Panel(panel))
-            }
-        }
     }
 
     /// Applies a rating or flag to every selected asset, or in compare to the focused

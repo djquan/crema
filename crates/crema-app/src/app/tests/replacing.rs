@@ -282,11 +282,11 @@ fn both_sides_of_compare_open_anew() {
     h.load();
     h.render_all();
     assert!(h.app.settled());
-    let before: Vec<u64> = h.app.sessions().iter().map(|v| v.session).collect();
+    let before: Vec<u64> = h.app.sessions().map(|v| v.session).collect();
     grow(&h, JPEG);
     grow(&h, DNG);
     h.send(Message::WindowFocused);
-    let after: Vec<u64> = h.app.sessions().iter().map(|v| v.session).collect();
+    let after: Vec<u64> = h.app.sessions().map(|v| v.session).collect();
     assert_eq!(after.len(), 2);
     assert!(
         after.iter().all(|s| !before.contains(s)),

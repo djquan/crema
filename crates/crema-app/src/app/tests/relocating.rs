@@ -2163,7 +2163,7 @@ fn a_photo_that_is_compared_with_its_copy_may_go() {
     assert!(h.app.compare().is_some());
     fs::remove_file(photo).unwrap();
     come_back(&mut h, &mut keys);
-    let open = h.app.sessions();
+    let open: Vec<_> = h.app.sessions().collect();
     assert!(open.iter().any(|viewer| viewer.path == copy));
     for viewer in open {
         assert!(h.app.library.asset(viewer.asset).is_some());

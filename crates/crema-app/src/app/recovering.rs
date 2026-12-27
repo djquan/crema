@@ -573,7 +573,6 @@ impl App {
     /// would be lost to it.
     fn held_photos(&self) -> BTreeSet<PathBuf> {
         self.sessions()
-            .into_iter()
             .filter(|viewer| viewer.drag().is_some() || viewer.crop.is_some())
             .filter_map(|viewer| self.library.asset(viewer.asset))
             .map(|asset| asset.primary().path().to_path_buf())

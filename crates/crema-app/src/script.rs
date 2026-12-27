@@ -806,7 +806,12 @@ impl Script {
             Step::WaitScan => app.scan_done(),
             Step::WaitThumbs => app.scan_done() && app.visible_thumbs_settled(),
             Step::WaitWrites => app.writes_pending() == 0,
-            Step::WaitRender | Step::WaitAuto => app.settled(),
+            Step::WaitRender | Step::WaitAuto => {
+                if let Some(reason) = app.render_failure() {
+                    return vec![Op::Fail(reason.to_owned())];
+                }
+                app.settled()
+            }
             Step::WaitExport => app
                 .export_sheet()
                 .is_some_and(|s| matches!(s.phase, Phase::Finished { .. })),
@@ -1026,6 +1031,9 @@ impl Script {
             log.released = Some(now);
             return vec![Op::Dispatch(Message::SlideReleased)];
         };
+        if let Some(reason) = viewer.render_failure() {
+            return vec![Op::Fail(reason.to_owned())];
+        }
         if !viewer.settled() {
             return if now - released > TIMEOUT {
                 vec![Op::Fail("drag: the final render never arrived".into())]
@@ -1231,6 +1239,9 @@ fn stage_drag(
         log.released = Some(now);
         return (vec![Op::Dispatch(message(Pointer::Released))], false);
     };
+    if let Some(reason) = app.render_failure() {
+        return (vec![Op::Fail(reason.to_owned())], true);
+    }
     if !app.settled() {
         if now - released > TIMEOUT {
             return (

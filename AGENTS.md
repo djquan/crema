@@ -61,10 +61,10 @@ If you do not have the original captures, run `scripts/ci-smoke.sh --workspace`.
 | To change | Look in |
 | --- | --- |
 | Keys and the help overlay | `crates/crema-app/src/keymap.rs` |
-| App behavior and state | `crates/crema-app/src/app.rs`, `app/*.rs` |
+| App behavior and state | `crates/crema-app/src/app.rs`, `app/messages.rs`, `app/actions.rs` |
 | Folder scans and metadata refresh | `crates/crema-library/src/scan.rs`, `crates/crema-app/src/app/scanning.rs`, `library.rs`, `disk.rs` |
 | Pending edits and recovery | `crates/crema-app/src/app/saving.rs`, `app/recovering.rs`, `writer.rs`, `crates/crema-library/src/journal.rs` |
-| Crop and preview rendering | `crates/crema-app/src/app/cropping.rs`, `app/viewing.rs`, `workers.rs` |
+| Crop and preview rendering | `crates/crema-app/src/app/cropping.rs`, `app/viewing.rs`, `viewer/viewport.rs`, `viewer/rendering.rs`, `workers.rs` |
 | Screens | `crates/crema-app/src/view.rs`, `view/*.rs` |
 | Background work | `crates/crema-app/src/workers.rs`, `mailbox.rs`, `writer.rs` |
 | Folders, albums, and saved rules | `crates/crema-library/src/organization.rs`, `crates/crema-app/src/app/organization.rs`, `crates/crema-app/src/view/organization.rs` |

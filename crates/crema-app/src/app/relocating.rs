@@ -346,7 +346,7 @@ impl App {
                 .collect();
             // More than one is on screen if the photo was copied before the original went. The
             // one that is open stays, then one that is there alone, then the one selected.
-            let open = |id| self.sessions().iter().any(|viewer| viewer.asset == id);
+            let open = |id| self.sessions().any(|viewer| viewer.asset == id);
             let on_screen = |id| self.library.asset(id).is_some();
             let alone = on_screen(there) && !came.iter().any(|&(old, _)| on_screen(old));
             let of_note = |id| (open(id), self.selection.contains(id), on_screen(id));
@@ -365,7 +365,7 @@ impl App {
             // for a sidecar that the pair does not use.
             let beside = arrival.asset.files().filter(|f| f.path() != at);
             let beside: Vec<AssetId> = beside.map(|f| self.identities.of(f.path())).collect();
-            if self.sessions().iter().any(|v| beside.contains(&v.asset)) {
+            if self.sessions().any(|v| beside.contains(&v.asset)) {
                 let mut in_hand = self.end_drag();
                 in_hand.extend(self.finish_crop());
                 in_hand.retain(
@@ -495,7 +495,7 @@ impl App {
             let to = self.file_now(&File::new(path.clone())?, asset, origins)?;
             Some((path.clone(), to.path().to_path_buf()))
         };
-        let sessions = self.sessions().into_iter();
+        let sessions = self.sessions();
         let moved: Vec<_> = sessions
             .filter(|viewer| viewer.asset == id)
             .filter_map(|viewer| now(&viewer.path))

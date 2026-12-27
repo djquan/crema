@@ -1,11 +1,12 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
 use crema_core::{Asset, AssetId};
 use crema_io::FileStamp;
 
 use super::pasting::pictures;
-use super::{App, Effect, Message, Severity};
+use super::{App, Effect, Message, Severity, thousands};
+use crate::disk::TrashResults;
 
 /// A photo on its way to the Trash.
 #[derive(Clone, Debug)]
@@ -61,6 +62,49 @@ impl App {
             quit_after: false,
         });
         effects.push(Effect::FlushWrites);
+        effects
+    }
+
+    pub(super) fn trashed(&mut self, results: TrashResults) -> Vec<Effect> {
+        let quit_after = self.trashing.take().is_some_and(|trash| trash.quit_after);
+        let mut gone = Vec::new();
+        let mut failures = Vec::new();
+        let mut stayed = BTreeSet::new();
+        for (id, result) in results {
+            match result {
+                Ok(()) => gone.push(id),
+                Err(failure) => {
+                    stayed.insert(id);
+                    failures.push(failure);
+                }
+            }
+        }
+        self.saves.forget(&gone);
+        self.forget_changes(&gone);
+        self.forget_recovered(&gone);
+        self.drop_photos(&gone);
+        if let Some(first) = failures.first() {
+            let words = match failures.len() {
+                1 => format!("Not moved to the Trash: {}", first.reason),
+                n => format!(
+                    "{} items not moved to the Trash: {}",
+                    thousands(n),
+                    first.reason
+                ),
+            };
+            self.tell(Severity::Error, words);
+        }
+        let mut effects = match self.source.clone() {
+            Some(source) if failures.iter().any(|f| f.rescan) => self.open_source(source),
+            _ => self.requery(),
+        };
+        effects.extend(self.recheck_photos(stayed));
+        effects.extend(self.look_for_moves());
+        // Leaving the viewer of a trashed picture keeps its history.
+        self.histories.forget(&gone);
+        if quit_after && failures.is_empty() {
+            effects.extend(self.request_quit());
+        }
         effects
     }
 

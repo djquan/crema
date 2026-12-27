@@ -116,6 +116,7 @@ pub(crate) fn thumb_messages(
 pub struct Shell {
     app: App,
     pool: PriorityPool<ThumbJob>,
+    watched: Vec<u64>,
     decoder: Decoder,
     renderer: Renderer,
     cleaner: Cleaner,
@@ -235,6 +236,7 @@ impl Shell {
         let mut shell = Shell {
             app,
             pool,
+            watched: Vec::new(),
             decoder,
             renderer,
             cleaner,
@@ -373,11 +375,14 @@ impl Shell {
         let effects = self.app.update(message);
         self.wanted_scan
             .store(self.app.scan.generation, Ordering::Relaxed);
-        let live = self.app.live_sessions();
-        self.decoder.watch(&live);
-        self.renderer.watch(&live);
-        self.cleaner.watch(&live);
-        self.finder.watch(&live);
+        if self.app.live_sessions().ne(self.watched.iter().copied()) {
+            self.watched.clear();
+            self.watched.extend(self.app.live_sessions());
+            self.decoder.watch(&self.watched);
+            self.renderer.watch(&self.watched);
+            self.cleaner.watch(&self.watched);
+            self.finder.watch(&self.watched);
+        }
         Task::batch(effects.into_iter().map(|e| self.run(e)))
     }
 

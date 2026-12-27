@@ -340,7 +340,7 @@ impl App {
         notes.retain(|note| !superseded.contains(&note.path));
         let old: Vec<AssetId> = taken.iter().map(|&(id, _)| id).collect();
         let mut effects = Vec::new();
-        if self.sessions().iter().any(|v| old.contains(&v.asset)) {
+        if self.sessions().any(|v| old.contains(&v.asset)) {
             effects.extend(self.end_drag());
             effects.extend(self.finish_crop());
         }

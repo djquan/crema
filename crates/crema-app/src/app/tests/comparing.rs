@@ -78,7 +78,7 @@ fn compare_pins_the_focus_left_and_shows_the_other_right() {
     );
     let c = h.compare();
     assert_eq!(
-        h.app.live_sessions(),
+        h.app.live_sessions().collect::<Vec<_>>(),
         [c.left.session, c.right.session],
         "both sides' work is wanted"
     );
@@ -132,7 +132,7 @@ fn escape_from_compare_entered_in_the_grid_goes_back_to_the_grid() {
     assert!(h.app.compare().is_none() && h.app.viewer().is_none());
     assert_eq!(h.app.scope(), Scope::Grid);
     assert!(
-        h.app.live_sessions().is_empty(),
+        h.app.live_sessions().next().is_none(),
         "the workers let both sides go"
     );
     assert_eq!(h.app.pinned(), None);
@@ -324,7 +324,7 @@ fn the_right_side_follows_navigation_and_only_two_pyramids_stay() {
     h.key("Right");
     assert_eq!(h.sides(), (JPEG.to_string(), OTHER.to_string()));
     assert_eq!(h.compare().left.session, left, "the pinned side stays");
-    assert!(!h.app.live_sessions().contains(&old_session));
+    assert!(h.app.live_sessions().all(|id| id != old_session));
     let frame = stale.run();
     drop(stale);
     h.send(Message::Rendered {
@@ -527,4 +527,26 @@ fn trash_and_copy_edits_act_on_the_focused_side() {
     h.flush_writes();
     let moved: Vec<AssetId> = h.trash[0].iter().map(|photo| photo.id).collect();
     assert_eq!(moved, [h.id("a.jpg")]);
+}
+
+#[test]
+fn waiting_for_compare_names_the_broken_picture_even_when_the_other_side_renders() {
+    use crate::script::{Op, Script, Step};
+    use std::time::Instant;
+
+    let mut h = Harness::generated(&["a.jpg", "b.jpg"]);
+    fs::write(h.path("b.jpg"), b"damaged").unwrap();
+    h.click(0, Mods::NONE);
+    h.click(1, Mods::COMMAND);
+    h.key("k");
+    h.load();
+    h.render_all();
+    assert!(h.compare().right.frame.is_some());
+    for step in [Step::WaitRender, Step::WaitAuto] {
+        let mut script = Script::new(vec![step], PathBuf::new());
+        let ops = script.tick(&h.app, Instant::now(), Duration::ZERO);
+        assert!(matches!(&ops[..], [Op::Fail(reason)] if reason.contains("b.jpg")));
+    }
+    h.key("Escape");
+    assert!(h.app.render_failure().is_none());
 }

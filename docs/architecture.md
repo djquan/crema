@@ -27,13 +27,13 @@ The diagram shows the main dependencies. The app and CLI also use lower-level cr
 
 ## Why the app is a reducer
 
-`App::update` takes a `Message` and returns a list of `Effect`s. It never touches disk or starts a thread. The `Shell` in `shell.rs` runs those effects and turns their results back into messages.
+`App::update` takes a `Message` and returns a list of `Effect`s. It never touches disk or starts a thread. [`app/messages.rs`](../crates/crema-app/src/app/messages.rs) defines both types. The `Shell` in `shell.rs` runs those effects and turns their results back into messages. Keyboard shortcuts, buttons and menu items share [action handlers](../crates/crema-app/src/app/actions.rs).
 
 [Reducer tests](../crates/crema-app/src/app/tests.rs) drive the application without a window and run effects on temporary copies. [Scripted window checks](testing.md#drive-the-app-from-a-script) also exercise rendering. Pointer dispatch needs [separate checks](testing.md#check-organization-and-native-dragging) because script steps can send messages directly.
 
 ## Folder scans and metadata refresh
 
-[`app/scanning.rs`](../crates/crema-app/src/app/scanning.rs) owns the scan generation, folder timer, and outstanding rereads. Closing a source advances its generation. The shell stops sending obsolete batches, and the reducer rejects any late replies from the previous generation.
+[`app/sources.rs`](../crates/crema-app/src/app/sources.rs) opens and closes folders and albums. [`app/scanning.rs`](../crates/crema-app/src/app/scanning.rs) owns the scan generation, folder timer, and outstanding rereads. Closing a source advances its generation. The shell stops sending obsolete batches, and the reducer rejects any late replies from the previous generation.
 
 The scanner sends each `Scanned` photo with the file and sidecar stamps sampled during the read. [`Library`](../crates/crema-app/src/library.rs) keeps those stamps with the photo and tracks two kinds of change.
 
@@ -107,6 +107,8 @@ Each kind of work has its own policy, because each has a different idea of what 
 | Subject for a mask | The mask worker loads the model for one photo and runs it on up to eight threads. Inference needs about 2 GB | `shell.rs`, `disk.rs`, `crema-vision/src/subject.rs`, `crema-pipeline/src/area.rs` |
 | Auto adjustment | Background analysis uses bounded image statistics and trial renders. Results apply only to the matching viewer session and request | `shell.rs`, `disk.rs`, `crema-pipeline/src/auto.rs` |
 | Export | Up to three encoders stage files. Before publication Crema verifies the length and BLAKE3 digest of each staged file. Destinations are tried in item order without replacing existing files | `crema-library/src/export.rs`, `crema-io/src/export_temp.rs` |
+
+[`viewer/viewport.rs`](../crates/crema-app/src/viewer/viewport.rs) calculates the visible region and selects the pyramid level for a frame. [`viewer/rendering.rs`](../crates/crema-app/src/viewer/rendering.rs) tracks each request until its frame reaches the screen or it fails. A late failure cannot replace a newer notice. A current failure leaves the previous frame visible and gives the script the filename and reason. A new request clears that failure. A detail that returns after zooming out causes no redraw.
 
 [Crop sessions](../crates/crema-app/src/app/cropping.rs) keep temporary geometry outside edit history. A drag uses the coordinate mapping captured at press time. Moving the crop rectangle updates its overlay. Straightening requests draft renders while moving and a full render on release. Finishing a changed crop records one undo step. Canceling discards the session.
 

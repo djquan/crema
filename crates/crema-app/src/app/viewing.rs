@@ -140,8 +140,10 @@ impl App {
                 if viewer.lens.applied != Some(lens) {
                     return Vec::new();
                 }
-                if let Err(reason) = viewer.detailed(ask, result) {
-                    self.tell(Severity::Error, reason);
+                match viewer.detailed(ask, result) {
+                    Ok(false) => return Vec::new(),
+                    Ok(true) => {}
+                    Err(reason) => self.tell(Severity::Error, reason),
                 }
                 self.render(Quality::Full)
             }
@@ -183,8 +185,11 @@ impl App {
                     Ok(frame) if viewer.renders.newer(generation) => self.offer(session, frame),
                     Ok(_) => Vec::new(),
                     Err(reason) => {
-                        viewer.renders.finished(generation);
-                        self.tell(Severity::Error, reason);
+                        let reason = format!("{}: {reason}", viewer.path.display());
+                        if let Some(why) = viewer.renders.failed(generation, reason) {
+                            let message = why.to_owned();
+                            self.tell(Severity::Error, message);
+                        }
                         Vec::new()
                     }
                 }
@@ -411,26 +416,28 @@ impl App {
     }
 
     /// The viewer, or both sides of compare.
-    pub(super) fn sessions(&self) -> Vec<&Viewer> {
+    pub(super) fn sessions(&self) -> impl Iterator<Item = &Viewer> {
         match &self.route {
-            Route::Viewer(viewer) => vec![viewer.as_ref()],
-            Route::Compare(compare) => vec![&compare.left, &compare.right],
-            Route::Grid | Route::People(_) | Route::Cull => Vec::new(),
+            Route::Viewer(viewer) => [Some(viewer.as_ref()), None],
+            Route::Compare(compare) => [Some(&compare.left), Some(&compare.right)],
+            Route::Grid | Route::People(_) | Route::Cull => [None, None],
         }
+        .into_iter()
+        .flatten()
     }
 
-    pub(super) fn sessions_mut(&mut self) -> Vec<&mut Viewer> {
+    pub(super) fn sessions_mut(&mut self) -> impl Iterator<Item = &mut Viewer> {
         match &mut self.route {
-            Route::Viewer(viewer) => vec![viewer.as_mut()],
-            Route::Compare(compare) => vec![&mut compare.left, &mut compare.right],
-            Route::Grid | Route::People(_) | Route::Cull => Vec::new(),
+            Route::Viewer(viewer) => [Some(viewer.as_mut()), None],
+            Route::Compare(compare) => [Some(&mut compare.left), Some(&mut compare.right)],
+            Route::Grid | Route::People(_) | Route::Cull => [None, None],
         }
+        .into_iter()
+        .flatten()
     }
 
     fn session_mut(&mut self, session: u64) -> Option<&mut Viewer> {
-        self.sessions_mut()
-            .into_iter()
-            .find(|v| v.session == session)
+        self.sessions_mut().find(|v| v.session == session)
     }
 
     /// Why the picture in `viewer` cannot be edited, or `None` when it can.
@@ -520,7 +527,8 @@ impl App {
 
     /// Opens the second picture of each pair wherever the first one is on screen.
     pub(super) fn reopen(&mut self, heirs: &[(AssetId, AssetId)]) -> Vec<Effect> {
-        let stale: Vec<(u64, AssetId, Side)> = (self.sessions().iter())
+        let stale: Vec<(u64, AssetId, Side)> = self
+            .sessions()
             .filter_map(|viewer| {
                 let &(_, new) = heirs.iter().find(|(old, _)| *old == viewer.asset)?;
                 Some((viewer.session, new, viewer.side))
@@ -576,8 +584,9 @@ impl App {
             // The JPEG of a pair shows none of the edits.
             let wanted =
                 viewer.side != Side::Jpeg && wanted_noise(viewer.history().current()).is_some();
-            match (&viewer.cleaned, viewer.pyramid().cloned()) {
+            match (&viewer.cleaned, viewer.pyramid()) {
                 (Cleaned::Missing, Some(source)) if wanted => {
+                    let source = Arc::clone(source);
                     viewer.cleaned = Cleaned::Asked;
                     effects.push(Effect::Clean {
                         session: viewer.session,
