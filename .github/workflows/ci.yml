@@ -60,7 +60,7 @@ jobs:
       - uses: actions/cache@v5
         with:
           path: .ci-samples
-          key: ci-samples-${{ hashFiles('scripts/ci-smoke.sh') }}
+          key: ci-samples-${{ hashFiles('scripts/stage-photos.sh') }}
       - name: Check the CLI and workspace with public photos
         env:
           RUST_TEST_THREADS: "2"

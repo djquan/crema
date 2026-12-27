@@ -130,7 +130,15 @@ No fixture carries a distortion opcode or an Olympus correction that can be chec
 
 ## Run the end-to-end scripts
 
-These scripts drive the real window on copies of the fixtures and fail on a bad result. They need a display. The sidecar, viewer, export, and Auto checks build the release app. The organization and window checks use an existing app binary. The window check also needs the release CLI.
+On a machine with a display, Python 3.11 or newer, the metadata tools and `cargo-deny`, run the release checks together.
+
+```bash
+scripts/readiness-check.sh
+```
+
+This runs the workspace tests, formatting, Clippy, dependency checks, a release build and five window checks. It prints a directory for logs and screenshots. When `fixtures/raw/` is absent, it stages the same verified public and generated photos as CI and reports any skipped camera tests. An existing private fixture folder still requires the full set. To check frame rates, run the viewer script separately.
+
+The individual window scripts use copies from `fixtures/raw/` or the staged folder in `CREMA_TEST_PHOTOS`. Keep screenshots and temporary files outside the photo folders. The sidecar, viewer, export and Auto checks build the release app. The organization and window checks use an existing app binary. The window check also needs the release CLI.
 
 | Script | Checks |
 | --- | --- |
@@ -157,7 +165,7 @@ To repeat the viewer check with the public 61 MP sample after `scripts/ci-smoke.
 )
 ```
 
-`auto-check.py` keeps its logs and screenshots in a new temporary folder and prints the path. You can pass a new artifact directory as its only argument. It refuses an existing directory or a destination under `fixtures/`.
+`auto-check.py` keeps its logs and screenshots in a new temporary folder and prints the path. You can pass a new artifact directory as its only argument. It refuses an existing directory or a destination under `fixtures/` or the staged photo folder.
 
 For visual evaluation on additional photos, the `auto_review` example writes before and Auto PNGs, a contact sheet with before on the left, and timing and adjustment values in `report.tsv`. The output directory must be new and outside the source photo folders. Review at most 64 photos per invocation.
 

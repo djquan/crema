@@ -10,7 +10,6 @@ set -euo pipefail
 
 unset CDPATH
 root=$(cd "$(dirname "$0")/.." && pwd)
-raw=$(cd -- "${CREMA_TEST_PHOTOS:-$root/fixtures/raw}" && pwd -P)
 
 cargo build --quiet --release -p crema-app --manifest-path "$root/Cargo.toml"
 app="$root/target/release/crema-app"

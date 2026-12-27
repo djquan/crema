@@ -11,6 +11,7 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parent.parent
+RAW = Path(os.environ.get("CREMA_TEST_PHOTOS") or ROOT / "fixtures/raw").resolve()
 
 
 def run(args, log, env=None, timeout=300, cwd=ROOT):
@@ -35,7 +36,7 @@ def digest(path):
 
 
 def check_case(name, work):
-    source = ROOT / "fixtures" / "raw" / name
+    source = RAW / name
     original = digest(source)
     case = work / source.stem
     photos = case / "photos"
@@ -117,8 +118,8 @@ def check_case(name, work):
 def main():
     work = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else None
     if work is not None:
-        if work.is_relative_to((ROOT / "fixtures").resolve()):
-            raise ValueError("the artifact directory must be outside fixtures")
+        if work.is_relative_to((ROOT / "fixtures").resolve()) or work.is_relative_to(RAW):
+            raise ValueError("the artifact directory must be outside fixtures and test photos")
         work.mkdir(mode=0o700)
     else:
         work = Path(tempfile.mkdtemp(prefix="crema-auto-check-")).resolve()

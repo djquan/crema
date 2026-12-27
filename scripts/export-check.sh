@@ -20,7 +20,7 @@ cli="$root/target/release/crema"
 source "$root/scripts/check-workdir.sh"
 check_workspace export "${1:-}"
 out="$work/out"
-cp "$root/fixtures/raw/DSC00294.ARW" "$root/fixtures/raw/DSC00294.xmp" "$photos/"
+cp "$raw/DSC00294.ARW" "$raw/DSC00294.xmp" "$photos/"
 original=$(shasum -a 256 "$photos/DSC00294.ARW")
 
 fail() { echo "export-check: FAIL: $*" >&2; exit 1; }

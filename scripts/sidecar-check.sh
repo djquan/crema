@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Milestone 5's sidecar check, driven through the real app on a copy of fixtures/raw:
+# Drive the sidecar check through the real app on copies of the test photos:
 # rate, flag, and reject three files, confirm their sidecars differ from the originals only
 # in xmp:Rating and crema: properties, then rewrite one with exiftool and confirm the app
 # reads its flag and new rating, both on window focus and on a fresh scan. Last, add keywords
@@ -18,7 +18,8 @@ app="$root/target/release/crema-app"
 source "$root/scripts/check-workdir.sh"
 check_workspace sidecar "${1:-}"
 mkdir "$work/before"
-cp "$root"/fixtures/raw/* "$photos/"
+cp "$raw"/{DSC00294.ARW,DSC00294.xmp,IMG_3324.HEIC,IMG_4002.JPG,IMG_4095.DNG,IMG_4103.DNG} \
+    "$raw"/{P8020007.ORF,P8050110.ORF,P8050110.JPG,P8050110.xmp} "$photos/"
 cp "$photos/DSC00294.xmp" "$photos/P8050110.xmp" "$work/before/"
 exiftool -b -XMP "$photos/IMG_4002.JPG" >"$work/before/IMG_4002.JPG.xmp"
 originals() (
