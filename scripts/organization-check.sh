@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-python3 - "$@" <<'PY'
+python3 -I - "$0" "$@" <<'PY'
 import hashlib
 import os
 from pathlib import Path
@@ -10,7 +10,8 @@ import sys
 import tempfile
 import tomllib
 
-repo = Path.cwd()
+repo = Path(sys.argv.pop(1)).resolve().parent.parent
+raw = Path(os.environ.get("CREMA_TEST_PHOTOS", repo / "fixtures/raw"))
 binary = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else repo / "target/debug/crema-app"
 assert binary.is_file(), "Build crema-app before running this check"
 work = Path(tempfile.mkdtemp(prefix="crema-organization-check-")).resolve()
@@ -18,20 +19,22 @@ photos = work / "photos"
 for name in ["a/one.jpg", "b/two.jpg"]:
     path = photos / name
     path.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(repo / "fixtures/raw/IMG_4002.JPG", path)
+    shutil.copyfile(raw / "IMG_4002.JPG", path)
 originals = {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in photos.rglob("*.jpg")}
 env = os.environ.copy()
 env["CREMA_CONFIG_DIR"] = str(work / "config")
 env["CREMA_CACHE_DIR"] = str(work / "cache")
 env["CREMA_DATA_DIR"] = str(work / "data")
+env["CREMA_WINDOW"] = "1280x860"
 
 def run(name, steps, folder=False):
     env["CREMA_SCREENSHOT"] = str(work / f"{name}.png")
     env["CREMA_SCRIPT"] = steps + " wait-thumbs"
     with (work / f"{name}.log").open("w") as log:
         result = subprocess.run([str(binary)] + ([str(photos)] if folder else []), cwd=work, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=180)
-    assert result.returncode == 0, f"App run failed. Read {work / (name + '.log')}"
-    assert "script failed" not in (work / f"{name}.log").read_text()
+    log = (work / f"{name}.log").read_text()
+    assert result.returncode == 0 and "script failed" not in log, log
+    assert (work / f"{name}.png").stat().st_size > 0
 
 run("create", "wait-scan key:cmd+a album-from-selection:Travel album-save wait-scan dump:manual.txt smart-new:Keepers smart-rating:4 smart-prefix:one album-save wait-scan dump:empty-smart.txt organization-dump:definitions.txt", True)
 assert len((work / "manual.txt").read_text().splitlines()) == 2
@@ -45,6 +48,7 @@ run("smart-updates", "wait-scan album-open:Travel wait-scan click:0 key:5 wait-w
 assert len((work / "smart.txt").read_text().splitlines()) == 1
 assert (work / "smart-after.txt").read_text() == ""
 sidecars = {p: p.read_bytes() for p in photos.rglob("*.xmp")}
+assert len(sidecars) == 1, "The rating should create one sidecar"
 run("undo-remove", "wait-scan album-open:Travel wait-scan key:cmd+a album-remove dump:empty-manual.txt refresh wait-scan album-undo-remove wait-scan dump:restored-manual.txt")
 assert (work / "empty-manual.txt").read_text() == ""
 assert len((work / "restored-manual.txt").read_text().splitlines()) == 2
@@ -56,6 +60,7 @@ assert len((work / "removed.txt").read_text().splitlines()) == 1
 run("restart", "wait-scan dump:restart.txt album-edit:Travel album-name:Renamed album-save wait-scan organization-dump:renamed.txt")
 assert len((work / "restart.txt").read_text().splitlines()) == 1
 assert "Renamed" in (work / "renamed.txt").read_text()
+assert {p: p.read_bytes() for p in photos.rglob("*.xmp")} == sidecars, "Album changes rewrote a sidecar"
 for path, digest in originals.items():
     assert hashlib.sha256(Path(path).read_bytes()).hexdigest() == digest, f"Photo changed {path}"
 print(f"Organization check passed. Screenshots, logs, and config are in {work}")

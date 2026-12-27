@@ -124,6 +124,18 @@ XMP
     cp "$root/fixtures/xmp/lightroom-attribute-form.xmp" "$raw/DSC00294.xmp"
     cp "$root/fixtures/xmp/lightroom-attribute-form.xmp" "$raw/P8050110.xmp"
     (cd "$root" && CREMA_TEST_PHOTOS="$raw" scripts/ci-test.sh)
+    if [[ ${CREMA_TEST_DESKTOP:-0} == 1 ]]; then
+        (
+            cd "$root"
+            cargo build --quiet --locked -p crema-app
+            unset WAYLAND_DISPLAY WAYLAND_SOCKET
+            export CREMA_TEST_PHOTOS="$raw" TMPDIR="$work" ICED_BACKEND=tiny-skia XDG_SESSION_TYPE=x11
+            mkdir -m 700 "$work/runtime"
+            export XDG_RUNTIME_DIR="$work/runtime"
+            xvfb-run -a scripts/organization-check.sh target/debug/crema-app
+            xvfb-run -a python3 -I scripts/window-check.py target/debug/crema-app
+        )
+    fi
 fi
 
 echo "ci-smoke: passed"

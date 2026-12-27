@@ -100,7 +100,7 @@ GitHub Actions runs `.github/workflows/ci.yml` on pushes to main, on pull reques
 | Job | Checks |
 | --- | --- |
 | `lint` | `cargo fmt --all --check` and workspace Clippy with all targets and warnings as errors |
-| `test` | `scripts/ci-smoke.sh --workspace` on Linux and macOS, plus a macOS bundle and executable version check |
+| `test` | `scripts/ci-smoke.sh --workspace` on Linux and macOS, plus Linux window checks and a macOS bundle and executable version check |
 | `msrv` | `cargo check --workspace --all-targets --locked` on Rust 1.94 |
 | `dependencies` | `cargo deny` for licenses, advisories, banned crates, and sources |
 
@@ -114,17 +114,23 @@ The release CLI renders, rates, flags and scans public photos, makes thumbnails 
 
 In [the test helpers](../tests/photos.rs), `sample` accepts a staged file and `camera` always requires the original capture. Without a staging folder both read the private fixtures. A missing staged input fails the run. With staged photos, only three comparisons can skip for missing originals. They check iPhone DNG rendering against Apple previews, upright HEIC colors against Apple reference pixels, and the pixels of an upside-down HEIC. Any new reliance on a private capture fails the staged run. Other failures, interrupted runs and incomplete logs also fail the check. The minimum pass count is 2,400 with staged photos and 1,800 for the standalone checker.
 
-The macOS job validates the bundle and runs its executable with `--version`. Window and frame-rate checks still need a display.
+The Linux job starts the debug app on a virtual display with the software renderer. It runs the organization and window checks on copies of the staged photos. To repeat that job locally, install Xvfb and xauth and use Python 3.11 or newer.
+
+```bash
+CREMA_TEST_DESKTOP=1 scripts/ci-smoke.sh --workspace
+```
+
+The macOS job validates the bundle and runs its executable with `--version`. Measure frame rates separately on a release build with `scripts/viewer-check.sh`.
 
 ## Lens correction tests
 
 `crates/crema-io/tests/lens.rs` builds DNGs with a WarpRectilinear opcode and checks the whole decode: a grid warped by a known lens comes back straight within half a pixel, a region is the same pixels as in the whole picture, a reduced decode is the full one shrunk, a warp no camera could write leaves the picture as it was, and switching the lens off gives the pixels of a file without the opcode. The Sony checks use `fixtures/raw/DSC00294.ARW` or the public ILCE-7RM4. Both carry all three tables. ExifTool supplies the reference values for the public sample. The sidecar rules (version 3, edits saved before the lens existed read with it off, a flag leaves the version alone) are in `crates/crema-io/tests/xmp.rs`, and the viewer's re-decode on a switch, undo, or reset is in `crates/crema-app/src/app/tests/lensing.rs`.
 
-No fixture carries a lens opcode or an Olympus correction that can be checked against a camera JPEG, so those paths are tested on built files only. The units and signs of the Sony tables were fitted to the ARW fixture: dark corners against the camera's own preview, color fringing against the red and blue shift at the corners of the full-size picture, and distortion against a straight roof edge.
+No fixture carries a distortion opcode or an Olympus correction that can be checked against a camera JPEG, so those paths are tested on built files only. The units and signs of the Sony tables were fitted to the ARW fixture: dark corners against the camera's own preview, color fringing against the red and blue shift at the corners of the full-size picture, and distortion against a straight roof edge.
 
 ## Run the end-to-end scripts
 
-These scripts drive the real window on copies of the fixtures and fail on a bad result. They need a display. The sidecar, viewer, export, and Auto checks build the release app. The organization check uses an existing binary.
+These scripts drive the real window on copies of the fixtures and fail on a bad result. They need a display. The sidecar, viewer, export, and Auto checks build the release app. The organization and window checks use an existing app binary. The window check also needs the release CLI.
 
 | Script | Checks |
 | --- | --- |
@@ -133,6 +139,7 @@ These scripts drive the real window on copies of the fixtures and fail on a bad 
 | `scripts/release-check.sh ARCHIVE` | An archive from `release-linux.sh` installs, runs, updates, and goes away again, and leaves files of others alone |
 | `scripts/export-check.sh` | App exports match `crema render` byte for byte, and exiftool reads the metadata |
 | `python3 scripts/auto-check.py` | Auto changes real RAW and JPEG pixels and thumbnails; undo, redo, reopen, stable repeat, preserved XMP, and exports match the CLI |
+| `python3 -I scripts/window-check.py [binary]` | Scroll to the end of 50 photos, cancel a crop, pan in compare, edit and undo, check thumbnail brightness and verify the files on disk |
 | `scripts/organization-check.sh [binary]` | Cross-folder albums, smart membership after rating changes, removal recovery, rename and restart persistence, unchanged photo bytes, and no sidecars from organization-only actions |
 
 `sidecar-check.sh` and `export-check.sh` need `exiftool`. Frame rates in `viewer-check.sh` depend on the machine and sit close to the 60 Hz limit.
@@ -162,7 +169,7 @@ The Auto tests assert rendered pixels, bounds, crop and white balance context, r
 
 ## Check organization and native dragging
 
-Build `crema-app` before running `scripts/organization-check.sh`. The script defaults to `target/debug/crema-app`, needs Python 3.11 or newer for `tomllib`, and copies `fixtures/raw/IMG_4002.JPG` into a temporary library. It prints the directory containing its logs, screenshots, and config. Its scripted album operations exercise the reducer and persistence, not native pointer dragging or the folder picker.
+Build `crema-app` before running `scripts/organization-check.sh`. The script defaults to `target/debug/crema-app`, needs Python 3.11 or newer for `tomllib`, and copies `IMG_4002.JPG` from `CREMA_TEST_PHOTOS` or `fixtures/raw/` into a temporary library. It prints the directory containing its logs, screenshots, and config. Its scripted album operations exercise the reducer and persistence, not native pointer dragging or the folder picker.
 
 The organization tests are in `crates/crema-library/tests/organization.rs`, `crates/crema-library/tests/config.rs`, `crates/crema-app/src/app/tests/organization.rs`, and `crates/crema-app/src/latest_writer.rs`. They cover saved definitions, protected unknown formats, missing members, source changes, picker behavior, and write failures. `crates/crema-app/src/widget.rs` also tests real Iced widget dispatch, including batched pointer events, scroll clipping, cursor masks, and touch after mouse motion.
 
@@ -176,7 +183,7 @@ When changing drag handling or upgrading Iced, also check the native app on disp
 6. Quit normally and relaunch with the same temporary config. Confirm the active source and membership survive.
 7. Compare photo hashes and sidecar bytes with their pre-check values. Album operations must not change either.
 
-Do not substitute reducer messages for this native check. Iced batches can supply the destination cursor even for the source press, which is why event-time hit-testing needs separate verification. macOS group dragging and restart persistence have been checked natively. Linux CI does not establish Linux desktop behavior.
+Do not substitute reducer messages for this native check. Iced batches can supply the destination cursor even for the source press, which is why event-time hit-testing needs separate verification. macOS group dragging and restart persistence have been checked natively. The scripted Linux checks do not exercise native pointer dragging.
 
 ## Check the Linux archive
 

@@ -64,6 +64,7 @@ jobs:
       - name: Check the CLI and workspace with public photos
         env:
           RUST_TEST_THREADS: "2"
+          CREMA_TEST_DESKTOP: ${{ runner.os == 'Linux' && '1' || '0' }}
         run: scripts/ci-smoke.sh --workspace
       - name: Build and launch the bundled executable
         if: runner.os == 'macOS'
