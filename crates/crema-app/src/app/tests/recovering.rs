@@ -135,6 +135,55 @@ fn a_crash_between_the_sidecar_and_the_journal_says_nothing() {
 }
 
 #[test]
+fn recovery_after_a_lost_write_reply_keeps_another_editors_metadata() {
+    let mut h = rated(&["a.jpg"], "4");
+    let photo = h.path("a.jpg");
+    let pixels = fs::read(&photo).unwrap();
+    let replies = h.write_replies();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(on_disk(&h, "a.jpg").rating.stars(), 4);
+
+    let sidecar = h.path("a.jpg.xmp");
+    let original = fs::read_to_string(&sidecar).unwrap();
+    let extra = r#"xmlns:external="urn:external" external:key="café &amp; tea""#;
+    let edited = original.replace(r#"rdf:about="""#, &format!(r#"rdf:about="" {extra}"#));
+    assert_ne!(original, edited);
+    fs::write(&sidecar, &edited).unwrap();
+    drop(replies);
+    let mut h = h.crash().crash();
+    assert_eq!(fs::read_to_string(&sidecar).unwrap(), edited);
+    assert!(h.writes.is_empty());
+    assert!(h.app.recovering().is_empty());
+
+    h.send(Message::CellPressed(h.id("a.jpg")));
+    h.key("5");
+    let mut h = h.crash();
+    h.flush_writes();
+    assert_eq!(on_disk(&h, "a.jpg").rating.stars(), 5);
+    assert!(fs::read_to_string(sidecar).unwrap().contains(extra));
+    assert_eq!(fs::read(photo).unwrap(), pixels);
+    assert_eq!(journaled(h), 0);
+}
+
+#[test]
+fn a_recovered_rating_waits_when_another_editor_changes_it_after_replay_starts() {
+    let mut h = rated(&["a.jpg"], "4").crash();
+    assert_eq!(h.writes.len(), 1);
+    elsewhere(&h, "a.jpg", stars(2));
+    let external = fs::read(h.path("a.jpg.xmp")).unwrap();
+    h.flush_writes();
+    assert_eq!(fs::read(h.path("a.jpg.xmp")).unwrap(), external);
+    let mut h = h.crash();
+    assert_eq!(what_waits(&h), ["Rating"]);
+    assert!(h.writes.is_empty());
+    assert_eq!(on_disk(&h, "a.jpg").rating.stars(), 2);
+    h.send(Message::Recovered(Choice::UseAll));
+    h.flush_writes();
+    assert_eq!(on_disk(&h, "a.jpg").rating.stars(), 4);
+    assert_eq!(journaled(h), 0);
+}
+
+#[test]
 fn a_photo_changed_elsewhere_since_is_asked_about_and_left_alone_until_then() {
     let mut h = rated(&["a.jpg", "b.jpg", "c.jpg"], "4");
     for name in NAMES {
@@ -2539,7 +2588,11 @@ impl Turns {
 #[test]
 fn no_order_of_events_gives_a_photo_what_is_not_its_own_or_loses_what_was_decided() {
     let (mut saved, mut asked, mut behind, mut trashed, mut undone) = (0, 0, 0, 0, 0);
-    for round in 0..600_u64 {
+    let batch = std::env::var("CREMA_RECOVERY_BATCH").map_or(0, |value| {
+        value.parse::<u32>().expect("number of the recovery batch")
+    });
+    let start = u64::from(batch) * 600;
+    for round in start..start + 600 {
         let mut state = 0x9e37_79b9_7f4a_7c15 ^ (round + 1).wrapping_mul(0xd134_2543_de82_ef95);
         let mut roll = move |sides: u64| {
             state ^= state << 13;

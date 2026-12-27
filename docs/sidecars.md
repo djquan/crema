@@ -22,6 +22,8 @@ The old sidecar stays untouched. To assign it, rename it to its owner's `NAME.EX
 An existing file-specific sidecar takes precedence over the ambiguous stem sidecar.
 A symbolic link can point to a private copy elsewhere. Crema refuses a link to another
 photo's full-name or stem sidecar, or a document that names a different owner.
+If a link changes destination during a save, Crema refuses the pending write.
+Check the link before retrying. A chain that cannot be resolved stays intact.
 
 ## Properties
 

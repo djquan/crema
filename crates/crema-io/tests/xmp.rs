@@ -3502,3 +3502,136 @@ fn a_linked_legacy_name_does_not_import_another_photos_edits() {
     assert!(!b.sidecar_path().exists());
     assert_eq!(fs::read_to_string(a.sidecar_path()).unwrap(), adobe);
 }
+
+fn photo_with_sidecar(dir: &TempDir, name: &str) -> Asset {
+    let path = dir.path().join(name);
+    image::RgbImage::new(8, 8).save(&path).unwrap();
+    let asset = crema_core::group_into_assets([path]).remove(0);
+    fs::write(asset.sidecar_path(), bound_to_source(ELEMENT_FORM, &asset)).unwrap();
+    asset
+}
+
+#[test]
+fn a_batch_refuses_a_sidecar_redirected_after_it_chose_the_folder() {
+    let dir = TempDir::new("changed-destination");
+    let a = photo_with_sidecar(&dir, "a.jpg");
+    let b = photo_with_sidecar(&dir, "b.jpg");
+    let link = b.sidecar_path();
+    let first = dir.path().join("first.xmp");
+    let other = dir.path().join("other");
+    fs::create_dir(&other).unwrap();
+    let second = other.join("second.xmp");
+    fs::rename(&link, &first).unwrap();
+    fs::copy(&first, &second).unwrap();
+    let before = fs::read(&first).unwrap();
+    std::os::unix::fs::symlink(&first, &link).unwrap();
+    let redirect = |_: &xmp::Sidecar, _: Option<SystemTime>| {
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&second, &link).unwrap();
+        true
+    };
+    let change = full_change();
+    let result = xmp::write_batch(&[
+        Job {
+            expects: Some(&redirect),
+            ..Job::unbound(&a, &change)
+        },
+        Job::unbound(&b, &change),
+    ]);
+    assert!(result[0].is_ok());
+    assert!(
+        matches!(result[1], Err(XmpError::Outdated(_))),
+        "{result:?}"
+    );
+    assert_eq!(fs::read_link(&link).unwrap(), second);
+    assert_eq!(fs::read(first).unwrap(), before);
+    assert_eq!(fs::read(second).unwrap(), before);
+    xmp::write(&b, &change).unwrap();
+    assert_eq!(xmp::read(&b).unwrap().rating, rating(4));
+}
+
+#[test]
+fn an_interrupted_batch_leaves_no_temporary_and_can_be_retried() {
+    let dir = TempDir::new("unwind-staging");
+    let a = photo_with_sidecar(&dir, "a.jpg");
+    let b = photo_with_sidecar(&dir, "b.jpg");
+    let before = dir.entries();
+    let original = fs::read(a.sidecar_path()).unwrap();
+    let change = full_change();
+    let interrupt =
+        |_: &xmp::Sidecar, _: Option<SystemTime>| -> bool { panic!("interrupted batch") };
+    let failed = std::panic::catch_unwind(|| {
+        xmp::write_batch(&[
+            Job::unbound(&a, &change),
+            Job {
+                expects: Some(&interrupt),
+                ..Job::unbound(&b, &change)
+            },
+        ])
+    });
+    assert!(failed.is_err());
+    assert_eq!(dir.entries(), before);
+    assert_eq!(fs::read(a.sidecar_path()).unwrap(), original);
+    let results = xmp::write_batch(&[Job::unbound(&a, &change), Job::unbound(&b, &change)]);
+    assert!(results.iter().all(Result::is_ok));
+    for asset in [&a, &b] {
+        assert_eq!(xmp::read(asset).unwrap().rating, rating(4));
+        assert!(
+            fs::read_to_string(asset.sidecar_path())
+                .unwrap()
+                .contains("<crs:Exposure2012>+0.30</crs:Exposure2012>")
+        );
+    }
+}
+
+#[test]
+fn a_long_chain_of_sidecar_links_never_loses_an_intermediate_link() {
+    let dir = TempDir::new("long-links");
+    let asset = photo_with_sidecar(&dir, "a.jpg");
+    let first = asset.sidecar_path();
+    let target = dir.path().join("private.xmp");
+    fs::rename(&first, &target).unwrap();
+    let before = fs::read(&target).unwrap();
+    let mut links = vec![first];
+    links.extend((1..=32).map(|n| dir.path().join(format!("next-{n}"))));
+    links.push(target.clone());
+    for pair in links.windows(2) {
+        std::os::unix::fs::symlink(&pair[1], &pair[0]).unwrap();
+    }
+    let result = xmp::write(&asset, &full_change());
+    for pair in links.windows(2) {
+        assert_eq!(fs::read_link(&pair[0]).unwrap(), pair[1]);
+    }
+    match result {
+        Ok(_) => assert_eq!(
+            xmp::parse(&fs::read_to_string(target).unwrap())
+                .unwrap()
+                .rating,
+            rating(4)
+        ),
+        Err(_) => assert_eq!(fs::read(target).unwrap(), before),
+    }
+}
+
+#[test]
+fn a_noop_cannot_report_an_old_rating_if_another_editor_just_saved() {
+    let dir = TempDir::new("noop-changed");
+    let asset = photo_with_sidecar(&dir, "a.jpg");
+    let before = fs::read_to_string(asset.sidecar_path()).unwrap();
+    let after = before.replace("<xap:Rating>2", "<xap:Rating>5");
+    assert_ne!(before, after);
+    let modify = |_: &xmp::Sidecar, _: Option<SystemTime>| {
+        fs::write(asset.sidecar_path(), &after).unwrap();
+        true
+    };
+    let change = SidecarChange {
+        rating: Some(rating(2)),
+        ..Default::default()
+    };
+    let result = xmp::write_batch(&[Job {
+        expects: Some(&modify),
+        ..Job::unbound(&asset, &change)
+    }]);
+    assert!(matches!(result[0], Err(XmpError::Outdated(_))));
+    assert_eq!(fs::read_to_string(asset.sidecar_path()).unwrap(), after);
+}

@@ -114,7 +114,11 @@ Pictures over 64 MP are held at one third size and read at full size by region w
 
 ## Why sidecars instead of a database
 
-A database would be faster to query, and it would also be one more thing to lose, migrate, and keep in sync. Sidecars move with the photos and other tools can read them. They are harder to write safely, so `crema_io::xmp` patches the existing document without reserializing it and keeps everything it does not understand. A write takes a per-folder lock and merges against the document read at write time. The lock coordinates Crema writers. They share a limit on staged files, keep the temporary files locked and compare their bytes with the intended documents before renaming them. Other editors may not honor it, so simultaneous saves to the same sidecar are unsupported. [Sidecars](sidecars.md) has the ownership and migration rules.
+Sidecars move with the photos and other tools can read them. Crema [checks ownership](../crates/crema-io/src/xmp/ownership.rs) before it [reads the properties](../crates/crema-io/src/xmp/parse.rs). The [patcher](../crates/crema-io/src/xmp/patch.rs) splices changes into the original XML to preserve fields it does not understand.
+
+The [writer](../crates/crema-io/src/xmp/write.rs) groups resolved destinations by folder and takes one folder lock at a time. It rechecks the destination, photo and source document before publishing or acknowledging an unchanged sidecar. Each [temporary file](../crates/crema-io/src/xmp/atomic.rs) stays locked through verification and rename. If the batch stops early, cleanup removes only temporary files it still owns.
+
+Other editors may ignore the lock, so simultaneous saves to the same sidecar are unsupported. [Sidecars](sidecars.md) has the ownership and migration rules.
 
 ## Why unsaved changes are kept twice
 

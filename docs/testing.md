@@ -59,6 +59,18 @@ cargo test --locked -p crema-app --lib -- overlapping_replacements_show_the_last
 
 Run the full [public fixture workflow](#run-without-a-private-library) as well. It exercises keyword editing, recovery, relocation, and the real writer together.
 
+### Exercise recovery over a longer session
+
+The recovery test runs 600 deterministic scenarios of 50 actions by default. It combines edits, undo, file replacements, folder disconnections, interrupted saves and restarts. To run 300,000 actions against generated photos, use the following command.
+
+```bash
+for batch in {0..9}; do
+    CREMA_RECOVERY_BATCH="$batch" cargo test --locked -p crema-app --lib -- no_order_of_events_gives_a_photo || break
+done
+```
+
+Each batch uses 600 different seeds. The default is batch zero. If a test fails, divide the reported round number by 600 and round down to find the batch to rerun.
+
 ### Check batches with few open files
 
 Build the two test binaries before lowering the open file limit.
