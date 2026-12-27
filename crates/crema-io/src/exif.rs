@@ -426,31 +426,50 @@ impl Frame {
 fn dng_frame(decoder: &dyn Decoder) -> rawler::Result<Frame> {
     let raw = decoder.ifd(WellKnownIFD::Raw)?;
     Ok(Frame {
-        dimensions: raw.map(|ifd| dng_dimensions(&ifd)).unwrap_or_default(),
+        dimensions: raw
+            .as_deref()
+            .map(dng_dimensions)
+            .transpose()
+            .map_err(|why| rawler::RawlerError::DecoderFailed(why.into()))?
+            .unwrap_or_default(),
         orientation: dng_orientation(decoder)?,
     })
 }
 
-/// The size of the picture a DNG's raw IFD shows: DefaultCropSize, else ActiveArea, else the
-/// IFD's own size.
-pub(crate) fn dng_dimensions(raw: &IFD) -> (usize, usize) {
-    let entry = |tag: u16| raw.get_entry(tag);
-    let crop = entry(DngTag::DefaultCropOrigin as u16)
-        .and(entry(DngTag::DefaultCropSize as u16))
-        .map(|size| (size.force_usize(0), size.force_usize(1)));
-    let active = entry(DngTag::ActiveArea as u16).map(|a| {
-        let (top, left, bottom, right) = (
-            a.force_usize(0),
-            a.force_usize(1),
-            a.force_usize(2),
-            a.force_usize(3),
-        );
-        (right.saturating_sub(left), bottom.saturating_sub(top))
-    });
-    let full = entry(TiffCommonTag::ImageWidth as u16)
-        .zip(entry(TiffCommonTag::ImageLength as u16))
-        .map(|(w, h)| (w.force_usize(0), h.force_usize(0)));
-    crop.or(active).or(full).unwrap_or_default()
+/// Crop origins are relative to the active area. Check both rectangles before
+/// rawler subtracts their edges from the sensor dimensions.
+pub(crate) fn dng_dimensions(raw: &IFD) -> Result<(usize, usize), &'static str> {
+    let number = |tag: u16, index| {
+        raw.get_entry(tag)
+            .and_then(|entry| entry.value.get_usize(index).ok().flatten())
+            .ok_or("its sensor dimensions are incomplete")
+    };
+    let width = number(TiffCommonTag::ImageWidth as u16, 0)?;
+    let height = number(TiffCommonTag::ImageLength as u16, 0)?;
+    let active = DngTag::ActiveArea as u16;
+    let (w, h) = if raw.get_entry(active).is_some() {
+        let top = number(active, 0)?;
+        let left = number(active, 1)?;
+        let bottom = number(active, 2)?;
+        let right = number(active, 3)?;
+        if left >= right || top >= bottom || right > width || bottom > height {
+            return Err("its active area does not fit its sensor");
+        }
+        (right - left, bottom - top)
+    } else {
+        (width, height)
+    };
+    let origin = DngTag::DefaultCropOrigin as u16;
+    let size = DngTag::DefaultCropSize as u16;
+    if raw.get_entry(origin).is_none() || raw.get_entry(size).is_none() {
+        return Ok((w, h));
+    }
+    let (x, y) = (number(origin, 0)?, number(origin, 1)?);
+    let (cw, ch) = (number(size, 0)?, number(size, 1)?);
+    if cw == 0 || ch == 0 || cw > w.saturating_sub(x) || ch > h.saturating_sub(y) {
+        return Err("its crop does not fit its active area");
+    }
+    Ok((cw, ch))
 }
 
 fn dng_orientation(decoder: &dyn Decoder) -> rawler::Result<Orientation> {

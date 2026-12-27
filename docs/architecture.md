@@ -71,11 +71,15 @@ The subject of a mask comes from BiRefNet, in `crema-vision`'s `subject.rs`, and
 
 ## Why decoding is defended so heavily
 
-Decoders run on files nobody checked, on threads the user is waiting on. Three layers keep a bad file from taking the app down:
+[The decoder](../crates/crema-io/src/decode.rs) chooses the format and maps upright regions to stored pixels. [RAW development](../crates/crema-io/src/decode/raw/develop.rs) works on the sensor samples. [Embedded previews](../crates/crema-io/src/decode/preview.rs) can avoid a full RAW decode. [Encoded images](../crates/crema-io/src/decode/encoded.rs) share the [color conversions](../crates/crema-io/src/decode/colour.rs).
+
+Three checks protect the app when it reads untrusted files.
 
 - `contain` turns a panic inside a decoder into a `DecodeError` naming the file.
-- `tiff_damage` and `heic::plan` read a file's structure before a decoder trusts it.
-- `GATE` shares 2 GiB between decodes and export rendering and encoding. A job priced above the budget runs alone. A separate 256 MiB budget limits JPEG and HEIC input buffers while workers read headers and wait to decode. An input larger than this allowance reads alone. Workers reserve input space first. An export keeps its decoded image charged while it sizes the render, including noise reduction strips and halos. Only one export at a time can grow a reservation. Once the render finishes, it releases all but the encoder buffers and output pixels.
+- [`tiff_damage`](../crates/crema-io/src/decode/checks.rs) and `heic::plan` read a file's structure before a decoder trusts it. DNG metadata and decoding use the same bounds for the sensor, active area and crop.
+- [`GATE`](../crates/crema-io/src/decode/budget.rs) shares 2 GiB between decodes and export rendering and encoding. A job priced above the budget runs alone. A separate 256 MiB budget limits JPEG and HEIC input buffers while workers read headers and wait to decode. An input larger than this allowance reads alone. Workers reserve input space first. An export keeps its decoded image charged while it sizes the render, including noise reduction strips and halos. Only one export at a time can grow a reservation. Once the render finishes, it releases all but the encoder buffers and output pixels.
+
+[RAW memory estimates](../crates/crema-io/src/decode/raw.rs) account for the image at the point where lens correction runs. A Bayer mosaic can still be at full or half resolution even when the final thumbnail is small. Linear RAWs can shrink earlier, including partial blocks at the edges.
 
 The HEIC path shows why the third layer needs the second. A file's boxes can claim any size, so `sps.rs` reads the size from the HEVC parameter sets, which is what the decoder really allocates. An early version priced the claimed size, and a 146 KB file reached 8 GB.
 

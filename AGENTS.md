@@ -29,7 +29,7 @@ If you do not have the original captures, run `scripts/ci-smoke.sh --workspace`.
 - **Never write to an original or its folder from a test.** Tests and scripts work on copies in a temp folder. Use real copies, because a symlink lets a write reach the original.
 - **Sidecars are the only files Crema writes beside photos.** Patch them through `crema_io::xmp`. That code keeps every field it does not understand. Never rewrite a sidecar from scratch.
 - **Refuse rather than guess.** A file that cannot be read says why, by name. Do not show a picture with a hole in it, and do not overwrite edits written by a newer Crema.
-- **Every file is untrusted.** Check sizes against what the data really holds, not what a header claims. Run decoders inside `contain` in `crates/crema-io/src/decode.rs`, and hold a `GATE` permit priced for the real peak.
+- **Every file is untrusted.** Check sizes against what the data really holds, not what a header claims. Run decoders inside `contain` in `crates/crema-io/src/decode.rs`, and hold a [`GATE` permit](crates/crema-io/src/decode/budget.rs) priced for the real peak.
 
 ## Rules for code
 
@@ -75,7 +75,7 @@ If you do not have the original captures, run `scripts/ci-smoke.sh --workspace`.
 | File naming and pairing | `crates/crema-core/src/asset.rs` |
 | Image math | `crates/crema-pipeline/src/` |
 | Recognition | `crates/crema-vision/src/`, `crates/crema-library/src/models.rs`, `sightings.rs`, `people.rs`, `recognition.rs`, `crates/crema-app/src/recognizer.rs`, `app/recognition.rs`, `view/people.rs`, `view/settings.rs` |
-| Decoding | `crates/crema-io/src/decode.rs`, `heic.rs`, `sps.rs` |
+| Decoding | `crates/crema-io/src/decode.rs`, `decode/`, `heic.rs`, `sps.rs` |
 | Sidecars | `crates/crema-io/src/xmp/` |
 | Export encoding | `crates/crema-io/src/export.rs`, `crates/crema-library/src/export.rs` |
 | Thumbnails | `crates/crema-app/src/app/thumbnails.rs`, `crates/crema-library/src/thumbs.rs`, `pool.rs` |
