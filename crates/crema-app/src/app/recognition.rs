@@ -106,6 +106,8 @@ pub struct Recognizing {
     /// Why the last download did.
     pub not_downloaded: Option<String>,
     pub cast: Cast,
+    /// The look that supplied the paths in the current cast.
+    cast_turn: u64,
     /// A newer cast, which waits so that nothing moves under a name being typed.
     held_back: Option<Box<Cast>>,
     /// The photos each one is in.
@@ -170,6 +172,12 @@ impl Recognizing {
             .faces
             .values()
             .any(|face| matches!(face, Face::Waiting))
+    }
+
+    fn drop_pending_faces(&mut self) -> Effect {
+        self.face_turn += 1;
+        self.faces.retain(|_, face| matches!(face, Face::Ready(_)));
+        Effect::Recognize(Order::DropFaces)
     }
 
     /// How many photos they are in.
@@ -638,13 +646,26 @@ impl App {
 
     /// Puts the cast that waited in place.
     fn take_held_back(&mut self) -> Vec<Effect> {
-        match self.recognition.held_back.take() {
-            Some(cast) => {
-                self.recognition.cast = *cast;
-                self.cast_changed()
+        let recognition = &mut self.recognition;
+        let Some(cast) = recognition.held_back.take() else {
+            return Vec::new();
+        };
+        let mut effects = Vec::new();
+        // A refresh can restore a missing photo or find it at another path.
+        // Regrouping names within the same look keeps the current requests.
+        if recognition.cast_turn != recognition.turn {
+            recognition.cast_turn = recognition.turn;
+            if recognition
+                .faces
+                .values()
+                .any(|face| !matches!(face, Face::Ready(_)))
+            {
+                effects.push(recognition.drop_pending_faces());
             }
-            None => Vec::new(),
         }
+        recognition.cast = *cast;
+        effects.extend(self.cast_changed());
+        effects
     }
 
     fn cast_changed(&mut self) -> Vec<Effect> {
@@ -827,13 +848,10 @@ impl App {
             return Vec::new();
         }
         self.route = Route::Grid;
-        self.recognition.face_turn += 1;
-        let faces = &mut self.recognition.faces;
-        if faces.len() > FACES_HELD {
-            faces.clear();
+        if self.recognition.faces.len() > FACES_HELD {
+            self.recognition.faces.clear();
         }
-        faces.retain(|_, face| matches!(face, Face::Ready(_)));
-        let mut effects = vec![Effect::Recognize(Order::DropFaces)];
+        let mut effects = vec![self.recognition.drop_pending_faces()];
         effects.extend(self.take_held_back());
         effects
     }

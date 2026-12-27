@@ -100,12 +100,16 @@ impl Recognized {
         self.settle();
     }
 
+    fn dispatch(&mut self) {
+        for order in std::mem::take(&mut self.h.orders) {
+            self.recognizer.run(order);
+        }
+    }
+
     /// Carries out what the app ordered, and hands it the answers until it is quiet.
     fn settle(&mut self) {
         loop {
-            for order in std::mem::take(&mut self.h.orders) {
-                self.recognizer.run(order);
-            }
+            self.dispatch();
             let busy = self.recognition().deleting
                 || self.recognition().is_looking()
                 || !self.recognition().faces_settled();
@@ -469,13 +473,66 @@ fn an_unavailable_photo_finishes_loading_and_is_retried_on_the_next_visit() {
 }
 
 #[test]
+fn a_refresh_that_finds_the_photo_elsewhere_retries_its_unavailable_face() {
+    let mut r = family();
+    r.turn_on();
+    let spot = stranger_faces(&r.recognition().cast.strangers[0])[0];
+    let path = r.recognition().cast.paths[&spot.photo][0].clone();
+    let moved = path.with_file_name("moved.png");
+    fs::rename(&path, &moved).unwrap();
+    r.ask(Ask::OpenPage);
+    assert!(r.recognition().face(&spot).is_none());
+
+    fs::copy(r.h.path("5.png"), &path).unwrap();
+    r.h.send(Message::WindowFocused);
+    assert!(r.h.app.people_page().is_some());
+    r.settle();
+    assert_eq!(r.recognition().cast.paths[&spot.photo], [moved]);
+    assert!(r.recognition().face(&spot).is_some());
+}
+
+#[test]
+fn a_late_failure_from_before_refresh_cannot_hide_the_restored_photo() {
+    let mut r = family();
+    r.turn_on();
+    let spot = stranger_faces(&r.recognition().cast.strangers[0])[0];
+    let path = r.recognition().cast.paths[&spot.photo][0].clone();
+    let away = path.with_extension("away");
+    fs::rename(&path, &away).unwrap();
+    r.h.send(Message::Recognize(Ask::OpenPage));
+    r.dispatch();
+    let next = |r: &Recognized| r.heard.recv_timeout(Duration::from_secs(10)).unwrap();
+    let failure = loop {
+        let heard = next(&r);
+        if matches!(&heard, Heard::Face { spot: old, picture: None, .. } if *old == spot) {
+            break heard;
+        }
+        r.h.send(Message::Heard(heard));
+    };
+
+    fs::copy(away, &path).unwrap();
+    r.h.send(Message::WindowFocused);
+    assert!(r.h.app.people_page().is_some());
+    r.dispatch();
+    loop {
+        let heard = next(&r);
+        let fresh = matches!(heard, Heard::Cast { .. });
+        r.h.send(Message::Heard(heard));
+        if fresh {
+            break;
+        }
+    }
+    r.h.send(Message::Heard(failure));
+    r.settle();
+    assert!(r.recognition().face(&spot).is_some());
+}
+
+#[test]
 fn an_in_flight_face_cannot_restore_a_picture_after_deleting_recognition_data() {
     let mut r = family();
     r.turn_on();
     r.h.send(Message::Recognize(Ask::OpenPage));
-    for order in std::mem::take(&mut r.h.orders) {
-        r.recognizer.run(order);
-    }
+    r.dispatch();
     let face = r.heard.recv_timeout(Duration::from_secs(30)).unwrap();
     let Heard::Face {
         spot,

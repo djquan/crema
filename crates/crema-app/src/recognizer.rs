@@ -3,23 +3,25 @@
 
 use std::collections::VecDeque;
 use std::io;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crema_library::{
     Cast, Dirs, Index, ModelFile, ModelStore, People, Progress, Recognition, Root, Sightings, Spot,
-    cut_out, look_through, open_eyes, panic_message, photos, unseen,
+    caught, cut_out, look_through, open_eyes, photos, unseen,
 };
 use iced::futures::channel::oneshot;
 use iced::widget::image::Handle;
 
 use crate::disk::rgba_handle;
 use crate::latest_writer::LatestWriter;
+use workers::Workers;
+
+mod workers;
 
 /// The names as of one change to them, which numbers them.
 #[derive(Clone, Debug)]
@@ -124,6 +126,8 @@ pub struct Recognizer {
     models: ModelStore,
     sightings: PathBuf,
     names: LatestWriter<People>,
+    fetcher: Workers,
+    cutters: Workers,
     /// Set to stop the latest look, download, or batch of faces.
     look: Arc<AtomicBool>,
     download: Arc<AtomicBool>,
@@ -156,6 +160,8 @@ impl Recognizer {
             models,
             sightings: dirs.sightings(),
             names,
+            fetcher: Workers::new(1),
+            cutters: Workers::new(FACE_THREADS),
             look: Arc::default(),
             download: Arc::default(),
             faces: Arc::default(),
@@ -205,69 +211,95 @@ impl Recognizer {
     }
 
     fn send(&self, job: Job) {
-        let _ = self.jobs.send(job);
+        if let Err(mpsc::SendError(job)) = self.jobs.send(job) {
+            let reason = "The recognition worker stopped".to_owned();
+            (self.tell)(match job {
+                Job::Look(Look { turn, .. }) | Job::Regroup { turn, .. } => Heard::Looked {
+                    turn,
+                    result: Err(reason),
+                },
+                Job::Delete => Heard::Deleted(Err(reason)),
+            });
+        }
     }
 
-    fn fetch(&self, turn: u64, files: Vec<ModelFile>) {
+    fn fetch(&mut self, turn: u64, files: Vec<ModelFile>) {
         let (tell, models, cancel) = (
             self.tell.clone(),
             self.models.clone(),
             self.download.clone(),
         );
-        thread::spawn(move || {
-            const EVERY: Duration = Duration::from_millis(100);
-            let mut told: Option<Instant> = None;
-            let mut before = 0;
-            let mut result = Ok(());
-            for file in files {
-                result = models.download(&file, &cancel, |bytes| {
-                    if told.is_none_or(|at| at.elapsed() >= EVERY) {
-                        told = Some(Instant::now());
-                        tell(Heard::Downloading {
-                            turn,
-                            bytes: before + bytes,
-                        });
-                    }
-                });
-                if result.is_err() {
-                    break;
+        let queued = self.fetcher.submit(move || {
+            let result = caught(|| {
+                const EVERY: Duration = Duration::from_millis(100);
+                let mut told: Option<Instant> = None;
+                let mut before = 0;
+                for file in files {
+                    models
+                        .download(&file, &cancel, |bytes| {
+                            if told.is_none_or(|at| at.elapsed() >= EVERY) {
+                                told = Some(Instant::now());
+                                tell(Heard::Downloading {
+                                    turn,
+                                    bytes: before + bytes,
+                                });
+                            }
+                        })
+                        .map_err(|e| e.to_string())?;
+                    before += file.bytes;
                 }
-                before += file.bytes;
-            }
-            tell(Heard::Downloaded {
-                turn,
-                result: result.map_err(|e| e.to_string()),
-            });
+                Ok(())
+            })
+            .flatten();
+            tell(Heard::Downloaded { turn, result });
         });
+        if let Err(error) = queued {
+            (self.tell)(Heard::Downloaded {
+                turn,
+                result: Err(error.to_string()),
+            });
+        }
     }
 
-    fn cut(&self, turn: u64, wanted: Vec<(Spot, Vec<PathBuf>)>) {
-        let wanted = Arc::new(Mutex::new(wanted.into_iter()));
-        for _ in 0..FACE_THREADS {
-            let (tell, cancel, wanted) = (self.tell.clone(), self.faces.clone(), wanted.clone());
-            thread::spawn(move || {
-                let next = || wanted.lock().unwrap_or_else(PoisonError::into_inner).next();
-                while !cancel.load(Ordering::Relaxed)
-                    && let Some((spot, paths)) = next()
-                {
-                    let cut = paths.iter().find_map(|path| {
-                        if cancel.load(Ordering::Relaxed) {
-                            return None;
-                        }
-                        catch_unwind(AssertUnwindSafe(|| cut_out(path, &spot, FACE_EDGE)))
-                            .ok()?
-                            .ok()
-                    });
+    fn cut(&mut self, turn: u64, wanted: Vec<(Spot, Vec<PathBuf>)>) {
+        for (spot, paths) in wanted {
+            let (tell, cancel) = (self.tell.clone(), self.faces.clone());
+            let queued = self.cutters.submit(move || {
+                let mut picture = None;
+                for path in paths {
                     if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if let Ok(Ok(handle)) =
+                        caught(|| cut_out(&path, &spot, FACE_EDGE).map(|cut| rgba_handle(&cut)))
+                    {
+                        picture = Some(handle);
                         break;
                     }
+                }
+                if !cancel.load(Ordering::Relaxed) {
                     tell(Heard::Face {
                         turn,
                         spot,
-                        picture: cut.map(|cut| rgba_handle(&cut)),
+                        picture,
                     });
                 }
             });
+            if queued.is_err() {
+                (self.tell)(Heard::Face {
+                    turn,
+                    spot,
+                    picture: None,
+                });
+            }
+        }
+    }
+}
+
+impl Drop for Recognizer {
+    fn drop(&mut self) {
+        for cancel in [&self.look, &self.download, &self.faces] {
+            cancel.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -327,8 +359,7 @@ impl Looker {
                 Job::Look(look) => {
                     seen = None;
                     let turn = look.turn;
-                    let looked = catch_unwind(AssertUnwindSafe(|| self.look(look)));
-                    match looked.unwrap_or_else(|panic| Err(panic_message(panic.as_ref()))) {
+                    match caught(|| self.look(look)).flatten() {
                         Ok(whole) => seen = Some(whole),
                         Err(reason) => (self.tell)(Heard::Looked {
                             turn,
@@ -341,13 +372,18 @@ impl Looker {
                     if let Some(newer) = newest_names(&mut self.waiting) {
                         names = newer;
                     }
-                    if let Some(seen) = seen.as_ref().filter(|seen| seen.turn == turn) {
-                        seen.tell(&names, &self.tell);
+                    if let Some(seen) = seen.as_ref().filter(|seen| seen.turn == turn)
+                        && let Err(reason) = caught(|| seen.tell(&names, &self.tell))
+                    {
+                        (self.tell)(Heard::Looked {
+                            turn,
+                            result: Err(reason),
+                        });
                     }
                 }
                 Job::Delete => {
                     seen = None;
-                    (self.tell)(Heard::Deleted(self.delete()));
+                    (self.tell)(Heard::Deleted(caught(|| self.delete()).flatten()));
                 }
             }
         }
@@ -440,3 +476,6 @@ fn newest_names(waiting: &mut VecDeque<Job>) -> Option<Names> {
     }
     newest
 }
+
+#[cfg(test)]
+mod tests;

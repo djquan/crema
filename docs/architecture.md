@@ -203,6 +203,8 @@ A RAW and its JPEG are two files with two paths, and each is proven by its own c
 
 Recognition and face crops read the primary file directly. For a RAW with a small embedded preview, both develop the RAW. This keeps every crop tied to the file that supplied the recognition key and avoids listing the folder for each face.
 
+The People page shares two workers across all face requests. A separate worker handles model downloads in order. Both queues start on first use. When a new scan supplies fresh photo paths, the page keeps completed crops, retries missing ones and ignores replies from the previous paths. Regrouping names during that scan leaves the current requests alone.
+
 What a model saw in a photo can be computed again. A name cannot. So `sightings.rs` keeps the first in append-only logs that may be deleted at any time, and `people.rs` keeps the second in a small TOML file that is written atomically and refused, not overwritten, when a newer Crema wrote it.
 
 A name points at places in photos, not at a model's numbers. Switching models, or deleting the sightings, therefore loses no names: `Cast::of` matches the confirmed places with whatever the current model finds there. Photos are known by their content, so a rename or a move keeps their names too.
