@@ -328,53 +328,14 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_opcodes::{MapSpec, gain_map, opcode_list};
 
     fn list(opcodes: &[(u32, Vec<u8>)]) -> Vec<u8> {
-        let mut out = (opcodes.len() as u32).to_be_bytes().to_vec();
-        for (id, params) in opcodes {
-            for word in [*id, 0x0103_0000, 0, params.len() as u32] {
-                out.extend_from_slice(&word.to_be_bytes());
-            }
-            out.extend_from_slice(params);
-        }
-        out
-    }
-
-    struct MapSpec {
-        area: [u32; 4],
-        plane: u32,
-        planes: u32,
-        pitch: (u32, u32),
-        points: (u32, u32),
-        spacing: (f64, f64),
-        origin: (f64, f64),
-        map_planes: u32,
-        gains: Vec<f32>,
-    }
-
-    fn gain_map(spec: &MapSpec) -> Vec<u8> {
-        let mut p = Vec::new();
-        for word in spec.area {
-            p.extend_from_slice(&word.to_be_bytes());
-        }
-        for word in [
-            spec.plane,
-            spec.planes,
-            spec.pitch.0,
-            spec.pitch.1,
-            spec.points.0,
-            spec.points.1,
-        ] {
-            p.extend_from_slice(&word.to_be_bytes());
-        }
-        for value in [spec.spacing.0, spec.spacing.1, spec.origin.0, spec.origin.1] {
-            p.extend_from_slice(&value.to_be_bytes());
-        }
-        p.extend_from_slice(&spec.map_planes.to_be_bytes());
-        for g in &spec.gains {
-            p.extend_from_slice(&g.to_be_bytes());
-        }
-        p
+        let entries: Vec<_> = opcodes
+            .iter()
+            .map(|(id, data)| (*id, 0x0103_0000, 0, data))
+            .collect();
+        opcode_list(&entries)
     }
 
     fn radial(k: [f64; 5], center: (f64, f64)) -> Vec<u8> {

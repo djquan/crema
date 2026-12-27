@@ -30,14 +30,22 @@ if [ "$status" -ne 0 ] && [ "$status" -ne 101 ]; then
 fi
 
 LC_ALL=C awk -v status="$status" -v minimum="$MIN_PASSED" '
+    BEGIN {
+        staged = (ENVIRON["CREMA_TEST_PHOTOS"] != "")
+        reference["lookcheck::tests::iphone_dngs_develop_close_to_apples_rendering"] = 1
+        reference["a_heic_decodes_as_apple_shows_it"] = 1
+        reference["a_turned_heic_is_the_same_picture_as_apples"] = 1
+    }
     function fail(message) {
         print "ci-test: " message > "/dev/stderr"
         bad = 1
     }
     function finish_test() {
         if (name == "") return
-        if (missing) skipped++
-        else fail("failed: " name)
+        if (missing) {
+            skipped++
+            if (staged && !(name in reference)) fail("unexpected private fixture required by " name)
+        } else fail("failed: " name)
         name = ""
     }
     function finish_binary() {

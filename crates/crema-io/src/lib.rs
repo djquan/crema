@@ -46,6 +46,9 @@ pub use xmp::{write_atomically, write_if_unchanged};
 #[path = "../tests/common/dng.rs"]
 mod dng;
 #[cfg(test)]
+#[path = "../tests/common/opcodes.rs"]
+mod test_opcodes;
+#[cfg(test)]
 #[path = "../tests/common/icc.rs"]
 mod test_profile;
 

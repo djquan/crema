@@ -311,9 +311,13 @@ mod tests {
     }
 
     #[test]
-    fn the_stream_says_full_range_for_an_iphone_and_nothing_for_a_bare_file() {
-        let iphone = std::fs::read(crate::photos::camera("IMG_3324.HEIC")).unwrap();
-        let signal = plan(&iphone).unwrap().first.signal.unwrap();
+    fn a_full_range_stream_overrides_the_default_for_a_bare_file() {
+        let bytes = if crate::photos::staged().is_some() {
+            synthetic("white_vt.HEIC")
+        } else {
+            std::fs::read(crate::photos::camera("IMG_3324.HEIC")).unwrap()
+        };
+        let signal = plan(&bytes).unwrap().first.signal.unwrap();
         assert!(signal.full_range);
         let nclx = colour(None, Some(signal));
         assert_eq!(nclx.range, Range::Full);

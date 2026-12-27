@@ -107,7 +107,7 @@ fn a_heic_comes_back_upright_and_is_not_turned_again() {
         ("../heic/IMG_3139.HEIC", (3024, 4032)),
         ("../heic/IMG_1823.HEIC", (4032, 3024)),
     ] {
-        let path = camera(name);
+        let path = raw_fixture(name);
         let summary = read_exif(&path).unwrap();
         assert_eq!(summary.orientation, Orientation::Normal, "{name}");
         assert_eq!(summary.dimensions, Some(upright), "{name}");

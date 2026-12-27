@@ -90,12 +90,24 @@ if [[ ${1:-} == --workspace ]]; then
     cp "$work/photos/sample.ORF" "$raw/P8050110.ORF"
     cp "$root/fixtures/synthetic/grid_256.HEIC" "$raw/IMG_3324.HEIC"
     exiftool -q -overwrite_original -EXIF:DateTimeOriginal='2025:07:26 19:36:22' \
-        -EXIF:OffsetTimeOriginal=-04:00 -EXIF:Make=Apple -EXIF:Model='iPhone 15 Pro Max' "$raw/IMG_3324.HEIC"
-    cp "$root/fixtures/synthetic/grid_4032_rot3.HEIC" "$work/fixtures/heic/IMG_3139.HEIC"
+        -EXIF:OffsetTimeOriginal=-04:00 -EXIF:Make=Apple -EXIF:Model='iPhone 15 Pro Max' \
+        -EXIF:LensModel='iPhone 15 Pro Max back triple camera 2.22mm f/2.2' \
+        -EXIF:ExposureTime=1/40 -EXIF:FNumber=2.2 -EXIF:ISO=1250 \
+        -EXIF:FocalLength=2.22 -EXIF:ExposureCompensation=0 "$raw/IMG_3324.HEIC"
+    # Each turn is recorded twice. The reader must apply it only once.
+    grid="$root/fixtures/synthetic/grid_4032_rot3.HEIC"
+    portrait="$work/fixtures/heic/IMG_3139.HEIC"
+    inverted="$work/fixtures/heic/IMG_1823.HEIC"
+    exiftool -q -o "$portrait" -EXIF:Orientation#=6 "$grid"
+    exiftool -q -o "$inverted" -QuickTime:Rotation=180 -EXIF:Orientation#=3 "$grid"
+    turns() { exiftool -n -p '$QuickTime:Rotation $EXIF:Orientation' "$1"; }
+    [ "$(turns "$portrait")" = '3 6' ] || fail "wrong HEIC portrait rotation"
+    [ "$(turns "$inverted")" = '2 3' ] || fail "wrong HEIC upside-down rotation"
     # Compare the ORF with the camera's rendering of the very same scene.
     exiftool -b -PreviewImage "$raw/P8050110.ORF" >"$raw/P8050110.JPG"
     exiftool -q -overwrite_original -TagsFromFile "$raw/P8050110.ORF" \
-        -EXIF:DateTimeOriginal -EXIF:Make -EXIF:Model "$raw/P8050110.JPG"
+        -EXIF:DateTimeOriginal -EXIF:Make -EXIF:Model -EXIF:LensModel -EXIF:ExposureTime \
+        -EXIF:FNumber -EXIF:ISO -EXIF:FocalLength -EXIF:ExposureCompensation "$raw/P8050110.JPG"
     # The sky test needs the iPhone scene. Keep its turn in the JPEG's EXIF.
     "$crema" render "$raw/IMG_4095.DNG" --out "$raw/IMG_4002.JPG"
     cat >"$work/seed.xmp" <<'XMP'

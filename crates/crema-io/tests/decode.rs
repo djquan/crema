@@ -3,7 +3,6 @@ mod common;
 use std::fs;
 use std::path::Path;
 
-use common::photos::camera;
 use common::{TempDir, crashing_arw, raw_fixture, reference};
 use crema_core::{BaseLook, CameraInfo, CaptureTime, Format, LinearImage, Orientation, Referred};
 use crema_io::{
@@ -290,6 +289,7 @@ fn unknown_and_missing_files_are_typed_errors() {
 
 #[test]
 fn exif_summaries_match_exiftool() {
+    #[derive(Clone, Copy)]
     struct Expect {
         name: &'static str,
         make: &'static str,
@@ -302,7 +302,19 @@ fn exif_summaries_match_exiftool() {
         captured: &'static str,
         dimensions: (u32, u32),
     }
-    for e in [
+    let heic = Expect {
+        name: "IMG_3324.HEIC",
+        make: "Apple",
+        model: "iPhone 15 Pro Max",
+        lens: "iPhone 15 Pro Max back triple camera 2.22mm f/2.2",
+        exposure_s: 1.0 / 40.0,
+        f_number: 2.2,
+        iso: 1250,
+        focal_mm: 2.22,
+        captured: "2025:07:26 19:36:22 -04:00",
+        dimensions: (4032, 3024),
+    };
+    let original = [
         Expect {
             name: "DSC00294.ARW",
             make: "Sony",
@@ -351,20 +363,60 @@ fn exif_summaries_match_exiftool() {
             captured: "2026:08:05 15:36:24 -08:00",
             dimensions: (5184, 3888),
         },
+        heic,
+    ];
+    let olympus = Expect {
+        name: "P8050110.ORF",
+        make: "Olympus",
+        model: "E-M10",
+        lens: "M.Zuiko Digital ED 40-150mm F4.0-5.6 R",
+        exposure_s: 1.0 / 2000.0,
+        f_number: 4.4,
+        iso: 200,
+        focal_mm: 58.0,
+        captured: "2017:03:18 15:54:01",
+        dimensions: (4608, 3456),
+    };
+    let public = [
         Expect {
-            name: "IMG_3324.HEIC",
+            name: "DSC00294.ARW",
+            make: "Sony",
+            model: "ILCE-7RM4",
+            lens: "FE 24-70mm F4 ZA OSS",
+            exposure_s: 1.0 / 5.0,
+            f_number: 4.0,
+            iso: 50,
+            focal_mm: 25.0,
+            captured: "2019:10:13 07:07:36 +02:00",
+            dimensions: (9504, 6336),
+        },
+        Expect {
+            name: "IMG_4095.DNG",
             make: "Apple",
-            model: "iPhone 15 Pro Max",
-            lens: "iPhone 15 Pro Max back triple camera 2.22mm f/2.2",
-            exposure_s: 1.0 / 40.0,
-            f_number: 2.2,
-            iso: 1250,
-            focal_mm: 2.22,
-            captured: "2025:07:26 19:36:22 -04:00",
+            model: "iPhone 12 Pro",
+            lens: "iPhone 12 Pro back triple camera 4.2mm f/1.6",
+            exposure_s: 1.0 / 5556.0,
+            f_number: 1.6,
+            iso: 32,
+            focal_mm: 4.2,
+            captured: "2020:12:29 14:24:45 -05:00",
             dimensions: (4032, 3024),
         },
-    ] {
-        let summary = read_exif(&camera(e.name)).unwrap();
+        olympus,
+        Expect {
+            name: "P8050110.JPG",
+            make: "OLYMPUS IMAGING CORP.",
+            lens: "OLYMPUS M.40-150mm F4.0-5.6 R",
+            dimensions: (3200, 2400),
+            ..olympus
+        },
+        Expect {
+            dimensions: (256, 256),
+            ..heic
+        },
+    ];
+    for e in reference(original, public) {
+        let summary = read_exif(&raw_fixture(e.name)).unwrap();
         assert_eq!(
             summary.camera,
             Some(CameraInfo {

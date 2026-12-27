@@ -2,6 +2,7 @@
 
 pub mod dng;
 pub mod icc;
+pub mod opcodes;
 
 use std::fs;
 use std::path::{Path, PathBuf};

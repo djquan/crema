@@ -7,6 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use common::dng::{Photometric, Tag, file, long, short, tags};
+use common::opcodes::{opcode_list, opcodes_tag};
 use common::{TempDir, raw_fixture};
 use crema_io::{Extent, LensCorrection, Region, decode, decode_extent, decode_lens};
 
@@ -20,21 +21,6 @@ fn warp_opcode(planes: &[[f64; 6]], centre: (f64, f64)) -> Vec<u8> {
     params.extend(centre.0.to_be_bytes());
     params.extend(centre.1.to_be_bytes());
     opcode_list(&[(1, 0x0103_0000, 1, params)])
-}
-
-fn opcode_list(opcodes: &[(u32, u32, u32, Vec<u8>)]) -> Vec<u8> {
-    let mut out = (opcodes.len() as u32).to_be_bytes().to_vec();
-    for (id, version, flags, params) in opcodes {
-        for word in [*id, *version, *flags, params.len() as u32] {
-            out.extend(word.to_be_bytes());
-        }
-        out.extend(params);
-    }
-    out
-}
-
-fn opcodes_tag(list: Vec<u8>) -> Tag {
-    (51022, 7, list.len() as u32, list)
 }
 
 /// The radius the farthest corner is at, which a warp's radius is measured in.

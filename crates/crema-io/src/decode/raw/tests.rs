@@ -1,6 +1,7 @@
 use super::*;
 use crate::dng;
 use crate::opcode::WarpRectilinear;
+use crate::test_opcodes::{MapSpec, gain_map, opcode_list, opcodes_tag};
 use std::fs;
 
 #[test]
@@ -139,24 +140,66 @@ fn a_mosaic_that_cannot_be_halved_is_priced_as_a_full_develop() {
     assert!(sensor(SensorKind::Bayer).develop_cost(edge) < full);
 }
 
-#[test]
-fn an_iphone_dng_carries_its_lens_shading_as_a_gain_map() {
-    for name in ["IMG_4095.DNG", "IMG_4103.DNG"] {
-        let path = crate::photos::camera(name);
-        let source = open_raw(&path).unwrap();
-        let decoder = rawler::get_decoder(&source).unwrap();
-        let found = shading_opcodes(decoder.as_ref());
-        assert!(
-            matches!(found[..], [(Stage::Demosaiced, Shading::Gain(_))]),
-            "{name}: {found:?}"
-        );
-    }
-    let source = open_raw(&crate::photos::camera("DSC00294.ARW")).unwrap();
+fn shading_in(path: &Path) -> Vec<(Stage, Shading)> {
+    let source = open_raw(path).unwrap();
     let decoder = rawler::get_decoder(&source).unwrap();
+    shading_opcodes(decoder.as_ref())
+}
+
+fn check_gain_map(path: &Path) {
+    let found = shading_in(path);
     assert!(
-        shading_opcodes(decoder.as_ref()).is_empty(),
-        "an ARW has none"
+        matches!(found[..], [(Stage::Demosaiced, Shading::Gain(_))]),
+        "{}: {found:?}",
+        path.display()
     );
+}
+
+#[test]
+fn a_dngs_gain_map_lifts_the_edges_of_a_linear_picture() {
+    let dir = crate::testing::TempDir::new("dng-shading");
+    let path = dir.path().join("shaded.dng");
+    let mut tags = dng::tags(64, 48, dng::Photometric::Linear);
+    let map = gain_map(&MapSpec {
+        area: [0, 0, 48, 64],
+        plane: 0,
+        planes: 3,
+        pitch: (1, 1),
+        points: (3, 3),
+        spacing: (0.5, 0.5),
+        origin: (0.0, 0.0),
+        map_planes: 1,
+        gains: vec![2.0, 2.0, 2.0, 2.0, 1.0, 2.0, 2.0, 2.0, 2.0],
+    });
+    tags.push(opcodes_tag(opcode_list(&[(9, 0x0103_0000, 0, map)])));
+    let bytes = dng::file(tags, &[8192; 64 * 48 * 3]);
+    fs::write(&path, &bytes).unwrap();
+    check_gain_map(&path);
+    let image = crate::decode(&path).unwrap().image;
+    assert_eq!((image.width, image.height), (64, 48));
+    for channel in 0..3 {
+        let center = image.pixels[24 * 64 + 32][channel];
+        assert!((center - 0.125).abs() < 0.01, "{center}");
+        for at in [0, 63, 47 * 64, 48 * 64 - 1] {
+            let corner = image.pixels[at][channel];
+            assert!((corner - 0.25).abs() < 0.01, "{at}: {corner}");
+        }
+    }
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
+fn the_camera_files_only_supply_lens_shading_when_they_have_a_gain_map_opcode() {
+    for name in ["IMG_4095.DNG", "IMG_4103.DNG"] {
+        let path = crate::fixture(name);
+        if crate::photos::staged().is_some() {
+            // The iPhone 12 Pro sample has a ProfileGainTableMap, a separate DNG tag.
+            assert!(shading_in(&path).is_empty(), "{name}");
+        } else {
+            check_gain_map(&path);
+        }
+    }
+    assert!(shading_in(&crate::fixture("DSC00294.ARW")).is_empty());
 }
 
 #[test]
