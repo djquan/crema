@@ -12,6 +12,8 @@ Use **…** beside a folder to change **Show Subfolders** or remove the folder f
 
 Folders passed on the command line also become roots. Launch without folder arguments to restore the last source, including an album.
 
+On Linux, Crema asks the desktop portal to open the picker. If the portal is unavailable, it tries Zenity. If neither is installed, start Crema with the folder path. Pressing Escape or clicking **Cancel** leaves the library unchanged.
+
 ## Refresh a folder
 
 | What changed | What to do |

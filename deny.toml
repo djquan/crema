@@ -6,9 +6,6 @@ ignore = [
     { id = "RUSTSEC-2024-0436", reason = "paste is unmaintained. It is transitive through Iced's Metal backend and the AVIF encoder its image feature turns on; no compatible upgrade removes it." },
     { id = "RUSTSEC-2026-0192", reason = "ttf-parser is unmaintained. It is transitive through Iced's text and windowing stacks; Iced 0.14 has no compatible replacement." },
     { id = "RUSTSEC-2026-0253", reason = "lru can reuse freed memory when dropping a key panics. cryoglyph, Iced's text renderer, keys its cache by a Copy type with no Drop, so Crema cannot reach it." },
-    { id = "RUSTSEC-2026-0370", reason = "zvariant is unmaintained. It is transitive through zbus 5 in Iced and rfd; removing it requires both to move to zbus 6." },
-    { id = "RUSTSEC-2026-0371", reason = "zbus_names is unmaintained, and comes with zvariant." },
-    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive is unmaintained, and comes with zvariant." },
     { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, with no vulnerability reported. rawler 0.8 is the newest release and still uses it." },
 ]
 

@@ -179,6 +179,8 @@ The Auto tests assert rendered pixels, bounds, crop and white balance context, r
 
 Build `crema-app` before running `scripts/organization-check.sh`. The script defaults to `target/debug/crema-app`, needs Python 3.11 or newer for `tomllib`, and copies `IMG_4002.JPG` from `CREMA_TEST_PHOTOS` or `fixtures/raw/` into a temporary library. It prints the directory containing its logs, screenshots, and config. Its scripted album operations exercise the reducer and persistence, not native pointer dragging or the folder picker.
 
+To check the native picker, use a temporary library and a second folder named `a folder + #5 % west` containing a photo copy. Click **+ Add** and press Escape. Repeat with **Cancel**. Each time, confirm that no error appears, the sidebar stays unchanged and **+ Add** works again. Choose the second folder, restart Crema and verify its exact name and photo. On Linux, repeat on a desktop with Zenity and no portal. Neither check should change the photo or create a sidecar.
+
 The organization tests are in `crates/crema-library/tests/organization.rs`, `crates/crema-library/tests/config.rs`, `crates/crema-app/src/app/tests/organization.rs`, and `crates/crema-app/src/latest_writer.rs`. They cover saved definitions, protected unknown formats, missing members, source changes, picker behavior, and write failures. `crates/crema-app/src/widget.rs` also tests real Iced widget dispatch, including batched pointer events, scroll clipping, cursor masks, and touch after mouse motion.
 
 When changing drag handling or upgrading Iced, also check the native app on disposable photo copies with isolated config and cache directories:

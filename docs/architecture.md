@@ -175,7 +175,7 @@ Crema creates `config.toml` and `people.toml` with owner-only access and preserv
 
 Unknown settings and album fields survive a save. An unsupported or invalid organization section is retained as raw TOML and protected from album changes. This protection is separate from the XMP edit-version lock. The last active source also lives in the organization section, and an explicit launch folder overrides it.
 
-The native folder picker runs as a shell effect through `rfd` 0.15.4. Its Linux XDG portal backend keeps the dependency tree free of C libraries.
+The [native folder picker](../crates/crema-app/src/shell/picker.rs) runs as a shell effect. Linux uses the XDG desktop portal through `ashpd` and falls back to Zenity when the portal is unavailable. The picker decodes local file URIs as path bytes so non-UTF-8 names survive. macOS uses `rfd`. Crema supplies its own theme and does not start an Iced desktop theme watcher.
 
 Presets are in `config.toml` too, in `crema-library/src/presets.rs`. Each entry keeps the text it was read from next to what this version makes of it, and a save writes the text back. A preset with a section, module, or setting that this version does not know is therefore never applied in part and never lost.
 

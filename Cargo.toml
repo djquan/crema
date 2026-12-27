@@ -16,7 +16,10 @@ crema-io = { path = "crates/crema-io" }
 crema-library = { path = "crates/crema-library" }
 crema-vision = { path = "crates/crema-vision" }
 
-iced = "0.14"
+# Crema supplies its own theme. Iced's Linux theme watcher still requires zbus 5.
+iced = { version = "0.14", default-features = false, features = [
+    "wgpu", "tiny-skia", "crisp", "web-colors", "thread-pool", "x11", "wayland",
+] }
 rawler = "0.8"
 heic-rs = "=0.1.4"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff"] }

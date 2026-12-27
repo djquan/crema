@@ -2,6 +2,7 @@
 //! `Shell::run` carries the decision out and turns results back into messages.
 
 mod capture;
+mod picker;
 mod timers;
 
 use std::cell::Cell;
@@ -503,7 +504,7 @@ impl Shell {
                 )
             }
             Effect::ExitNow => self.close(),
-            Effect::PickFolder => Task::perform(pick_folder(), |result| {
+            Effect::PickFolder => Task::perform(picker::pick_folder(), |result| {
                 Event::App(Message::FolderPicked(result))
             }),
             Effect::ProbeFolder(path) => Task::perform(
@@ -918,23 +919,6 @@ impl Found {
         }
         self.sent = Some(now);
         Some(std::mem::take(&mut self.rest))
-    }
-}
-
-async fn pick_folder() -> Result<Option<PathBuf>, String> {
-    let picked = rfd::AsyncFileDialog::new()
-        .set_title("Add a photo folder")
-        .pick_folder()
-        .await;
-    match picked {
-        Some(folder) => Ok(Some(folder.path().to_path_buf())),
-        // rfd answers the same when no dialog could open.
-        None if disk::can_pick_folders() => Ok(None),
-        None => Err(
-            "No folder window could open. Install xdg-desktop-portal or zenity, or start Crema \
-             with the folder's path."
-                .into(),
-        ),
     }
 }
 

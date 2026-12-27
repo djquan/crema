@@ -14,7 +14,12 @@ crema-pipeline.workspace = true
 iced = { workspace = true, features = ["advanced", "canvas", "image"] }
 image.workspace = true
 trash.workspace = true
-rfd = "=0.15.4"
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+ashpd = { version = "0.14.3", default-features = false, features = ["async-io", "file_chooser"] }
+
+[target.'cfg(any(not(unix), target_os = "macos"))'.dependencies]
+rfd = { version = "=0.15.4", default-features = false }
 
 [dev-dependencies]
 crema-vision.workspace = true
