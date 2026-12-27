@@ -790,13 +790,13 @@ impl App {
                 } else {
                     effects = self.relayout(|app| app.grid_size = viewport);
                 }
-                effects.extend(self.refresh_thumbs());
+                effects.extend(self.scroll_thumbs());
                 effects
             }
             Message::ScrollTo(y) => {
                 self.scroll_y = y.clamp(0.0, self.scroll_end());
                 let mut effects = vec![Effect::ScrollTo(self.scroll_y)];
-                effects.extend(self.refresh_thumbs());
+                effects.extend(self.scroll_thumbs());
                 effects
             }
             Message::WindowResized(size) => {

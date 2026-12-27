@@ -490,6 +490,8 @@ impl App {
     fn show_at(&mut self, id: AssetId, arrival: &Scanned, origins: &Origins) {
         let asset = &arrival.asset;
         self.forget_warnings(&[id]);
+        // Waiting thumbnail jobs still point at the old path.
+        self.thumbs.remove(&id);
         self.library.moved(arrival);
         let now = |path: &PathBuf| {
             let to = self.file_now(&File::new(path.clone())?, asset, origins)?;

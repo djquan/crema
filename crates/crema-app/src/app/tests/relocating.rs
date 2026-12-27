@@ -1722,6 +1722,27 @@ fn a_folder_the_album_still_uses_or_uses_again_is_named_when_it_is_gone() {
 }
 
 #[test]
+fn a_waiting_thumbnail_follows_a_moved_photo_even_if_its_grid_position_stays_the_same() {
+    let mut keys = Keys::new();
+    let (mut h, _) = opened(&mut keys);
+    let index = shown(&h, "trip/IMG_1.jpg");
+    let id = h.app.library.shown()[index];
+    let ticket = h.ticket(id);
+    rename(&h, "trip", "trip-2024");
+    come_back(&mut h, &mut keys);
+    assert_eq!(shown(&h, "trip-2024/IMG_1.jpg"), index);
+    assert_eq!(h.app.library.shown()[index], id);
+    assert_ne!(h.ticket(id), ticket);
+    let old = h.dir.path().join("trip/IMG_1.jpg");
+    h.send(Message::Thumb {
+        ticket,
+        id,
+        result: Err(fs::read(old).unwrap_err().to_string()),
+    });
+    assert!(matches!(h.app.thumbs.get(&id), Some(Thumb::Pending { .. })));
+}
+
+#[test]
 fn a_photo_whose_thumbnail_failed_as_it_was_gone_gets_one_at_its_new_place() {
     let mut keys = Keys::new();
     let (mut h, _) = opened(&mut keys);

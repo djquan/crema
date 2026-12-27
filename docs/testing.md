@@ -71,6 +71,14 @@ done
 
 Each batch uses 600 different seeds. The default is batch zero. If a test fails, divide the reported round number by 600 and round down to find the batch to rerun.
 
+### Measure scrolling with thumbnails in memory
+
+```sh
+cargo test --locked --release -p crema-app --lib -- --ignored --nocapture scrolling_back_and_forth_keeps_the_warm_grid_ready
+```
+
+This test generates 5,000 JPEGs in a temporary folder and decodes the thumbnails for the first 125 rows and their neighbors. It then measures 50,000 scroll updates at each of two step sizes. Every update must keep visible thumbnails ready. The worker priority must change exactly when the visible range changes. Compare the number of initial requests, priority changes and elapsed microseconds across repeated runs on the same machine. The timer excludes setup, window drawing and image decoding.
+
 ### Check batches with few open files
 
 Build the two test binaries before lowering the open file limit.

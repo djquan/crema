@@ -71,6 +71,20 @@ impl Library {
             .any(|files| same(files.primary) || files.companion.is_some_and(same))
     }
 
+    /// Whether a new scan changes the pixels of a photo already in the library.
+    pub fn thumbnail_changed(&self, arrival: &Scanned) -> bool {
+        let id = arrival.asset.id();
+        let Some(old) = self.asset(id) else {
+            return false;
+        };
+        old != &arrival.asset
+            || self.file(id) != Some(arrival.file)
+            || self.companion(id) != arrival.companion
+            || self
+                .meta(id)
+                .is_some_and(|meta| meta.edits != arrival.meta.edits)
+    }
+
     /// Adds or replaces assets. The shown list is stale until `requery`.
     pub fn add(&mut self, arrivals: impl IntoIterator<Item = Scanned>) {
         self.recount_touched();

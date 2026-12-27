@@ -435,7 +435,7 @@ fn a_commit_saves_the_edits_and_redoes_the_thumbnail() {
     let thumbs_before = h.thumbs.len();
     h.send(Message::SetKnob(Knob::Exposure, 1.5));
 
-    let Some(Thumb::Pending { ticket, stale }) = h.app.thumbs.get(&id).cloned() else {
+    let Some(Thumb::Pending { ticket, stale, .. }) = h.app.thumbs.get(&id).cloned() else {
         panic!("the edited thumbnail is asked for again");
     };
     assert!(

@@ -29,6 +29,7 @@ pub enum Thumb {
     /// the old picture until the new one arrives.
     Pending {
         ticket: u64,
+        index: usize,
         stale: Option<ThumbImage>,
     },
     Ready(ThumbImage),
@@ -131,9 +132,19 @@ impl App {
             .refresh(&self.library, self.visible_thumbs(), HashMap::new())
     }
 
-    /// Waiting jobs carry their old grid positions. Reissue them at the new positions.
+    /// Scrolling within the same rows changes no requests or priorities.
+    pub(super) fn scroll_thumbs(&mut self) -> Vec<Effect> {
+        let visible = self.visible_thumbs();
+        if matches!(self.route, Route::Grid)
+            && self.thumbs.priority.as_ref() == Some(&visible.priority())
+        {
+            return Vec::new();
+        }
+        self.thumbs.refresh(&self.library, visible, HashMap::new())
+    }
+
     pub(super) fn reorder_thumbs(&mut self) -> Vec<Effect> {
-        let stale = self.thumbs.take_pending();
+        let stale = self.thumbs.reordered(&self.library);
         self.thumbs
             .refresh(&self.library, self.visible_thumbs(), stale)
     }
@@ -206,13 +217,24 @@ impl Thumbnails {
         }
     }
 
-    fn take_pending(&mut self) -> HashMap<AssetId, ThumbImage> {
-        self.priority = None;
+    /// Keep waiting jobs in place when a scan batch leaves their grid positions unchanged.
+    fn reordered(&mut self, library: &Library) -> HashMap<AssetId, ThumbImage> {
         let mut stale = HashMap::new();
         self.tiles.retain(|&id, tile| {
-            let Thumb::Pending { stale: picture, .. } = &mut tile.thumb else {
+            let Some(position) = library.position(id) else {
+                return false;
+            };
+            let Thumb::Pending {
+                index,
+                stale: picture,
+                ..
+            } = &mut tile.thumb
+            else {
                 return true;
             };
+            if *index == position {
+                return true;
+            }
             if let Some(picture) = picture.take() {
                 stale.insert(id, picture);
             }
@@ -290,6 +312,7 @@ impl Thumbnails {
                 seen,
                 thumb: Thumb::Pending {
                     ticket,
+                    index,
                     stale: stale.remove(&id),
                 },
             });
@@ -310,29 +333,24 @@ impl Thumbnails {
     }
 
     fn retain_current(&mut self, library: &Library, want: &[usize]) {
-        self.tiles.retain(|&id, tile| {
-            let Some(index) = library.position(id) else {
-                return false;
-            };
-            match &tile.thumb {
-                Thumb::Ready(_) => true,
-                Thumb::Pending { ticket, .. } => {
-                    let kept = want.binary_search(&index).is_ok();
-                    if !kept {
-                        self.abandoned.insert(
-                            id,
-                            Abandoned {
-                                ticket: *ticket,
-                                seen: tile.seen,
-                            },
-                        );
-                    }
-                    kept
+        self.tiles.retain(|&id, tile| match &tile.thumb {
+            Thumb::Ready(_) => true,
+            Thumb::Pending { ticket, index, .. } => {
+                let kept = want.binary_search(index).is_ok();
+                if !kept {
+                    self.abandoned.insert(
+                        id,
+                        Abandoned {
+                            ticket: *ticket,
+                            seen: tile.seen,
+                        },
+                    );
                 }
-                Thumb::Failed { from, .. } => {
-                    library.asset(id) == Some(&from.asset)
-                        && library.meta(id).is_some_and(|m| m.edits == from.edits)
-                }
+                kept
+            }
+            Thumb::Failed { from, .. } => {
+                library.asset(id) == Some(&from.asset)
+                    && library.meta(id).is_some_and(|m| m.edits == from.edits)
             }
         });
     }

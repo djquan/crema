@@ -133,14 +133,16 @@ impl App {
     pub(super) fn arrive(&mut self, mut arrivals: Vec<Scanned>, warnings: Vec<ScanNote>) {
         for arrival in &mut arrivals {
             self.saves.overlay(arrival);
-            let asset = &arrival.asset;
-            if !arrival.metadata_readable {
-                self.unknown_metadata.insert(asset.id());
-            } else {
-                self.unknown_metadata.remove(&asset.id());
+            let id = arrival.asset.id();
+            if self.library.thumbnail_changed(arrival) {
+                self.thumbs.remove(&id);
             }
-            self.saves
-                .set_edits_lock(asset.id(), arrival.edits_lock.as_ref());
+            if !arrival.metadata_readable {
+                self.unknown_metadata.insert(id);
+            } else {
+                self.unknown_metadata.remove(&id);
+            }
+            self.saves.set_edits_lock(id, arrival.edits_lock.as_ref());
         }
         self.note_scan(&arrivals, warnings);
         self.library.add(arrivals);
