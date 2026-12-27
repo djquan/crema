@@ -1,19 +1,21 @@
 use std::iter;
 use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use crema_library::{Config, ConfigLease};
 use iced::futures::channel::oneshot;
 
-enum Command<T> {
-    Save(Box<T>),
+enum Command {
+    Save,
     Flush(oneshot::Sender<Result<(), String>>),
 }
 
 /// Saves a file on its own thread, such as the settings. Versions that queue up during one
 /// save become a single save of the newest.
 pub struct LatestWriter<T> {
-    tx: Sender<Command<T>>,
+    tx: Sender<Command>,
+    pending: Arc<Mutex<Option<Box<T>>>>,
 }
 
 impl<T: Send + 'static> LatestWriter<T> {
@@ -22,6 +24,8 @@ impl<T: Send + 'static> LatestWriter<T> {
         saved: impl Fn(Result<(), String>) + Send + 'static,
     ) -> Self {
         let (tx, rx) = mpsc::channel();
+        let pending = Arc::new(Mutex::new(None));
+        let queued = Arc::clone(&pending);
         thread::spawn(move || {
             let mut latest: Option<Box<T>> = None;
             let mut result = Ok(());
@@ -30,12 +34,13 @@ impl<T: Send + 'static> LatestWriter<T> {
                 let mut submitted = false;
                 for command in iter::once(first).chain(rx.try_iter()) {
                     match command {
-                        Command::Save(version) => {
-                            latest = Some(version);
-                            submitted = true;
-                        }
+                        Command::Save => submitted = true,
                         Command::Flush(reply) => waiting.push(reply),
                     }
+                }
+                if submitted {
+                    let next = queued.lock().unwrap().take();
+                    latest = next;
                 }
                 if let Some(version) = &latest {
                     result = crema_library::caught(|| save(version))
@@ -53,11 +58,17 @@ impl<T: Send + 'static> LatestWriter<T> {
                 }
             }
         });
-        Self { tx }
+        Self { tx, pending }
     }
 
     pub fn submit(&self, version: Box<T>) {
-        let _ = self.tx.send(Command::Save(version));
+        let mut pending = self.pending.lock().unwrap();
+        let previous = pending.replace(version);
+        if previous.is_none() {
+            let _ = self.tx.send(Command::Save);
+        }
+        // Free the superseded album members outside the lock.
+        drop(pending);
     }
 
     pub fn flush(&self) -> oneshot::Receiver<Result<(), String>> {
@@ -129,31 +140,58 @@ mod tests {
     }
 
     #[test]
-    fn snapshots_that_queue_up_during_a_save_are_saved_once() {
-        let dir = TempDir::new("queued-settings");
+    fn a_slow_save_retains_only_the_newest_waiting_album_snapshot() {
+        use std::time::Duration;
+
+        let dir = TempDir::new("slow-settings");
         let path = dir.path().join("config.toml");
+        let lease = ConfigLease::acquire(&path).unwrap();
         let (saved, observed) = mpsc::channel();
         let (release, released) = mpsc::channel();
-        let writer = LatestWriter::settings(ConfigLease::acquire(&path).unwrap(), move |result| {
-            saved.send(result).unwrap();
-            released.recv().unwrap();
-        });
-        let mut config = Config::default();
-        writer.submit(Box::new(config.clone()));
-        observed.recv().unwrap().unwrap();
-        for size in 100..140 {
-            config.thumbnail_size = size;
-            writer.submit(Box::new(config.clone()));
-        }
-        release.send(()).unwrap();
-        observed.recv().unwrap().unwrap();
-        assert_eq!(Config::load(&path).config, config);
-        release.send(()).unwrap();
-        drop(release);
-        iced::futures::executor::block_on(writer.flush())
+        let writer = LatestWriter::new(
+            move |config: &Arc<Config>| config.save(lease.path()).map_err(|e| e.to_string()),
+            move |result| {
+                saved.send(result).unwrap();
+                released.recv_timeout(Duration::from_secs(10)).unwrap();
+            },
+        );
+        writer.submit(Box::default());
+        observed
+            .recv_timeout(Duration::from_secs(10))
             .unwrap()
             .unwrap();
+
+        let mut config = Config::default();
+        let mut snapshots = Vec::new();
+        for i in 0..40 {
+            config
+                .organization
+                .create(
+                    format!("Album {i}"),
+                    AlbumKind::Manual {
+                        members: BTreeSet::new(),
+                    },
+                )
+                .unwrap();
+            let snapshot = Arc::new(config.clone());
+            snapshots.push(Arc::downgrade(&snapshot));
+            writer.submit(Box::new(snapshot));
+        }
+        let held = snapshots.iter().filter(|s| s.strong_count() > 0).count();
+        let flushes = [writer.flush(), writer.flush()];
+        drop(writer);
+        release.send(()).unwrap();
+        observed
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        release.send(()).unwrap();
+        for flush in flushes {
+            iced::futures::executor::block_on(flush).unwrap().unwrap();
+        }
+        assert_eq!(Config::load(&path).config, config);
         assert!(observed.try_recv().is_err(), "one save for all of them");
+        assert_eq!(held, 1);
     }
 
     #[test]
