@@ -78,7 +78,7 @@ impl<T> Mailbox<T> {
 impl<T> Drop for Mailbox<T> {
     fn drop(&mut self) {
         self.inbox.state.lock().unwrap().closed = true;
-        self.inbox.posted.notify_one();
+        self.inbox.posted.notify_all();
     }
 }
 
