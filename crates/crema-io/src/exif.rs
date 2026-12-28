@@ -1111,13 +1111,12 @@ mod tests {
         }
     }
 
-    /// Read-only. Run with `CREMA_LIBRARY=~/Pictures/Photos cargo test --release -p crema-io
-    /// -- --ignored shot_info` to check every image in a folder.
+    /// A damaged photo should be refused by both metadata readers.
     #[test]
-    #[ignore]
+    #[ignore = "needs CREMA_LIBRARY with readable photos"]
     fn shot_info_matches_the_full_read_across_a_library() {
         let dir = std::env::var_os("CREMA_LIBRARY").expect("set CREMA_LIBRARY");
-        let (mut checked, mut raws, mut partial) = (0, 0, 0);
+        let (mut checked, mut refused, mut raws, mut partial) = (0, 0, 0, 0);
         for entry in fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
             let Ok(format) = classify(&path) else {
@@ -1127,16 +1126,26 @@ mod tests {
             let light = read_shot_info(&path);
             match (&full, &light) {
                 (Ok(full), Ok(light)) => assert_eq!(light, full, "{}", path.display()),
-                (Err(_), Err(_)) => {}
+                (Err(_), Err(_)) => {
+                    refused += 1;
+                    continue;
+                }
                 _ => panic!("{}: {full:?} vs {light:?}", path.display()),
             }
             if let Format::Raw(kind) = format {
                 raws += 1;
-                partial += usize::from(partial_shot_info(&path, kind).is_some());
+                let info = contain(&path, || Ok(partial_shot_info(&path, kind))).unwrap();
+                partial += usize::from(info.is_some());
             }
             checked += 1;
         }
-        println!("{checked} images agree; {partial} of {raws} RAWs read from part of the file");
+        assert!(
+            checked > 0,
+            "no readable photos to compare ({refused} refused)"
+        );
+        println!(
+            "{checked} images agree, {refused} refused by both readers, {partial} of {raws} RAWs read from part of the file"
+        );
     }
 
     #[test]

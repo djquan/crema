@@ -47,7 +47,17 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
-Five tests are ignored by default. Two measure render or Auto timing, two compare partial and whole-file reads across a library, and one compares subject masks with the full model. Locate them with `rg -n '#\[ignore' crates` before running the relevant test explicitly.
+The optional tests measure rendering, Auto and scrolling, compare partial and whole-file reads, and check subject masks against the full model. List them with `rg -n '#\[ignore' crates`. They are separate from missing camera references.
+
+### Compare metadata and preview reads
+
+After the public fixture workflow, use its four verified RAWs for a read-only comparison.
+
+```bash
+CREMA_LIBRARY="$PWD/.ci-samples" cargo test --locked --release -p crema-io --lib -- --ignored --nocapture
+```
+
+For a larger comparison, point `CREMA_LIBRARY` at a folder of photo copies. The tests read its top level. The metadata check needs at least one readable photo and counts files rejected by both readers separately. The preview check needs at least one RAW with a preview in the first 4 MiB, such as the public Sony sample.
 
 ### Check folder refresh and pending edits
 

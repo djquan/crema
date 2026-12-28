@@ -118,6 +118,7 @@ mod unix {
     mod tests {
         use super::*;
         use crate::testing::TempDir;
+        use std::fmt::Write;
 
         #[test]
         fn both_pickers_keep_the_exact_bytes_of_a_local_folder_name() {
@@ -125,8 +126,15 @@ mod unix {
             let name = OsString::from_vec(b"raw +%#?\xff \n".to_vec());
             let folder = dir.path().join(name);
             std::fs::create_dir(&folder).unwrap();
-            let root = dir.path().to_str().unwrap();
-            let uri = format!("file://{root}/raw%20+%25%23%3F%FF%20%0A");
+            let mut uri = String::from("file://");
+            for &byte in dir.path().as_os_str().as_encoded_bytes() {
+                if byte == b'/' {
+                    uri.push('/');
+                } else {
+                    write!(uri, "%{byte:02X}").unwrap();
+                }
+            }
+            uri.push_str("/raw%20+%25%23%3F%FF%20%0A");
             assert_eq!(local_folder(&uri).as_deref(), Some(folder.as_path()));
             let mut line = folder.as_os_str().as_encoded_bytes().to_vec();
             line.push(b'\n');

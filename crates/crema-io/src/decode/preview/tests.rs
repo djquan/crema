@@ -63,10 +63,9 @@ fn a_rotated_raw_without_a_preview_still_reports_none() {
     assert_eq!(embedded_preview(&orf).unwrap(), None);
 }
 
-/// Read-only. Run with `CREMA_LIBRARY=~/Pictures/Photos cargo test --release -p crema-io
-/// -- --ignored head_previews` to check every RAW in a folder.
+/// Compare the pixels and orientation of each preview found in the file prefix.
 #[test]
-#[ignore]
+#[ignore = "needs CREMA_LIBRARY with an embedded RAW preview in the first 4 MiB"]
 fn head_previews_match_whole_file_previews_across_a_library() {
     let dir = std::env::var_os("CREMA_LIBRARY").expect("set CREMA_LIBRARY");
     let mut checked = 0;
@@ -76,15 +75,20 @@ fn head_previews_match_whole_file_previews_across_a_library() {
         if !classify(&path).is_ok_and(Format::is_raw) {
             continue;
         }
-        let whole = embedded_preview_with(&GATE, &path, 0);
-        let head = preview_from_head(&path, HEAD);
+        let head = {
+            let _permit = GATE.admit(PREVIEW_BYTES);
+            contain(&path, || Ok(preview_from_head(&path, HEAD))).unwrap()
+        };
         if let Some(head) = head {
             from_head += 1;
-            let whole = whole.unwrap().unwrap();
+            let whole = embedded_preview_with(&GATE, &path, 0)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{} has no full-file preview", path.display()));
             assert_eq!(head.orientation, whole.orientation, "{}", path.display());
             assert!(head.image == whole.image, "{}", path.display());
         }
         checked += 1;
     }
+    assert!(from_head > 0, "no previews to compare in {checked} RAWs");
     println!("{checked} RAWs, {from_head} previews found in the first {HEAD} bytes");
 }
