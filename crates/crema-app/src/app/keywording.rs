@@ -303,6 +303,7 @@ impl App {
         let query = &mut self.config.last_query;
         query.rating = Default::default();
         query.flag = None;
+        query.file_type = None;
         query.keywords.clear();
         query.name_contains.clear();
         self.recognition.who = None;

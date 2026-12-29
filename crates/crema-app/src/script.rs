@@ -264,6 +264,8 @@ fn parse_step(word: &str) -> Result<Step, String> {
         | "album-name"
         | "smart-rating"
         | "smart-flag"
+        | "smart-type"
+        | "filter-type"
         | "smart-prefix"
         | "smart-keyword"
         | "folder-open" => Step::Organization(name.into(), arg.replace('_', " ")),
@@ -1559,6 +1561,24 @@ fn organization_step(app: &App, command: &str, arg: &str) -> Vec<Op> {
                 },
             };
             vec![Message::AlbumEdit(AlbumEdit::Rating(rating))]
+        }
+        "smart-type" | "filter-type" => {
+            use crema_core::PhotoType;
+            let choice = crate::app::TypeChoice(match arg {
+                "any" => None,
+                "raw" => Some(PhotoType::Raw),
+                "raw-jpeg" => Some(PhotoType::RawJpeg),
+                "jpeg" => Some(PhotoType::Jpeg),
+                "heic" => Some(PhotoType::Heic),
+                "png" => Some(PhotoType::Png),
+                "tiff" => Some(PhotoType::Tiff),
+                _ => return vec![Op::Fail(format!("Unknown file type {arg}"))],
+            });
+            vec![if command == "smart-type" {
+                Message::AlbumEdit(AlbumEdit::FileType(choice))
+            } else {
+                Message::FileType(choice)
+            }]
         }
         "smart-flag" => {
             let flag = match arg {

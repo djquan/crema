@@ -1,11 +1,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crema_core::{
-    Asset, AssetId, Direction, Flag, KeywordPath, Query, Rating, RatingFilter, SortKey,
-};
+use crema_core::{Asset, AssetId, Direction, Flag, KeywordPath, Query, SortKey};
 use crema_io::xmp::{EditsLock, SidecarStamp};
 use crema_library::{ActiveSource, AlbumId, AlbumKind, Config, Root, Scanned, WindowPlacement};
 use iced::{Point, Size};
@@ -24,6 +21,7 @@ mod comparing;
 mod cropping;
 mod culling;
 mod exporting;
+mod filtering;
 mod keywording;
 mod masking;
 mod messages;
@@ -48,6 +46,7 @@ pub use messages::{CropEdit, Effect, Message};
 pub use comparing::{CAPTION_H, COMPARE_BAR_H, PANE_GAP};
 pub(crate) use culling::not_measured;
 pub use culling::{Culling, Pass, Tone, caption, verdict_words};
+pub use filtering::{FilterItem, SortChoice, TypeChoice};
 pub use masking::MaskEdit;
 pub(crate) use organization::AlbumUndo;
 pub use organization::{AlbumEdit, AlbumSheet, RuleFlag, RuleRating};
@@ -171,103 +170,6 @@ pub enum EmptyGrid {
 pub struct ScanNote {
     pub path: PathBuf,
     pub text: String,
-}
-
-/// The Filter menu.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FilterItem {
-    Unrated,
-    UnratedOrBetter,
-    /// One to four stars or better.
-    AtLeast(u8),
-    Five,
-    Flagged,
-    Rejected,
-    Unflagged,
-}
-
-impl FilterItem {
-    pub const ALL: [FilterItem; 10] = [
-        FilterItem::Unrated,
-        FilterItem::UnratedOrBetter,
-        FilterItem::AtLeast(1),
-        FilterItem::AtLeast(2),
-        FilterItem::AtLeast(3),
-        FilterItem::AtLeast(4),
-        FilterItem::Five,
-        FilterItem::Flagged,
-        FilterItem::Rejected,
-        FilterItem::Unflagged,
-    ];
-
-    fn criteria(self) -> (RatingFilter, Option<Flag>) {
-        let at_least = |stars| RatingFilter::AtLeast(Rating::new(stars).unwrap_or(Rating::MAX));
-        match self {
-            FilterItem::Unrated => (RatingFilter::Unrated, None),
-            FilterItem::UnratedOrBetter => (RatingFilter::default(), None),
-            FilterItem::AtLeast(stars) => (at_least(stars), None),
-            FilterItem::Five => (RatingFilter::AtLeast(Rating::MAX), None),
-            FilterItem::Flagged => (RatingFilter::default(), Some(Flag::Picked)),
-            FilterItem::Rejected => (RatingFilter::default(), Some(Flag::Rejected)),
-            FilterItem::Unflagged => (RatingFilter::default(), Some(Flag::None)),
-        }
-    }
-
-    /// Other filters return to showing every photo on the first press.
-    fn next_quick(query: &Query) -> FilterItem {
-        const ROUND: [FilterItem; 5] = [
-            FilterItem::UnratedOrBetter,
-            FilterItem::Flagged,
-            FilterItem::Unrated,
-            FilterItem::Rejected,
-            FilterItem::Unflagged,
-        ];
-        let at = FilterItem::of(query).and_then(|item| ROUND.iter().position(|&r| r == item));
-        ROUND[at.map_or(0, |at| (at + 1) % ROUND.len())]
-    }
-
-    pub fn of(query: &Query) -> Option<FilterItem> {
-        FilterItem::ALL
-            .into_iter()
-            .find(|item| item.criteria() == (query.rating, query.flag))
-    }
-}
-
-impl fmt::Display for FilterItem {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            FilterItem::Unrated => f.write_str("Unrated"),
-            FilterItem::UnratedOrBetter => f.write_str("Unrated or Better"),
-            FilterItem::AtLeast(stars) => write!(f, "{} or Better", "★".repeat(*stars as usize)),
-            FilterItem::Five => f.write_str("★★★★★"),
-            FilterItem::Flagged => f.write_str("Flagged"),
-            FilterItem::Rejected => f.write_str("Rejected"),
-            FilterItem::Unflagged => f.write_str("Unflagged"),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SortChoice(pub SortKey);
-
-impl SortChoice {
-    pub const ALL: [SortChoice; 4] = [
-        SortChoice(SortKey::Name),
-        SortChoice(SortKey::Captured),
-        SortChoice(SortKey::Modified),
-        SortChoice(SortKey::Rating),
-    ];
-}
-
-impl fmt::Display for SortChoice {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self.0 {
-            SortKey::Name => "Name",
-            SortKey::Captured => "Capture Date",
-            SortKey::Modified => "Modified Date",
-            SortKey::Rating => "Rating",
-        })
-    }
 }
 
 pub struct App {
@@ -848,6 +750,10 @@ impl App {
                 };
                 self.query_changed()
             }
+            Message::FileType(TypeChoice(choice)) => {
+                self.config.last_query.file_type = choice;
+                self.query_changed()
+            }
             Message::Filter(item) => {
                 (self.config.last_query.rating, self.config.last_query.flag) = item.criteria();
                 self.query_changed()
@@ -1114,8 +1020,20 @@ impl App {
     fn expected_grid_size(&self) -> Size {
         Size::new(
             self.main_width(),
-            (self.window.height - TOOLBAR_H - FILTER_BAR_H - STATUS_H).max(0.0),
+            (self.window.height - TOOLBAR_H - self.filter_bar_height() - STATUS_H).max(0.0),
         )
+    }
+
+    pub(crate) fn split_filters(&self) -> bool {
+        self.main_width() < 720.0
+    }
+
+    pub(crate) fn filter_bar_height(&self) -> f32 {
+        if self.split_filters() {
+            2.0 * FILTER_BAR_H
+        } else {
+            FILTER_BAR_H
+        }
     }
 
     /// The width right of the sidebar.
@@ -1452,6 +1370,7 @@ fn acts_behind_a_dialog(message: &Message) -> bool {
             | Message::Sort(_)
             | Message::ToggleDirection
             | Message::Filter(_)
+            | Message::FileType(_)
             | Message::ClearFilter
             | Message::Search(_)
             | Message::ThumbSize(_)

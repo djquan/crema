@@ -115,7 +115,7 @@ impl QueryIndex {
             let asset = &self.assets[row.slot];
             let id = asset.id();
             let meta = if needs_meta { self.meta.get(&id) } else { None };
-            let matches = |filter| row.matches(&self.order.names, filter, meta);
+            let matches = |filter| row.matches(asset, &self.order.names, filter, meta);
             let in_source = belongs(asset) && rules.as_ref().is_none_or(matches);
             total += usize::from(in_source);
             if in_source && matches(&keep) || held.contains(&id) {

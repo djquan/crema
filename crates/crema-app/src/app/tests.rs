@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use crema_core::{AssetMeta, EditParams, Flag, Rating, group_into_assets};
+use crema_core::{AssetMeta, EditParams, Flag, Rating, RatingFilter, group_into_assets};
 use crema_io::xmp::SidecarChange;
 use crema_io::{FileStamp, LensCorrection, xmp};
 use crema_library::{

@@ -7,7 +7,7 @@ use crema_library::{ActiveSource, AlbumId, AlbumKind, SmartRules};
 use iced::Point;
 
 use super::relocating::Repaired;
-use super::{App, Dialog, Effect, Route, ScanNote, Severity};
+use super::{App, Dialog, Effect, Route, ScanNote, Severity, TypeChoice};
 use crate::widget::AlbumPointer;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -128,6 +128,7 @@ pub enum AlbumEdit {
     Name(String),
     Rating(RuleRating),
     Flag(RuleFlag),
+    FileType(TypeChoice),
     Prefix(String),
     Keywords(usize, String),
     AddKeyword,
@@ -343,6 +344,7 @@ impl App {
         let rules = SmartRules {
             rating: query.rating,
             flag: query.flag,
+            file_type: query.file_type,
             // A search matches anywhere, so it says nothing about how names start.
             name_prefix: String::new(),
             keywords: query.keywords.clone(),
@@ -427,6 +429,7 @@ impl App {
                     match other {
                         AlbumEdit::Rating(r) => rules.rating = r.filter(),
                         AlbumEdit::Flag(f) => rules.flag = f.flag(),
+                        AlbumEdit::FileType(TypeChoice(choice)) => rules.file_type = choice,
                         AlbumEdit::Prefix(p) => rules.name_prefix = p,
                         _ => {}
                     }

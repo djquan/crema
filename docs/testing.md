@@ -273,6 +273,7 @@ Run `crema-app --help` for the general steps. See [the parser](../crates/crema-a
 | `album-delete:NAME` | Open the delete confirmation |
 | `album-remove`, `album-undo-remove` | Remove selected members or restore the last removal |
 | `smart-rating:any\|unrated\|0..5`, `smart-flag:any\|picked\|rejected\|none` | Set smart rules in the open sheet; numeric ratings mean at least that many stars |
+| `filter-type:TYPE`, `smart-type:TYPE` | Filter the grid or set a smart album rule. Use `any`, `raw`, `raw-jpeg`, `jpeg`, `heic`, `png`, or `tiff`. |
 | `smart-prefix:TEXT`, `smart-keyword:PATH` | Set the filename prefix or add a keyword rule |
 | `organization-dump:PATH` | Write the active source, roots, album definitions, and scan warnings |
 

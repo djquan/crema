@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 mod index;
 pub use index::QueryIndex;
 
-use crate::{Asset, AssetId, AssetMeta, CaptureTime, File, Flag, KeywordPath, Metadata, Rating};
+use crate::{
+    Asset, AssetId, AssetMeta, CaptureTime, File, Flag, Format, KeywordPath, Metadata, Rating,
+};
 
 /// The rating half of the filter menu. "Unrated or Better" is `AtLeast(Rating::UNRATED)`,
 /// which keeps everything, and "★★★★★" is `AtLeast(Rating::MAX)`.
@@ -62,12 +64,40 @@ impl Direction {
     }
 }
 
+/// The type of one grid cell, with a paired RAW and JPEG kept together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhotoType {
+    Raw,
+    RawJpeg,
+    Jpeg,
+    Heic,
+    Png,
+    Tiff,
+}
+
+impl PhotoType {
+    fn of(asset: &Asset) -> Self {
+        let Asset::Single { file, .. } = asset else {
+            return Self::RawJpeg;
+        };
+        match file.format() {
+            Format::Raw(_) => Self::Raw,
+            Format::Jpeg => Self::Jpeg,
+            Format::Heic => Self::Heic,
+            Format::Png => Self::Png,
+            Format::Tiff => Self::Tiff,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Query {
     pub rating: RatingFilter,
     /// `None` keeps every flag state.
     pub flag: Option<Flag>,
+    pub file_type: Option<PhotoType>,
     /// Matches anywhere in a file name, ignoring case. Empty keeps everything.
     #[serde(alias = "name_prefix")]
     pub name_contains: String,
@@ -94,7 +124,7 @@ impl Query {
     pub fn filter(&self) -> impl Fn(&Asset, Option<&AssetMeta>) -> bool {
         let filter = self.prepare();
         move |asset, meta| {
-            filter.metadata(meta)
+            filter.accepts(asset, meta)
                 && (!filter.uses_names()
                     || asset
                         .files()
@@ -126,10 +156,14 @@ impl Filter<'_> {
         name.contains(&self.part) && name.starts_with(&self.prefix)
     }
 
-    fn metadata(&self, meta: Option<&AssetMeta>) -> bool {
+    fn accepts(&self, asset: &Asset, meta: Option<&AssetMeta>) -> bool {
         self.query
-            .rating
-            .matches(meta.map_or(Rating::UNRATED, |m| m.rating))
+            .file_type
+            .is_none_or(|kind| PhotoType::of(asset) == kind)
+            && self
+                .query
+                .rating
+                .matches(meta.map_or(Rating::UNRATED, |m| m.rating))
             && self
                 .query
                 .flag
@@ -171,8 +205,14 @@ struct Row {
 }
 
 impl Row {
-    fn matches(&self, names: &str, filter: &Filter<'_>, meta: Option<&AssetMeta>) -> bool {
-        filter.metadata(meta)
+    fn matches(
+        &self,
+        asset: &Asset,
+        names: &str,
+        filter: &Filter<'_>,
+        meta: Option<&AssetMeta>,
+    ) -> bool {
+        filter.accepts(asset, meta)
             && (!filter.uses_names()
                 || filter.name(&names[self.name.clone()])
                 || self.companion_end > self.name.end
@@ -525,6 +565,44 @@ mod tests {
     }
 
     #[test]
+    fn file_types_match_whole_photos_and_keep_pairs_separate() {
+        let mut library = Library::new();
+        let singles = [
+            ("A.DNG", PhotoType::Raw),
+            ("B.JPEG", PhotoType::Jpeg),
+            ("C.heic", PhotoType::Heic),
+            ("D.PNG", PhotoType::Png),
+            ("E.tif", PhotoType::Tiff),
+        ];
+        for (name, _) in singles {
+            library.add(single(name), None);
+        }
+        library.add(
+            Asset::Pair {
+                raw: File::new(PathBuf::from("/p/F.ORF")).unwrap(),
+                jpeg: File::new(PathBuf::from("/p/F.JPG")).unwrap(),
+                sidecar: SidecarName::Stem,
+            },
+            None,
+        );
+        for (name, kind) in singles.into_iter().chain([("F.ORF", PhotoType::RawJpeg)]) {
+            let query = Query {
+                file_type: Some(kind),
+                ..Query::default()
+            };
+            assert!(!query.filters_metadata());
+            assert_eq!(library.names(&query), [name]);
+        }
+        let query = Query {
+            file_type: Some(PhotoType::RawJpeg),
+            name_contains: ".jpg".into(),
+            ..Query::default()
+        };
+        assert_eq!(library.names(&query), ["F.ORF"]);
+        assert_eq!(library.names(&Query::default()).len(), 6);
+    }
+
+    #[test]
     fn name_prefix_matches_either_file_of_a_pair() {
         let mut library = Library::new();
         let pair = Asset::Pair {
@@ -846,6 +924,7 @@ mod tests {
         let query = Query {
             rating: RatingFilter::AtLeast(Rating::new(3).unwrap()),
             flag: Some(Flag::Picked),
+            file_type: Some(PhotoType::RawJpeg),
             name_contains: "P90".into(),
             name_prefix: String::new(),
             keywords: [path("Animals > Dog"), path("Sunset")].into(),

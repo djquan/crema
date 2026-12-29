@@ -8,7 +8,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use common::TempDir;
-use crema_core::{Direction, Flag, KeywordPath, Query, Rating, RatingFilter, SortKey};
+use crema_core::{Direction, Flag, KeywordPath, PhotoType, Query, Rating, RatingFilter, SortKey};
 use crema_io::{Copyright, Dpi, ExportFormat, JpegQuality};
 use crema_library::{
     ActiveSource, AfterExport, AlbumKind, Border, BorderWidth, Config, ConfigLease, Dirs,
@@ -43,6 +43,7 @@ fn customized() -> Config {
         last_query: Query {
             rating: RatingFilter::AtLeast(Rating::new(2).unwrap()),
             flag: Some(Flag::Rejected),
+            file_type: Some(PhotoType::Raw),
             name_contains: "P9".into(),
             name_prefix: String::new(),
             keywords: [KeywordPath::parse("Animals > Dog").unwrap()].into(),

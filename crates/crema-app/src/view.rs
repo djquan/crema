@@ -11,8 +11,8 @@ use iced::{Alignment, Color, ContentFit, Element, Fill, Point, Rectangle, Size, 
 
 use crate::app::recovering::Recorded;
 use crate::app::{
-    AlbumUndo, App, Ask, Dialog, EmptyGrid, FILTER_BAR_H, FilterItem, Message, PasteSheet, Quit,
-    Route, SIDEBAR_W, STATUS_H, SortChoice, TOOLBAR_H, Thumb,
+    AlbumUndo, App, Ask, Dialog, EmptyGrid, FilterItem, Message, PasteSheet, Quit, Route,
+    SIDEBAR_W, STATUS_H, SortChoice, TOOLBAR_H, Thumb, TypeChoice,
 };
 use crate::grid::{self, GAP, LABEL, Layout, PADDING};
 use crate::keymap::{self, Action};
@@ -474,6 +474,7 @@ impl App {
         let query = &self.config.last_query;
         let current = FilterItem::of(query);
         let shows_all = current == Some(FilterItem::UnratedOrBetter)
+            && query.file_type.is_none()
             && query.keywords.is_empty()
             && query.name_contains.is_empty()
             && self.recognition.who.is_none();
@@ -481,41 +482,70 @@ impl App {
             Space::new().width(0).into()
         } else {
             tool(
-                "Clear Filter",
+                if self.split_filters() {
+                    "Clear"
+                } else {
+                    "Clear Filter"
+                },
                 Action::ClearFilter,
                 tooltip::Position::Bottom,
             )
         };
-        container(
-            row![
-                self.recognition.who.map(|who| {
-                    let words = format!("Photos of {}  ✕", self.who_name(who));
-                    small_button(&words, Some(Message::Recognize(Ask::Show(None))))
-                }),
-                Space::new().width(Fill),
-                clear,
-                self.keyword_filter(),
-                pick_list(&FilterItem::ALL[..], current, Message::Filter)
-                    .placeholder("Quick Filter")
-                    .text_size(12)
-                    .padding([3, 8]),
-                text_input("File Name", &query.name_contains)
-                    .id(SEARCH)
-                    .on_input(Message::Search)
-                    .size(12)
-                    .padding([4, 8])
-                    .width(170)
-                    .style(style::search),
+        let filters = row![
+            self.recognition.who.map(|who| {
+                let name = self.who_name(who);
+                let room = if self.split_filters() {
+                    self.main_width() - 350.0
+                } else {
+                    self.main_width() - 665.0
+                };
+                let words = format!("{}  ✕", clipped(&name, room));
+                hinted(
+                    small_button(&words, Some(Message::Recognize(Ask::Show(None)))),
+                    format!("Photos of {name}"),
+                    tooltip::Position::Bottom,
+                )
+            }),
+            Space::new().width(Fill),
+            clear,
+            self.keyword_filter(),
+            pick_list(
+                &TypeChoice::ALL[..],
+                Some(TypeChoice(query.file_type)),
+                Message::FileType
+            )
+            .text_size(12)
+            .padding([3, 8]),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        let quick = pick_list(&FilterItem::ALL[..], current, Message::Filter)
+            .placeholder("Quick Filter")
+            .text_size(12)
+            .padding([3, 8]);
+        let search = text_input("File Name", &query.name_contains)
+            .id(SEARCH)
+            .on_input(Message::Search)
+            .size(12)
+            .padding([4, 8])
+            .style(style::search);
+        let bar: Element<'_, Message> = if self.split_filters() {
+            column![
+                filters,
+                row![quick, search].spacing(8).align_y(Alignment::Center)
             ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        )
-        .height(FILTER_BAR_H)
-        .width(Fill)
-        .padding([0, 10])
-        .align_y(Alignment::Center)
-        .style(style::fill(style::FILTER_BAR))
-        .into()
+            .spacing(6)
+            .into()
+        } else {
+            filters.push(quick).push(search.width(170)).into()
+        };
+        container(bar)
+            .height(self.filter_bar_height())
+            .width(Fill)
+            .padding([0, 10])
+            .align_y(Alignment::Center)
+            .style(style::fill(style::FILTER_BAR))
+            .into()
     }
 
     /// Only the visible rows and one screen around them are built; `Space`s above and below

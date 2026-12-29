@@ -1,5 +1,5 @@
 use super::*;
-use crema_core::KeywordPath;
+use crema_core::{KeywordPath, PhotoType};
 use crema_library::{ActiveSource, AlbumId, AlbumKind, SmartRules};
 
 fn photos() -> Harness {
@@ -100,6 +100,52 @@ fn missing_manual_members_are_named_and_retained_until_they_return() {
     h.send(Message::Refresh);
     assert_eq!(h.app.library.shown().len(), 2);
     assert!(h.app.scan_warnings.is_empty());
+}
+
+#[test]
+fn finding_a_paired_jpeg_keeps_its_raw_and_does_not_match_standalone_jpegs() {
+    let mut h = Harness::fixtures();
+    h.send(Message::Search(".jpg".into()));
+    h.send(Message::FileType(TypeChoice(Some(PhotoType::RawJpeg))));
+    assert_eq!(h.names(), ["P8050110.ORF"]);
+    h.send(Message::FileType(TypeChoice(Some(PhotoType::Jpeg))));
+    assert_eq!(h.names(), ["IMG_4002.JPG"]);
+    h.send(Message::FileType(TypeChoice(Some(PhotoType::Raw))));
+    assert!(h.names().is_empty());
+    h.send(Message::Search(String::new()));
+    assert_eq!(
+        h.names(),
+        [
+            "DSC00294.ARW",
+            "IMG_4095.DNG",
+            "IMG_4103.DNG",
+            "P8020007.ORF"
+        ]
+    );
+    h.send(Message::ClearFilter);
+    assert_eq!(h.names().len(), 7);
+    assert!(h.writes.is_empty());
+}
+
+#[test]
+fn file_type_filters_survive_restart_and_are_independent_of_saved_album_rules() {
+    let mut h = Harness::generated(&["one.jpg", "two.png", "three.png"]);
+    h.send(Message::FileType(TypeChoice(Some(PhotoType::Png))));
+    let id = create(&mut h, "PNGs", true, false);
+    h.send(Message::ClearFilter);
+    assert_eq!(h.names(), ["three.png", "two.png"]);
+    h.send(Message::FileType(TypeChoice(Some(PhotoType::Jpeg))));
+    restart(&mut h);
+    assert!(h.names().is_empty());
+    h.send(Message::ClearFilter);
+    assert_eq!(h.names(), ["three.png", "two.png"]);
+    h.send(Message::EditAlbum(id));
+    h.send(Message::AlbumEdit(AlbumEdit::FileType(TypeChoice(Some(
+        PhotoType::Jpeg,
+    )))));
+    h.send(Message::Action(Action::Confirm));
+    assert_eq!(h.names(), ["one.jpg"]);
+    assert!(h.writes.is_empty());
 }
 
 #[test]

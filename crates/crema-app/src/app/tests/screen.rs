@@ -956,3 +956,31 @@ fn a_look_is_saved_and_applied_with_the_mouse() {
     screen.click("Delete");
     assert!(screen.app.config.presets.is_empty());
 }
+
+#[test]
+fn filters_stay_within_the_window_and_clear_at_the_smallest_grid_size() {
+    let mut screen = Screen::new(big_library(20));
+    screen.app.sidebar = true;
+    for width in [640.0, 920.0, 921.0, 1280.0] {
+        screen.send(Message::WindowResized(Size::new(width, 400.0)));
+        screen.send(Message::FileType(TypeChoice(Some(
+            crema_core::PhotoType::Jpeg,
+        ))));
+        screen.send(Message::Search("0001".into()));
+        screen.draw();
+        let clear = if width < 921.0 {
+            "Clear"
+        } else {
+            "Clear Filter"
+        };
+        let button = screen.find(clear);
+        assert!(button.x >= SIDEBAR_W && button.x + button.width <= width);
+        assert!(
+            button.y >= TOOLBAR_H
+                && button.y + button.height <= TOOLBAR_H + screen.app.filter_bar_height()
+        );
+        screen.click(clear);
+        assert_eq!(screen.app.config.last_query.file_type, None);
+        assert_eq!(screen.app.library.shown().len(), 20);
+    }
+}

@@ -17,7 +17,7 @@ use iced::{Point, Size};
 
 use super::{
     AlbumEdit, Ask, Doomed, FilterItem, KeywordEdit, MaskEdit, PresetEdit, Rechecked, RootCheck,
-    ScanNote, SortChoice, SpotEdit, ThumbImage, ThumbRequest, recovering,
+    ScanNote, SortChoice, SpotEdit, ThumbImage, ThumbRequest, TypeChoice, recovering,
 };
 use crate::compare::Pane;
 use crate::crop::{Guides, Preset};
@@ -135,7 +135,8 @@ pub enum Message {
     Sort(SortChoice),
     ToggleDirection,
     Filter(FilterItem),
-    /// Resets the rating, flag, and keyword filters.
+    FileType(TypeChoice),
+    /// Resets all grid filters and the filename search.
     ClearFilter,
     Search(String),
     Keyword(KeywordEdit),

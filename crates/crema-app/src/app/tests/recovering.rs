@@ -2023,7 +2023,7 @@ struct Story<T> {
     excused: bool,
 }
 
-impl<T: PartialEq + fmt::Debug> Story<T> {
+impl<T: PartialEq + std::fmt::Debug> Story<T> {
     fn new(first: T) -> Story<T> {
         Story {
             decided: vec![first],

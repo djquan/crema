@@ -36,12 +36,14 @@ def run(name, steps, folder=False):
     assert result.returncode == 0 and "script failed" not in log, log
     assert (work / f"{name}.png").stat().st_size > 0
 
-run("create", "wait-scan key:cmd+a album-from-selection:Travel album-save wait-scan dump:manual.txt smart-new:Keepers smart-rating:4 smart-prefix:one album-save wait-scan dump:empty-smart.txt organization-dump:definitions.txt", True)
+run("create", "wait-scan key:cmd+a album-from-selection:Travel album-save wait-scan dump:manual.txt filter-type:raw-jpeg dump:pairs.txt filter-type:any smart-new:Keepers smart-type:jpeg smart-rating:4 smart-prefix:one album-save wait-scan dump:empty-smart.txt organization-dump:definitions.txt", True)
 assert len((work / "manual.txt").read_text().splitlines()) == 2
+assert (work / "pairs.txt").read_text() == ""
 assert (work / "empty-smart.txt").read_text() == ""
 config = tomllib.loads((work / "config/config.toml").read_text())
 albums = config["organization"]["albums"]
 assert len(albums) == 2
+assert albums[1]["kind"]["rules"]["file_type"] == "jpeg"
 assert len(albums[0]["kind"]["members"]) == 2
 assert not list(photos.rglob("*.xmp")), "Organization operations wrote a sidecar"
 run("smart-updates", "wait-scan album-open:Travel wait-scan click:0 key:5 wait-writes album-open:Keepers wait-scan dump:smart.txt click:0 key:3 wait-writes dump:smart-after.txt")

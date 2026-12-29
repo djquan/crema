@@ -8,7 +8,7 @@ use iced::widget::{
 };
 use iced::{Alignment, Element, Fill};
 
-use crate::app::{AlbumEdit, AlbumSheet, App, Message, RuleFlag, RuleRating};
+use crate::app::{AlbumEdit, AlbumSheet, App, Message, RuleFlag, RuleRating, TypeChoice};
 use crate::keymap::Action;
 use crate::style;
 
@@ -125,6 +125,17 @@ impl App {
                         pick_list(RuleFlag::ALL, Some(RuleFlag::from_flag(rules.flag)), |f| {
                             Message::AlbumEdit(AlbumEdit::Flag(f))
                         })
+                        .text_size(13)
+                        .padding(6),
+                    ]
+                    .align_y(Alignment::Center),
+                    row![
+                        text("File type").size(13).width(90),
+                        pick_list(
+                            &TypeChoice::ALL[..],
+                            Some(TypeChoice(rules.file_type)),
+                            |choice| { Message::AlbumEdit(AlbumEdit::FileType(choice)) }
+                        )
                         .text_size(13)
                         .padding(6),
                     ]

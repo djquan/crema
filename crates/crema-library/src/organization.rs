@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use crema_core::{Asset, Flag, KeywordPath, Query, RatingFilter};
+use crema_core::{Asset, Flag, KeywordPath, PhotoType, Query, RatingFilter};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{Root, UnknownSettings, stored_path};
@@ -26,6 +26,7 @@ pub enum ActiveSource {
 pub struct SmartRules {
     pub rating: RatingFilter,
     pub flag: Option<Flag>,
+    pub file_type: Option<PhotoType>,
     pub name_prefix: String,
     pub keywords: BTreeSet<KeywordPath>,
 }
@@ -35,6 +36,7 @@ impl SmartRules {
         Query {
             rating: self.rating,
             flag: self.flag,
+            file_type: self.file_type,
             name_prefix: self.name_prefix.clone(),
             keywords: self.keywords.clone(),
             ..Query::default()
