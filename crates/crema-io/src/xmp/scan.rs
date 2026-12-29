@@ -393,6 +393,8 @@ pub(super) fn scan(doc: &str) -> Result<Scan, XmpError> {
                         Role::Container
                     }
                     (Some(Role::Container), Some(RDF_NS), "li") => {
+                        // Rebuilding a list from text would erase qualifiers on individual items.
+                        scan.unsupported_keywords |= tag.attrs.len() != declared;
                         keyword_items += 1;
                         limit("keyword list items", keyword_items, MAX_KEYWORD_ITEMS)?;
                         Role::Item {

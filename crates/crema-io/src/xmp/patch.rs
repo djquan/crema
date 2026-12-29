@@ -44,9 +44,7 @@ pub(super) fn patch_with_source(
 ) -> Result<String, XmpError> {
     let scan = scan::scan(doc)?;
     if scan.unsupported_keywords && !change.keywords.is_empty() {
-        return Err(XmpError::Xml(
-            "cannot replace an unrecognized keyword list".into(),
-        ));
+        return Err(XmpError::UnsupportedProperty("keywords"));
     }
     let layout = Layout::of(doc);
     let value = |prop: Prop| scan.found.iter().find(|f| f.prop == prop).map(|f| &f.value);
@@ -131,6 +129,9 @@ pub(super) fn patch_with_source(
         };
         let mut placed = false;
         for found in scan.found.iter().filter(|f| f.prop == prop) {
+            if matches!(found.value, Value::Markup) {
+                return Err(XmpError::UnsupportedProperty(prop.local_name()));
+            }
             if let NewValue::Items { raw, .. } = &mut value
                 && !matches!(found.site, Site::Attribute { .. })
             {

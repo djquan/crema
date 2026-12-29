@@ -3925,10 +3925,61 @@ fn a_reference_outside_the_main_rdf_packet_is_never_the_photo() {
 }
 
 #[test]
+fn rating_or_flag_changes_cannot_erase_another_editors_qualifiers() {
+    let dir = TempDir::new("qualified-properties");
+    let path = dir.path().join("photo.jpg");
+    image::RgbImage::new(12, 8).save(&path).unwrap();
+    let original = fs::read(&path).unwrap();
+    let asset = Asset::Single {
+        file: File::new(path.clone()).unwrap(),
+        sidecar: SidecarName::FileName,
+    };
+    let sidecar = asset.sidecar_path();
+    let rate = SidecarChange {
+        rating: Some(rating(4)),
+        ..Default::default()
+    };
+    let flag = SidecarChange {
+        flag: Some(Flag::Picked),
+        ..Default::default()
+    };
+    for (field, value, change, other) in [
+        ("x:Rating", "2", &rate, &flag),
+        ("c:Flag", "rejected", &flag, &rate),
+    ] {
+        let qualified = format!(
+            r#"<{field} r:parseType="Resource"><r:value>{value}</r:value><n:Author>Photographer</n:Author></{field}>"#
+        );
+        for first in [String::new(), format!(r#" {field}="{value}""#)] {
+            let doc = format!(
+                r#"<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+                xmlns:x="http://ns.adobe.com/xap/1.0/" xmlns:c="https://crema.photo/ns/1.0/" xmlns:n="urn:notes">
+                <r:Description{first}>{qualified}</r:Description></r:RDF>"#
+            );
+            fs::write(&sidecar, &doc).unwrap();
+            let error = xmp::write(&asset, change).unwrap_err();
+            assert!(
+                matches!(error, XmpError::UnsupportedProperty(name) if field.ends_with(name)),
+                "{error}"
+            );
+            assert_eq!(fs::read_to_string(&sidecar).unwrap(), doc);
+            xmp::write(&asset, other).unwrap();
+            assert!(fs::read_to_string(&sidecar).unwrap().contains(&qualified));
+            let saved = xmp::read(&asset).unwrap();
+            assert_eq!(saved.clone().with(other), saved);
+        }
+    }
+    assert_eq!(fs::read(path).unwrap(), original);
+}
+
+#[test]
 fn unfamiliar_keyword_structures_survive_unrelated_changes_and_refuse_replacement() {
     for payload in [
         "<r:Description><r:value>Unusual</r:value></r:Description>",
         "<r:Bag><r:_1>Unusual</r:_1></r:Bag>",
+        r#"<r:Bag><r:li r:resource="urn:catalog:bird"/></r:Bag>"#,
+        r#"<r:Bag><r:li xml:lang="fr">Oiseau</r:li></r:Bag>"#,
+        r#"<r:Seq><r:li xmlns:t="urn:test" t:note="Otto">Owl</r:li></r:Seq>"#,
         "Unusual",
         "<![CDATA[Unusual]]>",
     ] {

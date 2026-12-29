@@ -99,7 +99,9 @@ Crema reads and patches the photo’s own properties. It leaves ratings and keyw
 
 When another editor splits keywords between several lists of the same kind, Crema writes the combined keywords once. Unrecognized entries stay in their original lists. New lists use the namespace bindings of their own description. Crema refuses a single keyword property with two list containers because they may use different namespaces.
 
-Crema refuses documents containing several roots or descriptions of different photos. When a sidecar contains more than one `crema:Edits` property, Crema leaves them all untouched. You can still rate or flag the photo. If another editor stores keywords in an unfamiliar structure, Crema refuses keyword changes and preserves the structure.
+Crema refuses documents containing several roots or descriptions of different photos. When a sidecar contains more than one `crema:Edits` property, Crema leaves them all untouched. You can still rate or flag the photo.
+
+Other editors can attach extra fields to a rating or flag, or put a language or catalog reference on an individual keyword. Crema refuses to replace a property if doing so would erase those fields. You can still change unrelated properties. Crema also preserves unfamiliar keyword lists and refuses changes to them.
 
 The writer reads the current document under a folder lock and patches the properties that changed. It preserves unknown properties and refuses XMP documents over 64 MiB. Crema instances share the lock. Other editors may ignore it, so finish saving in one application before using another.
 

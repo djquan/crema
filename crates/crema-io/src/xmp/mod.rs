@@ -52,6 +52,8 @@ pub enum XmpError {
     Outdated(PathBuf),
     #[error("XMP exceeds the limit for {what} ({maximum})")]
     Limit { what: &'static str, maximum: usize },
+    #[error("cannot replace {0} without losing extra XMP fields")]
+    UnsupportedProperty(&'static str),
     #[error("malformed XMP: {0}")]
     Xml(String),
     #[error("XMP has no top-level rdf:Description to hold properties")]
