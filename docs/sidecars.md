@@ -97,6 +97,8 @@ A spot outside these limits is kept and does nothing, and so is any past the fir
 
 Crema reads and patches the photo’s own properties. It leaves ratings and keywords inside attached reference packets alone. An export takes titles, descriptions, creators, and rights only from the photo’s top-level descriptions.
 
+When another editor splits keywords between several lists of the same kind, Crema writes the combined keywords once. Unrecognized entries stay in their original lists. New lists use the namespace bindings of their own description. Crema refuses a single keyword property with two list containers because they may use different namespaces.
+
 The writer reads the current document under a folder lock and patches the properties that changed. It preserves unknown properties and refuses XMP documents over 64 MiB. Crema instances share the lock. Other editors may ignore it, so finish saving in one application before using another.
 
 - A pending rating or flag takes precedence for that field. A keyword change adds and removes individual paths in the current document.

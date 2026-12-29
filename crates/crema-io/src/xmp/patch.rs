@@ -99,7 +99,12 @@ pub(super) fn patch_with_source(
         let bag = |texts: Option<Vec<String>>| {
             texts.map(|texts| NewValue::Items {
                 texts,
-                raw: unread_items(&scan, prop),
+                raw: scan
+                    .found
+                    .iter()
+                    .filter(|f| f.prop == prop && matches!(f.site, Site::Attribute { .. }))
+                    .flat_map(unread_items)
+                    .collect(),
             })
         };
         match prop {
@@ -118,11 +123,16 @@ pub(super) fn patch_with_source(
     let mut splices: Vec<(std::ops::Range<usize>, String)> = Vec::new();
     let mut missing: Vec<(Prop, NewValue)> = Vec::new();
     for prop in Prop::ALL {
-        let Some(value) = new_value(prop) else {
+        let Some(mut value) = new_value(prop) else {
             continue;
         };
         let mut placed = false;
         for found in scan.found.iter().filter(|f| f.prop == prop) {
+            if let NewValue::Items { raw, .. } = &mut value
+                && !matches!(found.site, Site::Attribute { .. })
+            {
+                raw.extend(unread_items(found));
+            }
             let rdf = found.rdf_prefix.as_deref();
             let (range, replacement) = match (&found.site, &value) {
                 (Site::Attribute { value: range, .. }, NewValue::Text(text)) => {
@@ -132,24 +142,37 @@ pub(super) fn patch_with_source(
                     splices.push((whole.clone(), String::new()));
                     continue;
                 }
-                (Site::ElementContent(range), NewValue::Text(text)) => {
+                (Site::ElementContent { range, .. }, NewValue::Text(text)) => {
                     (range.clone(), escape_text(text))
                 }
-                (Site::ElementContent(range), NewValue::Items { texts, raw }) => (
+                (Site::ElementContent { range, list }, NewValue::Items { texts, raw }) => (
                     range.clone(),
-                    bag_content(texts, raw, indent_at(doc, range.start), rdf, &layout),
+                    bag_content(
+                        texts,
+                        raw,
+                        indent_at(doc, range.start),
+                        rdf,
+                        list.clone().map(|r| &doc[r]),
+                        &layout,
+                    ),
                 ),
                 (Site::EmptyElement { range, open, qname }, value) => {
                     let content = match value {
                         NewValue::Text(text) => escape_text(text),
                         NewValue::Items { texts, raw } => {
-                            bag_content(texts, raw, indent_at(doc, range.start), rdf, &layout)
+                            bag_content(texts, raw, indent_at(doc, range.start), rdf, None, &layout)
                         }
                     };
                     (range.clone(), format!("{open}{content}</{qname}>"))
                 }
             };
             splices.push((range, replacement));
+            // The first element gets the merged keywords. Unrecognized
+            // entries stay once each, under their original namespaces.
+            if let NewValue::Items { texts, raw } = &mut value {
+                texts.clear();
+                raw.clear();
+            }
             placed = true;
         }
         if !placed {
@@ -168,11 +191,13 @@ pub(super) fn patch_with_source(
         let after_bag = scan
             .found
             .iter()
-            .filter(|f| f.prop.is_bag() && f.after.is_some())
+            .filter(|f| f.prop.is_bag() && f.after.is_some_and(|end| end <= point.end))
             .max_by_key(|f| f.after)
             .map(|f| {
                 let start = match &f.site {
-                    Site::ElementContent(range) | Site::EmptyElement { range, .. } => range.start,
+                    Site::ElementContent { range, .. } | Site::EmptyElement { range, .. } => {
+                        range.start
+                    }
                     Site::Attribute { whole, .. } => whole.start,
                 };
                 (
@@ -211,7 +236,14 @@ pub(super) fn patch_with_source(
                 NewValue::Items { texts, raw } => elements.push_str(&format!(
                     "{}{child_indent}<{name}>{}</{name}>",
                     layout.newline,
-                    bag_content(texts, raw, &child_indent, point.prefix_for(RDF_NS), &layout)
+                    bag_content(
+                        texts,
+                        raw,
+                        &child_indent,
+                        point.prefix_for(RDF_NS),
+                        None,
+                        &layout
+                    )
                 )),
             }
         }
@@ -277,27 +309,40 @@ fn bag_content(
     raw: &[String],
     indent: &str,
     rdf: Option<&str>,
+    existing: Option<&str>,
     layout: &Layout,
 ) -> String {
-    let (rdf, declaration) = match rdf {
-        Some(prefix) => (prefix, String::new()),
-        None => ("rdf", format!(" xmlns:rdf=\"{RDF_NS}\"")),
+    // An opaque entry may use a prefix declared only on the original list.
+    let generated;
+    let open = match existing {
+        Some(tag) => tag,
+        None => {
+            generated = match rdf {
+                Some(prefix) => format!("{prefix}:Bag"),
+                None => format!(r#"rdf:Bag xmlns:rdf="{RDF_NS}""#),
+            };
+            &generated
+        }
     };
+    let name = open.split_ascii_whitespace().next().unwrap_or(open);
+    let item = name
+        .split_once(':')
+        .map_or_else(|| "li".into(), |(prefix, _)| format!("{prefix}:li"));
     let (nl, unit) = (layout.newline, layout.unit);
     if texts.is_empty() && raw.is_empty() {
-        return format!("{nl}{indent}{unit}<{rdf}:Bag{declaration}/>{nl}{indent}");
+        return format!("{nl}{indent}{unit}<{open}/>{nl}{indent}");
     }
-    let mut out = format!("{nl}{indent}{unit}<{rdf}:Bag{declaration}>");
+    let mut out = format!("{nl}{indent}{unit}<{open}>");
     for text in texts {
         out.push_str(&format!(
-            "{nl}{indent}{unit}{unit}<{rdf}:li>{}</{rdf}:li>",
+            "{nl}{indent}{unit}{unit}<{item}>{}</{item}>",
             escape_text(text)
         ));
     }
     for item in raw {
         out.push_str(&format!("{nl}{indent}{unit}{unit}{item}"));
     }
-    out.push_str(&format!("{nl}{indent}{unit}</{rdf}:Bag>{nl}{indent}"));
+    out.push_str(&format!("{nl}{indent}{unit}</{name}>{nl}{indent}"));
     out
 }
 

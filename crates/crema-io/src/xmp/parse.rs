@@ -98,15 +98,19 @@ pub(super) fn keywords(scan: &scan::Scan) -> BTreeSet<KeywordPath> {
     paths
 }
 
-/// Items of the bags found for `prop` that Crema does not read as keywords, which a patch
+/// Items in this bag that Crema does not read as keywords, which a patch
 /// carries through as they are: a name with a comma another app wrote, an item holding
 /// markup, a structure. Blank items are dropped.
-pub(super) fn unread_items(scan: &scan::Scan, prop: Prop) -> Vec<String> {
-    let reads = |text: &str| match prop {
+pub(super) fn unread_items(found: &scan::Found) -> Vec<String> {
+    let Value::Items(items) = &found.value else {
+        return Vec::new();
+    };
+    let reads = |text: &str| match found.prop {
         Prop::Subject => Keyword::new(text).is_ok(),
         _ => KeywordPath::from_lightroom(text).is_ok(),
     };
-    bag_items(scan, prop)
+    items
+        .iter()
         .filter(|item| match &item.text {
             Some(text) => !text.trim().is_empty() && !reads(text),
             None => true,

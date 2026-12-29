@@ -3694,3 +3694,141 @@ fn exports_take_only_the_photos_own_description_and_direct_list_items() {
     assert_eq!(fields.description, None);
     assert_eq!(fields.rights, None);
 }
+
+#[test]
+fn repeated_keyword_bags_do_not_multiply_keywords_or_unrecognized_items() {
+    let original = r#"<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:d="http://purl.org/dc/elements/1.1/">
+  <r:Description xmlns:f="urn:first">
+    <d:subject><r:Bag><r:li>Dog</r:li><r:li><f:info>First</f:info></r:li></r:Bag></d:subject>
+  </r:Description>
+  <r:Description xmlns:f="urn:second">
+    <d:subject><r:Bag><r:li>Cat</r:li><r:li>Smith, John</r:li><r:li><f:info>Second</f:info></r:li></r:Bag></d:subject>
+  </r:Description>
+</r:RDF>"#;
+    let patched = xmp::patch(original, &add(&["Fox"])).unwrap();
+    assert_well_formed(&patched);
+    assert_eq!(shown(&xmp::parse(&patched).unwrap()), ["Cat", "Dog", "Fox"]);
+    let (first, second) = patched.split_once("</r:Description>").unwrap();
+    for text in [
+        "Cat",
+        "Dog",
+        "Fox",
+        "Smith, John",
+        "<f:info>First</f:info>",
+        "<f:info>Second</f:info>",
+    ] {
+        assert_eq!(patched.matches(text).count(), 1, "{patched}");
+    }
+    assert!(first.contains("<f:info>First</f:info>"));
+    assert!(second.contains("<f:info>Second</f:info>"));
+    assert!(second.contains("Smith, John"));
+    assert_eq!(xmp::patch(&patched, &add(&["Fox"])).unwrap(), patched);
+    let removed = xmp::patch(&patched, &remove(&["Cat"])).unwrap();
+    assert_eq!(shown(&xmp::parse(&removed).unwrap()), ["Dog", "Fox"]);
+}
+
+#[test]
+fn a_new_keyword_bag_uses_the_namespace_of_the_description_that_declares_it() {
+    let doc = r#"<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+ <r:Description xmlns:lr="http://ns.adobe.com/lightroom/1.0/"/>
+ <r:Description xmlns:lr="urn:other" xmlns:d="http://purl.org/dc/elements/1.1/">
+  <d:subject><r:Bag><r:li>Beach</r:li></r:Bag></d:subject>
+  <lr:hierarchicalSubject>untouched</lr:hierarchicalSubject>
+ </r:Description>
+</r:RDF>"#;
+    let patched = xmp::patch(doc, &add(&["Animals > Dog"])).unwrap();
+    assert_well_formed(&patched);
+    assert!(patched.contains("<lr:hierarchicalSubject>untouched</lr:hierarchicalSubject>"));
+    assert_eq!(
+        shown(&xmp::parse(&patched).unwrap()),
+        ["Animals > Dog", "Beach"],
+        "{patched}"
+    );
+    assert_eq!(
+        xmp::patch(&patched, &add(&["Animals > Dog"])).unwrap(),
+        patched
+    );
+}
+
+#[test]
+fn a_long_indent_is_not_repeated_for_every_keyword() {
+    let items = (0..100)
+        .map(|i| format!("<rdf:li>Tag{i}</rdf:li>"))
+        .collect::<String>();
+    let doc = KEYWORDED
+        .replace(
+            "   <d:subject>",
+            &format!("{}<d:subject>", " ".repeat(32768)),
+        )
+        .replace("<rdf:li>Salt &amp; Pepper</rdf:li>", &items);
+    let patched = xmp::patch(&doc, &add(&["New"])).unwrap();
+    assert!(
+        patched.len() < doc.len() * 2,
+        "{} to {}",
+        doc.len(),
+        patched.len()
+    );
+    assert_eq!(xmp::parse(&patched).unwrap().keywords.len(), 103);
+    assert_eq!(xmp::patch(&patched, &add(&["New"])).unwrap(), patched);
+}
+
+#[test]
+fn a_keyword_edit_keeps_namespaces_declared_on_the_list_itself() {
+    for (list, item) in [
+        (
+            r#"s:Bag xmlns:s="http://www.w3.org/1999/02/22-rdf-syntax-ns#""#,
+            "s:li",
+        ),
+        (
+            r#"Seq xmlns="http://www.w3.org/1999/02/22-rdf-syntax-ns#""#,
+            "li",
+        ),
+    ] {
+        let tag = list.split_whitespace().next().unwrap();
+        let other = format!("<{item}><e:info>Other</e:info></{item}>");
+        let doc = format!(
+            r#"<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+ <r:Description xmlns:e="urn:outer" xmlns:d="http://purl.org/dc/elements/1.1/">
+  <d:subject>
+   <{list} xmlns:e="urn:inner" e:order="kept"><{item}>Dog</{item}>{other}</{tag}>
+  </d:subject>
+ </r:Description>
+</r:RDF>"#
+        );
+        let patched = xmp::patch(&doc, &add(&["Fox"])).unwrap();
+        assert!(
+            patched.contains(&format!(r#"<{list} xmlns:e="urn:inner" e:order="kept">"#)),
+            "{patched}"
+        );
+        assert!(patched.contains(&other));
+        assert_well_formed(&patched);
+        assert_eq!(shown(&xmp::parse(&patched).unwrap()), ["Dog", "Fox"]);
+        assert_eq!(xmp::patch(&patched, &add(&["Fox"])).unwrap(), patched);
+    }
+}
+
+#[test]
+fn moving_an_unrecognized_keyword_attribute_keeps_it_under_a_valid_prefix() {
+    let doc = r#"<RDF xmlns="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:d="http://purl.org/dc/elements/1.1/">
+ <Description xmlns:old="http://www.w3.org/1999/02/22-rdf-syntax-ns#" d:subject="Smith, John"/>
+ <Description><d:subject><Bag><li>Dog</li></Bag></d:subject></Description>
+</RDF>"#;
+    let patched = xmp::patch(doc, &add(&["Fox"])).unwrap();
+    assert_well_formed(&patched);
+    assert_eq!(shown(&xmp::parse(&patched).unwrap()), ["Dog", "Fox"]);
+    assert_eq!(patched.matches("Smith, John").count(), 1);
+    assert_eq!(xmp::patch(&patched, &add(&["Fox"])).unwrap(), patched);
+}
+
+#[test]
+fn two_lists_in_one_keyword_property_never_get_combined_under_one_namespace() {
+    let doc = KEYWORDED.replacen(
+        "</rdf:Bag>",
+        r#"</rdf:Bag><rdf:Seq xmlns:o="urn:extra"><rdf:li><o:work/></rdf:li></rdf:Seq>"#,
+        1,
+    );
+    assert!(matches!(
+        xmp::patch(&doc, &add(&["Fox"])),
+        Err(XmpError::Xml(_))
+    ));
+}

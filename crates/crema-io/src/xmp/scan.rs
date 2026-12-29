@@ -103,7 +103,11 @@ pub(super) enum Site {
         whole: Range<usize>,
     },
     /// The bytes between `<p:Name>` and `</p:Name>`.
-    ElementContent(Range<usize>),
+    ElementContent {
+        range: Range<usize>,
+        /// The list's qualified name and attributes, including local namespaces.
+        list: Option<Range<usize>>,
+    },
     /// A whole `<p:Name/>`, to be replaced with `open`, content, and `</qname>`.
     EmptyElement {
         range: Range<usize>,
@@ -157,6 +161,8 @@ pub(super) struct InsertionPoint {
     /// Prefix bindings in scope at the tag, innermost last.
     pub bindings: Vec<(String, String)>,
     pub children: Children,
+    /// New elements must stay where these namespace bindings apply.
+    pub end: usize,
     /// The whitespace that starts the tag's line.
     pub indent: String,
 }
@@ -194,11 +200,20 @@ fn prefix_for<'b>(bindings: &'b [(String, String)], namespace: &str) -> Option<&
         .map(|(prefix, _)| prefix.as_str())
 }
 
-/// The whitespace that starts the line `at` is on.
+const MAX_LAYOUT_BYTES: usize = 128;
+
+/// The whitespace at the start of a line, when short enough to reuse.
 pub(super) fn indent_at(doc: &str, at: usize) -> &str {
     let line_start = doc[..at].rfind('\n').map_or(0, |i| i + 1);
     let line = &doc[line_start..at];
-    &line[..line.len() - line.trim_start().len()]
+    // A long whitespace run belongs to the original line. Repeating it
+    // for every keyword can turn a small sidecar into hundreds of MiB.
+    let width = line.len() - line.trim_start().len();
+    if width <= MAX_LAYOUT_BYTES {
+        &line[..width]
+    } else {
+        ""
+    }
 }
 
 #[derive(Debug)]
@@ -224,6 +239,7 @@ enum Role {
         prop: Prop,
         content_start: usize,
         items: Vec<Item>,
+        list: Option<Range<usize>>,
     },
     /// An `rdf:Bag`, `rdf:Seq`, or `rdf:Alt` holding a bag property's items.
     Container,
@@ -275,7 +291,7 @@ pub(super) fn scan(doc: &str) -> Result<Scan, XmpError> {
                 {
                     *has_markup = true;
                 }
-                let parent_role = stack.last().map(|f| &f.role);
+                let parent_role = stack.last_mut().map(|f| &mut f.role);
                 let (namespace, local) = resolve_element(&bindings, tag.name)?;
                 let role = match (parent_role, namespace, local) {
                     // An editing history may contain an entire second packet.
@@ -309,6 +325,7 @@ pub(super) fn scan(doc: &str) -> Result<Scan, XmpError> {
                                 prop,
                                 content_start: end,
                                 items: Vec::new(),
+                                list: None,
                             },
                             Some(prop) => Role::Property {
                                 prop,
@@ -319,7 +336,13 @@ pub(super) fn scan(doc: &str) -> Result<Scan, XmpError> {
                             None => Role::Other,
                         }
                     }
-                    (Some(Role::BagProperty { .. }), Some(RDF_NS), "Bag" | "Seq" | "Alt") => {
+                    (Some(Role::BagProperty { list, .. }), Some(RDF_NS), "Bag" | "Seq" | "Alt") => {
+                        if list.is_some() {
+                            return Err(XmpError::Xml(
+                                "multiple lists in one keyword property".into(),
+                            ));
+                        }
+                        *list = Some(start + 1..end - if is_empty { 2 } else { 1 });
                         Role::Container
                     }
                     (Some(Role::Container), Some(RDF_NS), "li") => Role::Item {
@@ -349,6 +372,11 @@ pub(super) fn scan(doc: &str) -> Result<Scan, XmpError> {
                     .pop()
                     .ok_or_else(|| XmpError::Xml("unbalanced end tag".into()))?;
                 match frame.role {
+                    Role::TopDescription => {
+                        if let Some(point) = &mut scan.insertion {
+                            point.end = point.end.min(end);
+                        }
+                    }
                     Role::Property {
                         prop,
                         content_start,
@@ -361,7 +389,10 @@ pub(super) fn scan(doc: &str) -> Result<Scan, XmpError> {
                         } else {
                             Value::Text(text)
                         },
-                        site: Site::ElementContent(content_start..start),
+                        site: Site::ElementContent {
+                            range: content_start..start,
+                            list: None,
+                        },
                         rdf_prefix: prefix_for(&bindings, RDF_NS).map(str::to_string),
                         after: Some(end),
                     }),
@@ -369,10 +400,14 @@ pub(super) fn scan(doc: &str) -> Result<Scan, XmpError> {
                         prop,
                         content_start,
                         items,
+                        list,
                     } => scan.found.push(Found {
                         prop,
                         value: Value::Items(items),
-                        site: Site::ElementContent(content_start..start),
+                        site: Site::ElementContent {
+                            range: content_start..start,
+                            list,
+                        },
                         rdf_prefix: prefix_for(&bindings, RDF_NS).map(str::to_string),
                         after: Some(end),
                     }),
@@ -466,9 +501,9 @@ fn record_description(
             scan.found.push(Found {
                 prop,
                 value: if prop.is_bag() {
-                    let rdf = prefix_for(bindings, RDF_NS).unwrap_or("rdf");
+                    // A converted attribute can land in a different description.
                     Value::Items(vec![Item {
-                        raw: format!("<{rdf}:li>{}</{rdf}:li>", super::escape_text(&text)),
+                        raw: format!(r#"<li xmlns="{RDF_NS}">{}</li>"#, super::escape_text(&text)),
                         text: Some(text),
                     }])
                 } else {
@@ -504,9 +539,11 @@ fn record_description(
             separator: tag
                 .attrs
                 .last()
+                .filter(|a| a.leading_space.len() <= MAX_LAYOUT_BYTES)
                 .map_or_else(|| " ".to_string(), |a| a.leading_space.to_string()),
             bindings: bindings.to_vec(),
             children,
+            end: if is_empty { range.end } else { doc.len() },
             indent: indent_at(doc, range.start).to_string(),
         });
     }
