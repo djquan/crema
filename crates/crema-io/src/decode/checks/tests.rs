@@ -392,3 +392,75 @@ fn entries_claiming_more_than_twice_the_file_are_damage() {
         "a count no file could hold"
     );
 }
+
+#[test]
+fn reading_a_single_width_does_not_read_the_array_behind_it() {
+    use std::io::Seek;
+    let work = crate::testing::TempDir::new("width");
+    let path = work.path().join("photo.dng");
+    let bytes = pointing(0x0100, 40_000);
+    fs::write(&path, &bytes).unwrap();
+    let mut file = fs::File::open(&path).unwrap();
+    assert_eq!(tiff_damage(&mut file), None);
+    assert!(
+        file.stream_position().unwrap() <= 30,
+        "only the first LONG is the width"
+    );
+    assert_eq!(fs::read(path).unwrap(), bytes);
+}
+
+#[test]
+fn a_problem_on_the_last_strip_or_tile_is_still_reported() {
+    const N: u32 = 16_391;
+    for (offsets, counts) in [(0x0111u16, 0x0117u16), (0x0144, 0x0145)] {
+        let mut file = b"II*\0\x08\0\0\0\x02\0".to_vec();
+        let start = 38u32;
+        let data = start + 6 * N;
+        for (tag, kind, at) in [(offsets, 4u16, start), (counts, 3u16, start + 4 * N)] {
+            file.extend(tag.to_le_bytes());
+            file.extend(kind.to_le_bytes());
+            file.extend(N.to_le_bytes());
+            file.extend(at.to_le_bytes());
+        }
+        file.extend([0; 4]);
+        for i in 0..N {
+            file.extend((data + i).to_le_bytes());
+        }
+        for _ in 0..N {
+            file.extend(1u16.to_le_bytes());
+        }
+        file.resize((data + N) as usize, 128);
+        assert_eq!(picture_cut_short(Cursor::new(&file)), None);
+        file.pop();
+        assert_eq!(
+            picture_cut_short(Cursor::new(&file)),
+            Some("the file ends before its picture data does")
+        );
+    }
+}
+
+#[test]
+fn a_strip_table_cut_short_cannot_make_the_photo_look_complete() {
+    let mut file = b"II*\0\x08\0\0\0\x02\0".to_vec();
+    for (tag, at) in [(0x0111u16, 38u32), (0x0117, 50)] {
+        file.extend(tag.to_le_bytes());
+        file.extend(4u16.to_le_bytes());
+        file.extend(3u32.to_le_bytes());
+        file.extend(at.to_le_bytes());
+    }
+    file.resize(61, 0);
+    assert_eq!(
+        picture_cut_short(Cursor::new(file)),
+        Some("the file ends before its picture data does")
+    );
+}
+
+#[test]
+fn a_sub_ifd_array_cut_short_is_reported_during_the_scan() {
+    let mut file = pointing(0x014A, 2);
+    file.truncate(33);
+    assert_eq!(
+        picture_cut_short(Cursor::new(file)),
+        Some("the file ends before its picture data does")
+    );
+}

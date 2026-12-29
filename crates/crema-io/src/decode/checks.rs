@@ -74,7 +74,7 @@ pub(crate) fn tiff_damage(reader: impl Read + Seek) -> Option<&'static str> {
                 4 | 13 if pointer.count > MAX_SUB_IFDS => {
                     return Some("its IFDs point to more sub-IFDs than any camera writes");
                 }
-                4 | 13 => tiff.numbers(pointer).ok()?,
+                4 | 13 => tiff.numbers(pointer, 0, MAX_SUB_IFDS).ok()?,
                 // A byte length, as an ICC profile's is; rawler takes the value as one IFD.
                 7 => pointer.offset().into_iter().collect(),
                 _ => Vec::new(),
@@ -200,22 +200,44 @@ pub(super) fn picture_cut_short(reader: impl Read + Seek) -> Option<&'static str
             .sum();
         budget = budget.checked_sub(claimed)?;
         for entry in entries.iter().filter(|e| e.tag == 0x014A) {
-            let subs = tiff.numbers(entry).ok()?;
+            if entry.count > MAX_SUB_IFDS {
+                return None;
+            }
+            if !entry.fits(file) {
+                return Some(CUT_SHORT);
+            }
+            let subs = tiff.numbers(entry, 0, MAX_SUB_IFDS).ok()?;
             if subs.iter().any(|&sub| u64::from(sub) >= file) {
                 return Some(CUT_SHORT);
             }
-            pending.extend(subs.into_iter().take(MAX_SUB_IFDS as usize));
+            if pending.len() + subs.len() > MOST_IFDS {
+                return None;
+            }
+            pending.extend(subs);
         }
         for (offsets, counts) in DATA_TABLES {
             let table = |tag| entries.iter().find(|e| e.tag == tag);
             let (Some(offsets), Some(counts)) = (table(offsets), table(counts)) else {
                 continue;
             };
-            let offsets = tiff.numbers(offsets).ok()?;
-            let counts = tiff.numbers(counts).ok()?;
-            let past = |(at, len): (&u32, &u32)| u64::from(*at) + u64::from(*len) > file;
-            if offsets.iter().zip(&counts).any(past) {
+            if !offsets.fits(file) || !counts.fits(file) {
                 return Some(CUT_SHORT);
+            }
+            // These tables can cover a whole file. Scans do not hold a decode reservation.
+            const CHUNK: u32 = 4096;
+            for start in (0..offsets.count.min(counts.count)).step_by(CHUNK as usize) {
+                let at = tiff.numbers(offsets, start, CHUNK).ok()?;
+                let len = tiff.numbers(counts, start, CHUNK).ok()?;
+                if at.is_empty() || len.is_empty() {
+                    break;
+                }
+                if at
+                    .into_iter()
+                    .zip(len)
+                    .any(|(at, len)| u64::from(at) + u64::from(len) > file)
+                {
+                    return Some(CUT_SHORT);
+                }
             }
         }
     }

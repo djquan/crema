@@ -32,6 +32,10 @@ impl Entry {
         self.value_at
     }
 
+    pub(crate) fn fits(&self, file: u64) -> bool {
+        self.value_len <= 4 || self.value_at + self.value_len <= file
+    }
+
     /// Where the entry's value ends in the file: 0 when it sits within the entry.
     #[cfg(test)]
     pub(crate) fn end(&self) -> u64 {
@@ -138,26 +142,44 @@ impl<R: Read + Seek> Tiff<R> {
     /// The entry's first value when it is a SHORT or LONG, as the TIFF tags that hold one
     /// number may be either.
     pub(crate) fn number(&mut self, entry: &Entry) -> io::Result<Option<u32>> {
-        let bytes = match entry.kind {
-            3 | 4 => self.value(entry)?,
-            _ => None,
-        };
-        Ok(bytes.and_then(|b| match entry.kind {
-            3 => b.get(..2).map(|b| u32::from(self.u16(b))),
-            _ => b.get(..4).map(|b| self.u32(b)),
-        }))
+        if entry.count == 0 || !matches!(entry.kind, 3 | 4) {
+            return Ok(None);
+        }
+        if entry.value_len <= 4 {
+            return Ok(Some(if entry.kind == 3 {
+                u32::from(self.u16(&entry.inline[..2]))
+            } else {
+                self.u32(&entry.inline)
+            }));
+        }
+        Ok(self.numbers(entry, 0, 1)?.first().copied())
     }
 
-    /// Every value of a SHORT, LONG, or IFD entry; none when it runs past the end of the
-    /// file or holds another type.
-    pub(crate) fn numbers(&mut self, entry: &Entry) -> io::Result<Vec<u32>> {
+    /// Only read the requested part of a complete SHORT, LONG or IFD array.
+    pub(crate) fn numbers(
+        &mut self,
+        entry: &Entry,
+        start: u32,
+        limit: u32,
+    ) -> io::Result<Vec<u32>> {
         let size = match entry.kind {
             3 => 2,
             4 | 13 => 4,
             _ => return Ok(Vec::new()),
         };
-        let Some(bytes) = self.value(entry)? else {
+        let count = entry.count.saturating_sub(start).min(limit);
+        if count == 0 {
             return Ok(Vec::new());
+        }
+        let skip = u64::from(start) * size as u64;
+        let len = u64::from(count) * size as u64;
+        let bytes = if entry.value_len <= 4 {
+            entry.inline[skip as usize..(skip + len) as usize].to_vec()
+        } else {
+            if !entry.fits(self.len) {
+                return Ok(Vec::new());
+            }
+            self.read_clipped(entry.value_at + skip, len)?
         };
         Ok(bytes
             .chunks_exact(size)
