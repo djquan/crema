@@ -350,9 +350,8 @@ pub(crate) fn read_all(
 pub(crate) enum Piece<T> {
     /// A whole record, where it starts, and its length.
     Record(T, u64, usize),
-    /// Something that cannot be read, and whether it is only the start of a last record, as a
-    /// crash leaves behind.
-    Lost { torn: bool },
+    /// Where unreadable data starts. A torn final record is not a gap.
+    Gap(u64),
 }
 
 /// Return the open log only if it was read whole. Stream the healthy prefix once,
@@ -418,7 +417,7 @@ fn salvage_tail<T>(
             continue;
         };
         if record.len() > budget {
-            read(Piece::Lost { torn: false });
+            read(Piece::Gap(offset + at as u64));
             return;
         }
         budget -= record.len();
@@ -429,16 +428,14 @@ fn salvage_tail<T>(
             continue;
         };
         if start > at {
-            read(Piece::Lost { torn: false });
+            read(Piece::Gap(offset + at as u64));
         }
         read(Piece::Record(value, offset + start as u64, record.len()));
         at = start + FRAME + record.len();
         search = at;
     }
-    if at < bytes.len() {
-        read(Piece::Lost {
-            torn: !holds_a_frame(&bytes[at..]),
-        });
+    if at < bytes.len() && holds_a_frame(&bytes[at..]) {
+        read(Piece::Gap(offset + at as u64));
     }
 }
 

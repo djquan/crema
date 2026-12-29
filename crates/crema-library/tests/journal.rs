@@ -358,6 +358,47 @@ fn damage_never_brings_a_settled_value_back_over_a_newer_one_unasked() {
 }
 
 #[test]
+fn only_changes_before_the_last_gap_need_review_even_when_an_id_was_used_again() {
+    let dir = TempDir::new("journal-many-gaps");
+    let mut journal = Journal::open(dir.path()).unwrap().journal;
+    let note = |n, stars| {
+        let mut kept = Kept::new(n, PathBuf::from(format!("/photo/{n}.jpg")));
+        kept.change = rate(stars);
+        Note::Keep(Box::new(kept))
+    };
+    journal.note(vec![note(1, 1), note(2, 1)]).unwrap();
+    let first = fs::metadata(log(&dir)).unwrap().len() as usize;
+    journal.note(vec![note(2, 2), note(3, 2)]).unwrap();
+    let second = fs::metadata(log(&dir)).unwrap().len() as usize;
+    journal.note(vec![note(2, 4), note(4, 5)]).unwrap();
+    drop(journal);
+    let mut bytes = fs::read(log(&dir)).unwrap();
+    for gap in [second, first] {
+        bytes.splice(gap..gap, [0_u8; 32]);
+    }
+    // A torn final frame could not have settled any of the preceding changes.
+    bytes.extend([10, 0, 0, 0, 0]);
+    fs::write(log(&dir), &bytes).unwrap();
+
+    let mut opened = Journal::open(dir.path()).unwrap();
+    let recovered: Vec<_> = opened
+        .found
+        .iter()
+        .map(|kept| (kept.id, kept.change.rating.unwrap().stars(), kept.overtaken))
+        .collect();
+    assert_eq!(
+        recovered,
+        [(1, 1, true), (2, 4, false), (3, 2, true), (4, 5, false)]
+    );
+    assert_eq!(
+        fs::read(opened.journal.take_aside().unwrap()).unwrap(),
+        bytes
+    );
+    drop(opened.journal);
+    assert_eq!(Journal::open(dir.path()).unwrap().found, opened.found);
+}
+
+#[test]
 fn a_gap_after_many_records_keeps_later_edits_and_the_exact_damaged_file() {
     let dir = TempDir::new("journal-gap-after-buffer");
     let mut journal = Session::open(&dir);

@@ -596,6 +596,7 @@ fn outdate(log: &mut Log, place: Place, newer: &Kept) -> io::Result<()> {
 /// could not be read.
 fn read(path: &Path) -> io::Result<(BTreeMap<u64, Kept>, Places, Option<Log>)> {
     let (mut live, mut places) = (BTreeMap::new(), Places::new());
+    let mut last_gap = None;
     let log = salvage(
         path,
         MAGIC,
@@ -610,13 +611,18 @@ fn read(path: &Path) -> io::Result<(BTreeMap<u64, Kept>, Places, Option<Log>)> {
             Piece::Record(Entry::Done(id), ..) => {
                 live.remove(&id);
             }
-            Piece::Record(Entry::Void, ..) | Piece::Lost { torn: true } => {}
-            // It may have settled any of them.
-            Piece::Lost { torn: false } => {
-                live.values_mut().for_each(|kept| kept.overtaken = true);
-            }
+            Piece::Record(Entry::Void, ..) => {}
+            Piece::Gap(at) => last_gap = Some(at),
         },
     )?;
+    // A gap may have settled any earlier change. Check each latest record just once.
+    if let Some(gap) = last_gap {
+        for (id, kept) in &mut live {
+            if places[id].last().is_some_and(|place| place.at < gap) {
+                kept.overtaken = true;
+            }
+        }
+    }
     Ok((live, places, log))
 }
 
