@@ -449,6 +449,48 @@ fn the_toolbar_fits_the_smallest_window_and_keeps_its_way_into_export_and_help()
 }
 
 #[test]
+fn compare_keeps_done_and_both_ratings_visible_beside_long_names() {
+    let h = Harness::generated(&[
+        "001 - A long name that should leave room for the rating and flag on the left.jpg",
+        "002 - A long name that should leave room for the rating and flag on the right.jpg",
+    ]);
+    let mut screen = Screen::new(h.app);
+    screen.act(Action::SelectAll);
+    screen.act(Action::ToggleCompare);
+    screen.act(Action::Rate(3));
+    screen.act(Action::SetFlag(Flag::Picked));
+    for width in [640.0, 700.0, 760.0, 761.0, 800.0, 1024.0, 1280.0] {
+        screen.send(Message::WindowResized(Size::new(width, 400.0)));
+        screen.draw();
+        let done = screen.find("Done");
+        assert!(
+            done.width > 24.0 && done.x + done.width <= width - 10.0,
+            "{width}: {done:?}"
+        );
+        let split = width - screen.app.main_width() / 2.0;
+        let left = screen.find("☆☆☆☆☆");
+        let right = screen.find("★★★☆☆");
+        let flag = screen.find("⚑");
+        assert!(
+            left.width > 30.0 && left.x + left.width <= split,
+            "{width}: {left:?}"
+        );
+        assert!(
+            right.width > 30.0 && right.x >= split && right.x + right.width <= flag.x,
+            "{width}: {right:?} {flag:?}"
+        );
+        assert!(
+            flag.width > 0.0 && flag.x + flag.width <= width,
+            "{width}: {flag:?}"
+        );
+    }
+    screen.send(Message::WindowResized(Size::new(640.0, 400.0)));
+    screen.draw();
+    screen.click("Done");
+    assert!(screen.app.compare().is_none());
+}
+
+#[test]
 fn the_compare_button_waits_for_two_pictures() {
     let mut screen = Screen::new(big_library(20));
     screen.send(Message::CellPressed(screen.app.library.shown()[0]));

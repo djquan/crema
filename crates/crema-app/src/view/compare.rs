@@ -2,7 +2,7 @@
 
 use crema_core::Flag;
 use iced::widget::text::Wrapping;
-use iced::widget::{Space, button, canvas, column, container, row, stack, text, toggler};
+use iced::widget::{Space, button, canvas, column, container, row, stack, text, toggler, tooltip};
 use iced::{Alignment, Element, Fill, Rectangle};
 
 use crate::app::{App, CAPTION_H, COMPARE_BAR_H, Message, PANE_GAP};
@@ -20,13 +20,22 @@ impl App {
                 .padding([3, 10])
                 .style(style::secondary)
         };
+        let (select, swap, sync) = if self.main_width() < 560.0 {
+            ("Select Left", "⇄ Swap", "Sync Pan")
+        } else {
+            (
+                "Select Left Item",
+                "⇄ Swap Left and Right",
+                "Synchronize Pan",
+            )
+        };
         let bar = container(
             row![
-                action("Select Left Item", Action::SelectLeft),
-                action("⇄ Swap Left and Right", Action::SwapCompare),
+                action(select, Action::SelectLeft),
+                action(swap, Action::SwapCompare),
                 Space::new().width(Fill),
                 toggler(compare.sync)
-                    .label("Synchronize Pan")
+                    .label(sync)
                     .on_toggle(|_| Message::Action(Action::SyncPan))
                     .size(16)
                     .text_size(12),
@@ -97,11 +106,21 @@ impl App {
         let meta = self.library.meta(viewer.asset);
         let stars = meta.map_or(0, |m| m.rating.stars());
         let mut parts: Vec<Element<'_, Message>> = Vec::new();
+        let flag = meta.map_or(Flag::None, |m| m.flag);
+        // The rating, padding and gaps use about 80 pixels even without badges.
+        let mut room = self.pane_viewport_logical().0 - 80.0;
         if pinned {
             parts.push(super::pin_badge());
+            room -= 70.0;
         }
-        parts.push(text(name).size(12).wrapping(Wrapping::None).into());
-        parts.push(Space::new().width(Fill).into());
+        if flag != Flag::None {
+            room -= 18.0;
+        }
+        let short = super::fit(&name, (room / 7.0).max(4.0) as usize);
+        let label = container(text(short).size(12).wrapping(Wrapping::None))
+            .width(Fill)
+            .clip(true);
+        parts.push(super::hinted(label, name, tooltip::Position::Bottom));
         parts.push(
             text(format!(
                 "{}{}",
@@ -112,10 +131,10 @@ impl App {
             .color(if stars > 0 { style::PICK } else { style::MUTED })
             .into(),
         );
-        match meta.map(|m| m.flag) {
-            Some(Flag::Picked) => parts.push(text("⚑").size(12).color(style::PICK).into()),
-            Some(Flag::Rejected) => parts.push(text("✕").size(12).color(style::REJECT).into()),
-            _ => {}
+        match flag {
+            Flag::Picked => parts.push(text("⚑").size(12).color(style::PICK).into()),
+            Flag::Rejected => parts.push(text("✕").size(12).color(style::REJECT).into()),
+            Flag::None => {}
         }
         container(
             iced::widget::Row::with_children(parts)
