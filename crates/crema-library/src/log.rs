@@ -7,7 +7,7 @@
 
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -69,13 +69,20 @@ impl Log {
         let write = || -> io::Result<()> {
             log.write(magic)?;
             log.file.set_len(log.end)?;
-            for record in records {
-                log.append(&record?)?;
+            let mut expected = blake3::Hasher::new();
+            expected.update(magic);
+            {
+                let mut writer = BufWriter::with_capacity(64 << 10, &mut log.file);
+                for record in records {
+                    let bytes = frame(&record?)?;
+                    writer.write_all(&bytes)?;
+                    expected.update(&bytes);
+                }
+                writer.flush()?;
             }
-            log.sync()?;
-            if !owns(&new, &log.file)? || log.file.metadata()?.len() != log.end {
-                return Err(io::Error::other("the temporary log changed while writing"));
-            }
+            log.end = expected.count();
+            log.file.sync_data()?;
+            log.verify(&new, expected.finalize())?;
             fs::rename(&new, path)
         };
         write().inspect_err(|_| {
@@ -166,8 +173,19 @@ impl Log {
         self.file.try_clone()
     }
 
-    fn sync(&self) -> io::Result<()> {
-        self.file.sync_data()
+    /// A lock does not prevent another writer from changing bytes in place.
+    fn verify(&mut self, path: &Path, expected: blake3::Hash) -> io::Result<()> {
+        let stamp = crema_io::FileStamp::of_file(&self.file)?;
+        self.file.rewind()?;
+        let mut stored = blake3::Hasher::new();
+        if stamp.size != self.end
+            || io::copy(&mut (&self.file).take(self.end), &mut stored)? != self.end
+            || stored.finalize() != expected
+            || crema_io::FileStamp::for_replacement(path)? != Some(stamp)
+        {
+            return Err(io::Error::other("the temporary log changed while writing"));
+        }
+        Ok(())
     }
 
     /// Writes at the end of the whole records.
@@ -557,6 +575,30 @@ mod tests {
         drop(busy);
         let mut rewritten = rebuild().unwrap();
         assert_eq!(rewritten.read(Log::START, 3).unwrap(), b"new");
+    }
+
+    #[test]
+    fn a_change_inside_a_temporary_log_cannot_replace_the_last_good_copy() {
+        use std::os::unix::fs::FileExt;
+
+        let folder = Folder::new("log-changed");
+        let path = folder.0.join("keys.log");
+        let new = folder.0.join("keys.new");
+        let magic = b"sixteen of these";
+        Log::replace(&path, magic, [Ok(b"old".to_vec())]).unwrap();
+        let before = fs::read(&path).unwrap();
+        let first = std::iter::once(Ok(vec![3; 128 << 10]));
+        let last = std::iter::once_with(|| {
+            let temporary = File::options().write(true).open(&new)?;
+            let at = Log::START + FRAME as u64;
+            assert!(temporary.metadata()?.len() > at);
+            temporary.write_all_at(&[4], at)?;
+            Ok(b"last".to_vec())
+        });
+        let result = Log::replace(&path, magic, first.chain(last));
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(!new.exists());
     }
 
     #[test]
