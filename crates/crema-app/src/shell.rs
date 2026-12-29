@@ -931,18 +931,24 @@ impl Found {
 /// What the app hears of the window's events, after the widgets.
 fn heard(event: iced::Event, status: event::Status, id: window::Id) -> Option<Event> {
     match event {
-        // A focused text field takes Escape to let go of the focus; a sheet still
-        // hears it, as Cancel.
         iced::Event::Keyboard(keyboard::Event::KeyPressed {
             key,
             modified_key,
             modifiers,
             repeat,
             ..
-        }) if status == event::Status::Ignored
-            || key == keyboard::Key::Named(keyboard::key::Named::Escape) =>
-        {
+        }) => {
+            let escape = key == keyboard::Key::Named(keyboard::key::Named::Escape);
+            if escape && repeat {
+                return None;
+            }
             let mods = Mods::from_iced(modifiers);
+            // The field has already reported losing focus by the time this reaches App.
+            // A sheet still needs Cancel, but the grid and viewer must not see another Escape.
+            if status == event::Status::Captured {
+                return (escape && mods == Mods::NONE)
+                    .then_some(Event::App(Message::Action(keymap::Action::Cancel)));
+            }
             KeySpec::pressed(&key, &modified_key, mods)
                 .filter(|&key| !repeat || !keymap::marks_photos(key, mods))
                 .map(|key| Event::App(Message::Key(key, mods)))
@@ -1065,6 +1071,38 @@ mod tests {
             keymap::lookup(key, mods, keymap::Scope::Grid),
             Some(keymap::Action::Help)
         );
+    }
+
+    #[test]
+    fn escape_consumed_by_a_text_field_can_cancel_a_sheet_but_cannot_clear_the_grid() {
+        use keyboard::key::{Code, Named, Physical};
+        let press = |status, repeat| {
+            let key = keyboard::Key::Named(Named::Escape);
+            let event = keyboard::Event::KeyPressed {
+                modified_key: key.clone(),
+                key,
+                physical_key: Physical::Code(Code::Escape),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: None,
+                repeat,
+            };
+            heard(iced::Event::Keyboard(event), status, window::Id::unique())
+        };
+        assert!(matches!(
+            press(event::Status::Captured, false),
+            Some(Event::App(Message::Action(keymap::Action::Cancel)))
+        ));
+        assert!(matches!(
+            press(event::Status::Ignored, false),
+            Some(Event::App(Message::Key(
+                KeySpec::Named(Named::Escape),
+                Mods::NONE
+            )))
+        ));
+        for status in [event::Status::Captured, event::Status::Ignored] {
+            assert!(press(status, true).is_none());
+        }
     }
 
     #[test]
