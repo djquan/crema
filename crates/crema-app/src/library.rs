@@ -141,10 +141,11 @@ impl Library {
         query: &Query,
         rules: Option<&Query>,
         belongs: impl Fn(&Asset) -> bool,
+        unknown: &BTreeSet<AssetId>,
         held: &HashSet<AssetId>,
     ) {
         self.recount_touched();
-        let (shown, total) = self.index.matching(query, rules, belongs, held);
+        let (shown, total) = self.index.matching(query, rules, belongs, unknown, held);
         self.source_total = total;
         if self.shown == shown {
             return;
@@ -350,7 +351,13 @@ mod tests {
         };
         let a = library.assets()[0].id();
         for (search, album) in [(&query, &rules), (&rules, &query)] {
-            library.requery(search, Some(album), |_| true, &HashSet::new());
+            library.requery(
+                search,
+                Some(album),
+                |_| true,
+                &BTreeSet::new(),
+                &HashSet::new(),
+            );
             assert_eq!(library.shown(), &[a]);
             assert_eq!(library.source_total, 2);
         }
@@ -362,7 +369,13 @@ mod tests {
         library.add([arrival("a.jpg", &["Dog"]), arrival("b.jpg", &["Dog"])]);
         let a = library.assets()[0].id();
         library.remove(&[a, a]);
-        library.requery(&Query::default(), None, |_| true, &HashSet::new());
+        library.requery(
+            &Query::default(),
+            None,
+            |_| true,
+            &BTreeSet::new(),
+            &HashSet::new(),
+        );
         assert_eq!(library.shown().len(), 1);
         assert_eq!(library.keywords().next().unwrap().to_string(), "Dog");
     }
@@ -371,7 +384,13 @@ mod tests {
     fn a_keyword_is_known_for_as_long_as_an_asset_has_it() {
         let mut library = Library::default();
         let known = |library: &mut Library| -> Vec<String> {
-            library.requery(&Query::default(), None, |_| true, &HashSet::new());
+            library.requery(
+                &Query::default(),
+                None,
+                |_| true,
+                &BTreeSet::new(),
+                &HashSet::new(),
+            );
             library.keywords().map(ToString::to_string).collect()
         };
         library.add([

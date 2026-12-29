@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crema_core::{Asset, AssetId, Direction, Flag, KeywordPath, Query, SortKey};
+use crema_core::{Asset, AssetId, Direction, Flag, KeywordPath, SortKey};
 use crema_io::xmp::{EditsLock, SidecarStamp};
 use crema_library::{ActiveSource, AlbumId, AlbumKind, Config, Root, Scanned, WindowPlacement};
 use iced::{Point, Size};
@@ -1074,17 +1074,19 @@ impl App {
             Some(AlbumKind::Smart { rules }) => Some(rules.query()),
             _ => None,
         };
-        // A smart album leaves out what its rules cannot judge.
-        let reads_metadata = rules.as_ref().is_some_and(Query::filters_metadata);
         let in_album = matches!(self.source, Some(ActiveSource::Album(_)));
         let belongs = |asset: &Asset| {
             (!in_album || album.is_some_and(|a| a.contains(asset)))
                 && self.recognition.shows(asset.primary().path())
-                && !(reads_metadata && self.unknown_metadata.contains(&asset.id()))
         };
         let held = self.held_for_bursts();
-        self.library
-            .requery(&self.config.last_query, rules.as_ref(), belongs, &held);
+        self.library.requery(
+            &self.config.last_query,
+            rules.as_ref(),
+            belongs,
+            &self.unknown_metadata,
+            &held,
+        );
         let shown = self.library.shown();
         let fallback = old
             .filter(|_| !self.bursts_page())

@@ -2008,3 +2008,52 @@ fn album_creation_editing_and_creation_from_picker_focus_the_name_field() {
     };
     assert_eq!(members.len(), 1);
 }
+
+#[test]
+fn missing_ratings_and_flags_are_different_from_unreadable_ones() {
+    let mut h = photos();
+    let path = h.dir.path().join("a/one.jpg.xmp");
+    fs::write(&path, b"broken xml <").unwrap();
+    h.send(Message::Refresh);
+    for filter in [FilterItem::Unrated, FilterItem::Unflagged] {
+        h.send(Message::Filter(filter));
+        assert_eq!(h.names(), ["two.jpg"]);
+        assert_eq!(h.app.library.total(), 2);
+    }
+    h.send(Message::ClearFilter);
+    h.send(Message::FileType(TypeChoice(Some(PhotoType::Jpeg))));
+    h.send(Message::Search("one".into()));
+    assert_eq!(h.names(), ["one.jpg"]);
+    assert!(h.app.scan_warnings.iter().any(|note| note.path == path));
+    assert_eq!(fs::read(path).unwrap(), b"broken xml <");
+}
+
+#[test]
+fn a_failed_refresh_hides_stale_metadata_matches_until_the_sidecar_is_readable() {
+    let mut h = photos();
+    h.click(0, Mods::NONE);
+    let id = h.app.selection.focus().unwrap();
+    let path = h.app.library.asset(id).unwrap().sidecar_path();
+    h.key("5");
+    h.key("p");
+    let keyword = KeywordPath::parse("Animals > Cat").unwrap();
+    h.send(Message::Keyword(KeywordEdit::Add(keyword.clone())));
+    h.flush_writes();
+    let saved = fs::read(&path).unwrap();
+    h.send(Message::Filter(FilterItem::Five));
+    assert_eq!(h.names(), ["one.jpg"]);
+    fs::write(&path, b"broken xml <").unwrap();
+    h.send(Message::WindowFocused);
+    assert!(h.names().is_empty());
+    assert_eq!(h.app.empty_grid(), Some(EmptyGrid::Filtered));
+    h.send(Message::Filter(FilterItem::Flagged));
+    assert!(h.names().is_empty());
+    h.send(Message::ClearFilter);
+    h.send(Message::Keyword(KeywordEdit::Filter(keyword)));
+    assert!(h.names().is_empty());
+    fs::write(&path, &saved).unwrap();
+    h.send(Message::WindowFocused);
+    assert_eq!(h.names(), ["one.jpg"]);
+    assert_eq!(fs::read(path).unwrap(), saved);
+    assert!(h.writes.is_empty());
+}

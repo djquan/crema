@@ -24,6 +24,8 @@ On Linux, Crema asks the desktop portal to open the picker. If the portal is una
 | A drive disconnected | Leave the folder configured. Reconnect the drive and check the status bar. Crema retries waiting saves when the folder returns. Refresh to find new files. |
 | A different photo took the same filename | Check the [recovery message](sidecars.md#recover-changes-after-a-crash) before applying pending changes. The replacement has its own edit history. |
 
+If Crema cannot read a sidecar, the photo stays in filename and file type searches. It cannot match a rating, flag, or keyword filter until Crema can read the sidecar again. Choose **Clear Filter** to see it in its folder and check the warning.
+
 Avoid writing to the same sidecar from two applications at once. If Crema is still saving a rating, a refreshed flag can appear alongside it. A keyword list you are editing stays in place until the writer returns the merged list.
 
 ## Add photos to a manual album

@@ -1,6 +1,6 @@
 //! Keep file names and sort keys across changes to the active filter.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::SystemTime;
 
 use super::{Order, Query, SortKey};
@@ -92,12 +92,14 @@ impl QueryIndex {
     }
 
     /// Return the visible photos in order and the source count before filtering.
+    /// An unreadable sidecar cannot satisfy a rating, flag or keyword filter.
     /// Held photos stay visible without increasing the source count.
     pub fn matching(
         &mut self,
         query: &Query,
         rules: Option<&Query>,
         belongs: impl Fn(&Asset) -> bool,
+        unknown: &BTreeSet<AssetId>,
         held: &HashSet<AssetId>,
     ) -> (Vec<AssetId>, usize) {
         self.order.extend(
@@ -106,7 +108,9 @@ impl QueryIndex {
             &self.meta,
             query,
         );
-        let needs_meta = query.filters_metadata() || rules.is_some_and(Query::filters_metadata);
+        let query_needs_meta = query.filters_metadata();
+        let rules_need_meta = rules.is_some_and(Query::filters_metadata);
+        let needs_meta = query_needs_meta || rules_need_meta;
         let rules = rules.map(Query::prepare);
         let keep = query.prepare();
         let mut total = 0;
@@ -114,11 +118,19 @@ impl QueryIndex {
         for row in &self.order.rows {
             let asset = &self.assets[row.slot];
             let id = asset.id();
-            let meta = if needs_meta { self.meta.get(&id) } else { None };
+            let readable = !needs_meta || !unknown.contains(&id);
+            let meta = if needs_meta && readable {
+                self.meta.get(&id)
+            } else {
+                None
+            };
             let matches = |filter| row.matches(asset, &self.order.names, filter, meta);
-            let in_source = belongs(asset) && rules.as_ref().is_none_or(matches);
+            let in_source = belongs(asset)
+                && (readable || !rules_need_meta)
+                && rules.as_ref().is_none_or(matches);
             total += usize::from(in_source);
-            if in_source && matches(&keep) || held.contains(&id) {
+            let visible = in_source && (readable || !query_needs_meta) && matches(&keep);
+            if visible || held.contains(&id) {
                 shown.push(id);
             }
         }

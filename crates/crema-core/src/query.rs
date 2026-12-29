@@ -641,7 +641,9 @@ mod tests {
                 name_prefix: prefix.into(),
                 ..Query::default()
             };
-            index.matching(&query, None, |_| true, &HashSet::new()).0
+            index
+                .matching(&query, None, |_| true, &BTreeSet::new(), &HashSet::new())
+                .0
         };
         assert_eq!(search("É.J", "ca"), [id]);
         assert_eq!(search(".ORF", "CAFÉ"), [id]);
@@ -653,8 +655,11 @@ mod tests {
     fn search_follows_arrivals_renames_replacements_and_removals() {
         let mut index = QueryIndex::default();
         let query = Query::default();
-        let shown =
-            |index: &mut QueryIndex| index.matching(&query, None, |_| true, &HashSet::new()).0;
+        let shown = |index: &mut QueryIndex| {
+            index
+                .matching(&query, None, |_| true, &BTreeSet::new(), &HashSet::new())
+                .0
+        };
         let a = single("a.jpg");
         let b = single("b.jpg");
         let (one, two) = (a.id(), b.id());
@@ -672,7 +677,7 @@ mod tests {
         };
         assert!(
             index
-                .matching(&old, None, |_| true, &HashSet::new())
+                .matching(&old, None, |_| true, &BTreeSet::new(), &HashSet::new())
                 .0
                 .is_empty()
         );
@@ -696,7 +701,9 @@ mod tests {
             ..Query::default()
         };
         let matching = |index: &mut QueryIndex, query: &Query| {
-            index.matching(query, None, |_| true, &HashSet::new()).0
+            index
+                .matching(query, None, |_| true, &BTreeSet::new(), &HashSet::new())
+                .0
         };
         assert_eq!(matching(&mut index, &query), [one, two]);
         index.meta_mut(two).unwrap().captured = time(1);
@@ -712,7 +719,9 @@ mod tests {
             ..Query::default()
         };
         let held = HashSet::from([one]);
-        let album = |index: &mut QueryIndex| index.matching(&query, Some(&rules), |_| true, &held);
+        let album = |index: &mut QueryIndex| {
+            index.matching(&query, Some(&rules), |_| true, &BTreeSet::new(), &held)
+        };
         assert_eq!(album(&mut index), (vec![one, two], 1));
         index.set_tags(one, (Rating::MAX, Flag::Picked));
         assert_eq!(album(&mut index), (vec![one, two], 2));
