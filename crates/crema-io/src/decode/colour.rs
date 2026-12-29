@@ -1,5 +1,7 @@
 //! Convert encoded colours to the working space and sanitize floating-point samples.
 
+use std::sync::LazyLock;
+
 use crate::icc::Conversion;
 use crema_core::LinearImage;
 use image::{DynamicImage, RgbImage};
@@ -39,23 +41,33 @@ pub(super) fn to_srgb8(image: DynamicImage, colour: &Conversion) -> RgbImage {
         return image.into_rgb8();
     }
     let linear = to_linear_image(image, colour);
-    let bytes = linear
+    let pixels: Vec<_> = linear
         .pixels
-        .iter()
-        .flatten()
-        .map(|&v| (srgb_oetf(v) * 255.0).round() as u8)
+        .par_iter()
+        .with_min_len(4096)
+        .map(|p| p.map(|v| (srgb_oetf(v) * 255.0).round() as u8))
         .collect();
+    let bytes = pixels.into_flattened();
     RgbImage::from_raw(linear.width, linear.height, bytes).expect("three bytes a pixel")
 }
 
 fn through_tables(image: DynamicImage, tables: &[Vec<f32>; 3]) -> LinearImage {
     let (width, height) = (image.width(), image.height());
-    let pixels = image
-        .into_rgb16()
-        .par_chunks_exact(3)
-        .map(|p| [0, 1, 2].map(|c| tables[c][usize::from(p[c])]))
-        .collect();
+    let tables = tables.each_ref().map(Vec::as_slice);
+    let pixels = if tables[0].len() == 256 {
+        lookup(&image.into_rgb8(), tables)
+    } else {
+        lookup(&image.into_rgb16(), tables)
+    };
     LinearImage::new(width, height, pixels).expect("one pixel for each of the image's")
+}
+
+fn lookup<T: Copy + Sync + Into<usize>>(samples: &[T], tables: [&[f32]; 3]) -> Vec<[f32; 3]> {
+    samples
+        .par_chunks_exact(3)
+        .with_min_len(4096)
+        .map(|p| [0, 1, 2].map(|c| tables[c][p[c].into()]))
+        .collect()
 }
 
 fn srgb_to_linear_image(decoded: DynamicImage) -> LinearImage {
@@ -70,23 +82,22 @@ fn srgb_to_linear_image(decoded: DynamicImage) -> LinearImage {
         | DynamicImage::ImageLumaA16(_)
         | DynamicImage::ImageRgb16(_)
         | DynamicImage::ImageRgba16(_) => {
-            let lut: Vec<f32> = (0..=u16::MAX)
-                .map(|v| srgb_eotf(f32::from(v) / 65535.0))
-                .collect();
-            decoded
-                .into_rgb16()
-                .par_chunks_exact(3)
-                .map(|p| [0, 1, 2].map(|c| lut[usize::from(p[c])]))
-                .collect()
+            static SRGB: LazyLock<Vec<f32>> = LazyLock::new(|| {
+                (0..=u16::MAX)
+                    .map(|v| srgb_eotf(f32::from(v) / 65535.0))
+                    .collect()
+            });
+            lookup(&decoded.into_rgb16(), [SRGB.as_slice(); 3])
         }
         _ => {
-            let lut: Vec<f32> = (0..=u8::MAX)
-                .map(|v| srgb_eotf(f32::from(v) / 255.0))
-                .collect();
+            static SRGB: LazyLock<[f32; 256]> =
+                LazyLock::new(|| std::array::from_fn(|v| srgb_eotf(v as f32 / 255.0)));
+            let table = &*SRGB;
             decoded
                 .into_rgb8()
                 .par_chunks_exact(3)
-                .map(|p| [0, 1, 2].map(|c| lut[usize::from(p[c])]))
+                .with_min_len(4096)
+                .map(|p| [0, 1, 2].map(|c| table[usize::from(p[c])]))
                 .collect()
         }
     };

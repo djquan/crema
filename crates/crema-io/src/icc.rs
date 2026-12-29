@@ -119,8 +119,7 @@ pub(crate) type Matrix = [[f64; 3]; 3];
 /// How a picture's own colour turns into linear Rec.709. The default is sRGB's.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Conversion {
-    /// Linear light for each 16-bit sample of red, green, and blue, when their curves are not
-    /// sRGB's.
+    /// Linear light for each possible sample at the decoded depth, for non-sRGB curves.
     pub to_linear: Option<[Vec<f32>; 3]>,
     /// Multiplies a linear pixel into linear Rec.709, when the primaries differ.
     pub to_rec709: Option<Matrix>,
@@ -128,6 +127,15 @@ pub(crate) struct Conversion {
 
 /// Reads the matrix and curves of an RGB profile, or says why Crema cannot use it.
 pub(crate) fn read(profile: &[u8]) -> Result<Conversion, &'static str> {
+    read_to(profile, u16::MAX)
+}
+
+/// An 8-bit image can only address 256 values of each curve.
+pub(crate) fn read_8(profile: &[u8]) -> Result<Conversion, &'static str> {
+    read_to(profile, u16::from(u8::MAX))
+}
+
+fn read_to(profile: &[u8], maximum: u16) -> Result<Conversion, &'static str> {
     if profile.get(16..20) != Some(b"RGB ") {
         return Err("its profile is not for RGB pictures");
     }
@@ -146,13 +154,13 @@ pub(crate) fn read(profile: &[u8]) -> Result<Conversion, &'static str> {
         return Err("its profile's primaries are not three colours");
     }
     Ok(Conversion {
-        to_linear: linear_tables([r, g, b]),
+        to_linear: linear_tables([r, g, b], maximum),
         to_rec709: unless_identity(multiply(from_xyz, source)),
     })
 }
 
-/// The curves as tables over 16-bit samples. `None` when they are all sRGB's.
-fn linear_tables(curves: [Curve; 3]) -> Option<[Vec<f32>; 3]> {
+/// The curves as tables, or `None` when all three are sRGB's.
+fn linear_tables(curves: [Curve; 3], maximum: u16) -> Option<[Vec<f32>; 3]> {
     let is_srgb = |curve: &Curve| {
         (0..=64).all(|i| {
             let v = f64::from(i) / 64.0;
@@ -161,8 +169,8 @@ fn linear_tables(curves: [Curve; 3]) -> Option<[Vec<f32>; 3]> {
     };
     (!curves.iter().all(is_srgb)).then(|| {
         curves.map(|curve| {
-            (0..=u16::MAX)
-                .map(|v| finite(curve(f64::from(v) / 65535.0)))
+            (0..=maximum)
+                .map(|v| finite(curve(f64::from(v) / f64::from(maximum))))
                 .collect()
         })
     })

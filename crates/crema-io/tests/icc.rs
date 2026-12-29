@@ -154,3 +154,29 @@ fn a_profile_crema_cannot_use_leaves_the_picture_as_srgb() {
     }
     fs::remove_file(plain).unwrap();
 }
+
+#[test]
+fn every_eight_bit_code_decodes_like_the_same_colour_in_sixteen_bits() {
+    let dir = TempDir::new("curve-depth");
+    let input = RgbImage::from_fn(256, 8, |x, _| {
+        let v = x as u8;
+        Rgb([v, 255 - v, v.wrapping_mul(13)])
+    });
+    let eight = DynamicImage::ImageRgba8(DynamicImage::ImageRgb8(input).to_rgba8());
+    let sixteen = DynamicImage::ImageRgba16(eight.to_rgba16());
+    let curves = [
+        common::icc::gamma(430),
+        common::icc::gamma(563),
+        common::icc::gamma(650),
+    ];
+    let profile = profile(b"RGB ", ADOBE_RGB, curves.each_ref().map(Vec::as_slice));
+    for extension in ["png", "tif"] {
+        let path = dir.path().join(format!("colours.{extension}"));
+        write(&path, &eight, &profile);
+        let linear = decode(&path).unwrap().image;
+        let preview = encoded_preview(&path, 256).unwrap().image;
+        write(&path, &sixteen, &profile);
+        assert_eq!(decode(&path).unwrap().image, linear);
+        assert_eq!(encoded_preview(&path, 256).unwrap().image, preview);
+    }
+}

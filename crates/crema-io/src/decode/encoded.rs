@@ -113,7 +113,7 @@ pub(super) fn ifd0_preview(path: &Path) -> Result<Option<Preview>, DecodeError> 
     };
     let reader = ImageReader::with_format(io::Cursor::new(&jpeg), ImageFormat::Jpeg);
     let mut decoder = sized_decoder(path, reader)?;
-    let colour = conversion(own_profile(&mut decoder));
+    let colour = conversion(own_profile(&mut decoder), decoder.color_type());
     let image = strict_jpeg(path, &jpeg, decoder)?;
     Ok(Some(Preview {
         image: to_srgb8(image, &colour),
@@ -269,7 +269,10 @@ fn with_encoded<T>(
         + u64::from(width) * u64::from(height) * ENCODED_BYTES_PER_PIXEL
         + file.len * ENCODED_BYTES_PER_FILE_BYTE;
     let permit = GATE.admit(cost);
-    let colour = conversion(profile.or_else(|| own_profile(&mut decoder)));
+    let colour = conversion(
+        profile.or_else(|| own_profile(&mut decoder)),
+        decoder.color_type(),
+    );
     let mut image = match &file.contents {
         // A missing end marker already carries a damage report for partial recovery.
         Contents::Whole(input) if damage.is_none() => strict_jpeg(path, &input.bytes, decoder)?,
@@ -434,10 +437,16 @@ fn own_profile(decoder: &mut impl ImageDecoder) -> Option<Vec<u8>> {
 
 /// What a picture's profile says of its colour. A picture without one, or with one Crema
 /// cannot use, is taken for sRGB.
-fn conversion(profile: Option<Vec<u8>>) -> Conversion {
-    profile
-        .and_then(|profile| icc::read(&profile).ok())
-        .unwrap_or_default()
+fn conversion(profile: Option<Vec<u8>>, samples: image::ColorType) -> Conversion {
+    use image::ColorType::{L8, La8, Rgb8, Rgba8};
+    let Some(profile) = profile else {
+        return Conversion::default();
+    };
+    match samples {
+        L8 | La8 | Rgb8 | Rgba8 => icc::read_8(&profile),
+        _ => icc::read(&profile),
+    }
+    .unwrap_or_default()
 }
 
 /// What a decoding HEIC holds a pixel at its peak: coded planes, 16-bit RGB, and floats,
