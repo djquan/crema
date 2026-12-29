@@ -380,6 +380,13 @@ impl Journal {
                 let record = keep_record(&kept)?;
                 if record.len() > MOST_RECORD {
                     self.refused.insert(kept.id, kept.photo);
+                    // The smaller version can still be recovered, but no longer has the last word.
+                    if let Some(old) = self.live.get_mut(&kept.id)
+                        && !old.overtaken
+                    {
+                        old.overtaken = true;
+                        return Ok(Some((old.id, keep_record(old)?)));
+                    }
                     return Ok(None);
                 }
                 self.refused.remove(&kept.id);
@@ -574,10 +581,12 @@ fn kept_at(log: &mut Log, place: Place) -> io::Result<Kept> {
     kept.ok_or_else(|| io::ErrorKind::InvalidData.into())
 }
 
-/// Marks the change at `place` as one to be offered only, unless `newer` still has all of it.
+/// An undone edit keeps its values for review. Only the marker prevents automatic replay.
 fn outdate(log: &mut Log, place: Place, newer: &Kept) -> io::Result<()> {
     let mut old = kept_at(log, place)?;
-    if newer.change.clone().then(old.change.clone()) == newer.change {
+    if old.overtaken
+        || (!newer.overtaken && newer.change.clone().then(old.change.clone()) == newer.change)
+    {
         return Ok(());
     }
     old.overtaken = true;

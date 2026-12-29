@@ -2622,7 +2622,13 @@ fn no_order_of_events_gives_a_photo_what_is_not_its_own_or_loses_what_was_decide
         value.parse::<u32>().expect("number of the recovery batch")
     });
     let start = u64::from(batch) * 600;
-    for round in start..start + 600 {
+    let replay = std::env::var("CREMA_RECOVERY_ROUND")
+        .ok()
+        .map(|value| value.parse::<u64>().expect("number of the recovery round"));
+    let rounds = replay.map_or(start..start + 600, |round| {
+        round..round.checked_add(1).expect("round too large")
+    });
+    for round in rounds {
         let mut state = 0x9e37_79b9_7f4a_7c15 ^ (round + 1).wrapping_mul(0xd134_2543_de82_ef95);
         let mut roll = move |sides: u64| {
             state ^= state << 13;
@@ -2679,6 +2685,9 @@ fn no_order_of_events_gives_a_photo_what_is_not_its_own_or_loses_what_was_decide
         let (now, open) = turns.settle(round);
         saved += now;
         asked += open;
+    }
+    if replay.is_some() {
+        return;
     }
     assert!(
         saved > 1000 && asked > 100 && behind > 500 && trashed > 50 && undone > 50,

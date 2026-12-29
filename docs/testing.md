@@ -79,7 +79,11 @@ for batch in {0..9}; do
 done
 ```
 
-Each batch uses 600 different seeds. The default is batch zero. If a test fails, divide the reported round number by 600 and round down to find the batch to rerun.
+Each batch uses 600 different seeds. The default is batch zero. To replay just the reported failure, use its round number. A single round takes precedence over the batch selection.
+
+```bash
+CREMA_RECOVERY_ROUND=197738 cargo test --locked -p crema-app --lib -- no_order_of_events_gives_a_photo
+```
 
 ### Measure search while typing
 

@@ -36,6 +36,7 @@ Crema opens folders directly on Linux and macOS. It keeps edits in XMP sidecars 
 
 ### Refresh and recover
 
+- Keep an undone edit from being automatically reapplied after a crash if the recovery file could not grow.
 - Switching folders discards late scan results. Crema checks recent files again while copies finish and refreshes changed photos and sidecars when the window regains focus.
 - Pending edits stay visible while unrelated metadata refreshes. A late save reply cannot replace a newer pending change.
 - Crema protects edits written by newer versions. It checks journaled changes against the current photo before retrying a save after a crash.

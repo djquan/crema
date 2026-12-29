@@ -663,12 +663,22 @@ fn a_change_larger_than_a_record_is_told_and_does_not_stop_the_others() {
 #[test]
 fn a_change_that_was_too_large_is_written_once_it_is_not() {
     let dir = TempDir::new("journal-shrunk");
-    let mut journal = Session::open(&dir);
-    let mut kept = Kept::new(1, format!("/p/{}", "x".repeat(65 << 20)).into());
-    kept.add(&rate(0), rate(4));
-    let note = |kept: &Kept| vec![Told::Note(Note::Keep(Box::new(kept.clone())))];
+    let mut journal = Journal::open(dir.path()).unwrap().journal;
+    let path = photo(&dir, "a.png");
+    let mut kept = Kept::new(1, path.clone());
+    kept.set_file(FileStamp::read(&path).unwrap());
+    let note = |kept: &Kept| vec![Note::Keep(Box::new(kept.clone()))];
+    kept.add(&rate(0), rate(2));
+    journal.note(note(&kept)).unwrap();
+    kept.photo = format!("/p/{}", "x".repeat(65 << 20)).into();
+    kept.add(&rate(2), rate(4));
     assert!(journal.note(note(&kept)).is_err());
-    kept.photo = "/p/a.jpg".into();
+    let snapshot = TempDir::new("journal-oversized-snapshot");
+    fs::copy(log(&dir), log(&snapshot)).unwrap();
+    let mut found = Journal::open(snapshot.path()).unwrap().found;
+    assert_eq!(found.len(), 1);
+    assert!(matches!(verdict(found.remove(0)), Verdict::Changed(_)));
+    kept.photo = path;
     journal.note(note(&kept)).unwrap();
     drop(journal);
     assert_eq!(left(&dir), [(kept.photo, rate(4))]);
@@ -1070,4 +1080,39 @@ fn a_journal_from_before_file_identity_checks_needs_confirmation() {
     let recovered: Kept = old.try_into().unwrap();
     assert_eq!(recovered.change, change.change);
     assert!(matches!(verdict(recovered), Verdict::Changed(_)));
+}
+
+#[test]
+fn undo_still_prevents_automatic_replay_when_the_new_record_no_longer_fits() {
+    let dir = TempDir::new("journal-undo");
+    let path = photo(&dir, "a.png");
+    let mut journal = Session::open(&dir);
+    journal
+        .note(vec![keep(&path, unedited(), expose(1.0))])
+        .unwrap();
+    drop(journal);
+    let OpenedJournal {
+        mut journal,
+        mut found,
+        ..
+    } = Journal::open(dir.path()).unwrap();
+    let mut old = found.remove(0);
+    let original = old.change.clone();
+    // Extra rating history makes the replacement larger even after the rating is removed.
+    old.add(&rate(0), rate(4));
+    assert!(old.overtake(&rate(0)));
+    assert!(old.overtake(&unedited()));
+    assert_eq!(old.change, original);
+    let blocked = dir.path().join("recovery.new");
+    fs::create_dir(&blocked).unwrap();
+    journal.distrust();
+    assert!(journal.note(vec![Note::Keep(Box::new(old))]).is_err());
+    drop(journal);
+    fs::remove_dir(blocked).unwrap();
+    let reopened = Journal::open(dir.path()).unwrap();
+    assert_eq!(reopened.found.len(), 1);
+    let recovered = &reopened.found[0];
+    assert_eq!(recovered.change, original);
+    assert!(matches!(verdict(recovered.clone()), Verdict::Changed(_)));
+    assert!(!dir.path().join("a.png.xmp").exists());
 }
