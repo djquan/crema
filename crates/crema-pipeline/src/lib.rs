@@ -559,6 +559,9 @@ fn export_linear(src: LinearImage, edits: &EditParams, spec: OutputSpec) -> Line
     let frame = frame_size(size.0, size.1, &edits, spec);
     let all = Window::whole(frame.0, frame.1);
     let (geometry, shaped) = shape(size, &edits);
+    if enlarges(shaped, frame) {
+        return linear(Part::whole(&src), &edits, frame, all).into_owned();
+    }
     let image = if geometry.is_none() && shaped == frame {
         src
     } else {

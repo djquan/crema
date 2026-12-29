@@ -1749,7 +1749,13 @@ fn zooming_past_the_picture_s_own_size_magnifies_the_pixels_an_export_holds() {
         };
         let export = render(&src, &edits, OutputSpec::Full);
         let (width, height) = (export.width * 3, export.height * 3);
-        let zoomed = render(&src, &edits, OutputSpec::Exact { width, height });
+        let spec = OutputSpec::Exact { width, height };
+        let zoomed = render(&src, &edits, spec);
+        let expected = render16(&src, &edits, spec);
+        let enlarged = export16(src.clone(), &edits, spec);
+        assert!(enlarged.rgb16 == expected.rgb16, "angle {straighten_deg}");
+        assert_eq!(enlarged.histogram, expected.histogram);
+        assert_eq!(enlarged.clipped, expected.clipped);
         for y in 0..height {
             for x in 0..width {
                 let pixel = |out: &[u8], stride: u32, x: u32, y: u32| {
