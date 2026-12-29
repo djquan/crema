@@ -263,6 +263,8 @@ fn parse_step(word: &str) -> Result<Step, String> {
         | "album-undo-remove"
         | "album-save"
         | "album-name"
+        | "filter-rating"
+        | "filter-flag"
         | "smart-rating"
         | "smart-flag"
         | "smart-type"
@@ -1560,20 +1562,32 @@ fn organization_step(app: &App, command: &str, arg: &str) -> Vec<Op> {
                 _ => Message::DeleteAlbum(id),
             }]
         }
-        "smart-rating" => {
+        "smart-rating" | "filter-rating" => {
             let rating = match arg {
                 "any" => RuleRating::Any,
                 "unrated" => RuleRating::Unrated,
-                _ => match arg.parse::<u8>().ok().and_then(crema_core::Rating::new) {
-                    Some(rating) => RuleRating::AtLeast(rating),
-                    None => {
-                        return vec![Op::Fail(
-                            "smart-rating needs any, unrated, or 0 to 5".into(),
-                        )];
+                _ => {
+                    let exact = arg.strip_prefix("exact-");
+                    let Some(stars) = exact
+                        .unwrap_or(arg)
+                        .parse::<u8>()
+                        .ok()
+                        .and_then(crema_core::Rating::new)
+                    else {
+                        return vec![Op::Fail(format!("Unknown rating {arg}"))];
+                    };
+                    if exact.is_some() {
+                        RuleRating::Exactly(stars)
+                    } else {
+                        RuleRating::AtLeast(stars)
                     }
-                },
+                }
             };
-            vec![Message::AlbumEdit(AlbumEdit::Rating(rating))]
+            vec![if command == "smart-rating" {
+                Message::AlbumEdit(AlbumEdit::Rating(rating))
+            } else {
+                Message::FilterRating(rating)
+            }]
         }
         "smart-type" | "filter-type" => {
             use crema_core::PhotoType;
@@ -1593,15 +1607,19 @@ fn organization_step(app: &App, command: &str, arg: &str) -> Vec<Op> {
                 Message::FileType(choice)
             }]
         }
-        "smart-flag" => {
+        "smart-flag" | "filter-flag" => {
             let flag = match arg {
                 "any" => RuleFlag::Any,
                 "picked" => RuleFlag::Picked,
                 "rejected" => RuleFlag::Rejected,
                 "none" => RuleFlag::Unflagged,
-                _ => return vec![Op::Fail("unknown smart flag".into())],
+                _ => return vec![Op::Fail(format!("Unknown flag {arg}"))],
             };
-            vec![Message::AlbumEdit(AlbumEdit::Flag(flag))]
+            vec![if command == "smart-flag" {
+                Message::AlbumEdit(AlbumEdit::Flag(flag))
+            } else {
+                Message::FilterFlag(flag)
+            }]
         }
         "smart-prefix" => vec![Message::AlbumEdit(AlbumEdit::Prefix(arg.into()))],
         "smart-keyword" => {

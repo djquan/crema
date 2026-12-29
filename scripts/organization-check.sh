@@ -46,8 +46,11 @@ assert len(albums) == 2
 assert albums[1]["kind"]["rules"]["file_type"] == "jpeg"
 assert len(albums[0]["kind"]["members"]) == 2
 assert not list(photos.rglob("*.xmp")), "Organization operations wrote a sidecar"
-run("smart-updates", "wait-scan album-open:Travel wait-scan click:0 key:5 wait-writes album-open:Keepers wait-scan dump:smart.txt click:0 key:3 wait-writes dump:smart-after.txt")
+run("smart-updates", "wait-scan album-open:Travel wait-scan click:0 key:5 wait-writes album-open:Keepers wait-scan dump:smart.txt filter-rating:exact-4 dump:four.txt filter-rating:exact-5 filter-flag:picked dump:picks.txt filter-flag:none dump:five.txt key:cmd+l click:0 key:3 wait-writes dump:smart-after.txt")
 assert len((work / "smart.txt").read_text().splitlines()) == 1
+assert (work / "four.txt").read_text() == ""
+assert (work / "picks.txt").read_text() == ""
+assert (work / "five.txt").read_text() == (work / "smart.txt").read_text()
 assert (work / "smart-after.txt").read_text() == ""
 sidecars = {p: p.read_bytes() for p in photos.rglob("*.xmp")}
 assert len(sidecars) == 1, "The rating should create one sidecar"

@@ -40,6 +40,8 @@ environment:
                      wait-relocate quit unsaved scan-warnings curve-channel:rgb|red|green|blue
                      curve:X:Y=X:Y curve-remove:X:Y wb-auto pick:wb|hsl click-image:X:Y
                      type-search:TEXT type-folder:PATH add-folder
+                     filter-rating:RULE smart-rating:RULE (any|unrated|0..5|exact-1..exact-5)
+                     filter-flag:FLAG smart-flag:FLAG (any|picked|rejected|none)
                      filter-type:TYPE smart-type:TYPE (any|raw|raw-jpeg|jpeg|heic|png|tiff)
                      export:keep|stop-and-quit
                      settings recognize:people=small|large|off recognize:pets=on|off

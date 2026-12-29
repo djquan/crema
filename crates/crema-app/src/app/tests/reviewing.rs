@@ -47,7 +47,7 @@ fn inverting_a_filtered_grid_marks_only_the_rest_of_the_results() {
     h.key("x");
     h.click(2, Mods::NONE);
     h.key("3");
-    h.send(Message::Filter(FilterItem::Unflagged));
+    h.send(Message::FilterFlag(RuleFlag::Unflagged));
     assert_eq!(h.names(), ["c.jpg", "d.jpg", "e.jpg"]);
     h.key("cmd+i");
     assert_eq!(h.selected(), ["d.jpg", "e.jpg"]);
@@ -120,7 +120,7 @@ fn flag_and_advance_reaches_the_last_photo_without_wrapping_and_undo_stays_in_or
 #[test]
 fn flag_and_advance_never_skips_a_photo_that_a_filter_brings_into_focus() {
     let mut h = Harness::generated(&["a.jpg", "b.jpg", "c.jpg"]);
-    h.send(Message::Filter(FilterItem::Unflagged));
+    h.send(Message::FilterFlag(RuleFlag::Unflagged));
     h.key("Home");
     h.key("shift+p");
     assert_eq!(h.focused().as_deref(), Some("b.jpg"));

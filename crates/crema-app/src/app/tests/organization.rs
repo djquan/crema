@@ -2015,8 +2015,12 @@ fn missing_ratings_and_flags_are_different_from_unreadable_ones() {
     let path = h.dir.path().join("a/one.jpg.xmp");
     fs::write(&path, b"broken xml <").unwrap();
     h.send(Message::Refresh);
-    for filter in [FilterItem::Unrated, FilterItem::Unflagged] {
-        h.send(Message::Filter(filter));
+    for filter in [
+        Message::FilterRating(RuleRating::Unrated),
+        Message::FilterFlag(RuleFlag::Unflagged),
+    ] {
+        h.send(Message::ClearFilter);
+        h.send(filter);
         assert_eq!(h.names(), ["two.jpg"]);
         assert_eq!(h.app.library.total(), 2);
     }
@@ -2040,13 +2044,14 @@ fn a_failed_refresh_hides_stale_metadata_matches_until_the_sidecar_is_readable()
     h.send(Message::Keyword(KeywordEdit::Add(keyword.clone())));
     h.flush_writes();
     let saved = fs::read(&path).unwrap();
-    h.send(Message::Filter(FilterItem::Five));
+    h.send(Message::FilterRating(RuleRating::AtLeast(Rating::MAX)));
     assert_eq!(h.names(), ["one.jpg"]);
     fs::write(&path, b"broken xml <").unwrap();
     h.send(Message::WindowFocused);
     assert!(h.names().is_empty());
     assert_eq!(h.app.empty_grid(), Some(EmptyGrid::Filtered));
-    h.send(Message::Filter(FilterItem::Flagged));
+    h.send(Message::ClearFilter);
+    h.send(Message::FilterFlag(RuleFlag::Picked));
     assert!(h.names().is_empty());
     h.send(Message::ClearFilter);
     h.send(Message::Keyword(KeywordEdit::Filter(keyword)));
@@ -2055,5 +2060,39 @@ fn a_failed_refresh_hides_stale_metadata_matches_until_the_sidecar_is_readable()
     h.send(Message::WindowFocused);
     assert_eq!(h.names(), ["one.jpg"]);
     assert_eq!(fs::read(path).unwrap(), saved);
+    assert!(h.writes.is_empty());
+}
+
+#[test]
+fn an_exact_rating_and_flag_narrow_the_grid_and_form_a_saved_smart_album() {
+    let mut h = Harness::generated(&["a.jpg", "b.jpg", "c.jpg", "d.jpg"]);
+    for (index, stars, flag) in [(0, "4", "p"), (1, "5", "p"), (2, "4", "x"), (3, "4", "p")] {
+        h.click(index, Mods::NONE);
+        h.key(stars);
+        h.key(flag);
+    }
+    h.flush_writes();
+    let four = Rating::new(4).unwrap();
+    h.send(Message::FilterFlag(RuleFlag::Picked));
+    assert_eq!(h.names(), ["a.jpg", "b.jpg", "d.jpg"]);
+    h.send(Message::FilterRating(RuleRating::Exactly(four)));
+    assert_eq!(h.names(), ["a.jpg", "d.jpg"]);
+    h.send(Message::FilterFlag(RuleFlag::Rejected));
+    assert_eq!(h.names(), ["c.jpg"]);
+    h.send(Message::FilterFlag(RuleFlag::Picked));
+    restart(&mut h);
+    assert_eq!(h.names(), ["a.jpg", "d.jpg"]);
+    let id = create(&mut h, "Four star picks", true, false);
+    h.send(Message::ClearFilter);
+    h.send(Message::SelectSource(ActiveSource::Album(id)));
+    assert_eq!(h.names(), ["a.jpg", "d.jpg"]);
+    h.click(0, Mods::NONE);
+    h.key("5");
+    h.flush_writes();
+    assert_eq!(h.names(), ["d.jpg"]);
+    restart(&mut h);
+    assert_eq!(h.names(), ["d.jpg"]);
+    h.send(Message::Action(Action::Undo));
+    assert_eq!(h.names(), ["d.jpg"]);
     assert!(h.writes.is_empty());
 }

@@ -46,10 +46,10 @@ pub use messages::{CropEdit, Effect, Message};
 pub use comparing::{CAPTION_H, COMPARE_BAR_H, PANE_GAP};
 pub(crate) use culling::not_measured;
 pub use culling::{Culling, Pass, Tone, caption, verdict_words};
-pub use filtering::{FilterItem, SortChoice, TypeChoice};
+pub use filtering::{RuleFlag, RuleRating, SortChoice, TypeChoice};
 pub use masking::MaskEdit;
 pub(crate) use organization::AlbumUndo;
-pub use organization::{AlbumEdit, AlbumSheet, RuleFlag, RuleRating};
+pub use organization::{AlbumEdit, AlbumSheet};
 pub use recognition::{
     Ask, Naming, PeoplePage, Recognizing, Who, cover, faces_shown, species_name, stranger_faces,
 };
@@ -760,8 +760,12 @@ impl App {
                 self.config.last_query.file_type = choice;
                 self.query_changed()
             }
-            Message::Filter(item) => {
-                (self.config.last_query.rating, self.config.last_query.flag) = item.criteria();
+            Message::FilterRating(choice) => {
+                self.config.last_query.rating = choice.filter();
+                self.query_changed()
+            }
+            Message::FilterFlag(choice) => {
+                self.config.last_query.flag = choice.flag();
                 self.query_changed()
             }
             Message::ClearFilter => self.clear_filter(),
@@ -1032,7 +1036,7 @@ impl App {
     }
 
     pub(crate) fn split_filters(&self) -> bool {
-        self.main_width() < 720.0
+        self.main_width() < 810.0
     }
 
     pub(crate) fn filter_bar_height(&self) -> f32 {
@@ -1380,7 +1384,8 @@ fn acts_behind_a_dialog(message: &Message) -> bool {
             | Message::FilmPressed(_)
             | Message::Sort(_)
             | Message::ToggleDirection
-            | Message::Filter(_)
+            | Message::FilterRating(_)
+            | Message::FilterFlag(_)
             | Message::FileType(_)
             | Message::ClearFilter
             | Message::Search(_)

@@ -316,7 +316,7 @@ fn a_filter_that_matches_nothing_says_so_and_clearing_it_brings_the_pictures_bac
     );
     assert_eq!(h.app.config.last_query.name_contains, "");
     assert!(!h.app.library.shown().is_empty());
-    h.send(Message::Filter(FilterItem::Five));
+    h.send(Message::FilterRating(RuleRating::AtLeast(Rating::MAX)));
     assert_eq!(h.app.empty_grid(), Some(EmptyGrid::Filtered));
 }
 

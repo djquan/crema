@@ -501,9 +501,11 @@ fn the_keyword_filter_combines_with_rating_flag_and_name() {
     ))));
     h.click(0, Mods::NONE);
     h.key("4");
-    h.send(Message::Filter(FilterItem::AtLeast(3)));
+    h.send(Message::FilterRating(RuleRating::AtLeast(
+        Rating::new(3).unwrap(),
+    )));
     assert_eq!(h.names(), ["DSC00294.ARW"]);
-    h.send(Message::Filter(FilterItem::UnratedOrBetter));
+    h.send(Message::FilterRating(RuleRating::Any));
     h.send(Message::Search("img".into()));
     assert_eq!(h.names(), ["IMG_4002.JPG"]);
 
@@ -644,7 +646,7 @@ fn the_sheet_blocks_the_grid_and_filter_bar_behind_it() {
     let before = (h.selected(), h.app.config().last_query.clone());
     h.click(2, Mods::NONE);
     h.send(Message::CellOpened(h.app.library.shown()[2]));
-    h.send(Message::Filter(FilterItem::Five));
+    h.send(Message::FilterRating(RuleRating::AtLeast(Rating::MAX)));
     h.send(Message::Search("IMG".into()));
     h.send(Message::Keyword(KeywordEdit::Filter(path("Beach"))));
     h.key("alt+cmd+v");

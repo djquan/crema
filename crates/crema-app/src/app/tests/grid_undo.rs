@@ -33,7 +33,7 @@ fn undo_brings_back_the_whole_filtered_selection_and_leaves_later_ratings_alone(
     let mut h = Harness::generated(&["a.jpg", "b.jpg", "c.jpg"]);
     h.key("cmd+a");
     h.key("p");
-    h.send(Message::Filter(FilterItem::Flagged));
+    h.send(Message::FilterFlag(RuleFlag::Picked));
     h.key("x");
     assert!(h.names().is_empty());
     h.flush_writes();
@@ -88,7 +88,7 @@ fn undo_leaves_a_rating_that_another_editor_changed_and_the_keywords_it_added() 
 #[test]
 fn marking_the_last_visible_photo_in_the_viewer_does_not_add_a_grid_step() {
     let mut h = Harness::generated(&["a.jpg"]);
-    h.send(Message::Filter(FilterItem::Unrated));
+    h.send(Message::FilterRating(RuleRating::Unrated));
     h.view("a.jpg");
     h.key("2");
     assert!(matches!(h.app.route, Route::Grid));

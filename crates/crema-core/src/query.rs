@@ -12,13 +12,13 @@ use crate::{
     Asset, AssetId, AssetMeta, CaptureTime, File, Flag, Format, KeywordPath, Metadata, Rating,
 };
 
-/// The rating half of the filter menu. "Unrated or Better" is `AtLeast(Rating::UNRATED)`,
-/// which keeps everything, and "★★★★★" is `AtLeast(Rating::MAX)`.
+/// The grid and smart albums use the same star criteria.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RatingFilter {
     Unrated,
     AtLeast(Rating),
+    Exactly(Rating),
 }
 
 impl Default for RatingFilter {
@@ -33,6 +33,7 @@ impl RatingFilter {
         match self {
             RatingFilter::Unrated => rating == Rating::UNRATED,
             RatingFilter::AtLeast(min) => rating >= min,
+            RatingFilter::Exactly(wanted) => rating == wanted,
         }
     }
 }

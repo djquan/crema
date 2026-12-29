@@ -16,8 +16,8 @@ use crema_pipeline::{AutoAdjustments, Pyramid};
 use iced::{Point, Size};
 
 use super::{
-    AlbumEdit, Ask, Doomed, FilterItem, KeywordEdit, MaskEdit, PresetEdit, Rechecked, RootCheck,
-    ScanNote, SortChoice, SpotEdit, ThumbImage, ThumbRequest, TypeChoice, recovering,
+    AlbumEdit, Ask, Doomed, KeywordEdit, MaskEdit, PresetEdit, Rechecked, RootCheck, RuleFlag,
+    RuleRating, ScanNote, SortChoice, SpotEdit, ThumbImage, ThumbRequest, TypeChoice, recovering,
 };
 use crate::compare::Pane;
 use crate::crop::{Guides, Preset};
@@ -134,7 +134,8 @@ pub enum Message {
     WindowUnfocused,
     Sort(SortChoice),
     ToggleDirection,
-    Filter(FilterItem),
+    FilterRating(RuleRating),
+    FilterFlag(RuleFlag),
     FileType(TypeChoice),
     /// Resets all grid filters and the filename search.
     ClearFilter,

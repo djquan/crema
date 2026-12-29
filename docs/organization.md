@@ -54,7 +54,7 @@ Use **…** beside an album to rename it or delete its definition. Deleting an a
 2. Enter a name and set rules for file type, rating, flag, filename prefix, or keywords.
 3. Save the album.
 
-A photo must match every rule. For example, combine a rating of at least four stars with a picked flag to collect your rated picks. Filename prefixes ignore case. A keyword rule includes that keyword and its descendants, and every keyword rule must match.
+A photo must match every rule. The grid and smart albums both offer a minimum rating or an exact one. **Only 4 stars** excludes five-star photos, while **4 stars or more** includes them. For example, combine a rating of at least four stars with a picked flag to collect your rated picks. Filename prefixes ignore case. A keyword rule includes that keyword and its descendants, and every keyword rule must match.
 
 Smart albums search the currently configured folders and respect each folder's **Show Subfolders** setting. They cannot accept dragged photos. Changes to ratings, flags, or keywords in Crema update membership. When you return to Crema, refreshed metadata can also change membership. Click **Refresh** to include new files.
 

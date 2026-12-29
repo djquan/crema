@@ -1,13 +1,12 @@
 use std::collections::BTreeSet;
-use std::fmt;
 use std::path::PathBuf;
 
-use crema_core::{AssetId, Flag, KeywordPath, Rating, RatingFilter};
+use crema_core::{AssetId, KeywordPath};
 use crema_library::{ActiveSource, AlbumId, AlbumKind, SmartRules};
 use iced::Point;
 
 use super::relocating::Repaired;
-use super::{App, Dialog, Effect, Route, ScanNote, Severity, TypeChoice};
+use super::{App, Dialog, Effect, Route, RuleFlag, RuleRating, ScanNote, Severity, TypeChoice};
 use crate::widget::AlbumPointer;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,84 +33,6 @@ pub(crate) enum AlbumDrag {
         paths: BTreeSet<PathBuf>,
         target: Option<AlbumId>,
     },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RuleRating {
-    Any,
-    Unrated,
-    AtLeast(Rating),
-}
-impl RuleRating {
-    pub const ALL: [Self; 7] = [
-        Self::Any,
-        Self::Unrated,
-        Self::AtLeast(Rating::new(1).unwrap()),
-        Self::AtLeast(Rating::new(2).unwrap()),
-        Self::AtLeast(Rating::new(3).unwrap()),
-        Self::AtLeast(Rating::new(4).unwrap()),
-        Self::AtLeast(Rating::new(5).unwrap()),
-    ];
-    pub fn from_filter(filter: RatingFilter) -> Self {
-        match filter {
-            RatingFilter::Unrated => Self::Unrated,
-            RatingFilter::AtLeast(r) if r == Rating::UNRATED => Self::Any,
-            RatingFilter::AtLeast(r) => Self::AtLeast(r),
-        }
-    }
-    fn filter(self) -> RatingFilter {
-        match self {
-            Self::Any => RatingFilter::default(),
-            Self::Unrated => RatingFilter::Unrated,
-            Self::AtLeast(r) => RatingFilter::AtLeast(r),
-        }
-    }
-}
-impl fmt::Display for RuleRating {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Any => f.write_str("Any rating"),
-            Self::Unrated => f.write_str("Unrated"),
-            Self::AtLeast(n) => write!(f, "{} stars or more", n.stars()),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RuleFlag {
-    Any,
-    Picked,
-    Rejected,
-    Unflagged,
-}
-impl RuleFlag {
-    pub const ALL: [Self; 4] = [Self::Any, Self::Picked, Self::Rejected, Self::Unflagged];
-    pub fn from_flag(flag: Option<Flag>) -> Self {
-        match flag {
-            None => Self::Any,
-            Some(Flag::Picked) => Self::Picked,
-            Some(Flag::Rejected) => Self::Rejected,
-            Some(Flag::None) => Self::Unflagged,
-        }
-    }
-    fn flag(self) -> Option<Flag> {
-        match self {
-            Self::Any => None,
-            Self::Picked => Some(Flag::Picked),
-            Self::Rejected => Some(Flag::Rejected),
-            Self::Unflagged => Some(Flag::None),
-        }
-    }
-}
-impl fmt::Display for RuleFlag {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Any => "Any flag",
-            Self::Picked => "Flagged",
-            Self::Rejected => "Rejected",
-            Self::Unflagged => "Unflagged",
-        })
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

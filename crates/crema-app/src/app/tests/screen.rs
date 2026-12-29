@@ -961,14 +961,15 @@ fn a_look_is_saved_and_applied_with_the_mouse() {
 fn filters_stay_within_the_window_and_clear_at_the_smallest_grid_size() {
     let mut screen = Screen::new(big_library(20));
     screen.app.sidebar = true;
-    for width in [640.0, 920.0, 921.0, 1280.0] {
+    for width in [640.0, 920.0, 921.0, 1010.0, 1011.0, 1280.0] {
         screen.send(Message::WindowResized(Size::new(width, 400.0)));
         screen.send(Message::FileType(TypeChoice(Some(
             crema_core::PhotoType::Jpeg,
         ))));
+        screen.send(Message::FilterFlag(RuleFlag::Unflagged));
         screen.send(Message::Search("0001".into()));
         screen.draw();
-        let clear = if width < 921.0 {
+        let clear = if width < 1011.0 {
             "Clear"
         } else {
             "Clear Filter"
@@ -981,6 +982,7 @@ fn filters_stay_within_the_window_and_clear_at_the_smallest_grid_size() {
         );
         screen.click(clear);
         assert_eq!(screen.app.config.last_query.file_type, None);
+        assert_eq!(screen.app.config.last_query.flag, None);
         assert_eq!(screen.app.library.shown().len(), 20);
     }
 }

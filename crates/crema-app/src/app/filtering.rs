@@ -2,78 +2,123 @@ use std::fmt;
 
 use crema_core::{Flag, PhotoType, Query, Rating, RatingFilter, SortKey};
 
-/// The Filter menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FilterItem {
+pub enum RuleRating {
+    Any,
     Unrated,
-    UnratedOrBetter,
-    /// One to four stars or better.
-    AtLeast(u8),
-    Five,
-    Flagged,
+    AtLeast(Rating),
+    Exactly(Rating),
+}
+
+impl RuleRating {
+    pub const ALL: [Self; 11] = [
+        Self::Any,
+        Self::Unrated,
+        Self::AtLeast(Rating::new(1).unwrap()),
+        Self::AtLeast(Rating::new(2).unwrap()),
+        Self::AtLeast(Rating::new(3).unwrap()),
+        Self::AtLeast(Rating::new(4).unwrap()),
+        Self::AtLeast(Rating::MAX),
+        Self::Exactly(Rating::new(1).unwrap()),
+        Self::Exactly(Rating::new(2).unwrap()),
+        Self::Exactly(Rating::new(3).unwrap()),
+        Self::Exactly(Rating::new(4).unwrap()),
+    ];
+
+    pub fn from_filter(filter: RatingFilter) -> Self {
+        match filter {
+            RatingFilter::Unrated => Self::Unrated,
+            RatingFilter::AtLeast(r) if r == Rating::UNRATED => Self::Any,
+            RatingFilter::AtLeast(r) => Self::AtLeast(r),
+            RatingFilter::Exactly(Rating::UNRATED) => Self::Unrated,
+            RatingFilter::Exactly(Rating::MAX) => Self::AtLeast(Rating::MAX),
+            RatingFilter::Exactly(r) => Self::Exactly(r),
+        }
+    }
+
+    pub(super) fn filter(self) -> RatingFilter {
+        match self {
+            Self::Any => RatingFilter::default(),
+            Self::Unrated | Self::Exactly(Rating::UNRATED) => RatingFilter::Unrated,
+            Self::Exactly(Rating::MAX) => RatingFilter::AtLeast(Rating::MAX),
+            Self::AtLeast(r) => RatingFilter::AtLeast(r),
+            Self::Exactly(r) => RatingFilter::Exactly(r),
+        }
+    }
+}
+
+impl fmt::Display for RuleRating {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Any => f.write_str("Any rating"),
+            Self::Unrated => f.write_str("Unrated"),
+            Self::AtLeast(Rating::MAX) => f.write_str("5 stars"),
+            Self::AtLeast(n) if n.stars() == 1 => f.write_str("1 star or more"),
+            Self::AtLeast(n) => write!(f, "{} stars or more", n.stars()),
+            Self::Exactly(n) if n.stars() == 1 => f.write_str("Only 1 star"),
+            Self::Exactly(n) => write!(f, "Only {} stars", n.stars()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleFlag {
+    Any,
+    Picked,
     Rejected,
     Unflagged,
 }
 
-impl FilterItem {
-    pub const ALL: [FilterItem; 10] = [
-        FilterItem::Unrated,
-        FilterItem::UnratedOrBetter,
-        FilterItem::AtLeast(1),
-        FilterItem::AtLeast(2),
-        FilterItem::AtLeast(3),
-        FilterItem::AtLeast(4),
-        FilterItem::Five,
-        FilterItem::Flagged,
-        FilterItem::Rejected,
-        FilterItem::Unflagged,
-    ];
+impl RuleFlag {
+    pub const ALL: [Self; 4] = [Self::Any, Self::Picked, Self::Rejected, Self::Unflagged];
 
-    pub(super) fn criteria(self) -> (RatingFilter, Option<Flag>) {
-        let at_least = |stars| RatingFilter::AtLeast(Rating::new(stars).unwrap_or(Rating::MAX));
-        match self {
-            FilterItem::Unrated => (RatingFilter::Unrated, None),
-            FilterItem::UnratedOrBetter => (RatingFilter::default(), None),
-            FilterItem::AtLeast(stars) => (at_least(stars), None),
-            FilterItem::Five => (RatingFilter::AtLeast(Rating::MAX), None),
-            FilterItem::Flagged => (RatingFilter::default(), Some(Flag::Picked)),
-            FilterItem::Rejected => (RatingFilter::default(), Some(Flag::Rejected)),
-            FilterItem::Unflagged => (RatingFilter::default(), Some(Flag::None)),
+    pub fn from_flag(flag: Option<Flag>) -> Self {
+        match flag {
+            None => Self::Any,
+            Some(Flag::Picked) => Self::Picked,
+            Some(Flag::Rejected) => Self::Rejected,
+            Some(Flag::None) => Self::Unflagged,
         }
     }
 
-    /// Other filters return to showing every photo on the first press.
-    pub(super) fn next_quick(query: &Query) -> FilterItem {
-        const ROUND: [FilterItem; 5] = [
-            FilterItem::UnratedOrBetter,
-            FilterItem::Flagged,
-            FilterItem::Unrated,
-            FilterItem::Rejected,
-            FilterItem::Unflagged,
-        ];
-        let at = FilterItem::of(query).and_then(|item| ROUND.iter().position(|&r| r == item));
-        ROUND[at.map_or(0, |at| (at + 1) % ROUND.len())]
-    }
-
-    pub fn of(query: &Query) -> Option<FilterItem> {
-        FilterItem::ALL
-            .into_iter()
-            .find(|item| item.criteria() == (query.rating, query.flag))
+    pub(super) fn flag(self) -> Option<Flag> {
+        match self {
+            Self::Any => None,
+            Self::Picked => Some(Flag::Picked),
+            Self::Rejected => Some(Flag::Rejected),
+            Self::Unflagged => Some(Flag::None),
+        }
     }
 }
 
-impl fmt::Display for FilterItem {
+impl fmt::Display for RuleFlag {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            FilterItem::Unrated => f.write_str("Unrated"),
-            FilterItem::UnratedOrBetter => f.write_str("Unrated or Better"),
-            FilterItem::AtLeast(stars) => write!(f, "{} or Better", "★".repeat(*stars as usize)),
-            FilterItem::Five => f.write_str("★★★★★"),
-            FilterItem::Flagged => f.write_str("Flagged"),
-            FilterItem::Rejected => f.write_str("Rejected"),
-            FilterItem::Unflagged => f.write_str("Unflagged"),
-        }
+        f.write_str(match self {
+            Self::Any => "Any flag",
+            Self::Picked => "Flagged",
+            Self::Rejected => "Rejected",
+            Self::Unflagged => "Unflagged",
+        })
     }
+}
+
+/// F cycles common combinations. From a custom combination it resets just these two fields.
+pub(super) fn next_quick(query: &mut Query) -> &'static str {
+    let any = RatingFilter::default();
+    let (rating, flag, label) = match (query.rating, query.flag) {
+        (RatingFilter::AtLeast(Rating::UNRATED), None) => (any, Some(Flag::Picked), "Flagged"),
+        (RatingFilter::AtLeast(Rating::UNRATED), Some(Flag::Picked)) => {
+            (RatingFilter::Unrated, None, "Unrated")
+        }
+        (RatingFilter::Unrated, None) => (any, Some(Flag::Rejected), "Rejected"),
+        (RatingFilter::AtLeast(Rating::UNRATED), Some(Flag::Rejected)) => {
+            (any, Some(Flag::None), "Unflagged")
+        }
+        _ => (any, None, "All ratings and flags"),
+    };
+    query.rating = rating;
+    query.flag = flag;
+    label
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

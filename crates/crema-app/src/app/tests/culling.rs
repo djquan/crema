@@ -439,7 +439,7 @@ fn bursting_among_picks(bursts: Vec<Burst>) -> Harness {
     let mut h = Harness::generated(&NAMES);
     h.key("cmd+a");
     h.key("p");
-    h.send(Message::Filter(FilterItem::Flagged));
+    h.send(Message::FilterFlag(RuleFlag::Picked));
     h.key("g");
     tell(&mut h, bursts);
     h
@@ -488,7 +488,7 @@ fn every_tile_of_a_burst_keeps_its_picture_after_the_filter_leaves_it_out() {
 #[test]
 fn a_frame_rated_under_the_unrated_filter_keeps_the_keyboard() {
     let mut h = Harness::generated(&NAMES);
-    h.send(Message::Filter(FilterItem::Unrated));
+    h.send(Message::FilterRating(RuleRating::Unrated));
     h.key("g");
     tell(&mut h, two_bursts());
     h.key("Right");

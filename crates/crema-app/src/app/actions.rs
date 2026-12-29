@@ -4,7 +4,7 @@ use super::undoing::Tag;
 use crema_core::{Rating, SortKey};
 
 use super::{
-    App, CropEdit, Dialog, Effect, FilterItem, MaskEdit, Message, Severity, SortChoice, SpotEdit,
+    App, CropEdit, Dialog, Effect, MaskEdit, Message, Severity, SortChoice, SpotEdit, filtering,
 };
 use crate::grid;
 use crate::keymap::Action;
@@ -47,8 +47,7 @@ impl App {
             Action::ChooseAlbum => self.choose_album(),
             Action::FocusSearch => vec![Effect::Focus(crate::view::SEARCH)],
             Action::NextFilter => {
-                let next = FilterItem::next_quick(&self.config.last_query);
-                (self.config.last_query.rating, self.config.last_query.flag) = next.criteria();
+                let next = filtering::next_quick(&mut self.config.last_query);
                 self.tell(Severity::Info, format!("Filter: {next}"));
                 self.query_changed()
             }

@@ -285,7 +285,8 @@ pub(super) fn background(message: &Message) -> bool {
         | Message::ScrollTo(..)
         | Message::Sort(..)
         | Message::ToggleDirection
-        | Message::Filter(..)
+        | Message::FilterRating(..)
+        | Message::FilterFlag(..)
         | Message::FileType(..)
         | Message::ClearFilter
         | Message::Search(..)

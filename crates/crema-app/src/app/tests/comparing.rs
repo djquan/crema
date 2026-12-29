@@ -423,7 +423,7 @@ fn flagged_compare(flagged: &[&str], pinned: &str, right: &str) -> Harness {
         h.click(h.position(name), Mods::NONE);
         h.key("p");
     }
-    h.send(Message::Filter(FilterItem::Flagged));
+    h.send(Message::FilterFlag(RuleFlag::Picked));
     h.click(h.position(right), Mods::NONE);
     h.click(h.position(pinned), Mods::COMMAND);
     h.compare_loaded();

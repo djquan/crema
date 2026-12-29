@@ -572,7 +572,7 @@ fn a_photo_that_took_a_name_and_that_the_filter_hides_hands_the_focus_on() {
     h.key("cmd+a");
     h.key("5");
     h.flush_writes();
-    h.send(Message::Filter(FilterItem::Five));
+    h.send(Message::FilterRating(RuleRating::AtLeast(Rating::MAX)));
     h.send(Message::CellPressed(h.id("b.jpg")));
     replace(&h, "b.jpg", 200);
     h.send(Message::WindowFocused);

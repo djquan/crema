@@ -11,7 +11,7 @@ use iced::{Alignment, Color, ContentFit, Element, Fill, Point, Rectangle, Size, 
 
 use crate::app::recovering::Recorded;
 use crate::app::{
-    AlbumUndo, App, Ask, Dialog, EmptyGrid, FilterItem, Message, PasteSheet, Quit, Route,
+    AlbumUndo, App, Ask, Dialog, EmptyGrid, Message, PasteSheet, Quit, Route, RuleFlag, RuleRating,
     SIDEBAR_W, STATUS_H, SortChoice, TOOLBAR_H, Thumb, TypeChoice,
 };
 use crate::grid::{self, GAP, LABEL, Layout, PADDING};
@@ -472,10 +472,8 @@ impl App {
 
     fn filter_bar(&self) -> Element<'_, Message> {
         let query = &self.config.last_query;
-        let current = FilterItem::of(query);
-        let shows_all = current == Some(FilterItem::UnratedOrBetter)
+        let shows_all = !query.filters_metadata()
             && query.file_type.is_none()
-            && query.keywords.is_empty()
             && query.name_contains.is_empty()
             && self.recognition.who.is_none();
         let clear: Element<'_, Message> = if shows_all {
@@ -497,7 +495,7 @@ impl App {
                 let room = if self.split_filters() {
                     self.main_width() - 350.0
                 } else {
-                    self.main_width() - 665.0
+                    self.main_width() - 755.0
                 };
                 let words = format!("{}  ✕", clipped(&name, room));
                 hinted(
@@ -519,10 +517,20 @@ impl App {
         ]
         .spacing(8)
         .align_y(Alignment::Center);
-        let quick = pick_list(&FilterItem::ALL[..], current, Message::Filter)
-            .placeholder("Quick Filter")
-            .text_size(12)
-            .padding([3, 8]);
+        let ratings = pick_list(
+            RuleRating::ALL,
+            Some(RuleRating::from_filter(query.rating)),
+            Message::FilterRating,
+        )
+        .text_size(12)
+        .padding([3, 8]);
+        let flags = pick_list(
+            RuleFlag::ALL,
+            Some(RuleFlag::from_flag(query.flag)),
+            Message::FilterFlag,
+        )
+        .text_size(12)
+        .padding([3, 8]);
         let search = text_input("File Name", &query.name_contains)
             .id(SEARCH)
             .on_input(Message::Search)
@@ -532,12 +540,18 @@ impl App {
         let bar: Element<'_, Message> = if self.split_filters() {
             column![
                 filters,
-                row![quick, search].spacing(8).align_y(Alignment::Center)
+                row![ratings, flags, search]
+                    .spacing(8)
+                    .align_y(Alignment::Center)
             ]
             .spacing(6)
             .into()
         } else {
-            filters.push(quick).push(search.width(170)).into()
+            filters
+                .push(ratings)
+                .push(flags)
+                .push(search.width(170))
+                .into()
         };
         container(bar)
             .height(self.filter_bar_height())

@@ -817,65 +817,81 @@ fn every_filter_menu_item_round_trips_and_filters() {
     set(&mut h, 4, "x");
     set(&mut h, 4, "4");
 
-    let cases: [(FilterItem, &[&str]); 10] = [
-        (
-            FilterItem::Unrated,
-            &["IMG_4095.DNG", "P8020007.ORF", "P8050110.ORF"],
-        ),
-        (FilterItem::UnratedOrBetter, &FIXTURES),
-        (
-            FilterItem::AtLeast(1),
-            &[
-                "DSC00294.ARW",
-                "IMG_3324.HEIC",
-                "IMG_4002.JPG",
-                "IMG_4103.DNG",
-            ],
-        ),
-        (
-            FilterItem::AtLeast(2),
-            &["IMG_3324.HEIC", "IMG_4002.JPG", "IMG_4103.DNG"],
-        ),
-        (FilterItem::AtLeast(3), &["IMG_4002.JPG", "IMG_4103.DNG"]),
-        (FilterItem::AtLeast(4), &["IMG_4002.JPG", "IMG_4103.DNG"]),
-        (FilterItem::Five, &["IMG_4002.JPG"]),
-        (FilterItem::Flagged, &["IMG_4095.DNG"]),
-        (FilterItem::Rejected, &["IMG_4103.DNG"]),
-        (
-            FilterItem::Unflagged,
-            &[
-                "DSC00294.ARW",
-                "IMG_3324.HEIC",
-                "IMG_4002.JPG",
-                "P8020007.ORF",
-                "P8050110.ORF",
-            ],
-        ),
+    let unrated: &[&str] = &["IMG_4095.DNG", "P8020007.ORF", "P8050110.ORF"];
+    let top: &[&str] = &["IMG_4002.JPG", "IMG_4103.DNG"];
+    let ratings: [&[&str]; 11] = [
+        &FIXTURES,
+        unrated,
+        &[
+            "DSC00294.ARW",
+            "IMG_3324.HEIC",
+            "IMG_4002.JPG",
+            "IMG_4103.DNG",
+        ],
+        &["IMG_3324.HEIC", "IMG_4002.JPG", "IMG_4103.DNG"],
+        top,
+        top,
+        &["IMG_4002.JPG"],
+        &["DSC00294.ARW"],
+        &["IMG_3324.HEIC"],
+        &[],
+        &["IMG_4103.DNG"],
     ];
-    for (item, expected) in cases {
-        h.send(Message::Filter(item));
+    for (item, expected) in RuleRating::ALL.into_iter().zip(ratings) {
+        h.send(Message::FilterRating(item));
         assert_eq!(h.names(), expected, "{item}");
-        assert_eq!(FilterItem::of(&h.app.config.last_query), Some(item));
         assert_eq!(
-            h.saved.last().map(|c| c.last_query.clone()),
-            Some(h.app.config.last_query.clone()),
+            RuleRating::from_filter(h.app.config.last_query.rating),
+            item
+        );
+        assert_eq!(
+            h.saved.last().unwrap().last_query,
+            h.app.config.last_query,
+            "{item} is saved"
+        );
+    }
+    h.send(Message::FilterRating(RuleRating::Any));
+    let flags: [&[&str]; 4] = [
+        &FIXTURES,
+        &["IMG_4095.DNG"],
+        &["IMG_4103.DNG"],
+        &[
+            "DSC00294.ARW",
+            "IMG_3324.HEIC",
+            "IMG_4002.JPG",
+            "P8020007.ORF",
+            "P8050110.ORF",
+        ],
+    ];
+    for (item, expected) in RuleFlag::ALL.into_iter().zip(flags) {
+        h.send(Message::FilterFlag(item));
+        assert_eq!(h.names(), expected, "{item}");
+        assert_eq!(RuleFlag::from_flag(h.app.config.last_query.flag), item);
+        assert_eq!(
+            h.saved.last().unwrap().last_query,
+            h.app.config.last_query,
             "{item} is saved"
         );
     }
     assert_eq!(
-        FilterItem::ALL.map(|i| i.to_string()),
+        RuleRating::ALL.map(|i| i.to_string()),
         [
+            "Any rating",
             "Unrated",
-            "Unrated or Better",
-            "★ or Better",
-            "★★ or Better",
-            "★★★ or Better",
-            "★★★★ or Better",
-            "★★★★★",
-            "Flagged",
-            "Rejected",
-            "Unflagged"
+            "1 star or more",
+            "2 stars or more",
+            "3 stars or more",
+            "4 stars or more",
+            "5 stars",
+            "Only 1 star",
+            "Only 2 stars",
+            "Only 3 stars",
+            "Only 4 stars"
         ]
+    );
+    assert_eq!(
+        RuleFlag::ALL.map(|i| i.to_string()),
+        ["Any flag", "Flagged", "Rejected", "Unflagged"]
     );
 }
 
@@ -889,7 +905,7 @@ fn rating_without_a_matching_filter_keeps_thumbnail_requests_alive() {
     assert_eq!(h.ticket(h.id("b.jpg")), ticket);
     assert_eq!(h.meta("a.jpg").rating, Rating::new(4).unwrap());
     assert_eq!(h.meta("a.jpg").flag, Flag::Rejected);
-    h.send(Message::Filter(FilterItem::Unrated));
+    h.send(Message::FilterRating(RuleRating::Unrated));
     h.click(0, Mods::NONE);
     h.key("3");
     assert_eq!(h.focused().as_deref(), Some("c.jpg"));
@@ -903,7 +919,9 @@ fn a_rating_that_stays_above_the_filter_keeps_thumbnail_requests_alive() {
     h.key("4");
     h.click(1, Mods::NONE);
     h.key("4");
-    h.send(Message::Filter(FilterItem::AtLeast(4)));
+    h.send(Message::FilterRating(RuleRating::AtLeast(
+        Rating::new(4).unwrap(),
+    )));
     h.click(0, Mods::NONE);
     let ticket = h.ticket(h.id("b.jpg"));
     h.key("5");
@@ -917,7 +935,7 @@ fn a_rating_that_stays_above_the_filter_keeps_thumbnail_requests_alive() {
 #[test]
 fn rating_under_a_filter_moves_the_focus_to_the_next_asset() {
     let mut h = Harness::fixtures();
-    h.send(Message::Filter(FilterItem::Unrated));
+    h.send(Message::FilterRating(RuleRating::Unrated));
     h.click(1, Mods::NONE);
     assert_eq!(h.focused().as_deref(), Some("IMG_3324.HEIC"));
     h.key("4");
@@ -1545,26 +1563,24 @@ fn deselect_all_clears_the_selection_from_either_key() {
 #[test]
 fn the_quick_filter_key_goes_round_and_cmd_f_focuses_the_search() {
     let mut h = Harness::fixtures();
-    let item = |h: &Harness| FilterItem::of(&h.app.config.last_query);
-    assert_eq!(item(&h), Some(FilterItem::UnratedOrBetter));
+    let item = |h: &Harness| (h.app.config.last_query.rating, h.app.config.last_query.flag);
+    let any = RatingFilter::default();
+    assert_eq!(item(&h), (any, None));
     for (want, words) in [
-        (FilterItem::Flagged, "Filter: Flagged"),
-        (FilterItem::Unrated, "Filter: Unrated"),
-        (FilterItem::Rejected, "Filter: Rejected"),
-        (FilterItem::Unflagged, "Filter: Unflagged"),
-        (FilterItem::UnratedOrBetter, "Filter: Unrated or Better"),
+        ((any, Some(Flag::Picked)), "Filter: Flagged"),
+        ((RatingFilter::Unrated, None), "Filter: Unrated"),
+        ((any, Some(Flag::Rejected)), "Filter: Rejected"),
+        ((any, Some(Flag::None)), "Filter: Unflagged"),
+        ((any, None), "Filter: All ratings and flags"),
     ] {
         h.key("f");
-        assert_eq!(item(&h), Some(want));
+        assert_eq!(item(&h), want);
         assert_eq!(h.app.notice_words(), Some(words));
     }
-    h.send(Message::Filter(FilterItem::Five));
+    h.send(Message::FilterRating(RuleRating::AtLeast(Rating::MAX)));
+    h.send(Message::FilterFlag(RuleFlag::Unflagged));
     h.key("f");
-    assert_eq!(
-        item(&h),
-        Some(FilterItem::UnratedOrBetter),
-        "the round restarts"
-    );
+    assert_eq!(item(&h), (any, None), "the round restarts");
     assert_eq!(h.app.library.shown().len(), h.app.library.total());
     h.key("cmd+f");
     assert_eq!(h.focuses, [crate::view::SEARCH]);
@@ -2085,12 +2101,9 @@ fn keys_reach_the_sidebar_the_filter_and_a_pairs_jpeg() {
     assert!(h.app.sidebar);
     h.key("alt+cmd+s");
     assert!(!h.app.sidebar, "the sidebar hides");
-    h.send(Message::Filter(FilterItem::Five));
+    h.send(Message::FilterRating(RuleRating::AtLeast(Rating::MAX)));
     h.key("cmd+l");
-    assert_eq!(
-        FilterItem::of(&h.app.config().last_query),
-        Some(FilterItem::UnratedOrBetter)
-    );
+    assert!(!h.app.config().last_query.filters_metadata());
     h.view("P8050110.ORF");
     h.key("r");
     assert_eq!(h.viewer().side, Side::Jpeg, "r shows the pair's JPEG");
