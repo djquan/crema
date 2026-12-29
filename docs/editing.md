@@ -74,7 +74,7 @@ Each photo can have up to 16 masks. Each mask has its own exposure, highlights, 
 
 Press `Shift+Cmd+C` to copy edits, then select the destination photos and press `Shift+Cmd+V`. Ordinary paste leaves masks, spots, and lens correction alone. Use **Paste Special** to include them. Check their positions on each destination photo.
 
-In the grid, `Cmd+Z` takes back a batch paste. The grid shares this undo history with [Bursts](culling.md#use-it).
+In the grid, `Cmd+Z` takes back a batch paste, a rating, or a flag. Undo skips any photo where the same setting has since changed. The grid shares this undo history with [Bursts](culling.md#use-it).
 
 ## Presets
 

@@ -6,10 +6,9 @@ use std::collections::HashSet;
 
 use crema_core::cull::{Basis, Mark, Ranking, Skip, Verdict};
 use crema_core::{Asset, AssetId, Flag, Rating};
-use crema_io::xmp::SidecarChange;
 use crema_library::Progress;
 
-use super::undoing::Change;
+use super::undoing::{Change, Tag};
 use super::{App, Effect, Route, Severity, thousands};
 use crate::culler::{Heard, Order};
 use crate::keymap::Step;
@@ -684,15 +683,10 @@ impl App {
                 free.push(frame);
             }
         }
-        let flag = |flag| SidecarChange {
-            flag: Some(flag),
-            ..SidecarChange::default()
-        };
-        let (mut effects, mut before) = self.tag_ids(&[id], flag(Flag::Picked));
-        let picked = !before.is_empty();
-        let (more, others) = self.tag_ids(&free, flag(Flag::Rejected));
-        effects.extend(more);
-        before.extend(others);
+        let pick = std::iter::once((id, Tag::Flag(Flag::Picked)));
+        let reject = free.iter().map(|&frame| (frame, Tag::Flag(Flag::Rejected)));
+        let (effects, before) = self.tag_ids(pick.chain(reject));
+        let picked = before.first().is_some_and(|tag| tag.id == id);
         // Short, so that the count of what was left fits the status bar.
         let mut words = match (picked, free.len()) {
             (false, 0) => "Nothing left to change".to_owned(),
@@ -708,9 +702,7 @@ impl App {
             words += &format!("; left alone {}", left.join(", "));
         }
         self.tell(Severity::Info, words);
-        if !before.is_empty() {
-            self.changes.insert(at, Change::Tags(before));
-        }
+        self.keep_tags(at, before, true);
         effects
     }
 

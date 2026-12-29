@@ -56,7 +56,7 @@ Choose **+ Add** beside **My Folders** to include another folder. **All Photos**
 
 ![A grid of nine mountain and lake photos with star ratings, two picks, a National Parks album, and a Favorites smart album](docs/screenshots/grid.png)
 
-- Select photos and press `1` through `5` to rate them. Press `0` to clear the rating. Use `P` to pick, `X` to reject, and `U` to clear a flag.
+- Select photos and press `1` through `5` to rate them. Press `0` to clear the rating. Use `P` to pick, `X` to reject, and `U` to clear a flag. Press `Cmd+Z` in the grid to undo a flag or rating for the whole batch.
 - Search filenames, filter by rating, flag, or keyword, and sort by name, capture date, or modification date. Press `Shift+Cmd+K` to edit hierarchical keywords. On Linux, use `Ctrl` in place of `Cmd`.
 - Press `G` to [review bursts](docs/culling.md). Crema suggests a sharp frame when it can distinguish one. You decide which flags to apply.
 - Drag a selection onto a [manual album](docs/organization.md#add-photos-to-a-manual-album), or use **+ Smart** to collect photos by rating, flag, filename prefix, and keywords.

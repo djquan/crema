@@ -1625,3 +1625,20 @@ fn trash_refuses_a_replacement_with_the_same_size_and_modification_time() {
         "preflight allowed a different photo"
     );
 }
+
+#[test]
+fn undo_skips_a_replacement_with_the_same_rating_as_the_original() {
+    let mut h = Harness::generated(&["a.jpg", "b.jpg"]);
+    h.key("cmd+a");
+    h.key("4");
+    h.flush_writes();
+    replace(&h, "a.jpg", 200);
+    elsewhere(&h, "a.jpg", 4);
+    let sidecar = h.path("a.jpg.xmp");
+    let before = fs::read(&sidecar).unwrap();
+    h.send(Message::WindowFocused);
+    h.key("cmd+z");
+    h.flush_writes();
+    assert_eq!(fs::read(&sidecar).unwrap(), before);
+    assert_eq!(on_disk(&h, "b.jpg").rating, Rating::UNRATED);
+}

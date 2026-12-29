@@ -1,5 +1,4 @@
-//! Undo outside the viewer: one history of the pastes of edits and of the flags and ratings
-//! given on the Bursts page. A picture that changed again since is left as it is.
+//! Undo grid and burst changes. Leave photos alone where the value has since changed.
 
 use std::collections::HashSet;
 
@@ -14,7 +13,10 @@ use super::{App, Effect, Severity, thousands};
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Change {
     Paste(Vec<Pasted>),
-    Tags(Vec<Tagged>),
+    Tags {
+        tagged: Vec<Tagged>,
+        bursts: bool,
+    },
     /// A suggestion taken, whose flags are given once the disk has said that they can be.
     /// They then take this place, so Undo keeps the order things were asked for in.
     Asked(Asked),
@@ -36,7 +38,7 @@ pub struct Tagged {
 }
 
 impl Tag {
-    fn change(self) -> SidecarChange {
+    pub(super) fn change(self) -> SidecarChange {
         let change = SidecarChange::default();
         match self {
             Tag::Rating(rating) => SidecarChange {
@@ -52,11 +54,33 @@ impl Tag {
 }
 
 impl Change {
-    fn ids(&self) -> Vec<AssetId> {
+    fn any(&self, matches: impl Fn(AssetId) -> bool) -> bool {
         match self {
-            Change::Paste(pasted) => pasted.iter().map(|paste| paste.id).collect(),
-            Change::Tags(tagged) => tagged.iter().map(|tag| tag.id).collect(),
-            Change::Asked(asked) => vec![asked.id],
+            Change::Paste(pasted) => pasted.iter().any(|paste| matches(paste.id)),
+            Change::Tags { tagged, .. } => tagged.iter().any(|tag| matches(tag.id)),
+            Change::Asked(asked) => matches(asked.id),
+        }
+    }
+
+    /// Move the part for another folder aside without copying large edit histories.
+    fn split_off(&mut self, away: impl Fn(AssetId) -> bool) -> Option<Change> {
+        match self {
+            Change::Paste(pasted) => {
+                let rest = pasted
+                    .extract_if(.., |paste| away(paste.id))
+                    .collect::<Vec<_>>();
+                (!rest.is_empty()).then_some(Change::Paste(rest))
+            }
+            Change::Tags { tagged, bursts } => {
+                let rest = tagged
+                    .extract_if(.., |tag| away(tag.id))
+                    .collect::<Vec<_>>();
+                (!rest.is_empty()).then_some(Change::Tags {
+                    tagged: rest,
+                    bursts: *bursts,
+                })
+            }
+            Change::Asked(_) => None,
         }
     }
 
@@ -67,9 +91,9 @@ impl Change {
                 pasted.retain(|paste| keep(paste.id));
                 (!pasted.is_empty()).then_some(Change::Paste(pasted))
             }
-            Change::Tags(mut tagged) => {
+            Change::Tags { mut tagged, bursts } => {
                 tagged.retain(|tag| keep(tag.id));
-                (!tagged.is_empty()).then_some(Change::Tags(tagged))
+                (!tagged.is_empty()).then_some(Change::Tags { tagged, bursts })
             }
             Change::Asked(asked) => keep(asked.id).then_some(Change::Asked(asked)),
         }
@@ -84,9 +108,29 @@ impl App {
         self.changes.push(Change::Paste(pasted));
     }
 
-    pub(super) fn keep_tags(&mut self, tagged: Vec<Tagged>) {
-        if !tagged.is_empty() {
-            self.changes.push(Change::Tags(tagged));
+    pub(super) fn keep_tags(&mut self, at: usize, tagged: Vec<Tagged>, bursts: bool) {
+        if tagged.is_empty() {
+            return;
+        }
+        self.changes.insert(at, Change::Tags { tagged, bursts });
+        // Keep whole steps, including the latest even if it covered a very large folder.
+        // Pending disk checks and the last paste have their own lifetimes.
+        let (mut steps, mut photos) = (0, 0);
+        let mut cutoff = None;
+        for (i, change) in self.changes.iter().enumerate().rev() {
+            if let Change::Tags { tagged, .. } = change {
+                steps += 1;
+                photos += tagged.len();
+                if steps > 1 && (steps > 1_000 || photos > 100_000) {
+                    cutoff = Some(i);
+                    break;
+                }
+            }
+        }
+        if let Some(last) = cutoff {
+            self.changes
+                .extract_if(..=last, |step| matches!(step, Change::Tags { .. }))
+                .for_each(drop);
         }
     }
 
@@ -99,17 +143,12 @@ impl App {
             .collect();
     }
 
-    /// Whether Undo on the Bursts page would take something back: the last change set flags
-    /// or ratings of frames the page shows. Any other waits for the grid, which shows what
-    /// it changes.
+    /// A grid selection can include pictures outside the bursts on this page.
     pub(crate) fn can_undo_here(&self) -> bool {
-        match self.changes.last() {
-            Some(Change::Paste(_)) | None => false,
-            Some(change) => {
-                let ids = change.ids();
-                ids.iter().any(|&id| self.culling.place(id).is_some())
-            }
-        }
+        self.changes.last().is_some_and(|change| {
+            matches!(change, Change::Asked(_) | Change::Tags { bursts: true, .. })
+                && change.any(|id| self.culling.place(id).is_some())
+        })
     }
 
     /// Takes back the last change to pictures of the open folder, except where a picture
@@ -122,21 +161,19 @@ impl App {
             );
             return Vec::new();
         }
-        let here = |change: &Change| {
-            let ids = change.ids();
-            ids.iter().any(|&id| self.library.asset(id).is_some())
-        };
+        let here = |change: &Change| change.any(|id| self.library.asset(id).is_some());
         let last = self.changes.len().checked_sub(1);
         let Some(at) = self.changes.iter().rposition(here).or(last) else {
             self.tell(Severity::Info, "Nothing to undo");
             return Vec::new();
         };
-        let whole = self.changes.remove(at);
-        let away = whole
-            .clone()
-            .only(|id| self.library.asset(id).is_none())
-            .filter(|_| !matches!(whole, Change::Asked(_)));
-        let waiting = away.as_ref().map_or(0, |away| away.ids().len());
+        let mut whole = self.changes.remove(at);
+        let away = whole.split_off(|id| self.library.asset(id).is_none());
+        let waiting = match &away {
+            Some(Change::Paste(pasted)) => pasted.len(),
+            Some(Change::Tags { tagged, .. }) => tagged.len(),
+            _ => 0,
+        };
         if let Some(away) = away {
             self.changes.insert(at, away);
         }
@@ -149,7 +186,7 @@ impl App {
                 let (effects, undone, changed) = self.undo_paste(pasted);
                 (effects, "Paste undone on", undone, changed)
             }
-            Change::Tags(tagged) => {
+            Change::Tags { tagged, .. } => {
                 let what = match tagged.first().map(|tag| tag.set) {
                     Some(Tag::Rating(_)) => "Rating undone on",
                     _ => "Flag undone on",
@@ -198,8 +235,8 @@ impl App {
     /// Puts back the ratings and flags that are still as they were set, and nothing else
     /// about those photos.
     fn undo_tags(&mut self, tagged: Vec<Tagged>) -> (Vec<Effect>, usize, usize) {
-        let mut effects = Vec::new();
-        let (mut undone, mut changed) = (0, 0);
+        let mut restore = Vec::new();
+        let mut changed = 0;
         for tag in tagged {
             let Some(meta) = self.library.meta(tag.id) else {
                 continue;
@@ -215,9 +252,9 @@ impl App {
                 changed += 1;
                 continue;
             }
-            undone += 1;
-            effects.extend(self.tag_ids(&[tag.id], tag.was.change()).0);
+            restore.push((tag.id, tag.was));
         }
-        (effects, undone, changed)
+        let undone = restore.len();
+        (self.tag_ids(restore).0, undone, changed)
     }
 }

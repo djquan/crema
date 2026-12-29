@@ -6,7 +6,7 @@ use std::time::Duration;
 use crema_core::{
     Asset, AssetId, Direction, Flag, KeywordPath, Query, Rating, RatingFilter, SortKey,
 };
-use crema_io::xmp::{EditsLock, SidecarChange, SidecarStamp};
+use crema_io::xmp::{EditsLock, SidecarStamp};
 use crema_library::{ActiveSource, AlbumId, AlbumKind, Config, Root, Scanned, WindowPlacement};
 use iced::{Point, Size};
 
@@ -1263,20 +1263,21 @@ impl App {
 
     /// Applies a rating or flag to every selected asset, or in compare to the focused
     /// side, in memory at once and to its sidecar through the writer.
-    fn tag(&mut self, change: SidecarChange) -> Vec<Effect> {
+    fn tag(&mut self, tag: Tag) -> Vec<Effect> {
+        let grid = matches!(self.route, Route::Grid);
+        let bursts = self.bursts_page();
         let ids = self.targets();
-        let (effects, before) = self.tag_ids(&ids, change);
-        if self.bursts_page() {
-            self.keep_tags(before);
+        let (effects, before) = self.tag_ids(ids.into_iter().map(|id| (id, tag)));
+        if grid || bursts {
+            self.keep_tags(self.changes.len(), before, bursts);
         }
         effects
     }
 
-    /// Applies a rating or flag to `ids`, and says what each was before, for those it changed.
-    pub(super) fn tag_ids(
+    /// Rebuild the visible grid at most once, even for a batch of different ratings.
+    fn tag_ids(
         &mut self,
-        ids: &[AssetId],
-        change: SidecarChange,
+        tags: impl IntoIterator<Item = (AssetId, Tag)>,
     ) -> (Vec<Effect>, Vec<Tagged>) {
         let mut effects = Vec::new();
         let mut was = Vec::new();
@@ -1287,19 +1288,20 @@ impl App {
         };
         let filters = [Some((query.rating, query.flag)), smart];
         let mut requery = false;
-        for &id in ids {
+        for (id, set) in tags {
             let Some(asset) = self.library.asset(id).cloned() else {
                 continue;
             };
-            let Some(before) = self.library.meta(id).map(|meta| (meta.rating, meta.flag)) else {
+            let Some(meta) = self.library.meta(id) else {
                 continue;
             };
-            let after = (
-                change.rating.unwrap_or(before.0),
-                change.flag.unwrap_or(before.1),
-            );
-            if after == before {
-                effects.extend(self.confirm(id, asset, change.clone()));
+            let before = (meta.rating, meta.flag);
+            let (old, after) = match set {
+                Tag::Rating(rating) => (Tag::Rating(meta.rating), (rating, meta.flag)),
+                Tag::Flag(flag) => (Tag::Flag(meta.flag), (meta.rating, flag)),
+            };
+            if old == set {
+                effects.extend(self.confirm(id, asset, set.change()));
                 continue;
             }
             // The album count and the visible grid can change independently.
@@ -1310,16 +1312,8 @@ impl App {
                 matches(before) != matches(after)
             });
             self.library.set_tags(id, after);
-            let ratings = (Tag::Rating(before.0), Tag::Rating(after.0));
-            let flags = (Tag::Flag(before.1), Tag::Flag(after.1));
-            let changed = [ratings, flags].into_iter().filter(|(was, set)| was != set);
-            was.extend(changed.map(|(was, set)| Tagged { id, was, set }));
-            let was = SidecarChange {
-                rating: change.rating.map(|_| before.0),
-                flag: change.flag.map(|_| before.1),
-                ..SidecarChange::default()
-            };
-            effects.extend(self.write(id, asset, was, change.clone()));
+            was.push(Tagged { id, was: old, set });
+            effects.extend(self.write(id, asset, old.change(), set.change()));
         }
         if !was.is_empty() {
             if requery {

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use crema_core::{AssetMeta, EditParams, Flag, Rating, group_into_assets};
+use crema_io::xmp::SidecarChange;
 use crema_io::{FileStamp, LensCorrection, xmp};
 use crema_library::{
     Config, ExportItem, ExportSettings, JobPanicked, Journal, Kept, ModelStore, Note,
@@ -2036,6 +2037,7 @@ mod culling;
 mod dng;
 mod editing;
 mod exporting;
+mod grid_undo;
 mod heic;
 mod keywording;
 mod lensing;

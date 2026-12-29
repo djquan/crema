@@ -2360,6 +2360,24 @@ impl Turns {
             .push((FileStamp::read(&path).unwrap(), self.here));
     }
 
+    fn undo_mark(&mut self) {
+        let Some(n) = self.shown() else { return };
+        let meta = self.h.meta("a.jpg");
+        let before = (meta.rating.stars(), meta.flag);
+        self.h.key("cmd+z");
+        let meta = self.h.meta("a.jpg");
+        let (rating, flag) = (meta.rating.stars(), meta.flag);
+        assert!(rating == before.0 || flag == before.1);
+        if rating != before.0 {
+            assert!(self.told[n].rating.decided.contains(&rating));
+            self.told[n].rating.decide(rating);
+        }
+        if flag != before.1 {
+            assert!(self.told[n].flag.decided.contains(&flag));
+            self.told[n].flag.decide(flag);
+        }
+    }
+
     fn undo(&mut self) {
         let Some(n) = self.shown() else { return };
         let id = self.h.id("a.jpg");
@@ -2602,7 +2620,7 @@ fn no_order_of_events_gives_a_photo_what_is_not_its_own_or_loses_what_was_decide
         };
         let mut turns = Turns::new(round % 2 == 0);
         for step in 0..50 {
-            let event = roll(32);
+            let event = roll(33);
             let at = format!("round {round}, step {step}, event {event}");
             match event {
                 0 | 1 => turns.rate(1 + roll(5) as u8),
@@ -2638,7 +2656,8 @@ fn no_order_of_events_gives_a_photo_what_is_not_its_own_or_loses_what_was_decide
                 24..=26 => turns.arrive(&mut roll, false),
                 27 => turns.touch(),
                 28 => turns.undo(),
-                _ => turns.trash(),
+                29 => turns.trash(),
+                _ => turns.undo_mark(),
             }
             turns.check(&at);
         }

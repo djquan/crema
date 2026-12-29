@@ -96,6 +96,17 @@ def check(app, work):
     assert list(photos.glob("*.xmp")) == [photos / "00.jpg.xmp"]
     assert 'crema:Edits=""' in (photos / "00.jpg.xmp").read_text()
 
+    run("mark", """
+        wait-scan key:cmd+a key:4 key:p wait-writes dump:marked.txt
+        key:cmd+z wait-writes dump:unpicked.txt key:cmd+z wait-writes dump:restored.txt
+    """)
+    before_marks = (work / "before.txt").read_text()
+    assert (work / "marked.txt").read_text() == before_marks.replace(" 0 None", " 4 Picked")
+    assert (work / "unpicked.txt").read_text() == before_marks.replace(" 0 None", " 4 None")
+    assert (work / "restored.txt").read_text() == before_marks
+    run("reopen", "wait-scan wait-thumbs dump:reopened.txt")
+    assert (work / "reopened.txt").read_text() == before_marks
+
 
 if __name__ == "__main__":
     if not __debug__:

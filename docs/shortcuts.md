@@ -29,7 +29,7 @@ In the grid, rating and flag changes apply to the selection. In Compare they app
 | Grid | `Cmd+A`, `Shift+Cmd+A` | Select all, deselect all |
 | Grid | `Cmd+F` | Search file names |
 | Grid | `Cmd+L` | Clear the filter |
-| Grid | `Cmd+Z` | Undo the latest batch paste or Bursts change |
+| Grid | `Cmd+Z` | Undo the latest paste, grid rating or flag, or Bursts change |
 | Grid | `Cmd+=`, `Cmd+-` | Larger, smaller thumbnails |
 | Grid | `Cmd+Option+A` | Add the selection to an album |
 | Grid | `O`, `Shift+O` | Next sort, reverse sort |

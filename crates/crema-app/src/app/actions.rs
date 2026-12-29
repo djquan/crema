@@ -1,7 +1,7 @@
 //! Commands shared by keyboard shortcuts, menus and buttons.
 
+use super::undoing::Tag;
 use crema_core::{Rating, SortKey};
-use crema_io::xmp::SidecarChange;
 
 use super::{
     App, CropEdit, Dialog, Effect, FilterItem, MaskEdit, Message, Severity, SortChoice, SpotEdit,
@@ -25,16 +25,10 @@ impl App {
         }
         match action {
             Action::Rate(stars) => match Rating::new(stars) {
-                Some(rating) => self.tag(SidecarChange {
-                    rating: Some(rating),
-                    ..SidecarChange::default()
-                }),
+                Some(rating) => self.tag(Tag::Rating(rating)),
                 None => Vec::new(),
             },
-            Action::SetFlag(flag) => self.tag(SidecarChange {
-                flag: Some(flag),
-                ..SidecarChange::default()
-            }),
+            Action::SetFlag(flag) => self.tag(Tag::Flag(flag)),
             Action::Move(step) => self.step(step, false),
             Action::Extend(step) => self.step(step, true),
             Action::SelectAll => {

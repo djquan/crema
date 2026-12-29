@@ -1697,3 +1697,19 @@ fn a_jpeg_separated_from_its_raw_can_no_longer_decide_the_pick() {
     assert_eq!(flags_in(&s.h), [Flag::None; 2]);
     assert!(s.h.writes.is_empty());
 }
+
+#[test]
+fn undo_on_bursts_never_changes_another_photo_in_a_grid_selection() {
+    let mut h = Harness::generated(&NAMES);
+    h.key("cmd+a");
+    h.key("p");
+    h.key("cmd+d");
+    h.key("g");
+    tell(&mut h, two_bursts());
+    assert!(!h.app.can_undo_here());
+    h.key("cmd+z");
+    assert_eq!(flags(&h), [Flag::Picked; 6]);
+    h.key("Escape");
+    h.key("cmd+z");
+    assert_eq!(flags(&h), [Flag::None; 6]);
+}

@@ -334,7 +334,7 @@ impl Action {
             Action::Smaller => "Smaller thumbnails".into(),
             Action::Auto => "Auto adjust tone and color".into(),
             Action::Undo => "Undo".into(),
-            Action::UndoChange => "Undo the last paste, or flag or rating on Bursts".into(),
+            Action::UndoChange => "Undo the last paste, flag or rating".into(),
             Action::Redo => "Redo".into(),
             Action::CopyEdits => "Copy edits".into(),
             Action::PasteEdits => "Paste edits".into(),
