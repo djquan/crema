@@ -31,7 +31,7 @@ impl QueryIndex {
     pub fn meta_mut(&mut self, id: AssetId) -> Option<&mut AssetMeta> {
         let meta = self.meta.get_mut(&id)?;
         if self.order.sort != SortKey::Name {
-            self.order = Order::default();
+            self.order.mark_changed(self.by_id[&id]);
         }
         Some(meta)
     }
@@ -41,7 +41,7 @@ impl QueryIndex {
             return false;
         };
         if self.order.sort == SortKey::Rating && meta.rating != tags.0 {
-            self.order = Order::default();
+            self.order.mark_changed(self.by_id[&id]);
         }
         (meta.rating, meta.flag) = tags;
         true
@@ -102,7 +102,7 @@ impl QueryIndex {
         unknown: &BTreeSet<AssetId>,
         held: &HashSet<AssetId>,
     ) -> (Vec<AssetId>, usize) {
-        self.order.extend(
+        self.order.update(
             self.assets.len(),
             |slot| &self.assets[slot],
             &self.meta,
@@ -117,7 +117,7 @@ impl QueryIndex {
         let mut shown = Vec::new();
         for row in &self.order.rows {
             let asset = &self.assets[row.slot];
-            let id = asset.id();
+            let id = row.id;
             let readable = !needs_meta || !unknown.contains(&id);
             let meta = if needs_meta && readable {
                 self.meta.get(&id)

@@ -196,8 +196,25 @@ enum SortValue {
     Rating(Rating),
 }
 
+impl SortKey {
+    fn value(self, id: AssetId, metadata: &Metadata) -> Option<SortValue> {
+        match self {
+            SortKey::Name => None,
+            SortKey::Captured => metadata
+                .get(&id)
+                .and_then(|m| m.captured)
+                .map(SortValue::Captured),
+            SortKey::Rating => Some(SortValue::Rating(
+                metadata.get(&id).map_or(Rating::UNRATED, |m| m.rating),
+            )),
+            SortKey::Modified => metadata.get(&id).map(|m| SortValue::Modified(m.modified)),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Row {
+    id: AssetId,
     slot: usize,
     name: Range<usize>,
     companion_end: usize,
@@ -205,6 +222,26 @@ struct Row {
 }
 
 impl Row {
+    fn new(
+        slot: usize,
+        photo: &Asset,
+        names: &mut String,
+        sort: SortKey,
+        metadata: &Metadata,
+    ) -> Self {
+        let name = append_name(names, photo.primary());
+        if let Asset::Pair { jpeg, .. } = photo {
+            append_name(names, jpeg);
+        }
+        Self {
+            id: photo.id(),
+            slot,
+            name,
+            companion_end: names.len(),
+            value: sort.value(photo.id(), metadata),
+        }
+    }
+
     fn matches(
         &self,
         asset: &Asset,
@@ -221,67 +258,65 @@ impl Row {
 }
 
 #[derive(Debug, Default)]
+enum ChangedKeys {
+    #[default]
+    None,
+    One(usize),
+    Many,
+}
+
+#[derive(Debug, Default)]
 struct Order {
     rows: Vec<Row>,
+    changed: ChangedKeys,
     names: String,
     sort: SortKey,
     dir: Direction,
 }
 
 impl Order {
-    /// Existing rows stay sorted between scan batches. Only new photos need keys.
-    fn extend<'a>(
+    fn mark_changed(&mut self, slot: usize) {
+        if slot < self.rows.len() {
+            self.changed = match self.changed {
+                ChangedKeys::None => ChangedKeys::One(slot),
+                ChangedKeys::One(old) if old == slot => ChangedKeys::One(slot),
+                _ => ChangedKeys::Many,
+            };
+        }
+    }
+
+    /// Reuse file names across sort changes. New arrivals always follow existing slots.
+    fn update<'a>(
         &mut self,
         count: usize,
         asset: impl Fn(usize) -> &'a Asset,
         metadata: &Metadata,
         query: &Query,
     ) {
-        if self.sort != query.sort || self.dir != query.dir {
-            *self = Self {
-                sort: query.sort,
-                dir: query.dir,
-                ..Self::default()
-            };
-        }
-        if self.rows.len() == count {
+        let changed = std::mem::take(&mut self.changed);
+        let refresh_all = self.sort != query.sort || matches!(changed, ChangedKeys::Many);
+        let reorder = refresh_all || self.dir != query.dir || self.rows.len() != count;
+        if !reorder && matches!(changed, ChangedKeys::None) {
             return;
         }
-        self.rows.extend((self.rows.len()..count).map(|slot| {
-            let photo = asset(slot);
-            let name = append_name(&mut self.names, photo.primary());
-            if let Asset::Pair { jpeg, .. } = photo {
-                append_name(&mut self.names, jpeg);
+        self.sort = query.sort;
+        self.dir = query.dir;
+        if refresh_all {
+            for row in &mut self.rows {
+                row.value = self.sort.value(row.id, metadata);
             }
-            let value = match self.sort {
-                SortKey::Name => None,
-                SortKey::Captured => metadata
-                    .get(&photo.id())
-                    .and_then(|m| m.captured)
-                    .map(SortValue::Captured),
-                SortKey::Rating => Some(SortValue::Rating(
-                    metadata
-                        .get(&photo.id())
-                        .map_or(Rating::UNRATED, |m| m.rating),
-                )),
-                SortKey::Modified => metadata
-                    .get(&photo.id())
-                    .map(|m| SortValue::Modified(m.modified)),
-            };
-            Row {
-                slot,
-                name,
-                companion_end: self.names.len(),
-                value,
-            }
-        }));
+        }
+        self.rows.extend(
+            (self.rows.len()..count)
+                .map(|slot| Row::new(slot, asset(slot), &mut self.names, self.sort, metadata)),
+        );
         let name_dir = if self.sort == SortKey::Name {
             self.dir
         } else {
             Direction::Ascending
         };
         let names = &self.names;
-        self.rows.sort_by(|a, b| {
+        let compare = |a: &Row, b: &Row| {
             dated(a.value.as_ref(), b.value.as_ref(), self.dir)
                 .then_with(|| name_dir.apply(names[a.name.clone()].cmp(&names[b.name.clone()])))
                 .then_with(|| {
@@ -290,7 +325,32 @@ impl Order {
                         .path()
                         .cmp(asset(b.slot).primary().path())
                 })
-        });
+        };
+        // Moving one row preserves the order of the rest. New arrivals and batches
+        // instead share one sort after all their keys have been updated.
+        if let ChangedKeys::One(slot) = changed
+            && !refresh_all
+        {
+            let at = self
+                .rows
+                .iter()
+                .position(|row| row.slot == slot)
+                .expect("the changed slot was indexed");
+            let value = query.sort.value(self.rows[at].id, metadata);
+            if !reorder && self.rows[at].value == value {
+                return;
+            }
+            self.rows[at].value = value;
+            if !reorder {
+                let row = self.rows.remove(at);
+                let to = self
+                    .rows
+                    .partition_point(|other| compare(other, &row).is_lt());
+                self.rows.insert(to, row);
+                return;
+            }
+        }
+        self.rows.sort_by(compare);
     }
 }
 
@@ -318,12 +378,8 @@ pub fn arrange<'a>(
 ) -> Vec<AssetId> {
     let assets: Vec<_> = assets.into_iter().collect();
     let mut order = Order::default();
-    order.extend(assets.len(), |i| assets[i], metadata, query);
-    order
-        .rows
-        .into_iter()
-        .map(|row| assets[row.slot].id())
-        .collect()
+    order.update(assets.len(), |i| assets[i], metadata, query);
+    order.rows.into_iter().map(|row| row.id).collect()
 }
 
 fn dated<T: Ord>(a: Option<T>, b: Option<T>, dir: Direction) -> Ordering {
@@ -725,6 +781,47 @@ mod tests {
         assert_eq!(album(&mut index), (vec![one, two], 1));
         index.set_tags(one, (Rating::MAX, Flag::Picked));
         assert_eq!(album(&mut index), (vec![one, two], 2));
+    }
+
+    #[test]
+    fn changing_ratings_while_scanning_matches_sorting_the_whole_folder_again() {
+        let mut index = QueryIndex::default();
+        let mut query = Query::default();
+        let mut ids = Vec::new();
+        for step in 0..128 {
+            if step < 10 || step % 7 == 0 {
+                let photo = single(&format!("frame-{:03}.jpg", 128 - step));
+                ids.push(photo.id());
+                index.insert(photo, meta((step % 6) as u8, Flag::None));
+            }
+            query.sort = [
+                SortKey::Rating,
+                SortKey::Modified,
+                SortKey::Name,
+                SortKey::Captured,
+            ][step / 16 % 4];
+            query.dir = if step / 9 % 2 == 0 {
+                Direction::Ascending
+            } else {
+                Direction::Descending
+            };
+            let id = ids[step * 11 % ids.len()];
+            index.set_tags(id, (Rating::new((step % 6) as u8).unwrap(), Flag::Picked));
+            let stamp = SystemTime::UNIX_EPOCH + Duration::from_secs((step % 5) as u64);
+            index.meta_mut(id).unwrap().modified = stamp;
+            if step % 5 == 0 {
+                index.set_tags(ids[0], (Rating::MAX, Flag::None));
+            }
+            let meta = ids
+                .iter()
+                .map(|&id| (id, index.meta(id).unwrap().clone()))
+                .collect();
+            let expected = select(index.assets(), &meta, &query);
+            let (shown, total) =
+                index.matching(&query, None, |_| true, &BTreeSet::new(), &HashSet::new());
+            assert_eq!(total, ids.len());
+            assert_eq!(shown, expected, "step {step}, {query:?}");
+        }
     }
 
     #[test]

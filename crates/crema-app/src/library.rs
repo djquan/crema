@@ -151,12 +151,9 @@ impl Library {
             return;
         }
         self.shown = shown;
-        self.position = self
-            .shown
-            .iter()
-            .enumerate()
-            .map(|(i, &id)| (id, i))
-            .collect();
+        self.position.clear();
+        self.position
+            .extend(self.shown.iter().enumerate().map(|(i, &id)| (id, i)));
     }
 
     /// Every keyword of every asset, shown or not, as of the last `requery`.
