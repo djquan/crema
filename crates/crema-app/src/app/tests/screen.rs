@@ -133,30 +133,37 @@ impl Screen {
 
     /// How far down the grid on screen is scrolled.
     fn grid_offset(&mut self) -> f32 {
-        struct Offset(Option<f32>);
-        impl Operation for Offset {
+        self.offset(|id, _| id == Some(&GRID.into()))
+    }
+
+    fn offset(
+        &mut self,
+        at: impl Fn(Option<&advanced::widget::Id>, Rectangle) -> bool + Send,
+    ) -> f32 {
+        struct Offset<F>(F, Option<f32>);
+        impl<F: Fn(Option<&advanced::widget::Id>, Rectangle) -> bool + Send> Operation for Offset<F> {
             fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
                 operate(self);
             }
             fn scrollable(
                 &mut self,
                 id: Option<&advanced::widget::Id>,
-                _bounds: Rectangle,
+                bounds: Rectangle,
                 _content_bounds: Rectangle,
                 translation: Vector,
                 _state: &mut dyn operation::Scrollable,
             ) {
-                if id == Some(&GRID.into()) {
-                    self.0 = Some(translation.y);
+                if (self.0)(id, bounds) {
+                    self.1 = Some(translation.y);
                 }
             }
         }
-        let mut offset = Offset(None);
+        let mut offset = Offset(at, None);
         self.with(|root, tree, layout, renderer| {
             root.as_widget_mut()
                 .operate(tree, layout, renderer, &mut offset);
         });
-        offset.0.expect("the grid is on screen")
+        offset.1.expect("the requested scrollable is on screen")
     }
 
     /// Presses the left button at `from`, moves to `to`, and lets go.
@@ -614,6 +621,65 @@ fn a_long_keyword_without_spaces_leaves_its_remove_button_in_reach() {
             .iter()
             .any(|m| matches!(m, Message::Keyword(KeywordEdit::Remove(key)) if *key == path))
     );
+}
+
+#[test]
+fn opening_crop_from_a_scrolled_editor_starts_at_the_presets_and_keeps_the_edit_position() {
+    let mut h = Harness::generated(&["one.jpg"]);
+    h.send(Message::WindowResized(Size::new(640.0, 400.0)));
+    h.view("one.jpg");
+    let mut screen = Screen::new(h.app);
+    let point = Point::new(452.0, 136.0);
+    let offset = |s: &mut Screen| s.offset(|_, bounds| bounds.contains(point));
+    let scroll = |s: &mut Screen| {
+        s.event(
+            Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Lines { x: 0.0, y: -50.0 },
+            }),
+            mouse::Cursor::Available(point),
+        );
+        s.draw();
+    };
+    scroll(&mut screen);
+    let before = offset(&mut screen);
+    assert!(before > 0.0);
+    screen.act(Action::OpenCrop);
+    assert_eq!(offset(&mut screen), 0.0);
+    let turn = screen.find("⟳");
+    assert!(
+        turn.x + turn.width <= screen.app.window.width - 18.0,
+        "{turn:?}"
+    );
+    assert!(
+        screen
+            .click("⟳")
+            .iter()
+            .any(|m| matches!(m, Message::Action(Action::Rotate { clockwise: true })))
+    );
+    scroll(&mut screen);
+    assert!(offset(&mut screen) > 0.0);
+    screen.act(Action::CancelCrop);
+    assert_eq!(offset(&mut screen), before);
+}
+
+#[test]
+fn returning_from_crop_does_not_restore_a_pressed_reset_button() {
+    let mut h = Harness::generated(&["one.jpg"]);
+    h.view("one.jpg");
+    let mut screen = Screen::new(h.app);
+    let reset = mouse::Cursor::Available(screen.find("Reset").center());
+    let button = mouse::Button::Left;
+    let release = Event::Mouse(mouse::Event::ButtonReleased(button));
+    screen.event(Event::Mouse(mouse::Event::ButtonPressed(button)), reset);
+    screen.act(Action::OpenCrop);
+    screen.event(release.clone(), mouse::Cursor::Unavailable);
+    screen.act(Action::CancelCrop);
+    screen.event(
+        Event::Mouse(mouse::Event::ButtonPressed(button)),
+        mouse::Cursor::Unavailable,
+    );
+    let messages = screen.event(release, reset);
+    assert!(!messages.iter().any(|m| matches!(m, Message::ResetAll)));
 }
 
 #[test]

@@ -189,6 +189,7 @@ pub enum Panel {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PanelLayout {
     pub panel: Panel,
+    pub edit_scroll: f32,
     pub expanded: [bool; Section::ALL.len()],
     pub tip: Tip,
     pub spot_tip: spot::Tip,
@@ -200,6 +201,7 @@ impl Default for PanelLayout {
         expanded[Section::Tone.index()] = true;
         PanelLayout {
             panel: Panel::Edit,
+            edit_scroll: 0.0,
             expanded,
             tip: Tip::default(),
             spot_tip: spot::Tip::default(),
@@ -282,6 +284,7 @@ pub struct Viewer {
     pub before: bool,
     pub clipping: bool,
     pub panel: Panel,
+    pub edit_scroll: f32,
     pub expanded: [bool; Section::ALL.len()],
     pub hsl_band: u8,
     pub curve_channel: Channel,
@@ -339,6 +342,7 @@ impl Viewer {
             before: false,
             clipping: false,
             panel: layout.panel,
+            edit_scroll: layout.edit_scroll,
             expanded: layout.expanded,
             hsl_band: 0,
             curve_channel: Channel::Rgb,
@@ -361,6 +365,7 @@ impl Viewer {
     pub fn layout(&self) -> PanelLayout {
         PanelLayout {
             panel: self.panel,
+            edit_scroll: self.edit_scroll,
             expanded: self.expanded,
             tip: self.tip,
             spot_tip: self.spot_tip,

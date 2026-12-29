@@ -281,6 +281,7 @@ pub(super) fn background(message: &Message) -> bool {
         | Message::AlbumPointer(..)
         | Message::AlbumTargetCandidate(..)
         | Message::CellOpened(..)
+        | Message::EditScrolled(_)
         | Message::Scrolled { .. }
         | Message::ScrollTo(..)
         | Message::Sort(..)

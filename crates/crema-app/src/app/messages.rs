@@ -117,6 +117,7 @@ pub enum Message {
     AlbumPointer(crate::widget::AlbumPointer),
     AlbumTargetCandidate(AlbumId),
     CellOpened(AssetId),
+    EditScrolled(f32),
     Scrolled {
         offset_y: f32,
         viewport: Size,

@@ -82,9 +82,21 @@ impl CursorHistory {
     }
 }
 
-/// The grid layout a `ScrolledTo` widget last placed its scrollable for.
+/// A grid must also be repositioned after a reflow.
+#[derive(Clone, Copy, PartialEq)]
+pub enum ScrollLayout {
+    Grid(grid::Layout),
+    Editor,
+}
+
+impl From<grid::Layout> for ScrollLayout {
+    fn from(layout: grid::Layout) -> Self {
+        Self::Grid(layout)
+    }
+}
+
 #[derive(Default)]
-struct PlacedFor(Option<grid::Layout>);
+struct PlacedFor(Option<ScrollLayout>);
 
 /// What a `Watched` widget reports, or keeps in place.
 enum Watch<Message> {
@@ -114,7 +126,7 @@ enum Watch<Message> {
     ScrolledTo {
         id: &'static str,
         y: f32,
-        grid: grid::Layout,
+        layout: ScrollLayout,
     },
 }
 
@@ -185,17 +197,21 @@ pub fn context_press<'a, Message, Theme, Renderer>(
     }
 }
 
-/// The scrollable `id` in `content`, moved to `y` when it appears and whenever `grid` changes.
+/// The scrollable `id` in `content`, moved to `y` when it appears and whenever `layout` changes.
 /// Otherwise it scrolls on its own.
 pub fn scrolled_to<'a, Message, Theme, Renderer>(
     content: impl Into<Element<'a, Message, Theme, Renderer>>,
     id: &'static str,
     y: f32,
-    grid: grid::Layout,
+    layout: impl Into<ScrollLayout>,
 ) -> Watched<'a, Message, Theme, Renderer> {
     Watched {
         content: content.into(),
-        watch: Watch::ScrolledTo { id, y, grid },
+        watch: Watch::ScrolledTo {
+            id,
+            y,
+            layout: layout.into(),
+        },
     }
 }
 
@@ -260,9 +276,9 @@ where
     ) -> layout::Node {
         let content = self.content.as_widget_mut();
         let node = content.layout(&mut tree.children[0], renderer, limits);
-        if let Watch::ScrolledTo { id, y, grid } = &self.watch {
+        if let Watch::ScrolledTo { id, y, layout } = &self.watch {
             let placed = tree.state.downcast_mut::<PlacedFor>();
-            if placed.0.replace(*grid) != Some(*grid) {
+            if placed.0.replace(*layout) != Some(*layout) {
                 let offset = AbsoluteOffset {
                     x: None,
                     y: Some(*y),

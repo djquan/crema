@@ -697,6 +697,12 @@ impl App {
                 self.open_viewer(id)
             }
             Message::PanePointer(pane, pointer) => self.pane_pointer(pane, pointer),
+            Message::EditScrolled(y) => {
+                if let Some(viewer) = self.viewer_mut() {
+                    viewer.edit_scroll = y;
+                }
+                Vec::new()
+            }
             Message::Scrolled { offset_y, viewport } => {
                 let mut effects = Vec::new();
                 if Layout::new(viewport.width, self.config.thumbnail_size) == self.layout() {

@@ -25,7 +25,7 @@ use crate::style;
 use crate::viewer::{
     Channel, Panel, Picker, Side, Source, Viewer, Zoom, ZoomTo, film_range, info_rows, shutter,
 };
-use crate::widget::release_after_keys;
+use crate::widget::{ScrollLayout, release_after_keys, scrolled_to};
 use crema_pipeline::crop::Field;
 
 use super::{action_button, hinted, small_button};
@@ -274,6 +274,7 @@ impl App {
             }
         };
         scrollable(container(rows).padding([4, 6]).width(Fill))
+            .spacing(0)
             .height(Fill)
             .into()
     }
@@ -332,15 +333,20 @@ impl App {
         .spacing(8);
         let sections = Column::with_children(sections).spacing(3);
         let clear_of_bar = iced::Padding::ZERO.right(12);
-        if self.viewer_height() >= PANEL_H {
-            let sections = scrollable(sections.padding(clear_of_bar)).height(Fill);
-            column![top, sections, footer].spacing(8).into()
+        const EDIT_SCROLL: &str = "edit-scroll";
+        let controls = |content| {
+            scrollable(content)
+                .height(Fill)
+                .id(EDIT_SCROLL)
+                .on_scroll(|viewport| Message::EditScrolled(viewport.absolute_offset().y))
+        };
+        let body = if self.viewer_height() >= PANEL_H {
+            column![top, controls(sections.padding(clear_of_bar)), footer].spacing(8)
         } else {
             let all = column![top, sections].spacing(8).padding(clear_of_bar);
-            column![scrollable(all).height(Fill), footer]
-                .spacing(8)
-                .into()
-        }
+            column![controls(all), footer].spacing(8)
+        };
+        scrolled_to(body, EDIT_SCROLL, viewer.edit_scroll, ScrollLayout::Editor).into()
     }
 
     fn exposure_header(&self, viewer: &Viewer) -> Element<'_, Message> {
@@ -990,7 +996,7 @@ fn crop_panel(session: &CropSession) -> Element<'_, Message> {
     .spacing(6)
     .padding([4, 6])
     .align_y(Alignment::Center);
-    column![scrollable(body).height(Fill), finish].into()
+    column![scrollable(body).spacing(0).height(Fill), finish].into()
 }
 
 /// A tool's controls over its Undo, Redo, and Done.
