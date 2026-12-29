@@ -39,11 +39,11 @@ impl App {
             _ => muted("No keywords"),
         };
         let targets = self.keyword_targets().len();
-        let scope = if targets > 1 {
-            format!("Adding and removing for {targets} selected")
-        } else {
-            String::new()
-        };
+        let scope = (targets > 1).then(|| {
+            text(format!("Adding and removing for {targets} selected"))
+                .size(11)
+                .color(style::MUTED)
+        });
         let footer = row![
             small_button("Copy", Some(Message::Action(Action::CopyKeywords))),
             small_button(
@@ -58,16 +58,11 @@ impl App {
         .spacing(4)
         .align_y(Alignment::Center);
         column![
-            scrollable(
-                column![
-                    chips,
-                    self.add_field(),
-                    text(scope).size(11).color(style::MUTED),
-                ]
-                .spacing(10)
-                .padding([4, 6])
-            )
-            .height(Fill),
+            self.add_field(),
+            scope,
+            scrollable(container(chips).padding([4, 6]).width(Fill))
+                .spacing(0)
+                .height(Fill),
             footer,
         ]
         .spacing(8)
@@ -121,8 +116,7 @@ impl App {
                     .listed
                     .needs_search()
                     .then(|| browse(&sheet.listed, false)),
-                scrollable(container(rows).padding(iced::Padding::ZERO.right(10)))
-                    .height(iced::Length::Shrink),
+                scrollable(rows).spacing(2).height(Fill),
                 text(
                     "Changes are saved as you make them. Cancel puts every photo's keywords back."
                 )
@@ -145,7 +139,7 @@ impl App {
         )
         .padding(20)
         .width(460)
-        .max_height(560)
+        .height((self.window.height - 32.0).min(560.0))
         .style(style::dialog)
         .into()
     }
@@ -170,14 +164,28 @@ impl App {
         if let Err(error @ crema_core::KeywordError::Forbidden(_)) = KeywordPath::parse(entry) {
             lines.push(text(error.to_string()).size(11).color(style::REJECT).into());
         }
-        lines.extend(self.keyword_suggestions().into_iter().map(|path| {
-            button(text(path.to_string()).size(12))
+        let suggestions = self.keyword_suggestions();
+        if !suggestions.is_empty() {
+            let choices = Column::with_children(suggestions.into_iter().map(|path| {
+                button(
+                    text(path.to_string())
+                        .size(12)
+                        .wrapping(Wrapping::WordOrGlyph),
+                )
                 .on_press(edit(KeywordEdit::Add(path.clone())))
                 .width(Fill)
                 .padding([3, 8])
                 .style(style::flat)
                 .into()
-        }));
+            }))
+            .spacing(4);
+            let height = (self.window.height * 0.2).min(200.0);
+            lines.push(
+                container(scrollable(choices).spacing(2).height(iced::Shrink))
+                    .max_height(height)
+                    .into(),
+            );
+        }
         Column::with_children(lines).spacing(4).into()
     }
 
@@ -224,7 +232,9 @@ impl App {
                 text("Filter by Keyword").size(15),
                 muted("Match every checked keyword. Child keywords count too."),
                 browse(&filter.list, true),
-                scrollable(Column::with_children(rows).spacing(9)).height(iced::Shrink),
+                scrollable(Column::with_children(rows).spacing(9))
+                    .spacing(2)
+                    .height(Fill),
                 row![
                     muted(&format!("{selected} selected")),
                     small_button(
@@ -245,7 +255,7 @@ impl App {
         )
         .padding(20)
         .width(460)
-        .max_height(560)
+        .height((self.window.height - 32.0).min(560.0))
         .style(style::dialog)
         .into()
     }
@@ -281,7 +291,12 @@ fn browse(list: &KeywordList, focus: bool) -> Element<'_, Message> {
 fn chip<'a>(path: &KeywordPath, remove: Message) -> Element<'a, Message> {
     container(
         row![
-            text(path.to_string()).size(12),
+            container(
+                text(path.to_string())
+                    .size(12)
+                    .wrapping(Wrapping::WordOrGlyph)
+            )
+            .max_width(224),
             button(text("×").size(12).color(style::MUTED))
                 .on_press(remove)
                 .padding([0, 2])

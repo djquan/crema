@@ -553,6 +553,70 @@ fn stage_corner(app: &App) -> Vector {
 }
 
 #[test]
+fn the_focused_keyword_field_stays_in_view_among_many_tags_and_suggestions() {
+    let mut h = Harness::generated(&["one.jpg", "two.jpg"]);
+    for (index, prefix) in [(0, "Summer"), (1, "Winter")] {
+        h.click(index, Mods::NONE);
+        for i in 0..38 {
+            let path = KeywordPath::parse(&format!("{prefix} > Evening walk {i}")).unwrap();
+            h.send(Message::Keyword(KeywordEdit::Add(path)));
+        }
+    }
+    h.send(Message::WindowResized(Size::new(640.0, 400.0)));
+    h.view("one.jpg");
+    h.key("cmd+k");
+    let mut screen = Screen::new(h.app);
+    let check = |screen: &mut Screen| {
+        let field = screen.find("Add:");
+        assert!(
+            field.y > screen.find("Keywords").y
+                && field.y + field.height < screen.find("Add / Remove…").y,
+            "{field:?}"
+        );
+    };
+    check(&mut screen);
+    screen.send(Message::Keyword(KeywordEdit::Type("win".into())));
+    assert_eq!(screen.app.keyword_suggestions().len(), 8);
+    check(&mut screen);
+    let first = screen.find("Winter > Evening walk 0");
+    assert!(
+        first.y > screen.find("Add:").y && first.y + first.height < screen.find("Add / Remove…").y,
+        "{first:?}"
+    );
+    screen.act(Action::EditKeywords);
+    screen.send(Message::Keyword(KeywordEdit::Type("win".into())));
+    let done = screen.find("Done");
+    assert!(
+        done.height > 0.0 && done.y + done.height < screen.app.window.height,
+        "{done:?}"
+    );
+    screen.click("Done");
+    assert!(screen.app.dialog.is_none());
+}
+
+#[test]
+fn a_long_keyword_without_spaces_leaves_its_remove_button_in_reach() {
+    let mut h = Harness::generated(&["one.jpg"]);
+    h.send(Message::WindowResized(Size::new(640.0, 400.0)));
+    h.view("one.jpg");
+    h.key("cmd+k");
+    let path = KeywordPath::parse(&"VeryLongWord".repeat(9)).unwrap();
+    h.send(Message::Keyword(KeywordEdit::Add(path.clone())));
+    let mut screen = Screen::new(h.app);
+    let remove = screen.find("×");
+    assert!(
+        remove.width > 0.0 && remove.x + remove.width < screen.app.window.width - 8.0,
+        "{remove:?}"
+    );
+    let messages = screen.click("×");
+    assert!(
+        messages
+            .iter()
+            .any(|m| matches!(m, Message::Keyword(KeywordEdit::Remove(key)) if *key == path))
+    );
+}
+
+#[test]
 fn a_mouse_drags_the_crop_through_what_is_drawn_over_the_picture() {
     let mut h = Harness::fixtures();
     h.view("IMG_4002.JPG");
