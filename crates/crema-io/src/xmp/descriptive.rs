@@ -54,29 +54,61 @@ pub fn descriptive(doc: &str) -> Descriptive {
     let mut out = Descriptive::default();
     let mut reader = NsReader::from_str(doc);
     reader.config_mut().expand_empty_elements = true;
-    let mut open: Option<(String, Vec<(bool, String)>)> = None;
+    // Only direct properties of the photo and direct members of their lists
+    // belong in the export. A reference image can have its own description.
+    #[derive(Clone, Copy)]
+    enum Scope {
+        Outside,
+        Rdf,
+        Description,
+        Field,
+        Container,
+        Item,
+        Ignore,
+    }
+    use Scope::*;
+    let mut stack = Vec::new();
+    let mut values = Vec::new();
     let mut item: Option<(bool, String)> = None;
     loop {
         let Ok((resolved, event)) = reader.read_resolved_event() else {
             return out;
         };
-        let (dc, rdf) = (is_ns(&resolved, DC_NS), is_ns(&resolved, RDF_NS));
         match event {
             Event::Eof => return out,
-            Event::Start(e) if open.is_none() => {
-                if rdf && e.local_name().as_ref() == "Description" {
-                    attributes(&reader, &e, &mut out);
-                }
+            Event::Start(e) => {
+                let parent = stack.last().copied().unwrap_or(Outside);
+                let rdf = is_ns(&resolved, RDF_NS);
                 let local = e.local_name();
-                if dc && PROPERTIES.contains(&local.as_ref()) {
-                    open = Some((local.as_ref().to_owned(), Vec::new()));
-                    item = Some((true, String::new()));
-                }
+                let scope = match (parent, rdf, local.as_ref()) {
+                    (Outside, true, "RDF") => Rdf,
+                    (Outside, ..) => Outside,
+                    (Rdf, true, "Description") => {
+                        attributes(&reader, &e, &mut out);
+                        Description
+                    }
+                    (Description, _, name)
+                        if is_ns(&resolved, DC_NS) && PROPERTIES.contains(&name) =>
+                    {
+                        item = Some((true, String::new()));
+                        Field
+                    }
+                    (Field, true, "Alt" | "Seq" | "Bag") => {
+                        item = None;
+                        Container
+                    }
+                    (Container, true, "li") => {
+                        item = Some((is_default(&e), String::new()));
+                        Item
+                    }
+                    (Item | Field, ..) => {
+                        item = None;
+                        Ignore
+                    }
+                    _ => Ignore,
+                };
+                stack.push(scope);
             }
-            Event::Start(e) if rdf && e.local_name().as_ref() == "li" => {
-                item = Some((is_default(&e), String::new()));
-            }
-            Event::Start(_) => item = None,
             Event::Text(text) => {
                 if let Some((_, value)) = &mut item {
                     value.push_str(&text.into_inner());
@@ -93,23 +125,15 @@ pub fn descriptive(doc: &str) -> Descriptive {
                 }
             }
             Event::End(e) => {
-                let local = e.local_name();
-                if rdf && local.as_ref() == "li" {
-                    if let (Some(done), Some((_, values))) = (item.take(), &mut open)
-                        && !done.1.trim().is_empty()
-                    {
-                        values.push(done);
-                    }
-                } else if dc
-                    && open.as_ref().is_some_and(|(p, _)| p == local.as_ref())
-                    && let Some((property, mut values)) = open.take()
+                let scope = stack.pop();
+                if matches!(scope, Some(Field | Item))
+                    && let Some(done) = item.take()
+                    && !done.1.trim().is_empty()
                 {
-                    if let Some(done) = item.take()
-                        && !done.1.trim().is_empty()
-                    {
-                        values.push(done);
-                    }
-                    out.set(&property, values);
+                    values.push(done);
+                }
+                if matches!(scope, Some(Field)) {
+                    out.set(e.local_name().as_ref(), std::mem::take(&mut values));
                 }
             }
             _ => {}

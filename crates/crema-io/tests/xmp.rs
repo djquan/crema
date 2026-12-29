@@ -3635,3 +3635,62 @@ fn a_noop_cannot_report_an_old_rating_if_another_editor_just_saved() {
     assert!(matches!(result[0], Err(XmpError::Outdated(_))));
     assert_eq!(fs::read_to_string(asset.sidecar_path()).unwrap(), after);
 }
+
+#[test]
+fn a_nested_packet_never_supplies_or_receives_the_photos_rating() {
+    let dir = TempDir::new("nested-rating");
+    let path = dir.path().join("photo.jpg");
+    image::RgbImage::new(12, 8).save(&path).unwrap();
+    let original = fs::read(&path).unwrap();
+    let asset = single(path.clone());
+    let embedded = r#"<history:reference><r:RDF><r:Description x:Rating="5"><dc:subject><r:Bag><r:li>Private</r:li></r:Bag></dc:subject></r:Description></r:RDF></history:reference>"#;
+    let packet = format!(
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+        <r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:dc="http://purl.org/dc/elements/1.1/">
+          <r:Description xmlns:x="http://ns.adobe.com/xap/1.0/" xmlns:history="urn:history">
+            {embedded}
+          </r:Description>
+        </r:RDF>
+    </x:xmpmeta>"#
+    );
+    let sidecar = asset.sidecar_path();
+    fs::write(&sidecar, packet).unwrap();
+    let before = xmp::read(&asset).unwrap();
+    assert_eq!(before.rating, Rating::UNRATED);
+    assert!(before.keywords.is_empty());
+    xmp::write(
+        &asset,
+        &SidecarChange {
+            rating: Some(rating(3)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let saved = fs::read_to_string(&sidecar).unwrap();
+    assert!(saved.contains(embedded), "{saved}");
+    assert_eq!(xmp::read(&asset).unwrap().rating, rating(3));
+    assert_eq!(fs::read(path).unwrap(), original);
+}
+
+#[test]
+fn exports_take_only_the_photos_own_description_and_direct_list_items() {
+    let doc = r#"<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+        xmlns:d="http://purl.org/dc/elements/1.1/" xmlns:job="urn:history">
+      <r:Description>
+        <job:source><r:Description d:title="Private title" d:rights="Reference only">
+          <d:description>Private notes</d:description>
+          <d:creator><r:Seq><r:li>Reference artist</r:li></r:Seq></d:creator>
+        </r:Description></job:source>
+        <job:history><r:RDF><r:Description d:description="Private history"/></r:RDF></job:history>
+        <d:title><r:Alt><r:li xml:lang="x-default">Photo title</r:li></r:Alt></d:title>
+        <d:creator><r:Seq><r:li>Photographer</r:li>
+          <r:li><r:Description><job:work><r:Seq><r:li>Private</r:li></r:Seq></job:work></r:Description></r:li>
+        </r:Seq></d:creator>
+      </r:Description>
+    </r:RDF>"#;
+    let fields = xmp::descriptive(doc);
+    assert_eq!(fields.title.as_deref(), Some("Photo title"));
+    assert_eq!(fields.creators, ["Photographer"]);
+    assert_eq!(fields.description, None);
+    assert_eq!(fields.rights, None);
+}

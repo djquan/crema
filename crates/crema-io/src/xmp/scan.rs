@@ -208,6 +208,7 @@ pub(super) struct Scan {
 }
 
 enum Role {
+    Outside,
     Other,
     Rdf,
     TopDescription,
@@ -277,7 +278,9 @@ pub(super) fn scan(doc: &str) -> Result<Scan, XmpError> {
                 let parent_role = stack.last().map(|f| &f.role);
                 let (namespace, local) = resolve_element(&bindings, tag.name)?;
                 let role = match (parent_role, namespace, local) {
-                    (_, Some(RDF_NS), "RDF") => Role::Rdf,
+                    // An editing history may contain an entire second packet.
+                    (None | Some(Role::Outside), Some(RDF_NS), "RDF") => Role::Rdf,
+                    (None | Some(Role::Outside), _, _) => Role::Outside,
                     (Some(Role::Rdf), Some(RDF_NS), "Description") => {
                         record_description(&mut scan, &tag, &bindings, doc, start..end, is_empty)?;
                         Role::TopDescription

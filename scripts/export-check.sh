@@ -124,6 +124,23 @@ exiftool -q -GPSLatitude=48.2 -GPSLatitudeRef=N -GPSLongitude=7.5 -GPSLongitudeR
     -GPSAltitude=135 -EXIF:DateTimeOriginal="2026:01:01 00:05:07" -EXIF:OffsetTimeOriginal=+09:00 \
     -o "$located" "$out/DSC00294-kept.jpg"
 start=$(shasum -a 256 "$located")
+# The reference photo's private fields must stay in the sidecar, even when we keep metadata.
+cat >"$located.xmp" <<'XML'
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+        xmlns:d="http://purl.org/dc/elements/1.1/" xmlns:h="urn:history"
+        xmlns:p="http://ns.adobe.com/xap/1.0/">
+  <r:Description r:about="">
+   <h:reference><r:RDF><r:Description p:Rating="1" d:title="Private" d:rights="Reference only">
+    <d:description>Private notes</d:description>
+    <d:creator><r:Seq><r:li>Reference artist</r:li></r:Seq></d:creator>
+   </r:Description></r:RDF></h:reference>
+   <d:title><r:Alt><r:li xml:lang="x-default">Photo title</r:li></r:Alt></d:title>
+   <d:creator><r:Seq><r:li>Photographer</r:li></r:Seq></d:creator>
+  </r:Description>
+ </r:RDF>
+</x:xmpmeta>
+XML
 XAUTHORITY="${XAUTHORITY:-${HOME:-}/.Xauthority}" HOME="$work" \
     CREMA_CONFIG_DIR="$work/privacy" CREMA_CACHE_DIR="$work/cache" CREMA_DATA_DIR="$work/data" CREMA_WINDOW=1280x860 \
     CREMA_SCREENSHOT="shots/omit-gps-finished.png" CREMA_SCRIPT="
@@ -145,6 +162,11 @@ for ext in jpg png tif; do
     [ "$(exiftool -s3 -a -GPS:all '-XMP:GPS*' -XMP-xmp:Rating "$file")" = 5 ] ||
         fail "Omit GPS left coordinates or lost the rating in $ext"
 done
+for file in "$control" "$out"/unlocated.{jpg,png,tif}; do
+    fields=$(exiftool -a -s3 -XMP-dc:Title -XMP-dc:Creator -XMP-dc:Description -XMP-dc:Rights "$file" | tr '\n' '|')
+    [ "$fields" = "Photo title|Photographer|" ] || fail "unexpected credits in $file: $fields"
+done
+grep -q 'p:Rating="1" d:title="Private"' "$located.xmp" || fail "the reference rating changed"
 [ "$(shasum -a 256 "$located")" = "$start" ] || fail "the source JPEG changed"
 
 echo "export-check: OK"
