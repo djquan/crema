@@ -708,6 +708,7 @@ pub struct Script {
 }
 
 /// A drag on the stage in progress, and what the screen showed meanwhile.
+#[derive(Default)]
 struct StageDragLog {
     /// Where the pointer is on each move, in logical pixels; the first is the press.
     path: Vec<(f32, f32)>,
@@ -717,14 +718,25 @@ struct StageDragLog {
     ticks: Vec<Instant>,
     seen: Vec<(u64, Duration)>,
     /// Renders shown from the first move through release, excluding the final redraw.
-    rendering: Vec<Duration>,
+    rendering: RenderStats,
+}
+
+#[derive(Default)]
+struct RenderStats {
+    shown: [usize; 2],
+    total: Duration,
+    longest: Duration,
 }
 
 impl StageDragLog {
     fn record(&mut self, frames: Vec<(u64, Duration)>) {
         if !self.ticks.is_empty() && self.released.is_none() {
-            for (frame, _) in frames.iter().zip(&self.seen).filter(|(a, b)| a.0 != b.0) {
-                self.rendering.push(frame.1);
+            for (pane, (frame, seen)) in frames.iter().zip(&self.seen).enumerate() {
+                if frame.0 != seen.0 {
+                    self.rendering.shown[pane] += 1;
+                    self.rendering.total += frame.1;
+                    self.rendering.longest = self.rendering.longest.max(frame.1);
+                }
             }
         }
         self.seen = frames;
@@ -1068,11 +1080,8 @@ impl Script {
         };
         let log = self.stage_drag.get_or_insert_with(|| StageDragLog {
             path: crop_path(&mapping, session.rect(), grip, frames),
-            sent: 0,
-            released: None,
-            ticks: Vec::new(),
             seen: on_screen(app),
-            rendering: Vec::new(),
+            ..Default::default()
         });
         let (ops, done) = stage_drag(
             log,
@@ -1122,11 +1131,8 @@ impl Script {
                     )
                 })
                 .collect(),
-            sent: 0,
-            released: None,
-            ticks: Vec::new(),
             seen: on_screen(app),
-            rendering: Vec::new(),
+            ..Default::default()
         });
         let (ops, done) = stage_drag(log, app, now, Message::Pointer, word);
         if done {
@@ -1148,11 +1154,8 @@ impl Script {
                     (w / 2.0 + by.0 * t, h / 2.0 + by.1 * t)
                 })
                 .collect(),
-            sent: 0,
-            released: None,
-            ticks: Vec::new(),
             seen: on_screen(app),
-            rendering: Vec::new(),
+            ..Default::default()
         });
         let message = move |pointer| Message::PanePointer(pane, pointer);
         let (ops, done) = stage_drag(log, app, now, message, &format!("pan {pane:?}"));
@@ -1289,7 +1292,13 @@ fn stage_report(log: &StageDragLog, name: &str) -> String {
             .copied()
             .unwrap_or(f64::NAN)
     };
-    let renders = log.rendering.len();
+    let renders = log.rendering.shown.iter().sum::<usize>();
+    // The faster pane must not hide a stalled one.
+    let slowest = log.rendering.shown[..log.seen.len()]
+        .iter()
+        .min()
+        .copied()
+        .unwrap_or(0);
     let moves = log.path.len() - 1;
     format!(
         "{name}: {moves} move{} over {span:.0} ms ({fps:.1} fps), frame interval ms p50 {:.1} \
@@ -1300,13 +1309,9 @@ fn stage_report(log: &StageDragLog, name: &str) -> String {
         at(0.95),
         at(1.0),
         plural_suffix(renders),
-        frames_per_second(renders, span) / log.seen.len().max(1) as f64,
-        if log.rendering.is_empty() {
-            0.0
-        } else {
-            log.rendering.iter().map(|d| ms(*d)).sum::<f64>() / log.rendering.len() as f64
-        },
-        log.rendering.iter().map(|d| ms(*d)).fold(0.0, f64::max),
+        frames_per_second(slowest, span),
+        ms(log.rendering.total) / renders.max(1) as f64,
+        ms(log.rendering.longest),
     )
 }
 
@@ -2234,11 +2239,8 @@ mod tests {
         let ms = Duration::from_millis;
         let mut log = StageDragLog {
             path: vec![(0.0, 0.0), (1.0, 1.0)],
-            sent: 0,
-            released: None,
-            ticks: Vec::new(),
             seen: vec![(1, ms(9)), (1, ms(9))],
-            rendering: Vec::new(),
+            ..Default::default()
         };
         log.record(vec![(2, ms(8)), (2, ms(8))]);
         log.ticks.push(now);
@@ -2249,8 +2251,15 @@ mod tests {
         let report = stage_report(&log, "pan");
         assert!(report.contains("1 move over 10 ms"), "{report}");
         assert!(report.contains("1 render shown"), "{report}");
-        assert!(report.contains("50.0 fps a side"), "{report}");
+        assert!(report.contains("(0.0 fps a side)"), "{report}");
         assert!(report.contains("render ms mean 2.0 max 2.0"), "{report}");
+        log.released = None;
+        log.record(vec![(4, ms(6)), (5, ms(4))]);
+        log.ticks.push(now + ms(20));
+        let report = stage_report(&log, "pan");
+        assert!(report.contains("3 renders shown"), "{report}");
+        assert!(report.contains("(50.0 fps a side)"), "{report}");
+        assert!(report.contains("render ms mean 4.0 max 6.0"), "{report}");
         assert_eq!(frames_per_second(1, 0.0), 0.0);
     }
 

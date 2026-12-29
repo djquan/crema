@@ -27,6 +27,20 @@ original=$(shasum -a 256 "$photos/DSC00294.ARW")
 
 fail() { echo "viewer-check: FAIL: $*" >&2; exit 1; }
 
+require_rate() {
+    [[ $1 =~ ^[0-9]+([.][0-9]+)?$ ]] || fail "missing frame rate: $3"
+    LC_ALL=C awk -v rate="$1" -v limit="$2" 'BEGIN { exit !(rate >= limit) }' ||
+        fail "under $2 fps: $3"
+}
+
+require_change() {
+    if cmp -s "$1" "$2"; then
+        fail "$3"
+    elif [[ $? != 1 ]]; then
+        fail "could not compare $1 and $2"
+    fi
+}
+
 CREMA_CONFIG_DIR="$work/config" CREMA_CACHE_DIR="$work/cache" CREMA_DATA_DIR="$work/data" CREMA_WINDOW=1280x860 \
     CREMA_SCREENSHOT="shots/viewer-check.png" CREMA_SCRIPT="
         wait-scan key:Home wait-thumbs thumb:shots/viewer-check-thumb-before.png
@@ -45,17 +59,17 @@ drags=$(grep -c '^crema: drag ' "$work/log" || true)
 [ "$drags" -eq 4 ] || fail "expected 4 drag reports, got $drags"
 grep -E '^crema: drag ' "$work/log" | while read -r line; do
     fps=$(echo "$line" | sed -E 's/.*\(([0-9.]+) fps\).*/\1/')
-    awk -v f="$fps" 'BEGIN { exit !(f >= 30) }' || fail "under 30 fps: $line"
+    require_rate "$fps" 30 "$line"
 done
 echo "drags: every one held 30 fps or more"
 
-mean() { grep -F "thumb $1:" "$work/log" | sed -E 's/.*mean ([0-9.]+).*/\1/'; }
+mean() { grep -F "thumb $1:" "$work/log" | sed -nE 's/.*mean ([0-9]+([.][0-9]+)?).*/\1/p'; }
 before=$(mean "shots/viewer-check-thumb-before.png") edited=$(mean "edited.png")
 brighter=$(mean "shots/viewer-check-thumb-after.png")
 [ -n "$before" ] && [ -n "$edited" ] && [ -n "$brighter" ] || fail "no thumbnail readings"
-cmp -s "shots/viewer-check-thumb-before.png" "edited.png" && fail "editing did not change the thumbnail"
-cmp -s "edited.png" "shots/viewer-check-thumb-after.png" && fail "+1.5 EV did not change the thumbnail"
-awk -v a="$brighter" -v b="$edited" 'BEGIN { exit !(a > b + 10) }' ||
+require_change shots/viewer-check-thumb-before.png edited.png "editing did not change the thumbnail"
+require_change edited.png shots/viewer-check-thumb-after.png "+1.5 EV did not change the thumbnail"
+LC_ALL=C awk -v a="$brighter" -v b="$edited" 'BEGIN { exit !(a > b + 10) }' ||
     fail "the +1.5 EV thumbnail is not brighter: mean $edited -> $brighter"
 echo "thumbnail: mean $before unedited, $edited edited at 0 EV, $brighter at +1.5 EV"
 
@@ -63,6 +77,7 @@ pair="$work/pair"
 mkdir -p "$pair"
 cp "$raw/DSC00294.ARW" "$pair/DSC00294.ARW"
 cp "$raw/DSC00294.ARW" "$pair/DSC00295.ARW"
+originals=$(shasum -a 256 "$pair/DSC00294.ARW" "$pair/DSC00295.ARW")
 CREMA_CONFIG_DIR="$work/config" CREMA_CACHE_DIR="$work/cache" CREMA_DATA_DIR="$work/data" CREMA_WINDOW=1280x860 \
     CREMA_SCREENSHOT="shots/viewer-check-compare.png" CREMA_SCRIPT="
         wait-scan key:Home wait-thumbs open wait-render key:c wait-render
@@ -70,24 +85,28 @@ CREMA_CONFIG_DIR="$work/config" CREMA_CACHE_DIR="$work/cache" CREMA_DATA_DIR="$w
         crop-drag:tl=400:300/120 crop-drag:rotate=5/120 wait-render
         shot:shots/viewer-check-crop.png key:Enter wait-render key:Escape
         key:Home key:shift+Right key:k wait-render zoom:100 toggle:sync wait-render
-        pan:right=-400:-250/120 pan:left=300:200/120" \
+        shot:start.png pan:right=-400:-250/120 shot:panned.png pan:left=300:200/120" \
     "$app" "$pair" 2>&1 | tee "$work/log2"
 
 moves=$(grep -cE '^crema: (crop-drag|pan) ' "$work/log2" || true)
 [ "$moves" -eq 6 ] || fail "expected 6 crop and pan reports, got $moves"
 grep -E '^crema: (crop-drag|pan) ' "$work/log2" | while read -r line; do
     ui=$(echo "$line" | sed -E 's/.*ms \(([0-9.]+) fps\), frame.*/\1/')
-    awk -v f="$ui" 'BEGIN { exit !(f >= 60) }' || fail "under 60 fps on screen: $line"
+    require_rate "$ui" 60 "$line"
     case "$line" in
     *Turn*|*pan*)
         shown=$(echo "$line" | sed -E 's/.*while moving \(([0-9.]+) fps a side\).*/\1/')
         # 118 of the 120 moves can land: a 60 Hz display reads 59.0 here at its best.
-        awk -v f="$shown" 'BEGIN { exit !(f >= 59) }' || fail "under 59 renders a second: $line"
+        require_rate "$shown" 59 "$line"
         ;;
     esac
 done
+require_change start.png panned.png "panning right did not change the view"
+require_change panned.png shots/viewer-check-compare.png "panning left did not change the view"
 echo "crop and compare: every drag held 60 fps"
 
 grep -q 'crema:Edits' "$photos/DSC00294.xmp" || fail "the edit was not saved to the sidecar"
 [ "$(shasum -a 256 "$photos/DSC00294.ARW")" = "$original" ] || fail "the ARW changed"
+[ "$(shasum -a 256 "$pair/DSC00294.ARW" "$pair/DSC00295.ARW")" = "$originals" ] ||
+    fail "a compare ARW changed"
 echo "viewer-check: OK"
