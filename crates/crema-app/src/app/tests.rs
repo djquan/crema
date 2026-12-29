@@ -400,7 +400,7 @@ impl Harness {
                     by: RootCheck::Timer,
                 } => self.root_timers.push((generation, folders)),
                 Effect::ExpireNotice { serial, after } => self.notice_timers.push((serial, after)),
-                Effect::PickFolder => {}
+                Effect::PickFolder | Effect::PickExportFolder(_) => {}
                 Effect::ProbeFolder(path) => match disk::canonical_folder(&path) {
                     Ok(path) => self.send(Message::FolderProbed {
                         is_folder: true,

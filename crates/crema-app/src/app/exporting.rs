@@ -1,7 +1,7 @@
 //! The export sheet half of `App::update`.
 
 use super::{App, Dialog, Effect, Message, Quit};
-use crate::export::{self, ExportSheet, Phase, Progress};
+use crate::export::{self, Destination, ExportSheet, FormEdit, Phase, Progress};
 use crema_library::AfterExport;
 
 impl App {
@@ -38,6 +38,10 @@ impl App {
     pub(super) fn confirm_export(&mut self, mut sheet: Box<ExportSheet>) -> Vec<Effect> {
         match sheet.phase {
             Phase::Editing => {
+                if sheet.destination != Destination::Ready {
+                    self.dialog = Some(Dialog::Export(sheet));
+                    return Vec::new();
+                }
                 let Ok(defaults) = sheet.form.validate() else {
                     self.dialog = Some(Dialog::Export(sheet));
                     return Vec::new();
@@ -73,8 +77,8 @@ impl App {
                     }
                     reason.is_none()
                 });
-                self.next_batch += 1;
-                let batch = self.next_batch;
+                self.next_export_ticket += 1;
+                let batch = self.next_export_ticket;
                 self.exporting.insert(batch);
                 sheet.phase = Phase::Running {
                     progress: Progress {
@@ -180,12 +184,43 @@ impl App {
     }
 
     fn update_sheet(&mut self, message: Message) -> Vec<Effect> {
+        let ticket = self.next_export_ticket.wrapping_add(1);
         let Some(sheet) = self.export_sheet_mut() else {
             return Vec::new();
         };
         match message {
+            Message::PickExportFolder
+                if sheet.phase == Phase::Editing
+                    && !matches!(sheet.destination, Destination::Picking(_)) =>
+            {
+                sheet.destination = Destination::Picking(ticket);
+                self.next_export_ticket = ticket;
+                vec![Effect::PickExportFolder(ticket)]
+            }
+            Message::ExportFolderPicked { ticket, result }
+                if sheet.destination == Destination::Picking(ticket) =>
+            {
+                sheet.destination = match result {
+                    Ok(Some(path)) => match path.into_os_string().into_string() {
+                        Ok(path) => {
+                            sheet.form.folder = path;
+                            Destination::Ready
+                        }
+                        Err(_) => Destination::Failed(
+                            "Choose a folder with a UTF-8 path or type a different destination."
+                                .into(),
+                        ),
+                    },
+                    Ok(None) => Destination::Ready,
+                    Err(reason) => Destination::Failed(reason),
+                };
+                Vec::new()
+            }
             Message::ExportForm(edit) => {
                 if sheet.phase == Phase::Editing {
+                    if matches!(edit, FormEdit::Folder(_)) {
+                        sheet.destination = Destination::Ready;
+                    }
                     sheet.form.edit(edit);
                 }
                 Vec::new()
@@ -228,6 +263,7 @@ impl App {
                 };
                 effects
             }
+            Message::PickExportFolder | Message::ExportFolderPicked { .. } => Vec::new(),
             other => unreachable!("App::update routes {other:?} elsewhere"),
         }
     }

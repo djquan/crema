@@ -275,6 +275,11 @@ pub enum Message {
     PanePointer(Pane, Pointer),
     Before(bool),
     ExportForm(FormEdit),
+    PickExportFolder,
+    ExportFolderPicked {
+        ticket: u64,
+        result: Result<Option<PathBuf>, String>,
+    },
     /// The preset the Export sheet puts over the edits, by name.
     ExportPreset(Option<String>),
     /// One file of an export batch finished.
@@ -435,6 +440,7 @@ pub enum Effect {
         settings: ExportSettings,
     },
     CancelExport(u64),
+    PickExportFolder(u64),
     /// Show these files in the file manager.
     Reveal(Vec<PathBuf>),
     Recognize(Order),

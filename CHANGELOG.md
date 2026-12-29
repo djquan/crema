@@ -13,8 +13,9 @@ Crema opens folders directly on Linux and macOS. It keeps edits in XMP sidecars 
 - Review bursts and compare two photos. Crema suggests a sharp frame and waits for you to accept it.
 - Optionally download models for local people and pet recognition.
 
-### Export privacy
+### Export
 
+- Choose the destination in a native folder window and check the first output path before starting.
 - Omit GPS tags from JPEG, PNG, and TIFF copies while retaining ratings, keywords, and camera details. Crema remembers this choice for the next export.
 
 ### Edit

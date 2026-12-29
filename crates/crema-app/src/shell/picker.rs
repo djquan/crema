@@ -2,24 +2,22 @@
 
 use std::path::PathBuf;
 
-const TITLE: &str = "Add a photo folder";
-
 #[cfg(any(not(unix), target_os = "macos"))]
-pub(super) async fn pick_folder() -> Result<Option<PathBuf>, String> {
+pub(super) async fn pick_folder(title: &'static str) -> Result<Option<PathBuf>, String> {
     Ok(rfd::AsyncFileDialog::new()
-        .set_title(TITLE)
+        .set_title(title)
         .pick_folder()
         .await
         .map(|folder| folder.path().to_path_buf()))
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-pub(super) async fn pick_folder() -> Result<Option<PathBuf>, String> {
+pub(super) async fn pick_folder(title: &'static str) -> Result<Option<PathBuf>, String> {
     use ashpd::desktop::file_chooser::SelectedFiles;
     use ashpd::{Error, PortalError};
 
     let selection = SelectedFiles::open_file()
-        .title(TITLE)
+        .title(title)
         .directory(true)
         .multiple(false)
         .send()
@@ -38,7 +36,7 @@ pub(super) async fn pick_folder() -> Result<Option<PathBuf>, String> {
             | Error::Portal(PortalError::Cancelled(_) | PortalError::WindowDestroyed(_)),
         ) => Ok(None),
         Err(Error::PortalNotFound(_) | Error::Zbus(_) | Error::IO(_)) => {
-            super::background("opening the folder window", unix::zenity).await?
+            super::background("opening the folder window", move || unix::zenity(title)).await?
         }
         Err(error) => Err(format!("Could not choose a folder: {error}")),
     }
@@ -85,9 +83,9 @@ mod unix {
         Some(OsString::from_vec(bytes).into())
     }
 
-    pub(super) fn zenity() -> Result<Option<PathBuf>, String> {
+    pub(super) fn zenity(title: &str) -> Result<Option<PathBuf>, String> {
         let output = Command::new("zenity")
-            .args(["--file-selection", "--directory", "--title", super::TITLE])
+            .args(["--file-selection", "--directory", "--title", title])
             .output()
             .map_err(|error| format!(
                 "Cannot open the folder window. Install xdg-desktop-portal or zenity, or start Crema with the folder's path. ({error})"

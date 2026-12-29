@@ -215,6 +215,7 @@ pub(super) fn background(message: &Message) -> bool {
         | Message::SettingsSaved(..)
         | Message::ExitFailed(..)
         | Message::FolderPicked(..)
+        | Message::ExportFolderPicked { .. }
         | Message::ScanFinished { .. }
         | Message::Thumb { .. }
         | Message::Written(..)
@@ -261,6 +262,7 @@ pub(super) fn background(message: &Message) -> bool {
         | Message::RemoveFromAlbum
         | Message::UndoAlbumChange
         | Message::PickFolder
+        | Message::PickExportFolder
         | Message::OpenFolderSettings(..)
         | Message::FolderSettingsSubfolders(..)
         | Message::RemoveFolderSetting

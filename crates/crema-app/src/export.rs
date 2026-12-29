@@ -117,7 +117,7 @@ impl ExportForm {
             .folder
             .clone()
             .or_else(default_export_folder)
-            .map(|p| p.display().to_string())
+            .and_then(|p| p.into_os_string().into_string().ok())
             .unwrap_or_default();
         ExportForm {
             kind: defaults.format,
@@ -163,7 +163,11 @@ impl ExportForm {
 
     /// The defaults this form describes, or the first thing wrong with it.
     pub fn validate(&self) -> Result<ExportDefaults, FormError> {
-        let folder = match crate::app::folder_path(self.folder.trim()) {
+        // A space at the end of a chosen directory name belongs to the path.
+        if self.folder.trim().is_empty() {
+            return Err(FormError::NoFolder);
+        }
+        let folder = match crate::app::folder_path(&self.folder) {
             None => return Err(FormError::NoFolder),
             Some(path) if path.is_relative() => return Err(FormError::RelativeFolder),
             Some(path) => path,
@@ -243,7 +247,15 @@ pub enum Phase {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum Destination {
+    Ready,
+    Picking(u64),
+    Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct ExportSheet {
+    pub destination: Destination,
     /// What the sheet exports: the selection when it opened, in grid order.
     pub ids: Vec<AssetId>,
     pub form: ExportForm,
@@ -256,6 +268,7 @@ pub struct ExportSheet {
 impl ExportSheet {
     pub fn new(ids: Vec<AssetId>, defaults: &ExportDefaults) -> ExportSheet {
         ExportSheet {
+            destination: Destination::Ready,
             ids,
             form: ExportForm::new(defaults),
             preset: None,

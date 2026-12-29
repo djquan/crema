@@ -324,7 +324,7 @@ pub struct App {
     pub(crate) keyword_clipboard: Option<BTreeSet<KeywordPath>>,
     /// What the keyword Add field holds.
     keyword_entry: String,
-    next_batch: u64,
+    next_export_ticket: u64,
     /// Batches started and not yet done, whose encoders hold temp files until they stop.
     exporting: BTreeSet<u64>,
     pub(crate) recognition: Recognizing,
@@ -406,7 +406,7 @@ impl App {
             histories: viewing::Histories::default(),
             keyword_clipboard: None,
             keyword_entry: String::new(),
-            next_batch: 0,
+            next_export_ticket: 0,
             exporting: BTreeSet::new(),
             recognition: Recognizing::default(),
             culling: Culling::default(),
@@ -940,6 +940,8 @@ impl App {
                 effects
             }
             message @ (Message::ExportForm(_)
+            | Message::PickExportFolder
+            | Message::ExportFolderPicked { .. }
             | Message::ExportPreset(_)
             | Message::Exported { .. }
             | Message::ExportDone { .. }) => self.update_export(message),

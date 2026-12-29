@@ -860,3 +860,99 @@ fn omitting_gps_keeps_the_rating_and_is_remembered_for_the_next_export() {
     h.key("cmd+e");
     assert_eq!(sheet(&h).form.metadata, MetadataPolicy::WithoutGps);
 }
+
+fn choose_folder(h: &mut Harness) -> u64 {
+    let effects = h.app.update(Message::PickExportFolder);
+    let [Effect::PickExportFolder(ticket)] = effects.as_slice() else {
+        panic!("Expected one folder window");
+    };
+    *ticket
+}
+
+#[test]
+fn a_chosen_export_folder_keeps_its_exact_name_and_stays_out_of_the_library() {
+    let mut h = Harness::generated(&["photo.jpg"]);
+    let temp = TempDir::new("destination");
+    let other = temp.path().join("Photos");
+    let out = temp.path().join("Photos ");
+    fs::create_dir(&other).unwrap();
+    fs::create_dir(&out).unwrap();
+    open_over(&mut h, &[0], &other);
+    let roots = h.app.config.roots.clone();
+    let ticket = choose_folder(&mut h);
+    assert!(h.app.update(Message::PickExportFolder).is_empty());
+    h.key("Enter");
+    assert!(h.exports.is_empty());
+    h.send(Message::ExportFolderPicked {
+        ticket,
+        result: Ok(Some(out.clone())),
+    });
+    assert_eq!(sheet(&h).form.validate().unwrap().folder, Some(out.clone()));
+    h.key("Enter");
+    h.run_exports();
+    assert_eq!(names_in(&out).len(), 1);
+    assert!(names_in(&other).is_empty());
+    assert_eq!(h.app.config.roots, roots);
+    assert_eq!(h.app.config.export.folder, Some(out));
+    assert_eq!(h.names(), ["photo.jpg"]);
+}
+
+#[test]
+fn cancelling_or_answering_a_closed_folder_window_cannot_redirect_an_export() {
+    let mut h = Harness::generated(&["a.jpg"]);
+    let old = TempDir::new("old");
+    let out = TempDir::new("new");
+    open_over(&mut h, &[0], old.path());
+    let closed = choose_folder(&mut h);
+    h.key("Escape");
+    open_over(&mut h, &[0], out.path());
+    let current = choose_folder(&mut h);
+    h.send(Message::ExportFolderPicked {
+        ticket: closed,
+        result: Ok(Some(old.path().to_owned())),
+    });
+    assert_eq!(sheet(&h).form.folder, out.path().display().to_string());
+    h.send(Message::ExportFolderPicked {
+        ticket: current,
+        result: Ok(None),
+    });
+    assert_eq!(sheet(&h).form.folder, out.path().display().to_string());
+    let ticket = choose_folder(&mut h);
+    edit(&mut h, FormEdit::Folder(out.path().display().to_string()));
+    h.send(Message::ExportFolderPicked {
+        ticket,
+        result: Ok(Some(old.path().to_owned())),
+    });
+    h.key("Enter");
+    h.run_exports();
+    assert!(names_in(old.path()).is_empty());
+    assert_eq!(names_in(out.path()).len(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_folder_name_that_cannot_be_shown_never_sends_files_to_a_similar_name() {
+    use std::os::unix::ffi::OsStringExt;
+    let mut h = Harness::generated(&["a.jpg"]);
+    let temp = TempDir::new("folder-encoding");
+    let path = temp.path().join(std::ffi::OsString::from_vec(vec![0xff]));
+    let lossy = PathBuf::from(path.to_string_lossy().into_owned());
+    fs::create_dir(&path).unwrap();
+    fs::create_dir(&lossy).unwrap();
+    open_over(&mut h, &[0], &lossy);
+    let ticket = choose_folder(&mut h);
+    h.send(Message::ExportFolderPicked {
+        ticket,
+        result: Ok(Some(path)),
+    });
+    h.key("Enter");
+    assert!(h.exports.is_empty());
+    assert!(names_in(&lossy).is_empty());
+    assert!(matches!(
+        sheet(&h).destination,
+        crate::export::Destination::Failed(_)
+    ));
+    edit(&mut h, FormEdit::Folder(temp.path().display().to_string()));
+    h.key("Enter");
+    assert_eq!(h.exports.len(), 1);
+}

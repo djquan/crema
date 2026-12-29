@@ -70,7 +70,7 @@ Select two photos and press `K`. Press `Tab` to switch focus and `S` to toggle s
 
 Press `Esc` to return to the grid. Select a photo and press `Enter` to edit it. Try **Auto**, press `C` to crop, or use `M` to adjust part of the photo. Hold `\` to see the original. Use **White Balance**, **Tone**, **Enhance**, **Detail**, **Levels**, **Curves**, **HSL**, **Black & White**, **Split Toning**, and **Vignette** to refine the result. The [editing guide](docs/editing.md) covers noise reduction, spots, masks, presets, and copying edits.
 
-Choose **Export…** to write JPEG, PNG, or 16-bit TIFF in sRGB. You can resize the result, add a border, set copyright and DPI, choose which metadata to keep, and apply a preset to the export alone.
+Choose **Export…** to write JPEG, PNG, or 16-bit TIFF in sRGB. Use **Choose…** beside **Folder** or type a destination. Check the full path under **First file** before exporting. You can resize the result, add a border, set copyright and DPI, choose which metadata to keep, and apply a preset to the export alone.
 
 Choose **Omit GPS** in the export sheet to remove GPS tags while keeping the camera, date, ratings, keywords, and descriptions. Text and filenames can still reveal a location. Choose **Strip All** to leave out source metadata. Crema still writes the DPI and any copyright you enter.
 

@@ -10,7 +10,9 @@ use iced::widget::{
 use iced::{Alignment, Element, Fill};
 
 use crate::app::{App, Message, Quit};
-use crate::export::{self, BorderColor, ExportSheet, FormEdit, Phase, PresetChoice, Progress};
+use crate::export::{
+    self, BorderColor, Destination, ExportSheet, FormEdit, Phase, PresetChoice, Progress,
+};
 use crate::keymap::{self, Action, HelpSection};
 use crate::style;
 
@@ -203,7 +205,10 @@ impl App {
             .as_ref()
             .ok()
             .zip(first)
-            .map(|(defaults, (asset, meta))| export::preview_name(asset, meta, count, defaults));
+            .and_then(|(defaults, (asset, meta))| {
+                let name = export::preview_name(asset, meta, count, defaults);
+                Some(defaults.folder.as_ref()?.join(name).display().to_string())
+            });
         let name = column![
             text_input("{name}", &form.pattern)
                 .on_input(|t| edit(FormEdit::Pattern(t)))
@@ -214,12 +219,21 @@ impl App {
             muted("{name}  {n}  {date}  {rating}"),
         ]
         .spacing(4);
-        let status: Element<'a, Message> = match &valid {
-            Err(e) => text(e.to_string()).size(12).color(style::REJECT).into(),
-            Ok(_) => muted(&preview.map_or_else(String::new, |p| format!("First file: {p}"))),
+        let status: Element<'a, Message> = match (&sheet.destination, &valid) {
+            (Destination::Picking(_), _) => muted("Choosing a destination…"),
+            (Destination::Failed(reason), _) => text(reason)
+                .size(12)
+                .wrapping(Wrapping::WordOrGlyph)
+                .color(style::REJECT)
+                .into(),
+            (_, Err(e)) => text(e.to_string()).size(12).color(style::REJECT).into(),
+            (_, Ok(_)) => muted(&preview.map_or_else(String::new, |p| format!("First file: {p}"))),
         };
         let start = button(text(format!("Export {count} {noun}")).size(13))
-            .on_press_maybe(valid.is_ok().then_some(Message::Action(Action::Confirm)))
+            .on_press_maybe(
+                (valid.is_ok() && sheet.destination == Destination::Ready)
+                    .then_some(Message::Action(Action::Confirm)),
+            )
             .padding([5, 14])
             .style(style::primary);
         let names = self.config.presets.iter().map(|p| Some(p.name.clone()));
@@ -250,13 +264,24 @@ impl App {
             field("Copyright", copyright.into()),
             field(
                 "Folder",
-                text_input("~/Pictures/Exports", &form.folder)
-                    .on_input(|t| edit(FormEdit::Folder(t)))
-                    .on_submit(Message::Action(Action::Confirm))
-                    .size(12)
-                    .padding([4, 6])
-                    .style(style::search)
-                    .into(),
+                row![
+                    text_input("~/Pictures/Exports", &form.folder)
+                        .on_input(|t| edit(FormEdit::Folder(t)))
+                        .on_submit(Message::Action(Action::Confirm))
+                        .size(12)
+                        .padding([4, 6])
+                        .style(style::search),
+                    button(text("Choose…").size(12))
+                        .on_press_maybe(
+                            (!matches!(sheet.destination, Destination::Picking(_)))
+                                .then_some(Message::PickExportFolder)
+                        )
+                        .padding([4, 8])
+                        .style(style::secondary),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .into(),
             ),
             field("File name", name.into()),
             field("After export", after),
@@ -525,5 +550,9 @@ fn segments<'a, T: Copy + PartialEq + 'a>(
 }
 
 fn muted<'a>(label: &str) -> Element<'a, Message> {
-    text(label.to_owned()).size(11).color(style::MUTED).into()
+    text(label.to_owned())
+        .size(11)
+        .wrapping(Wrapping::WordOrGlyph)
+        .color(style::MUTED)
+        .into()
 }
