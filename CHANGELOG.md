@@ -9,6 +9,7 @@ Crema opens folders directly on Linux and macOS. It keeps edits in XMP sidecars 
 - Browse RAW, JPEG, HEIC, PNG, and TIFF files. Switch between a paired RAW and JPEG in the viewer. A JPEG with its own sidecar remains independent.
 - Rate, flag, search, filter, and add hierarchical keywords. Collect photos in manual albums or save rules in smart albums.
 - Combine ratings and flags in the grid. Match an exact star count or a minimum in the grid and smart albums.
+- Sort by file size and see the primary file’s size on each thumbnail.
 - Sort photos by rating, filter for unflagged photos, and invert a selection within the current results.
 - Hold `Shift` when picking, rejecting, or clearing a flag to advance one photo. Holding down a marking key never marks subsequent photos.
 - Keep photos with unreadable sidecars out of rating, flag, and keyword results until their metadata can be verified.

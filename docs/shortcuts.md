@@ -34,7 +34,7 @@ In the grid, rating and flag changes apply to the selection. In Compare they app
 | Grid | `Cmd+Z` | Undo the latest paste, grid rating, flag, keyword edit, or Bursts change |
 | Grid | `Cmd+=`, `Cmd+-` | Larger, smaller thumbnails |
 | Grid | `Cmd+Option+A` | Add the selection to an album |
-| Grid | `O`, `Shift+O` | Cycle through name, capture date, modified date, and rating. Reverse the current sort |
+| Grid | `O`, `Shift+O` | Cycle through name, capture date, modified date, rating, and file size. Reverse the current sort |
 | Grid | `G` | Show the bursts among the photos shown, or among the selected photos |
 | Bursts | Left, Right | Previous, next frame |
 | Bursts | Up, Down | Same frame of the previous, next burst |

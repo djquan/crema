@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use crema_core::{Asset, AssetId, Direction, Flag};
+use crema_core::{Asset, AssetId, Direction, Flag, SortKey};
 use crema_library::{ActiveSource, AlbumKind};
 use iced::widget::text::Wrapping;
 use iced::widget::{
@@ -787,6 +787,17 @@ impl App {
                 badges = badges.push(badge(&format!("{stars}★"), Badge::Plain));
             }
             preview = preview.push(badges.padding(7));
+        }
+
+        if self.config.last_query.sort == SortKey::FileSize
+            && let Some(meta) = meta
+        {
+            preview = preview.push(
+                container(badge(&crate::viewer::file_size(meta.size), Badge::Plain))
+                    .align_right(Fill)
+                    .align_bottom(Fill)
+                    .padding(7),
+            );
         }
 
         let fits = ((layout.cell_w - 12.0) / LABEL_CHAR_W).max(4.0) as usize;

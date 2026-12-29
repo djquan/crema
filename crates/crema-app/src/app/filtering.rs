@@ -125,12 +125,21 @@ pub(super) fn next_quick(query: &mut Query) -> &'static str {
 pub struct SortChoice(pub SortKey);
 
 impl SortChoice {
-    pub const ALL: [SortChoice; 4] = [
+    pub const ALL: [SortChoice; 5] = [
         SortChoice(SortKey::Name),
         SortChoice(SortKey::Captured),
         SortChoice(SortKey::Modified),
         SortChoice(SortKey::Rating),
+        SortChoice(SortKey::FileSize),
     ];
+
+    pub(super) fn next(self) -> Self {
+        let at = Self::ALL
+            .iter()
+            .position(|&choice| choice == self)
+            .expect("every sort key is in the menu");
+        Self::ALL[(at + 1) % Self::ALL.len()]
+    }
 }
 
 impl fmt::Display for SortChoice {
@@ -140,6 +149,7 @@ impl fmt::Display for SortChoice {
             SortKey::Captured => "Capture Date",
             SortKey::Modified => "Modified Date",
             SortKey::Rating => "Rating",
+            SortKey::FileSize => "File Size",
         })
     }
 }

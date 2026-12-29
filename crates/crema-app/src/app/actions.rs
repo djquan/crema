@@ -1,7 +1,7 @@
 //! Commands shared by keyboard shortcuts, menus and buttons.
 
 use super::undoing::Tag;
-use crema_core::{Rating, SortKey};
+use crema_core::Rating;
 
 use super::{
     App, CropEdit, Dialog, Effect, MaskEdit, Message, Severity, SortChoice, SpotEdit, filtering,
@@ -187,15 +187,9 @@ impl App {
             Action::ToggleSidebar => self.update(Message::ToggleSidebar),
             Action::ToggleSide => self.update_viewer(Message::ToggleSide),
             Action::ClearFilter => self.clear_filter(),
-            Action::NextSort => {
-                let next = match self.config.last_query.sort {
-                    SortKey::Name => SortKey::Captured,
-                    SortKey::Captured => SortKey::Modified,
-                    SortKey::Modified => SortKey::Rating,
-                    SortKey::Rating => SortKey::Name,
-                };
-                self.update(Message::Sort(SortChoice(next)))
-            }
+            Action::NextSort => self.update(Message::Sort(
+                SortChoice(self.config.last_query.sort).next(),
+            )),
             Action::ReverseSort => self.update(Message::ToggleDirection),
             Action::SwapCompare => self.swap_compare(),
             Action::SelectLeft => self.select_left(),

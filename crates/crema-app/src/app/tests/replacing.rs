@@ -1663,3 +1663,25 @@ fn undoing_a_keyword_batch_leaves_a_replacement_with_the_same_keyword_alone() {
     assert_eq!(fs::read(&sidecar).unwrap(), before);
     assert!(on_disk(&h, "b.jpg").keywords.is_empty());
 }
+
+#[test]
+fn sorting_by_file_size_tracks_a_replacement_and_keeps_the_focused_photo() {
+    let mut h = Harness::generated(&["a.jpg", "b.jpg", "c.jpg"]);
+    h.click(1, Mods::NONE);
+    h.send(Message::Sort(SortChoice(SortKey::FileSize)));
+    assert_eq!(h.names(), ["a.jpg", "b.jpg", "c.jpg"]);
+    replace(&h, "a.jpg", 200);
+    h.send(Message::WindowFocused);
+    assert!(h.meta("a.jpg").size > h.meta("b.jpg").size);
+    assert_eq!(h.names(), ["b.jpg", "c.jpg", "a.jpg"]);
+    assert_eq!(h.focused().as_deref(), Some("b.jpg"));
+    h.key("shift+o");
+    assert_eq!(h.names(), ["a.jpg", "b.jpg", "c.jpg"]);
+    assert_eq!(h.selected(), ["b.jpg"]);
+    let saved = &h.saved.last().unwrap().last_query;
+    assert_eq!(
+        (saved.sort, saved.dir),
+        (SortKey::FileSize, Direction::Descending)
+    );
+    assert!(!h.path("b.jpg.xmp").exists());
+}

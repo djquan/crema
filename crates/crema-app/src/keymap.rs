@@ -275,7 +275,7 @@ pub enum Action {
     ToggleSide,
     /// Resets the rating, flag, and keyword filters.
     ClearFilter,
-    /// Sorts by the next key: name, capture date, modified date, and round again.
+    /// Cycles through the sort menu in order.
     NextSort,
     ReverseSort,
     /// Exchanges compare's sides.

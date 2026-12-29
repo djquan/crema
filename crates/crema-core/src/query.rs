@@ -46,6 +46,8 @@ pub enum SortKey {
     Captured,
     Modified,
     Rating,
+    /// Size of the primary file, in bytes. A pair uses its RAW file.
+    FileSize,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,6 +197,7 @@ enum SortValue {
     Captured(CaptureTime),
     Modified(SystemTime),
     Rating(Rating),
+    FileSize(u64),
 }
 
 impl SortKey {
@@ -206,6 +209,7 @@ impl SortKey {
                 meta.map_or(Rating::UNRATED, |m| m.rating),
             )),
             SortKey::Modified => meta.map(|m| SortValue::Modified(m.modified)),
+            SortKey::FileSize => meta.map(|m| SortValue::FileSize(m.size)),
         }
     }
 }
@@ -801,7 +805,8 @@ mod tests {
                 SortKey::Modified,
                 SortKey::Name,
                 SortKey::Captured,
-            ][step / 16 % 4];
+                SortKey::FileSize,
+            ][step / 16 % 5];
             query.dir = if step / 9 % 2 == 0 {
                 Direction::Ascending
             } else {
@@ -945,6 +950,41 @@ mod tests {
             }),
             ["iphone.DNG", "unzoned.JPG", "sony.ARW", "gopro.JPG"],
             "23:35 UTC, the unzoned 23:50 read as UTC, then 00:00 and 04:00 UTC the next day"
+        );
+    }
+
+    #[test]
+    fn file_sizes_sort_as_bytes_with_name_ties_and_unknown_sizes_last() {
+        let mut library = Library::new();
+        for (name, size) in [
+            ("a.jpg", None),
+            ("b.jpg", Some(12)),
+            ("c.jpg", Some(100)),
+            ("d.jpg", Some(12)),
+            ("e.tif", Some(1_u64 << 34)),
+        ] {
+            library.add(
+                single(name),
+                size.map(|size| AssetMeta {
+                    size,
+                    ..meta(0, Flag::None)
+                }),
+            );
+        }
+        let sorted = |dir| {
+            library.names(&Query {
+                sort: SortKey::FileSize,
+                dir,
+                ..Query::default()
+            })
+        };
+        assert_eq!(
+            sorted(Direction::Ascending),
+            ["b.jpg", "d.jpg", "c.jpg", "e.tif", "a.jpg"]
+        );
+        assert_eq!(
+            sorted(Direction::Descending),
+            ["e.tif", "c.jpg", "b.jpg", "d.jpg", "a.jpg"]
         );
     }
 

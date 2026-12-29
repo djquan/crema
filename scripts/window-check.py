@@ -125,6 +125,18 @@ def check(app, work):
     assert advanced[:3] == ["49.jpg 5 Rejected", "00.jpg 0 None", "01.jpg 0 Rejected"]
     assert all(line.endswith(" 0 Picked") for line in advanced[3:])
 
+    run("size", """
+        wait-scan key:o wait-thumbs dump:largest.txt
+        key:shift+o wait-thumbs dump:smallest.txt
+    """)
+    sizes = {path.name: path.stat().st_size for path in photos.glob("*.jpg")}
+    assert len(set(sizes.values())) > 1
+    for filename, direction in [("largest.txt", -1), ("smallest.txt", 1)]:
+        by_size = sorted(advanced, key=lambda line: (direction * sizes[line.split()[0]], line))
+        assert (work / filename).read_text().splitlines() == by_size
+    run("size-again", "wait-scan wait-thumbs dump:size-again.txt")
+    assert (work / "size-again.txt").read_bytes() == (work / "smallest.txt").read_bytes()
+
 
 if __name__ == "__main__":
     if not __debug__:

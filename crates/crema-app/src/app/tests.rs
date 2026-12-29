@@ -1018,6 +1018,8 @@ fn keys_cycle_the_sort_and_reverse_it_in_the_grid() {
     h.key("o");
     assert_eq!(status(&h), "Sort: Rating ↓");
     h.key("o");
+    assert_eq!(status(&h), "Sort: File Size ↓");
+    h.key("o");
     assert_eq!(status(&h), "Sort: Name ↓", "round to the first key");
     assert_eq!(h.saved.last().unwrap().last_query.sort, SortKey::Name);
 
