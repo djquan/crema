@@ -217,13 +217,6 @@ impl Encoded {
         sized_decoder(path, ImageReader::with_format(reader, self.format))
     }
 
-    fn profile(&self) -> io::Result<Option<Vec<u8>>> {
-        match self.format {
-            ImageFormat::Tiff => tiff_profile(&mut self.reader()?),
-            _ => Ok(None),
-        }
-    }
-
     fn exif(&self, path: &Path) -> exif::EncodedExif {
         self.reader()
             .ok()
@@ -242,7 +235,15 @@ impl Encoded {
 
 /// The size of the picture at `path`, from its header.
 pub(crate) fn encoded_dimensions(path: &Path) -> Result<(u32, u32), DecodeError> {
-    Ok(Encoded::open(path)?.decoder(path)?.dimensions())
+    contain(path, || {
+        let file = Encoded::open(path)?;
+        let _header = match file.format {
+            ImageFormat::Png => Some(INPUTS.admit(METADATA_ROOM)),
+            ImageFormat::Tiff => Some(GATE.admit(TIFF_TABLES)),
+            _ => None,
+        };
+        Ok(file.decoder(path)?.dimensions())
+    })
 }
 
 /// What an encoded picture holds a pixel beyond its decoded samples: at first a strip as large
@@ -258,16 +259,27 @@ fn with_encoded<T>(
     damage: Option<&'static str>,
     use_image: impl FnOnce(DynamicImage, Conversion, ExifSummary) -> Result<T, DecodeError>,
 ) -> Result<(T, Permit), DecodeError> {
-    let profile = file.profile().map_err(|source| DecodeError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let mut decoder = file.decoder(path)?;
-    let (width, height) = decoder.dimensions();
-    let cost = decoder.total_bytes()
-        + u64::from(width) * u64::from(height) * ENCODED_BYTES_PER_PIXEL
-        + file.len * ENCODED_BYTES_PER_FILE_BYTE;
-    let permit = GATE.admit(cost);
+    let (mut decoder, permit, profile) = if file.format == ImageFormat::Tiff {
+        let mut input = file
+            .reader()
+            .and_then(|reader| tiff_input(reader, file.len))
+            .map_err(|source| DecodeError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        let decoder = file.decoder(path)?;
+        input.check(path, &decoder, file.len)?;
+        (decoder, input.permit, input.profile)
+    } else {
+        // JPEG is already buffered. PNG inflates its profile on open and
+        // keeps it while giving us a copy.
+        let png = file.format == ImageFormat::Png;
+        let _header = png.then(|| INPUTS.admit(METADATA_ROOM));
+        let decoder = file.decoder(path)?;
+        let metadata = if png { 2 * METADATA_ROOM } else { 0 };
+        let permit = GATE.admit(decode_cost(file.len, &decoder, metadata));
+        (decoder, permit, None)
+    };
     let samples = decoder.color_type();
     let colour = conversion(profile, &mut decoder);
     let mut image = match &file.contents {
@@ -417,21 +429,85 @@ fn image_error(path: &Path, source: image::ImageError) -> DecodeError {
     }
 }
 
-/// The ICC profile in IFD0 of a TIFF. The `image` crate drops one that is large beside the
-/// picture, as a small picture's is.
-fn tiff_profile(file: &mut (impl Read + Seek)) -> io::Result<Option<Vec<u8>>> {
+fn decode_cost(len: u64, decoder: &impl ImageDecoder, metadata: u64) -> u64 {
+    let (w, h) = decoder.dimensions();
+    encoded_cost(
+        len,
+        u64::from(w) * u64::from(h),
+        decoder.total_bytes(),
+        metadata,
+    )
+}
+
+fn encoded_cost(len: u64, pixels: u64, decoded: u64, metadata: u64) -> u64 {
+    (decoded + pixels * ENCODED_BYTES_PER_PIXEL + metadata)
+        .saturating_add(len.saturating_mul(ENCODED_BYTES_PER_FILE_BYTE))
+}
+
+// TIFF builds strip and tile tables before we can change its default limit.
+const TIFF_TABLES: u64 = 256 << 20;
+
+struct TiffInput {
+    dimensions: Option<(u32, u32)>,
+    permit: Permit,
+    profile: Option<Vec<u8>>,
+}
+
+impl TiffInput {
+    fn check(
+        &mut self,
+        path: &Path,
+        decoder: &impl ImageDecoder,
+        len: u64,
+    ) -> Result<(), DecodeError> {
+        if self
+            .dimensions
+            .is_some_and(|size| size != decoder.dimensions())
+        {
+            return Err(DecodeError::Damaged {
+                path: path.to_owned(),
+                reason: "the TIFF dimensions disagree",
+            });
+        }
+        self.permit
+            .shrink_to(decode_cost(len, decoder, TIFF_TABLES));
+        Ok(())
+    }
+}
+
+/// Reserve for four float channels before opening the decoder. BigTIFF and
+/// unrecognized headers start alone until the decoder can price them.
+fn tiff_input(file: impl Read + Seek, len: u64) -> io::Result<TiffInput> {
     const ICC_TAG: u16 = 34675;
     let Some(mut tiff) = Tiff::open(file)? else {
-        return Ok(None);
+        return Ok(TiffInput {
+            dimensions: None,
+            permit: GATE.admit(u64::MAX),
+            profile: None,
+        });
     };
-    let ifd0 = tiff.ifd0();
-    let (entries, _) = tiff.entries(ifd0)?;
+    let (entries, _) = tiff.entries(tiff.ifd0())?;
+    let mut dimension = |tag| match entries.iter().find(|e| e.tag == tag && e.count == 1) {
+        Some(entry) => tiff.number(entry),
+        None => Ok(None),
+    };
+    let dimensions = dimension(256)?.zip(dimension(257)?);
+    let pixels = dimensions
+        .map_or(MOST_PIXELS, |(w, h)| u64::from(w) * u64::from(h))
+        .min(MOST_PIXELS);
+    let permit = GATE.admit(encoded_cost(len, pixels, pixels * 16, TIFF_TABLES));
+    // The decoder drops profiles that are large compared with the picture.
     let profile = entries.iter().find(|entry| {
         entry.tag == ICC_TAG
             && matches!(entry.kind, 1 | 7)
             && u64::from(entry.count) <= METADATA_ROOM
     });
-    profile.map_or(Ok(None), |entry| tiff.value(entry))
+    let profile = profile.map_or(Ok(None), |entry| tiff.value(entry))?;
+    Ok(TiffInput {
+        dimensions,
+        permit,
+        profile,
+    })
 }
 
 fn eight_bit(samples: image::ColorType) -> bool {
