@@ -63,6 +63,8 @@ jobs:
         with:
           path: .ci-samples
           key: ci-samples-${{ hashFiles('scripts/stage-photos.sh') }}
+          # Staging changes more often than the RAWs. Every restored copy is checked by SHA-256.
+          restore-keys: ci-samples-
       - name: Check the CLI and workspace with public photos
         env:
           RUST_TEST_THREADS: "2"

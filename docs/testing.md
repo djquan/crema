@@ -133,6 +133,8 @@ GitHub Actions runs `.github/workflows/ci.yml` on pushes to main, on pull reques
 
 The release CLI renders, rates, flags and scans public photos, makes thumbnails and rejects malformed HEICs. With `--workspace`, `scripts/ci-smoke.sh` then passes a temporary folder to `scripts/ci-test.sh` through `CREMA_TEST_PHOTOS`.
 
+If the staging script changes, Actions can reuse the most recent photo cache from an earlier run. The staging script downloads missing samples and verifies every copy against its pinned SHA-256 before using it. A checksum mismatch fails the run. Give a replacement sample a new cache filename when changing its expected contents.
+
 - The grid keeps the same file names and order as the private library. It includes a 61 MP Sony RAW, copies of the Olympus and iPhone samples, a JPEG extracted from the Olympus preview, a rendered iPhone JPEG, and the Lightroom sidecar. The 24 MP Sony capture stays outside the grid for comparisons against its camera preview.
 - ExifTool sets metadata on temporary copies. The Olympus JPEG inherits the camera's exposure and lens data. The portrait JPEG has EXIF rotation and embedded XMP. Two 4032 × 3024 HEICs record the same turn in the container and EXIF, one portrait and one upside down. The script checks both rotation tags before testing.
 - A generated linear DNG has a known center brightness and twice the gain at all four corners. The public iPhone 12 Pro DNG contains a separate profile gain table. The original iPhone captures exercise their camera-supplied lens shading opcodes.

@@ -22,7 +22,8 @@ fetch() {
     fi
     if [ ! -f "$sample" ]; then
         download=$(mktemp "$samples/.download.XXXXXX")
-        curl -fsSL --retry 3 -o "$download" "$url"
+        echo "Downloading $name from $url"
+        curl -fsSL --proto '=https' --connect-timeout 15 --max-time 300 --retry 3 -o "$download" "$url"
         [ "$(sha "$download")" = "$want" ] || fail "$name does not match its hash"
         mv -f "$download" "$sample"
         download=
