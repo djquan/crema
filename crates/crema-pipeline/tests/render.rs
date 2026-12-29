@@ -1662,6 +1662,27 @@ fn auto_white_balance_ignores_clipped_pixels() {
 }
 
 #[test]
+fn resizing_a_uniform_patch_cannot_give_it_a_white_balance_cast() {
+    for (w, h) in [(129, 129), (301, 213), (1024, 682)] {
+        let image = flat(w, h, [0.08, 0.17, 0.55]);
+        assert_eq!(auto_white_balance(&image), WhiteBalance::default());
+    }
+    let pyramid = Pyramid::build(flat(1031, 1031, [0.19, 0.63, 0.15]));
+    assert_eq!(
+        auto_white_balance(pyramid.levels().last().unwrap()),
+        WhiteBalance::default()
+    );
+}
+
+#[test]
+fn a_faint_edge_in_the_shadows_still_guides_auto_white_balance() {
+    let light = [1.0, 0.8, 0.5];
+    let image = lit(light, |x, _| [if x < 32 { 0.004 } else { 0.004_01 }; 3]);
+    let neutral = balanced(light.map(|x| x * 0.4), auto_white_balance(&image));
+    assert!(spread(neutral) < 0.01, "{neutral:?}");
+}
+
+#[test]
 fn auto_white_balance_of_a_picture_without_edges_is_the_default() {
     for image in [
         flat(4, 4, [0.0; 3]),

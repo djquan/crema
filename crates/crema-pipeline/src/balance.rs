@@ -62,12 +62,21 @@ pub fn auto_white_balance(image: &LinearImage) -> WhiteBalance {
         for (pair, below) in upper.windows(2).zip(lower) {
             let (here, right) = (&pair[0], &pair[1]);
             if [here, right, below].into_iter().all(usable) {
-                for c in 0..3 {
-                    steps[c] += f64::from((right[c] - here[c]).hypot(below[c] - here[c]));
+                // A flat color can differ by a few ulps after repeated resampling.
+                // Keep all three channels when any one has a real edge.
+                let edge = [0, 1, 2].map(|c| (right[c] - here[c]).hypot(below[c] - here[c]));
+                let scale = here.iter().copied().fold(0.0, f32::max);
+                if edge.iter().any(|&v| v > 32.0 * f32::EPSILON * scale) {
+                    for c in 0..3 {
+                        steps[c] += f64::from(edge[c]);
+                    }
                 }
             }
         }
     }
     let brightest = steps.into_iter().fold(0.0, f64::max);
+    if brightest == 0.0 {
+        return WhiteBalance::default();
+    }
     neutral_white_balance(steps.map(|v| (v / brightest) as f32))
 }
