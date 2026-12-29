@@ -291,7 +291,7 @@ pub enum Message {
     /// One file of an export batch finished.
     Exported {
         batch: u64,
-        result: Result<PathBuf, String>,
+        result: Result<PathBuf, crate::export::ExportFailure>,
     },
     /// An export batch ran out of files or was cancelled.
     ExportDone {

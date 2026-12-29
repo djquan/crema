@@ -74,6 +74,8 @@ Choose **Export…** to write JPEG, PNG, or 16-bit TIFF in sRGB. Use **Choose…
 
 After a batch, choose **Show in Finder** on macOS or **Show in Files** on Linux to find the exported copies. Use **Previous** and **Next** to page through long lists of export failures or scan warnings.
 
+If some files failed, choose **Review Failed**. Crema reopens the export settings for just those photos, with their original `{n}` numbers. Check the destination and select **Export** to try again. Crema uses current edits and skips photos that changed on disk. If an earlier write left a partial file, the next copy gets a new name.
+
 Choose **Omit GPS** in the export sheet to remove GPS tags while keeping the camera, date, ratings, keywords, and descriptions. Text and filenames can still reveal a location. Choose **Strip All** to leave out source metadata. Crema still writes the DPI and any copyright you enter.
 
 ## Supported files

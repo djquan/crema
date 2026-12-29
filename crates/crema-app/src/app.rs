@@ -1177,7 +1177,9 @@ impl App {
         let asked = match &self.dialog {
             Some(Dialog::Trash(ids)) => ids.clone(),
             Some(Dialog::Keywords(sheet)) => sheet.ids.clone(),
-            Some(Dialog::Export(sheet)) if sheet.phase == Phase::Editing => sheet.ids.clone(),
+            Some(Dialog::Export(sheet)) if sheet.phase == Phase::Editing => {
+                sheet.targets.iter().map(|target| target.id).collect()
+            }
             Some(Dialog::PasteSpecial(_) | Dialog::Presets(_)) => self.targets(),
             _ => Vec::new(),
         };

@@ -493,8 +493,8 @@ impl Harness {
                 &std::sync::atomic::AtomicBool::new(false),
                 |index, result| {
                     results.push(result.map_err(|reason| {
-                        crate::export::failure_text(
-                            items[index].source(),
+                        crate::export::ExportFailure::from_item(
+                            &items[index],
                             &settings.folder,
                             &reason,
                         )

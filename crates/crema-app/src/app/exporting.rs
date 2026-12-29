@@ -1,8 +1,11 @@
 //! The export sheet half of `App::update`.
 
-use super::{App, Dialog, Effect, Message, Quit};
-use crate::export::{self, Destination, ExportSheet, FormEdit, Phase, Progress, ReportAction};
+use super::{App, Dialog, Effect, Message, Quit, Severity};
+use crate::export::{
+    self, Destination, ExportSheet, ExportTarget, FormEdit, Phase, Progress, ReportAction,
+};
 use crema_library::AfterExport;
+use std::collections::HashSet;
 
 impl App {
     pub fn export_sheet(&self) -> Option<&ExportSheet> {
@@ -28,7 +31,19 @@ impl App {
         if ids.is_empty() {
             return Vec::new();
         }
-        let sheet = ExportSheet::new(ids, &self.config.export);
+        let Some(targets) = ids
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| ExportTarget::selected(&self.library, id, i + 1))
+            .collect::<Option<Vec<_>>>()
+        else {
+            self.tell(
+                Severity::Warning,
+                "A selected photo is missing. Check the selection and try again.",
+            );
+            return Vec::new();
+        };
+        let sheet = ExportSheet::new(targets, &self.config.export);
         self.dialog = Some(Dialog::Export(Box::new(sheet)));
         Vec::new()
     }
@@ -46,37 +61,29 @@ impl App {
                     self.dialog = Some(Dialog::Export(sheet));
                     return Vec::new();
                 };
-                let library = &self.library;
-                let assets: Vec<_> = sheet
-                    .ids
-                    .iter()
-                    .filter_map(|&id| {
-                        Some((
-                            library.asset(id)?,
-                            library.meta(id)?,
-                            library.file(id)?,
-                            library.companion(id),
-                        ))
-                    })
-                    .collect();
-                let preset = sheet.preset.as_deref();
-                let preset = preset.and_then(|name| self.config.presets.get(name));
-                let mut items = export::items(assets.into_iter(), &defaults, preset);
-                let total = items.len();
+                let preset = sheet
+                    .preset
+                    .as_deref()
+                    .and_then(|name| self.config.presets.get(name));
+                let total = sheet.targets.len();
+                let mut items = Vec::new();
                 let mut failed = Vec::new();
-                items.retain(|item| {
-                    let id = item.asset.id();
+                for target in &sheet.targets {
+                    let id = target.id;
                     let reason = self.saves.edits_locked(id).or_else(|| {
                         self.unknown_metadata
                             .contains(&id)
                             .then_some("the saved edits could not be read")
                     });
                     if let Some(reason) = reason {
-                        let name = item.asset.primary().name().to_string_lossy();
-                        failed.push(format!("{name}: {reason}"));
+                        failed.push(target.failure(reason));
+                        continue;
                     }
-                    reason.is_none()
-                });
+                    match target.item(&self.library, sheet.original_count, &defaults, preset) {
+                        Ok(item) => items.push(item),
+                        Err(error) => failed.push(error),
+                    }
+                }
                 self.next_export_ticket += 1;
                 let batch = self.next_export_ticket;
                 self.exporting.insert(batch);
@@ -254,7 +261,13 @@ impl App {
                     ReportAction::Reveal if !progress.written.is_empty() => {
                         return vec![Effect::Reveal(progress.written.clone())];
                     }
-                    ReportAction::Reveal => {}
+                    ReportAction::ReviewFailed if !progress.failed.is_empty() => {
+                        let failed: HashSet<_> =
+                            progress.failed.iter().map(|failure| failure.id).collect();
+                        sheet.targets.retain(|target| failed.contains(&target.id));
+                        sheet.phase = Phase::Editing;
+                    }
+                    ReportAction::ReviewFailed | ReportAction::Reveal => {}
                 }
                 Vec::new()
             }

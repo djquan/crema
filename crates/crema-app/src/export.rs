@@ -5,7 +5,7 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use crema_core::{Asset, AssetId, AssetMeta};
-use crema_io::{Copyright, CopyrightError, Dpi, JpegQuality, KeptMetadata};
+use crema_io::{Copyright, CopyrightError, Dpi, FileStamp, JpegQuality, KeptMetadata};
 use crema_library::{
     AfterExport, Border, BorderWidth, ExportDefaults, ExportItem, ExportKind, ExportSettings,
     MetadataPolicy, NameFields, NamePattern, PatternError, Preset, Srgb8, UnknownSettings,
@@ -13,6 +13,7 @@ use crema_library::{
 };
 
 use crate::app::with_preset;
+use crate::library::Library;
 
 /// A change to one field of the form.
 #[derive(Clone, Debug, PartialEq)]
@@ -222,6 +223,7 @@ impl ExportForm {
 pub enum ReportAction {
     Page(usize),
     Reveal,
+    ReviewFailed,
 }
 
 /// How far a batch has got.
@@ -230,7 +232,7 @@ pub struct Progress {
     pub batch: u64,
     pub total: usize,
     pub written: Vec<PathBuf>,
-    pub failed: Vec<String>,
+    pub failed: Vec<ExportFailure>,
     pub failure_page: usize,
 }
 
@@ -264,7 +266,9 @@ pub enum Destination {
 pub struct ExportSheet {
     pub destination: Destination,
     /// What the sheet exports: the selection when it opened, in grid order.
-    pub ids: Vec<AssetId>,
+    pub targets: Vec<ExportTarget>,
+    /// Keep the width of {n} even if just one file needs another try.
+    pub original_count: usize,
     pub form: ExportForm,
     /// The name of the preset put over each picture's edits in the files written, and only
     /// there. Every sheet starts without one, so that none is applied by surprise.
@@ -273,10 +277,11 @@ pub struct ExportSheet {
 }
 
 impl ExportSheet {
-    pub fn new(ids: Vec<AssetId>, defaults: &ExportDefaults) -> ExportSheet {
+    pub fn new(targets: Vec<ExportTarget>, defaults: &ExportDefaults) -> ExportSheet {
         ExportSheet {
             destination: Destination::Ready,
-            ids,
+            original_count: targets.len(),
+            targets,
             form: ExportForm::new(defaults),
             preset: None,
             phase: Phase::Editing,
@@ -284,32 +289,83 @@ impl ExportSheet {
     }
 }
 
-/// Each asset as the batch writes it: its primary file (the RAW of a pair) rendered with
-/// its edits and `preset` over them, named by the pattern.
-pub fn items<'a>(
-    assets: impl ExactSizeIterator<
-        Item = (
-            &'a Asset,
-            &'a AssetMeta,
-            crema_io::FileStamp,
-            Option<crema_io::FileStamp>,
-        ),
-    >,
-    defaults: &ExportDefaults,
-    preset: Option<&Preset>,
-) -> Vec<ExportItem> {
-    let count = assets.len();
-    assets
-        .enumerate()
-        .map(|(i, (asset, meta, expected, companion))| ExportItem {
-            companion,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportFailure {
+    pub id: AssetId,
+    pub reason: String,
+}
+
+impl ExportFailure {
+    pub fn from_item(item: &ExportItem, folder: &Path, reason: &str) -> Self {
+        Self {
+            id: item.asset.id(),
+            reason: failure_text(item.source(), folder, reason),
+        }
+    }
+}
+
+/// A new file can inherit an old photo's path and id while the report is open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportTarget {
+    pub id: AssetId,
+    pub number: usize,
+    name: Box<str>,
+    expected: FileStamp,
+    companion: Option<FileStamp>,
+}
+
+impl ExportTarget {
+    pub fn selected(library: &Library, id: AssetId, number: usize) -> Option<Self> {
+        Some(Self {
+            id,
+            number,
+            name: library
+                .asset(id)?
+                .primary()
+                .name()
+                .to_string_lossy()
+                .into_owned()
+                .into_boxed_str(),
+            expected: library.file(id)?,
+            companion: library.companion(id),
+        })
+    }
+
+    pub fn photo<'a>(&self, library: &'a Library) -> Option<(&'a Asset, &'a AssetMeta)> {
+        if library.file(self.id) != Some(self.expected)
+            || library.companion(self.id) != self.companion
+        {
+            return None;
+        }
+        Some((library.asset(self.id)?, library.meta(self.id)?))
+    }
+
+    pub fn failure(&self, reason: &str) -> ExportFailure {
+        ExportFailure {
+            id: self.id,
+            reason: format!("{}: {reason}", self.name),
+        }
+    }
+
+    pub fn item(
+        &self,
+        library: &Library,
+        count: usize,
+        defaults: &ExportDefaults,
+        preset: Option<&Preset>,
+    ) -> Result<ExportItem, ExportFailure> {
+        let (asset, meta) = self.photo(library).ok_or_else(|| {
+            self.failure("the photo changed or disappeared since it was selected")
+        })?;
+        Ok(ExportItem {
+            companion: self.companion,
             asset: asset.clone(),
-            expected,
+            expected: self.expected,
             edits: match preset {
                 Some(preset) => with_preset(preset, &meta.edits, asset.primary().format().is_raw()),
                 None => meta.edits.clone(),
             },
-            stem: stem(asset, meta, i + 1, count, defaults),
+            stem: stem(asset, meta, self.number, count, defaults),
             metadata: (defaults.metadata != MetadataPolicy::Strip).then(|| KeptMetadata {
                 camera: meta.camera.clone(),
                 exposure: meta.exposure.clone(),
@@ -320,7 +376,7 @@ pub fn items<'a>(
                 descriptive: Default::default(),
             }),
         })
-        .collect()
+    }
 }
 
 /// The folder, format, size, border, resolution, and copyright every item is written with.
@@ -357,14 +413,15 @@ fn stem(
     })
 }
 
-/// The file name the first of `count` items gets, for the sheet to preview.
+/// A retry can start partway through the original sequence.
 pub fn preview_name(
     first: &Asset,
     meta: &AssetMeta,
+    number: usize,
     count: usize,
     defaults: &ExportDefaults,
 ) -> String {
-    let stem = stem(first, meta, 1, count, defaults);
+    let stem = stem(first, meta, number, count, defaults);
     format!("{stem}.{}", extension(defaults.format()))
 }
 
@@ -465,15 +522,16 @@ mod tests {
             folder: Some(PathBuf::from("/exports")),
             ..ExportDefaults::default()
         };
-        let items = items(
-            vec![(&asset, &meta, crate::testing::file_of(&asset), None); 12].into_iter(),
-            &defaults,
-            None,
-        );
-        let first = format!("{}.jpg", items[0].stem);
+        let first = preview_name(&asset, &meta, 1, 12, &defaults);
         assert_eq!(first, "IMG_4002-01.jpg");
-        assert_eq!(preview_name(&asset, &meta, 12, &defaults), first);
-        assert_eq!(preview_name(&asset, &meta, 1, &defaults), "IMG_4002-1.jpg");
+        assert_eq!(
+            preview_name(&asset, &meta, 7, 12, &defaults),
+            "IMG_4002-07.jpg"
+        );
+        assert_eq!(
+            preview_name(&asset, &meta, 1, 1, &defaults),
+            "IMG_4002-1.jpg"
+        );
 
         let long = ExportDefaults {
             name_pattern: NamePattern::parse(&("é".repeat(125) + "秋{name}")).unwrap(),
@@ -487,7 +545,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            preview_name(&asset, &meta, 1, &long),
+            preview_name(&asset, &meta, 1, 1, &long),
             output.file_name().unwrap().to_str().unwrap()
         );
     }

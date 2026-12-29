@@ -27,7 +27,7 @@ const SHOW_FILES: &str = if cfg!(target_os = "macos") {
 
 impl App {
     pub(super) fn export_card<'a>(&'a self, sheet: &'a ExportSheet) -> Element<'a, Message> {
-        let count = sheet.ids.len();
+        let count = sheet.targets.len();
         let noun = if count == 1 { "Photo" } else { "Photos" };
         let body: Element<'_, Message> = match &sheet.phase {
             Phase::Editing => self.export_form(sheet, count, noun),
@@ -200,17 +200,19 @@ impl App {
 
         let valid = form.validate();
         let first = sheet
-            .ids
+            .targets
             .first()
-            .and_then(|&id| self.library.asset(id).zip(self.library.meta(id)));
-        let preview = valid
-            .as_ref()
-            .ok()
-            .zip(first)
-            .and_then(|(defaults, (asset, meta))| {
-                let name = export::preview_name(asset, meta, count, defaults);
-                Some(defaults.folder.as_ref()?.join(name).display().to_string())
-            });
+            .and_then(|target| Some((target.number, target.photo(&self.library)?)));
+        let preview =
+            valid
+                .as_ref()
+                .ok()
+                .zip(first)
+                .and_then(|(defaults, (number, (asset, meta)))| {
+                    let name =
+                        export::preview_name(asset, meta, number, sheet.original_count, defaults);
+                    Some(defaults.folder.as_ref()?.join(name).display().to_string())
+                });
         let name = column![
             text_input("{name}", &form.pattern)
                 .on_input(|t| edit(FormEdit::Pattern(t)))
@@ -500,8 +502,12 @@ fn report_page<T>(
 fn finished<'a>(progress: &Progress, cancelled: bool, folder: &str) -> Element<'a, Message> {
     let title = if cancelled {
         "Export Stopped"
-    } else {
+    } else if progress.failed.is_empty() {
         "Export Complete"
+    } else if progress.written.is_empty() {
+        "Export Failed"
+    } else {
+        "Some Exports Failed"
     };
     let files = if progress.written.len() == 1 {
         "file"
@@ -517,8 +523,8 @@ fn finished<'a>(progress: &Progress, cancelled: bool, folder: &str) -> Element<'
     });
     let failures = rows
         .iter()
-        .map(|reason| {
-            text(reason.clone())
+        .map(|failure| {
+            text(failure.reason.clone())
                 .size(11)
                 .color(style::REJECT)
                 .wrapping(Wrapping::WordOrGlyph)
@@ -544,15 +550,21 @@ fn finished<'a>(progress: &Progress, cancelled: bool, folder: &str) -> Element<'
             container(scrollable(Column::with_children(failures).spacing(4))).max_height(160),
         );
     }
-    body.push(row![
-        (!progress.written.is_empty())
-            .then(|| small_button(SHOW_FILES, Some(report(ReportAction::Reveal)))),
-        Space::new().width(Fill),
-        button(text("Done").size(13))
-            .on_press(Message::Action(Action::Confirm))
-            .padding([5, 14])
-            .style(style::secondary),
-    ])
+    body.push(
+        row![
+            (!progress.written.is_empty())
+                .then(|| small_button(SHOW_FILES, Some(report(ReportAction::Reveal)))),
+            Space::new().width(Fill),
+            (!progress.failed.is_empty())
+                .then(|| small_button("Review Failed", Some(report(ReportAction::ReviewFailed)))),
+            button(text("Done").size(13))
+                .on_press(Message::Action(Action::Confirm))
+                .padding([5, 14])
+                .style(style::secondary),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
     .into()
 }
 

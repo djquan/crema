@@ -28,7 +28,7 @@ use self::capture::Capture;
 use crate::app::{App, Effect, Message, Quit, Recognizing, ScanNote, Severity, ThumbImage};
 use crate::culler;
 use crate::disk;
-use crate::export::failure_text;
+use crate::export::ExportFailure;
 use crate::journaler::Journaler;
 use crate::keymap::{self, KeySpec, Mods};
 use crate::latest_writer::LatestWriter;
@@ -686,7 +686,7 @@ impl Shell {
                     move |tx| {
                         export_batch(&items, &settings, &cancel, |index, result| {
                             let result = result.map_err(|reason| {
-                                failure_text(items[index].source(), &settings.folder, &reason)
+                                ExportFailure::from_item(&items[index], &settings.folder, &reason)
                             });
                             let _ = tx.unbounded_send(Message::Exported { batch, result });
                         })

@@ -186,6 +186,7 @@ pub enum ExportStep {
     Edit(Vec<FormEdit>),
     /// The preset by name, or none.
     Preset(Option<String>),
+    ReviewFailed,
     /// Starts the batch; fails the run if the form is invalid.
     Start,
     /// Answers the question a quit during an export asks.
@@ -542,6 +543,7 @@ fn export_step(word: &str, arg: &str) -> Result<ExportStep, String> {
     match arg {
         "open" => return Ok(ExportStep::Open),
         "start" => return Ok(ExportStep::Start),
+        "review-failed" => return Ok(ExportStep::ReviewFailed),
         "keep" => return Ok(ExportStep::Keep),
         "stop-and-quit" => return Ok(ExportStep::StopAndQuit),
         _ => {}
@@ -1371,6 +1373,17 @@ fn export(app: &App, step: ExportStep) -> Vec<Op> {
             }
             ops
         }
+        ExportStep::ReviewFailed => match sheet.map(|s| &s.phase) {
+            Some(Phase::Finished { progress, .. }) if !progress.failed.is_empty() => {
+                vec![Op::Dispatch(Message::ExportReport {
+                    batch: progress.batch,
+                    action: crate::export::ReportAction::ReviewFailed,
+                })]
+            }
+            _ => vec![Op::Fail(
+                "export:review-failed: there are no failed exports to review".into(),
+            )],
+        },
         ExportStep::Keep => vec![Op::Dispatch(Message::KeepExporting)],
         ExportStep::StopAndQuit => vec![Op::Dispatch(Message::StopExportAndQuit)],
         ExportStep::Edit(_) | ExportStep::Preset(_) | ExportStep::Start if sheet.is_none() => {
@@ -1416,7 +1429,7 @@ fn exported(app: &App) -> Vec<Op> {
         progress
             .failed
             .iter()
-            .map(|reason| Op::Log(format!("export failed {reason}"))),
+            .map(|failure| Op::Log(format!("export failed {}", failure.reason))),
     );
     ops
 }

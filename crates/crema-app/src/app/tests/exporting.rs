@@ -66,7 +66,11 @@ fn cmd_e_opens_the_sheet_over_the_selection_from_the_config_defaults() {
     h.key("cmd+e");
     assert_eq!(h.app.scope(), Scope::Dialog);
     let open = sheet(&h);
-    let ids: Vec<String> = open.ids.iter().map(|&id| name(&h.app, id)).collect();
+    let ids: Vec<String> = open
+        .targets
+        .iter()
+        .map(|target| name(&h.app, target.id))
+        .collect();
     assert_eq!(ids, ["IMG_4002.JPG", "P8020007.ORF"], "grid order");
     assert_eq!(open.phase, Phase::Editing);
     let form = &open.form;
@@ -84,7 +88,7 @@ fn cmd_e_opens_the_sheet_over_the_selection_from_the_config_defaults() {
         "the sheet swallows culling"
     );
     h.key("cmd+e");
-    assert_eq!(sheet(&h).ids.len(), 2, "a second cmd+E changes nothing");
+    assert_eq!(sheet(&h).targets.len(), 2, "a second cmd+E changes nothing");
     h.key("Escape");
     assert!(h.app.dialog.is_none());
 }
@@ -94,7 +98,11 @@ fn the_sheet_opens_from_the_viewer_over_the_shown_asset() {
     let mut h = Harness::fixtures();
     h.send(Message::CellOpened(h.id("P8050110.ORF")));
     h.key("cmd+e");
-    let ids: Vec<String> = sheet(&h).ids.iter().map(|&id| name(&h.app, id)).collect();
+    let ids: Vec<String> = sheet(&h)
+        .targets
+        .iter()
+        .map(|target| name(&h.app, target.id))
+        .collect();
     assert_eq!(ids, ["P8050110.ORF"]);
     h.key("Escape");
     assert!(h.app.dialog.is_none());
@@ -338,9 +346,9 @@ fn a_batch_reports_progress_failures_and_never_overwrites() {
     );
     assert_eq!(progress.failed.len(), 1, "the broken DNG cannot be decoded");
     assert!(
-        progress.failed[0].contains("IMG_4095.DNG"),
+        progress.failed[0].reason.contains("IMG_4095.DNG"),
         "{}",
-        progress.failed[0]
+        progress.failed[0].reason
     );
     assert_eq!(names_in(&out), ["0-1.jpg", "0-2.jpg", "0-3.jpg", "0.jpg"]);
     assert_eq!(fs::read(out.join("0.jpg")).unwrap(), b"already here");
@@ -452,7 +460,7 @@ fn an_export_through_the_app_matches_the_cli_render_of_the_same_sidecar() {
     let Phase::Finished { progress, .. } = phase(&h) else {
         panic!("finished");
     };
-    assert_eq!(progress.failed, Vec::<String>::new());
+    assert!(progress.failed.is_empty());
     let exported = fs::read(&progress.written[0]).unwrap();
 
     // `crema render`'s composition: the sidecar's edits, develop at full size, JPEG 90.
@@ -501,7 +509,7 @@ fn a_framed_tiff_with_a_copyright_matches_the_cli_render() {
     let Phase::Finished { progress, .. } = phase(&h) else {
         panic!("finished");
     };
-    assert_eq!(progress.failed, Vec::<String>::new());
+    assert!(progress.failed.is_empty());
     let exported = fs::read(&progress.written[0]).unwrap();
 
     let border = Border {
@@ -709,7 +717,7 @@ fn a_batch_that_finishes_under_the_question_quits_unless_something_failed() {
     let batch = running_export(&mut h, out.path());
     h.send(Message::Exported {
         batch,
-        result: Err("a.jpg: the disk is full".into()),
+        result: Err(sheet(&h).targets[1].failure("the disk is full")),
     });
     h.send(Message::Closing);
     done(&mut h, batch, false);
@@ -806,7 +814,10 @@ fn a_batch_reports_changed_and_unreadable_photos_and_keeps_good_edits() {
     assert_eq!(progress.failed.len(), 3);
     for name in ["a.jpg", "b.jpg", "c.jpg"] {
         assert!(
-            progress.failed.iter().any(|reason| reason.contains(name)),
+            progress
+                .failed
+                .iter()
+                .any(|failure| failure.reason.contains(name)),
             "{progress:?}"
         );
     }
@@ -975,10 +986,11 @@ fn a_long_report_pages_through_every_failure_without_starting_another_export() {
         panic!()
     };
     assert_eq!(progress.failed.len(), 10);
-    let first = progress.failed[0].clone();
-    let last = progress.failed[9].clone();
+    let first = progress.failed[0].reason.clone();
+    let last = progress.failed[9].reason.clone();
     let mut screen = Screen::new(h.app);
     let labels = screen.texts();
+    assert!(labels.contains(&"Export Failed".into()));
     assert!(labels.contains(&first) && !labels.contains(&last));
     assert!(labels.contains(&"1 to 8 of 10".into()));
     assert!(!labels.iter().any(|label| label.starts_with("Show in ")));
@@ -1048,4 +1060,129 @@ fn a_page_of_scan_warnings_stays_in_range_as_files_are_repaired() {
     let labels = screen.texts();
     assert!(labels.contains(&"j.jpg.xmp".into()), "{labels:?}");
     assert!(!labels.contains(&"Previous".into()));
+}
+
+#[test]
+fn reviewing_failures_keeps_their_numbers_and_never_repeats_successful_exports() {
+    use super::screen::Screen;
+    let mut h = Harness::generated(&[
+        "a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg", "f.jpg", "g.jpg", "h.jpg", "i.jpg", "j.jpg",
+    ]);
+    let broken = h.path("c.jpg.xmp");
+    fs::write(&broken, b"broken <").unwrap();
+    h = Harness::open(h.dir);
+    let out = TempDir::new("retry");
+    h.key("cmd+a");
+    h.key("cmd+e");
+    edit(&mut h, FormEdit::Folder(out.path().display().to_string()));
+    edit(&mut h, FormEdit::Pattern("{n}-{name}".into()));
+    h.key("Enter");
+    let batch = h.exports[0].0;
+    let review = |batch| Message::ExportReport {
+        batch,
+        action: crate::export::ReportAction::ReviewFailed,
+    };
+    h.send(review(batch));
+    assert!(matches!(phase(&h), Phase::Running { .. }));
+    h.run_exports();
+    let first = names_in(out.path());
+    assert_eq!(first.len(), 9);
+    assert!(!first.contains(&"03-c.jpg".into()));
+    let a = fs::read(out.path().join("01-a.jpg")).unwrap();
+    let existing = out.path().join("03-c.jpg");
+    fs::write(&existing, b"other work").unwrap();
+    h.send(review(batch + 1));
+    assert!(matches!(phase(&h), Phase::Finished { .. }));
+    fs::remove_file(broken).unwrap();
+    h.send(Message::WindowFocused);
+    let mut screen = Screen::new(h.app);
+    assert!(screen.texts().contains(&"Some Exports Failed".into()));
+    screen.click("Review Failed");
+    let labels = screen.texts();
+    assert!(labels.contains(&"Export 1 Photo".into()), "{labels:?}");
+    assert!(
+        labels.iter().any(|line| line.ends_with("/03-c.jpg")),
+        "{labels:?}"
+    );
+    h.app = screen.into_app();
+    assert!(h.exports.is_empty());
+    assert_eq!(h.app.selection.len(), 10);
+    h.key("Enter");
+    assert_eq!(h.exports[0].1.len(), 1);
+    h.run_exports();
+    let Phase::Finished { progress, .. } = phase(&h) else {
+        panic!()
+    };
+    assert_eq!(progress.written, [out.path().join("03-c-1.jpg")]);
+    assert!(progress.failed.is_empty());
+    assert_eq!(names_in(out.path()).len(), 11);
+    assert_eq!(fs::read(existing).unwrap(), b"other work");
+    assert_eq!(fs::read(out.path().join("01-a.jpg")).unwrap(), a);
+    h.send(review(batch));
+    assert!(matches!(phase(&h), Phase::Finished { .. }));
+}
+
+#[test]
+fn a_replacement_never_takes_the_place_of_a_failed_photo_in_a_retry() {
+    let mut h = Harness::generated(&["a.jpg", "b.jpg"]);
+    let out = TempDir::new("retry-replaced");
+    let blocked = out.path().join("blocked");
+    fs::write(&blocked, b"keep").unwrap();
+    open_over(&mut h, &[0, 1], &blocked);
+    h.key("Enter");
+    let batch = h.exports[0].0;
+    h.run_exports();
+    let before = h.app.library.file(h.id("a.jpg"));
+    image::RgbImage::new(100, 90).save(h.path("a.jpg")).unwrap();
+    h.send(Message::WindowFocused);
+    assert_ne!(before, h.app.library.file(h.id("a.jpg")));
+    h.send(Message::ExportReport {
+        batch,
+        action: crate::export::ReportAction::ReviewFailed,
+    });
+    edit(&mut h, FormEdit::Folder(out.path().display().to_string()));
+    h.key("Enter");
+    h.run_exports();
+    let Phase::Finished { progress, .. } = phase(&h) else {
+        panic!()
+    };
+    assert_eq!(progress.total, 2);
+    assert_eq!(progress.failed.len(), 1);
+    assert!(
+        progress.failed[0]
+            .reason
+            .starts_with("a.jpg: the photo changed")
+    );
+    assert_eq!(names_in(out.path()), ["b.jpg", "blocked"]);
+    assert_eq!(fs::read(blocked).unwrap(), b"keep");
+}
+
+#[test]
+fn reviewing_a_cancelled_batch_omits_successes_and_photos_it_never_reached() {
+    let mut h = Harness::generated(&["a.jpg", "b.jpg", "c.jpg"]);
+    fs::write(h.path("b.jpg.xmp"), b"broken <").unwrap();
+    h = Harness::open(h.dir);
+    let out = TempDir::new("retry-cancelled");
+    open_over(&mut h, &[0, 1, 2], out.path());
+    h.key("Enter");
+    let (batch, items, settings) = h.exports.pop().unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let cancelled = crema_library::export_batch(&items, &settings, &cancel, |_, result| {
+        h.send(Message::Exported {
+            batch,
+            result: Ok(result.unwrap()),
+        });
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+    assert!(cancelled);
+    done(&mut h, batch, cancelled);
+    h.send(Message::ExportReport {
+        batch,
+        action: crate::export::ReportAction::ReviewFailed,
+    });
+    assert_eq!(sheet(&h).targets.len(), 1);
+    assert_eq!(sheet(&h).targets[0].id, h.id("b.jpg"));
+    h.key("Escape");
+    assert!(h.exports.is_empty());
+    assert_eq!(names_in(out.path()), ["a.jpg"]);
 }

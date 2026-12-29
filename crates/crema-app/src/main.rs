@@ -27,7 +27,7 @@ environment:
                      wait-render auto wait-auto edit:SECTION.SLIDER=V drag:SECTION.SLIDER=A..B/FRAMES
                      toggle:before|clipping|info|side|sync zoom:fit|in|out|PERCENT
                      expand:SECTION wheel:LINES thumb:PATH wait-export
-                     export:open|start export:format=jpeg|png|tiff export:quality=N
+                     export:open|start|review-failed export:format=jpeg|png|tiff export:quality=N
                      export:size=none|PX export:border=none|PERCENT
                      export:border-color=black|white|gray|#RRGGBB export:dpi=N
                      export:metadata=keep|no-gps|strip export:copyright=WORD export:folder=PATH
