@@ -65,7 +65,7 @@ pub use trashing::Doomed;
 use trashing::Trashing;
 use undoing::{Tag, Tagged};
 
-pub use keywording::{KEYWORD_FIELD, KeywordEdit, KeywordSheet};
+pub use keywording::{KEYWORD_FIELD, KeywordEdit, KeywordFilter, KeywordList, KeywordSheet};
 pub use pasting::{Copied, PasteSheet};
 pub use presets::{PresetEdit, PresetSheet, with_preset};
 pub use saving::{Quit, Saves};
@@ -94,6 +94,7 @@ pub enum Dialog {
     Trash(Vec<AssetId>),
     Export(Box<ExportSheet>),
     Keywords(Box<KeywordSheet>),
+    FilterKeywords(Box<KeywordFilter>),
     /// Paste Special: pick the sections to paste.
     PasteSpecial(Box<PasteSheet>),
     Presets(Box<PresetSheet>),

@@ -4,11 +4,13 @@
 use crema_core::KeywordPath;
 use iced::widget::text::Wrapping;
 use iced::widget::{
-    Column, Row, Space, button, column, container, pick_list, row, scrollable, text, text_input,
+    Column, Row, Space, button, checkbox, column, container, row, scrollable, text, text_input,
 };
 use iced::{Alignment, Element, Fill};
 
-use crate::app::{App, KEYWORD_FIELD, KeywordEdit, KeywordSheet, Message};
+use crate::app::{
+    App, KEYWORD_FIELD, KeywordEdit, KeywordFilter, KeywordList, KeywordSheet, Message,
+};
 use crate::keymap::Action;
 use crate::style;
 
@@ -75,22 +77,16 @@ impl App {
     pub(super) fn keyword_card<'a>(&'a self, sheet: &'a KeywordSheet) -> Element<'a, Message> {
         let count = sheet.ids.len();
         let noun = if count == 1 { "Photo" } else { "Photos" };
-        let have = |path: &KeywordPath| {
-            sheet
-                .ids
-                .iter()
-                .filter(|&&id| {
-                    self.library
-                        .meta(id)
-                        .is_some_and(|m| m.keywords.contains(path))
-                })
-                .count()
-        };
-        let rows: Element<'_, Message> = if sheet.listed.is_empty() {
+        let sets: Vec<_> = sheet
+            .ids
+            .iter()
+            .filter_map(|&id| self.library.meta(id).map(|m| &m.keywords))
+            .collect();
+        let rows: Element<'_, Message> = if sheet.listed.all().is_empty() {
             muted("No keywords yet")
         } else {
-            Column::with_children(sheet.listed.iter().map(|path| {
-                let n = have(path);
+            Column::with_children(sheet.listed.rows().map(|path| {
+                let n = sets.iter().filter(|set| set.contains(path)).count();
                 row![
                     text(path.to_string())
                         .size(12)
@@ -121,6 +117,10 @@ impl App {
             column![
                 text(format!("Keywords for {count} {noun}")).size(15),
                 self.add_field(),
+                sheet
+                    .listed
+                    .needs_search()
+                    .then(|| browse(&sheet.listed, false)),
                 scrollable(container(rows).padding(iced::Padding::ZERO.right(10)))
                     .height(iced::Length::Shrink),
                 text(
@@ -181,44 +181,100 @@ impl App {
         Column::with_children(lines).spacing(4).into()
     }
 
-    /// The filter bar's keyword picker and a removable pill per keyword it filters by.
+    /// Leave the full list out of grid layout until the user opens it.
     pub(super) fn keyword_filter(&self) -> Element<'_, Message> {
         let active = &self.config.last_query.keywords;
-        let choices: Vec<Choice> = self
-            .library
-            .keywords()
-            .filter(|path| !active.contains(*path))
-            .cloned()
-            .map(Choice)
-            .collect();
-        let mut items: Vec<Element<'_, Message>> = active
-            .iter()
-            .map(|path| chip(path, edit(KeywordEdit::Unfilter(path.clone()))))
-            .collect();
-        if !choices.is_empty() {
-            items.push(
-                pick_list(choices, None::<Choice>, |c| edit(KeywordEdit::Filter(c.0)))
-                    .placeholder("Keyword")
-                    .text_size(12)
-                    .padding([3, 8])
-                    .into(),
-            );
+        if active.is_empty() && self.library.keywords().next().is_none() {
+            return Space::new().width(0).into();
         }
-        Row::with_children(items)
-            .spacing(6)
-            .align_y(Alignment::Center)
+        let label = if active.is_empty() {
+            "Keywords…".to_owned()
+        } else {
+            format!("Keywords ({})", active.len())
+        };
+        let mut bar = Row::new().spacing(6).align_y(Alignment::Center);
+        if self.main_width() >= 860.0
+            && active.len() == 1
+            && let Some(path) = active.first()
+            && path.to_string().chars().count() <= 18
+        {
+            bar = bar.push(chip(path, edit(KeywordEdit::Unfilter(path.clone()))));
+        }
+        bar.push(small_button(&label, Some(edit(KeywordEdit::ChooseFilter))))
             .into()
+    }
+
+    pub(super) fn keyword_filter_card<'a>(
+        &'a self,
+        filter: &'a KeywordFilter,
+    ) -> Element<'a, Message> {
+        let rows = filter.list.rows().map(|path| {
+            checkbox(filter.chosen.contains(path))
+                .label(path.to_string())
+                .on_toggle(move |_| edit(KeywordEdit::ToggleFilter(path.clone())))
+                .text_size(13)
+                .size(14)
+                .width(Fill)
+                .into()
+        });
+        let selected = filter.chosen.len();
+        container(
+            column![
+                text("Filter by Keyword").size(15),
+                muted("Match every checked keyword. Child keywords count too."),
+                browse(&filter.list, true),
+                scrollable(Column::with_children(rows).spacing(9)).height(iced::Shrink),
+                row![
+                    muted(&format!("{selected} selected")),
+                    small_button(
+                        "Clear",
+                        (selected > 0).then_some(edit(KeywordEdit::ClearKeywords))
+                    ),
+                    Space::new().width(Fill),
+                    small_button("Cancel", Some(Message::Action(Action::Cancel))),
+                    button(text("Apply").size(13))
+                        .on_press(Message::Action(Action::Confirm))
+                        .padding([5, 14])
+                        .style(style::primary),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+            ]
+            .spacing(12),
+        )
+        .padding(20)
+        .width(460)
+        .max_height(560)
+        .style(style::dialog)
+        .into()
     }
 }
 
-/// A keyword in the filter's pick list.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Choice(KeywordPath);
-
-impl std::fmt::Display for Choice {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
+fn browse(list: &KeywordList, focus: bool) -> Element<'_, Message> {
+    let mut search = text_input("Find a keyword", &list.search)
+        .on_input(|s| edit(KeywordEdit::Find(s)))
+        .size(12)
+        .padding([4, 8])
+        .style(style::search);
+    if focus {
+        search = search.id(KEYWORD_FIELD);
     }
+    let mut line = row![search, muted(&list.range())]
+        .spacing(6)
+        .align_y(Alignment::Center);
+    if list.has_next() || list.has_previous() {
+        line = line
+            .push(small_button(
+                "Previous",
+                list.has_previous()
+                    .then_some(edit(KeywordEdit::PreviousPage)),
+            ))
+            .push(small_button(
+                "Next",
+                list.has_next().then_some(edit(KeywordEdit::NextPage)),
+            ));
+    }
+    line.into()
 }
 
 fn chip<'a>(path: &KeywordPath, remove: Message) -> Element<'a, Message> {

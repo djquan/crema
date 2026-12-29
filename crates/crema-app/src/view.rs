@@ -944,6 +944,7 @@ impl App {
             Dialog::Trash(ids) => self.trash_card(ids),
             Dialog::Export(sheet) => self.export_card(sheet),
             Dialog::Keywords(sheet) => self.keyword_card(sheet),
+            Dialog::FilterKeywords(filter) => self.keyword_filter_card(filter),
             Dialog::PasteSpecial(sheet) => self.paste_card(sheet),
             Dialog::Presets(sheet) => self.preset_card(sheet),
             Dialog::Help => self.help_card(),

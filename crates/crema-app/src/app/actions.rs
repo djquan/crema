@@ -88,6 +88,13 @@ impl App {
                 Some(Dialog::Trash(ids)) => self.begin_trash(ids),
                 Some(Dialog::Export(sheet)) => self.confirm_export(sheet),
                 Some(Dialog::Keywords(sheet)) => self.close_keyword_sheet(*sheet, true),
+                Some(Dialog::FilterKeywords(filter)) => {
+                    if filter.chosen == self.config.last_query.keywords {
+                        return Vec::new();
+                    }
+                    self.config.last_query.keywords = filter.chosen;
+                    self.query_changed()
+                }
                 Some(Dialog::PasteSpecial(sheet)) => self.confirm_paste_special(*sheet),
                 Some(Dialog::Presets(sheet)) => self.confirm_presets(*sheet),
                 Some(Dialog::Unsaved) => self.retry_now(),
@@ -120,6 +127,7 @@ impl App {
                 Some(Dialog::Unsaved | Dialog::SettingsUnsaved) => self.stay(),
                 Some(
                     Dialog::Trash(_)
+                    | Dialog::FilterKeywords(_)
                     | Dialog::PasteSpecial(_)
                     | Dialog::Help
                     | Dialog::Settings

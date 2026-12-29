@@ -56,7 +56,13 @@ A photo must match every rule. For example, combine a rating of at least four st
 
 Smart albums search the currently configured folders and respect each folder's **Show Subfolders** setting. They cannot accept dragged photos. Changes to ratings, flags, or keywords in Crema update membership. When you return to Crema, refreshed metadata can also change membership. Click **Refresh** to include new files.
 
-Grid filters further narrow the displayed photos without changing saved rules. Use **…** beside the smart album to edit its rules. Saving rules for the active album updates its visible photos.
+Use **…** beside the smart album to edit its rules. Saving rules for the active album updates its visible photos. Grid filters further narrow the displayed photos without changing saved rules.
+
+## Find and edit keywords
+
+Use **Keywords…** in the grid to search and check several keywords. **Apply** shows photos matching every checked keyword. A parent keyword also matches its children. **Cancel** leaves the current filters in place. Neither action writes to the photos or sidecars.
+
+Press `Shift+Cmd+K` to edit keywords on the selection. For long lists, **Find a keyword** searches existing rows and **Previous** and **Next** move between pages. Use **Add** to create a keyword or apply it to more photos.
 
 ## Albums follow photos that move
 

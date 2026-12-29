@@ -6,7 +6,10 @@ use std::collections::BTreeSet;
 use crema_core::{AssetId, KeywordPath};
 use crema_io::xmp::{KeywordChange, SidecarChange};
 
-use super::{App, Dialog, Effect};
+mod list;
+pub use list::{KeywordFilter, KeywordList};
+
+use super::{App, Dialog, Effect, Route};
 use crate::viewer::Panel;
 
 /// The id of the Add field, in the panel and in the sheet.
@@ -26,6 +29,12 @@ pub enum KeywordEdit {
     /// Narrows the grid to assets with this keyword too.
     Filter(KeywordPath),
     Unfilter(KeywordPath),
+    ChooseFilter,
+    Find(String),
+    NextPage,
+    PreviousPage,
+    ToggleFilter(KeywordPath),
+    ClearKeywords,
 }
 
 /// Add / Remove Keywords over the assets selected when it opened. Changes are written as
@@ -38,7 +47,7 @@ pub struct KeywordSheet {
     touched: BTreeSet<KeywordPath>,
     /// The rows: every keyword the assets had at the start or were given since, so one
     /// removed from all of them can be added back.
-    pub listed: BTreeSet<KeywordPath>,
+    pub listed: KeywordList,
 }
 
 impl App {
@@ -86,6 +95,45 @@ impl App {
 
     pub(super) fn update_keywords(&mut self, edit: KeywordEdit) -> Vec<Effect> {
         match edit {
+            KeywordEdit::Find(_) | KeywordEdit::NextPage | KeywordEdit::PreviousPage => {
+                let list = match &mut self.dialog {
+                    Some(Dialog::FilterKeywords(filter)) => &mut filter.list,
+                    Some(Dialog::Keywords(sheet)) => &mut sheet.listed,
+                    _ => return Vec::new(),
+                };
+                if let KeywordEdit::Find(search) = edit {
+                    list.find(search);
+                } else {
+                    list.step(edit == KeywordEdit::NextPage);
+                }
+                Vec::new()
+            }
+            KeywordEdit::ClearKeywords => {
+                if let Some(Dialog::FilterKeywords(filter)) = &mut self.dialog {
+                    filter.chosen.clear();
+                }
+                Vec::new()
+            }
+            KeywordEdit::ToggleFilter(path) => {
+                if let Some(Dialog::FilterKeywords(filter)) = &mut self.dialog
+                    && !filter.chosen.remove(&path)
+                {
+                    filter.chosen.insert(path);
+                }
+                Vec::new()
+            }
+            _ if matches!(self.dialog, Some(Dialog::FilterKeywords(_))) => Vec::new(),
+            KeywordEdit::ChooseFilter => {
+                if self.dialog.is_some() || !matches!(self.route, Route::Grid) {
+                    return Vec::new();
+                }
+                let chosen = self.config.last_query.keywords.clone();
+                let words = self.library.keywords().chain(&chosen).cloned().collect();
+                self.dialog = Some(Dialog::FilterKeywords(Box::new(KeywordFilter::new(
+                    words, chosen,
+                ))));
+                vec![Effect::Focus(KEYWORD_FIELD)]
+            }
             KeywordEdit::Type(text) => {
                 self.keyword_entry = text;
                 Vec::new()
@@ -136,7 +184,7 @@ impl App {
     fn add_keyword(&mut self, path: KeywordPath) -> Vec<Effect> {
         let path = path.respelled(self.library.keywords());
         if let Some(Dialog::Keywords(sheet)) = &mut self.dialog {
-            sheet.listed.insert(path.clone());
+            sheet.listed.insert(&path);
         }
         self.retag(KeywordChange {
             add: [path].into(),
@@ -211,7 +259,7 @@ impl App {
             ids,
             before,
             touched: BTreeSet::new(),
-            listed,
+            listed: KeywordList::new(listed),
         })));
         vec![Effect::Focus(KEYWORD_FIELD)]
     }
@@ -219,7 +267,7 @@ impl App {
     /// Done keeps what the sheet did; Cancel puts every keyword it touched back.
     pub(super) fn close_keyword_sheet(&mut self, sheet: KeywordSheet, keep: bool) -> Vec<Effect> {
         self.keyword_entry.clear();
-        if keep {
+        if keep || sheet.touched.is_empty() {
             Vec::new()
         } else {
             let back = |(id, before): (AssetId, BTreeSet<KeywordPath>)| {

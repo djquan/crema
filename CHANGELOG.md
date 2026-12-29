@@ -10,6 +10,7 @@ Crema opens folders directly on Linux and macOS. It keeps edits in XMP sidecars 
 - Rate, flag, search, filter, and add hierarchical keywords. Collect photos in manual albums or save rules in smart albums.
 - Sort photos by rating, filter for unflagged photos, and invert a selection within the current results.
 - Hold `Shift` when picking, rejecting, or clearing a flag to advance one photo. Holding down a marking key never marks subsequent photos.
+- Search long keyword lists and apply several keyword filters together.
 - Undo a batch of ratings or flags from the grid, even after a filter hides the photos.
 - Review bursts and compare two photos. Crema suggests a sharp frame and waits for you to accept it.
 - Optionally download models for local people and pet recognition.

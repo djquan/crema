@@ -340,7 +340,7 @@ fn the_sheet_counts_keywords_across_the_selection_and_adds_or_removes_for_all() 
     let sheet = h.app.keyword_sheet().unwrap();
     assert_eq!(sheet.ids.len(), 3);
     assert_eq!(
-        shown(&sheet.listed),
+        shown(sheet.listed.all()),
         ["Animals > Cat", "Animals > Dog", "Beach", "Sunset"],
         "Dog belongs to an unselected asset"
     );
@@ -371,6 +371,7 @@ fn the_sheet_counts_keywords_across_the_selection_and_adds_or_removes_for_all() 
             .keyword_sheet()
             .unwrap()
             .listed
+            .all()
             .contains(&path("Animals > Dog")),
         "a row emptied stays to be added back"
     );
@@ -386,6 +387,7 @@ fn the_sheet_counts_keywords_across_the_selection_and_adds_or_removes_for_all() 
             .keyword_sheet()
             .unwrap()
             .listed
+            .all()
             .contains(&path("Trip > Rome"))
     );
     assert!(
@@ -650,4 +652,99 @@ fn the_sheet_blocks_the_grid_and_filter_bar_behind_it() {
     assert_eq!(h.viewing(), None);
     assert!(h.app.keyword_sheet().is_some());
     assert!(h.writes.is_empty(), "nothing pasted under the sheet");
+}
+
+#[test]
+fn filtering_by_multiple_keywords_changes_only_the_grid_when_applied() {
+    let mut h = tagged();
+    h.key("cmd+a");
+    let original = h.names();
+    let before = fs::read(h.path("DSC00294.xmp")).unwrap();
+    h.send(Message::Keyword(KeywordEdit::ChooseFilter));
+    h.send(Message::Keyword(KeywordEdit::Find("animals|DO".into())));
+    let Some(Dialog::FilterKeywords(filter)) = &h.app.dialog else {
+        panic!()
+    };
+    assert_eq!(shown(filter.list.rows()), ["Animals > Dog"]);
+    for name in ["Animals > Dog", "Beach"] {
+        h.send(Message::Keyword(KeywordEdit::ToggleFilter(path(name))));
+    }
+    assert_eq!(h.names(), original);
+    h.send(Message::Action(Action::Confirm));
+    assert_eq!(h.names(), ["DSC00294.ARW"]);
+    assert_eq!(
+        h.app.config.last_query.keywords,
+        set(&["Animals > Dog", "Beach"])
+    );
+    h.send(Message::Keyword(KeywordEdit::ChooseFilter));
+    h.send(Message::Keyword(KeywordEdit::ToggleFilter(path(
+        "Animals > Dog",
+    ))));
+    h.key("Escape");
+    assert_eq!(h.names(), ["DSC00294.ARW"]);
+    h.send(Message::Keyword(KeywordEdit::ChooseFilter));
+    h.send(Message::Keyword(KeywordEdit::ToggleFilter(path(
+        "Animals > Dog",
+    ))));
+    h.send(Message::Action(Action::Confirm));
+    assert_eq!(h.names(), ["DSC00294.ARW", "IMG_4002.JPG"]);
+    assert!(h.writes.is_empty());
+    assert_eq!(fs::read(h.path("DSC00294.xmp")).unwrap(), before);
+}
+
+#[test]
+fn paging_and_searching_a_large_keyword_sheet_never_edits_a_photo() {
+    let mut h = Harness::generated(&["a.jpg", "b.jpg"]);
+    let keywords: Vec<_> = (0..31).map(|i| format!("Places > Café {i:02}")).collect();
+    tag_on_disk(
+        &h.dir,
+        "a.jpg",
+        &keywords.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+    h.rescan();
+    h.key("cmd+a");
+    h.key("cmd+shift+k");
+    let first = shown(h.app.keyword_sheet().unwrap().listed.rows());
+    assert!(!first.is_empty() && first.len() < 31);
+    let mut all = first;
+    while h.app.keyword_sheet().unwrap().listed.has_next() {
+        h.send(Message::Keyword(KeywordEdit::NextPage));
+        all.extend(shown(h.app.keyword_sheet().unwrap().listed.rows()));
+    }
+    assert_eq!(all, keywords);
+    h.send(Message::Keyword(KeywordEdit::PreviousPage));
+    h.send(Message::Keyword(KeywordEdit::Find("CAFÉ 17".into())));
+    assert_eq!(
+        shown(h.app.keyword_sheet().unwrap().listed.rows()),
+        ["Places > Café 17"]
+    );
+    h.send(Message::Keyword(KeywordEdit::Find("missing".into())));
+    assert_eq!(h.app.keyword_sheet().unwrap().listed.rows().len(), 0);
+    h.key("Escape");
+    assert!(h.writes.is_empty());
+    assert_eq!(on_disk(&h, "a.jpg"), keywords);
+    assert!(!h.path("b.jpg.xmp").exists());
+}
+
+#[test]
+fn reopening_keyword_filters_puts_checked_words_first_and_clear_keeps_the_name_search() {
+    let mut h = tagged();
+    h.send(Message::Search("IMG".into()));
+    h.send(Message::Keyword(KeywordEdit::Filter(path("Sunset"))));
+    let original = h.names();
+    assert_eq!(original, ["IMG_4002.JPG"]);
+    let mut screen = screen::Screen::new(h.app);
+    screen.click("Keywords (1)");
+    let mut app = screen.into_app();
+    let Some(Dialog::FilterKeywords(filter)) = &app.dialog else {
+        panic!()
+    };
+    assert_eq!(filter.list.rows().next(), Some(&path("Sunset")));
+    app.update(Message::Keyword(KeywordEdit::ClearKeywords));
+    let mut screen = screen::Screen::new(app);
+    screen.click("Apply");
+    let app = screen.into_app();
+    assert_eq!(app.config.last_query.name_contains, "IMG");
+    assert!(app.config.last_query.keywords.is_empty());
+    assert_eq!(app.library.shown().len(), 4);
 }
