@@ -22,7 +22,7 @@ use super::{
 use crate::compare::Pane;
 use crate::crop::{Guides, Preset};
 use crate::disk::TrashResults;
-use crate::export::FormEdit;
+use crate::export::{FormEdit, ReportAction};
 use crate::keymap::{Action, KeySpec, Mods};
 use crate::library::Recheck;
 use crate::panel::{Knob, Section};
@@ -159,6 +159,7 @@ pub enum Message {
     /// The notice with this serial has been up for its lifetime.
     NoticeExpired(u64),
     ShowScanWarnings,
+    ScanWarningPage(usize),
     Recognize(Ask),
     /// Word from the recognizer.
     Heard(Heard),
@@ -283,6 +284,10 @@ pub enum Message {
     },
     /// The preset the Export sheet puts over the edits, by name.
     ExportPreset(Option<String>),
+    ExportReport {
+        batch: u64,
+        action: ReportAction,
+    },
     /// One file of an export batch finished.
     Exported {
         batch: u64,

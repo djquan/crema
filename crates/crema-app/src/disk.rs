@@ -408,7 +408,16 @@ pub fn reveal(paths: &[PathBuf]) -> Result<(), String> {
         command.arg(first.parent().unwrap_or(first));
         command
     };
-    match command.status() {
+    let status = command.status().or_else(|error| {
+        if cfg!(target_os = "macos") && error.kind() == std::io::ErrorKind::ArgumentListTooLong {
+            std::process::Command::new("open")
+                .arg(first.parent().unwrap_or(first))
+                .status()
+        } else {
+            Err(error)
+        }
+    });
+    match status {
         Ok(status) if status.success() => Ok(()),
         Ok(status) => Err(format!("revealing the export failed: {status}")),
         Err(e) => Err(format!("revealing the export failed: {e}")),

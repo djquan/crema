@@ -118,7 +118,9 @@ impl App {
                     self.dialog = Some(Dialog::Recovered);
                     Vec::new()
                 }
-                Some(Dialog::Help | Dialog::Settings | Dialog::ScanWarnings) | None => Vec::new(),
+                Some(Dialog::Help | Dialog::Settings | Dialog::ScanWarnings(_)) | None => {
+                    Vec::new()
+                }
             },
             Action::Cancel => match self.dialog.take() {
                 Some(Dialog::Export(sheet)) => self.cancel_export(sheet),
@@ -131,7 +133,7 @@ impl App {
                     | Dialog::PasteSpecial(_)
                     | Dialog::Help
                     | Dialog::Settings
-                    | Dialog::ScanWarnings
+                    | Dialog::ScanWarnings(_)
                     | Dialog::Recovered
                     | Dialog::Album(_)
                     | Dialog::FolderSettings { .. }

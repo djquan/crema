@@ -16,10 +16,12 @@ Crema opens folders directly on Linux and macOS. It keeps edits in XMP sidecars 
 - Undo a batch of ratings, flags, or keywords from the grid, even after a filter hides the photos.
 - Review bursts and compare two photos. Crema suggests a sharp frame and waits for you to accept it.
 - Optionally download models for local people and pet recognition.
+- Page through scan warnings without loading the full list into the window.
 
 ### Export
 
 - Stop publishing photos if the export folder changes during a batch. Check the destination before decoding the first photo.
+- Page through export failures and open the finished files in Finder or Files.
 - Choose the destination in a native folder window and check the first output path before starting.
 - Omit GPS tags from JPEG, PNG, and TIFF copies while retaining ratings, keywords, and camera details. Crema remembers this choice for the next export.
 

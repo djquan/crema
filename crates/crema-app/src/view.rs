@@ -981,7 +981,7 @@ impl App {
             Dialog::Settings => self.settings_card(),
             Dialog::Unsaved => self.unsaved_card(),
             Dialog::SettingsUnsaved => self.settings_unsaved_card(),
-            Dialog::ScanWarnings => self.scan_warnings_card(),
+            Dialog::ScanWarnings(page) => self.scan_warnings_card(*page),
             Dialog::Recovered => self.recovered_card(),
             Dialog::Album(sheet) => return self.organization_overlay(self.album_card(sheet)),
             Dialog::AddToAlbum { query } => {

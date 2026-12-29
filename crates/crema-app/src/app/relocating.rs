@@ -668,7 +668,7 @@ impl App {
             return;
         }
         self.note_missing_members();
-        if self.scan_warnings.is_empty() && self.dialog == Some(Dialog::ScanWarnings) {
+        if self.scan_warnings.is_empty() && matches!(self.dialog, Some(Dialog::ScanWarnings(_))) {
             self.dialog = None;
         }
     }

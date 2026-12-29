@@ -107,7 +107,7 @@ pub enum Dialog {
     /// What an earlier session could not save, and has to be chosen about or waits.
     Recovered,
     /// The files the scan could not read in full.
-    ScanWarnings,
+    ScanWarnings(usize),
     Album(Box<AlbumSheet>),
     PhotoContext {
         at: Point,
@@ -592,7 +592,13 @@ impl App {
             }
             Message::ShowScanWarnings => {
                 if self.dialog.is_none() && !self.scan_warnings.is_empty() {
-                    self.dialog = Some(Dialog::ScanWarnings);
+                    self.dialog = Some(Dialog::ScanWarnings(0));
+                }
+                Vec::new()
+            }
+            Message::ScanWarningPage(page) => {
+                if matches!(self.dialog, Some(Dialog::ScanWarnings(_))) {
+                    self.dialog = Some(Dialog::ScanWarnings(page));
                 }
                 Vec::new()
             }
@@ -850,6 +856,7 @@ impl App {
             | Message::PickExportFolder
             | Message::ExportFolderPicked { .. }
             | Message::ExportPreset(_)
+            | Message::ExportReport { .. }
             | Message::Exported { .. }
             | Message::ExportDone { .. }) => self.update_export(message),
             message @ (Message::ScaleFactor(_)

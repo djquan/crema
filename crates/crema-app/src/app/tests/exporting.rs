@@ -956,3 +956,96 @@ fn a_folder_name_that_cannot_be_shown_never_sends_files_to_a_similar_name() {
     h.key("Enter");
     assert_eq!(h.exports.len(), 1);
 }
+
+#[test]
+fn a_long_report_pages_through_every_failure_without_starting_another_export() {
+    use super::screen::Screen;
+
+    let mut h = Harness::generated(&[
+        "a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg", "f.jpg", "g.jpg", "h.jpg", "i.jpg", "j.jpg",
+    ]);
+    let out = h.dir.path().join("blocked");
+    fs::write(&out, b"untouched").unwrap();
+    h.key("cmd+a");
+    h.key("cmd+e");
+    edit(&mut h, FormEdit::Folder(out.display().to_string()));
+    h.key("Enter");
+    h.run_exports();
+    let Phase::Finished { progress, .. } = phase(&h) else {
+        panic!()
+    };
+    assert_eq!(progress.failed.len(), 10);
+    let first = progress.failed[0].clone();
+    let last = progress.failed[9].clone();
+    let mut screen = Screen::new(h.app);
+    let labels = screen.texts();
+    assert!(labels.contains(&first) && !labels.contains(&last));
+    assert!(labels.contains(&"1 to 8 of 10".into()));
+    assert!(!labels.iter().any(|label| label.starts_with("Show in ")));
+    screen.click("Next");
+    let labels = screen.texts();
+    assert!(labels.contains(&last) && !labels.contains(&first));
+    assert!(labels.contains(&"9 to 10 of 10".into()));
+    screen.click("Previous");
+    assert!(screen.texts().contains(&first));
+    screen.click("Last");
+    assert!(screen.texts().contains(&last));
+    screen.click("First");
+    assert!(screen.texts().contains(&first));
+    h.app = screen.into_app();
+    h.key("Enter");
+    assert!(h.app.export_sheet().is_none());
+    assert!(h.exports.is_empty() && h.reveals.is_empty());
+    assert_eq!(fs::read(out).unwrap(), b"untouched");
+}
+
+#[test]
+fn only_the_finished_batch_can_show_its_written_files_on_request() {
+    use crate::export::ReportAction;
+    let mut h = Harness::generated(&["one.jpg", "two.jpg"]);
+    let out = h.dir.path().join("out");
+    open_over(&mut h, &[0, 1], &out);
+    edit(&mut h, FormEdit::After(AfterExport::Nothing));
+    h.key("Enter");
+    let batch = h.exports[0].0;
+    let show = |batch| Message::ExportReport {
+        batch,
+        action: ReportAction::Reveal,
+    };
+    h.send(show(batch));
+    h.run_exports();
+    h.send(show(batch + 1));
+    assert!(h.reveals.is_empty());
+    h.send(show(batch));
+    assert_eq!(h.reveals, [vec![out.join("one.jpg"), out.join("two.jpg")]]);
+    h.key("Enter");
+    h.send(show(batch));
+    assert_eq!(h.reveals.len(), 1);
+    assert_eq!(names_in(&out), ["one.jpg", "two.jpg"]);
+}
+
+#[test]
+fn a_page_of_scan_warnings_stays_in_range_as_files_are_repaired() {
+    use super::screen::Screen;
+    let mut h = Harness::generated(&[
+        "a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg", "f.jpg", "g.jpg", "h.jpg", "i.jpg", "j.jpg",
+    ]);
+    for name in 'a'..='j' {
+        fs::write(h.path(&format!("{name}.jpg.xmp")), b"broken <").unwrap();
+    }
+    h.send(Message::Refresh);
+    h.send(Message::ShowScanWarnings);
+    let mut screen = Screen::new(h.app);
+    assert!(screen.texts().contains(&"1 to 8 of 10".into()));
+    screen.click("Next");
+    assert!(screen.texts().contains(&"9 to 10 of 10".into()));
+    h.app = screen.into_app();
+    for name in 'a'..='i' {
+        fs::remove_file(h.path(&format!("{name}.jpg.xmp"))).unwrap();
+    }
+    h.send(Message::WindowFocused);
+    let mut screen = Screen::new(h.app);
+    let labels = screen.texts();
+    assert!(labels.contains(&"j.jpg.xmp".into()), "{labels:?}");
+    assert!(!labels.contains(&"Previous".into()));
+}

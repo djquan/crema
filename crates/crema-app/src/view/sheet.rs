@@ -9,9 +9,11 @@ use iced::widget::{
 };
 use iced::{Alignment, Element, Fill};
 
+use super::small_button;
 use crate::app::{App, Message, Quit};
 use crate::export::{
     self, BorderColor, Destination, ExportSheet, FormEdit, Phase, PresetChoice, Progress,
+    ReportAction,
 };
 use crate::keymap::{self, Action, HelpSection};
 use crate::style;
@@ -300,8 +302,10 @@ impl App {
         .into()
     }
 
-    pub(super) fn scan_warnings_card(&self) -> Element<'_, Message> {
-        let rows = self.scan_warnings.iter().map(|note| {
+    pub(super) fn scan_warnings_card(&self, page: usize) -> Element<'_, Message> {
+        let (warnings, navigation) =
+            report_page(&self.scan_warnings, page, Message::ScanWarningPage);
+        let rows = warnings.iter().map(|note| {
             let name = note.path.file_name().unwrap_or(note.path.as_os_str());
             column![
                 text(name.to_string_lossy().into_owned()).size(12),
@@ -322,6 +326,7 @@ impl App {
                 ]
                 .align_y(Alignment::Center),
                 muted("Their tiles carry a ! badge and show what could be read."),
+                navigation,
                 scrollable(Column::with_children(rows).spacing(8)).height(iced::Shrink),
             ]
             .spacing(12),
@@ -463,6 +468,35 @@ fn stopping_to_quit<'a>(progress: &Progress) -> Element<'a, Message> {
     .into()
 }
 
+/// Limit layout to one page even if every file in a large folder failed.
+fn report_page<T>(
+    rows: &[T],
+    page: usize,
+    select: impl Fn(usize) -> Message,
+) -> (&[T], Option<Element<'static, Message>>) {
+    const PAGE: usize = 8;
+    if rows.len() <= PAGE {
+        return (rows, None);
+    }
+    let last = (rows.len() - 1) / PAGE;
+    let page = page.min(last);
+    let start = page * PAGE;
+    let end = (start + PAGE).min(rows.len());
+    let controls = row![
+        text(format!("{} to {end} of {}", start + 1, rows.len()))
+            .size(12)
+            .color(style::MUTED),
+        Space::new().width(Fill),
+        small_button("First", (page != 0).then(|| select(0))),
+        small_button("Previous", page.checked_sub(1).map(&select)),
+        small_button("Next", (page < last).then(|| select(page + 1))),
+        small_button("Last", (page < last).then(|| select(last))),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+    (&rows[start..end], Some(controls.into()))
+}
+
 fn finished<'a>(progress: &Progress, cancelled: bool, folder: &str) -> Element<'a, Message> {
     let title = if cancelled {
         "Export Stopped"
@@ -474,8 +508,14 @@ fn finished<'a>(progress: &Progress, cancelled: bool, folder: &str) -> Element<'
     } else {
         "files"
     };
-    let failures = progress
-        .failed
+    let report = |action| Message::ExportReport {
+        batch: progress.batch,
+        action,
+    };
+    let (rows, navigation) = report_page(&progress.failed, progress.failure_page, |page| {
+        report(ReportAction::Page(page))
+    });
+    let failures = rows
         .iter()
         .map(|reason| {
             text(reason.clone())
@@ -497,11 +537,16 @@ fn finished<'a>(progress: &Progress, cancelled: bool, folder: &str) -> Element<'
     ]
     .spacing(12);
     if !failures.is_empty() {
+        if let Some(controls) = navigation {
+            body = body.push(controls);
+        }
         body = body.push(
             container(scrollable(Column::with_children(failures).spacing(4))).max_height(160),
         );
     }
     body.push(row![
+        (!progress.written.is_empty())
+            .then(|| small_button(SHOW_FILES, Some(report(ReportAction::Reveal)))),
         Space::new().width(Fill),
         button(text("Done").size(13))
             .on_press(Message::Action(Action::Confirm))

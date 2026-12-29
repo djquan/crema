@@ -301,6 +301,8 @@ pub(super) fn background(message: &Message) -> bool {
         | Message::ToggleSidebar
         | Message::DismissNotice
         | Message::ShowScanWarnings
+        | Message::ScanWarningPage(_)
+        | Message::ExportReport { .. }
         | Message::Recognize(..)
         | Message::ShowRecovered
         | Message::Recovered(..)

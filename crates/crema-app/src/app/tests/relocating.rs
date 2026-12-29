@@ -1779,9 +1779,9 @@ fn the_list_of_warnings_closes_when_the_last_one_is_settled() {
     h.send(Message::Refresh);
     h.relocate(&mut keys);
     assert_eq!(h.app.scan_warnings.len(), 1);
-    h.app.dialog = Some(Dialog::ScanWarnings);
+    h.app.dialog = Some(Dialog::ScanWarnings(0));
     come_back(&mut h, &mut keys);
-    assert_eq!(h.app.dialog, Some(Dialog::ScanWarnings));
+    assert_eq!(h.app.dialog, Some(Dialog::ScanWarnings(0)));
     fs::write(&photo, bytes).unwrap();
     come_back(&mut h, &mut keys);
     assert_eq!(h.app.dialog, None);

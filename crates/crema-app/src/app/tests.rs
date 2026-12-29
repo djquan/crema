@@ -491,7 +491,15 @@ impl Harness {
                 &items,
                 &settings,
                 &std::sync::atomic::AtomicBool::new(false),
-                |_, result| results.push(result),
+                |index, result| {
+                    results.push(result.map_err(|reason| {
+                        crate::export::failure_text(
+                            items[index].source(),
+                            &settings.folder,
+                            &reason,
+                        )
+                    }))
+                },
             );
             for result in results {
                 self.send(Message::Exported { batch, result });
@@ -1678,7 +1686,7 @@ fn assert_repaired(dir: TempDir, picture: &str) {
     assert!(h.app.warned[&id].contains("aux"), "{:?}", h.app.warned);
 
     h.send(Message::ShowScanWarnings);
-    assert_eq!(h.app.dialog, Some(Dialog::ScanWarnings));
+    assert_eq!(h.app.dialog, Some(Dialog::ScanWarnings(0)));
     h.key("Escape");
     assert_eq!(h.app.dialog, None);
 

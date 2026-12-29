@@ -218,13 +218,20 @@ impl ExportForm {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReportAction {
+    Page(usize),
+    Reveal,
+}
+
 /// How far a batch has got.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Progress {
     pub batch: u64,
     pub total: usize,
     pub written: Vec<PathBuf>,
     pub failed: Vec<String>,
+    pub failure_page: usize,
 }
 
 impl Progress {

@@ -1,7 +1,7 @@
 //! The export sheet half of `App::update`.
 
 use super::{App, Dialog, Effect, Message, Quit};
-use crate::export::{self, Destination, ExportSheet, FormEdit, Phase, Progress};
+use crate::export::{self, Destination, ExportSheet, FormEdit, Phase, Progress, ReportAction};
 use crema_library::AfterExport;
 
 impl App {
@@ -84,8 +84,8 @@ impl App {
                     progress: Progress {
                         batch,
                         total,
-                        written: Vec::new(),
                         failed,
+                        ..Progress::default()
                     },
                     cancelling: false,
                 };
@@ -242,14 +242,30 @@ impl App {
                 }
                 Vec::new()
             }
-            Message::ExportDone { batch, cancelled } => {
-                let Phase::Running { progress, .. } = &sheet.phase else {
+            Message::ExportReport { batch, action } => {
+                let Phase::Finished { progress, .. } = &mut sheet.phase else {
                     return Vec::new();
                 };
                 if progress.batch != batch {
                     return Vec::new();
                 }
-                let progress = progress.clone();
+                match action {
+                    ReportAction::Page(page) => progress.failure_page = page,
+                    ReportAction::Reveal if !progress.written.is_empty() => {
+                        return vec![Effect::Reveal(progress.written.clone())];
+                    }
+                    ReportAction::Reveal => {}
+                }
+                Vec::new()
+            }
+            Message::ExportDone { batch, cancelled } => {
+                let Phase::Running { progress, .. } = &mut sheet.phase else {
+                    return Vec::new();
+                };
+                if progress.batch != batch {
+                    return Vec::new();
+                }
+                let progress = std::mem::take(progress);
                 let reveal =
                     sheet.form.after == AfterExport::Reveal && !progress.written.is_empty();
                 let effects = if reveal {
