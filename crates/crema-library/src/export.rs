@@ -564,7 +564,8 @@ fn render(
             MetadataPolicy::Keep | MetadataPolicy::WithoutGps => item.metadata.clone(),
         };
         if let Some(metadata) = &mut kept {
-            metadata.descriptive = xmp::read_descriptive(&item.asset);
+            metadata.descriptive = xmp::read_descriptive(&item.asset)
+                .map_err(|e| format!("{}: {e}", item.source().display()))?;
             item.check_source()?;
         }
         let mut developed = develop_for_export(

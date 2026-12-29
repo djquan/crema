@@ -1506,3 +1506,82 @@ fn a_blocked_destination_is_reported_before_decoding_the_photos() {
     );
     assert_eq!(fs::read(out).unwrap(), b"untouched");
 }
+
+#[test]
+fn keeping_metadata_reports_sidecars_that_became_unreadable_and_continues_the_batch() {
+    use crema_io::xmp;
+
+    let dir = TempDir::new("changed-metadata");
+    let original = common::shoot::jpeg(&common::shoot::scene(1), None);
+    let make = |stem: &str| {
+        let source = dir.write(&format!("{stem}.jpg"), &original);
+        let asset = asset(&source);
+        assert!(xmp::read(&asset).unwrap().edits_lock().is_none());
+        ExportItem {
+            asset,
+            expected: crema_io::FileStamp::read(&source).unwrap(),
+            companion: None,
+            edits: EditParams::default(),
+            stem: stem.into(),
+            metadata: Some(KeptMetadata::default()),
+        }
+    };
+    let changed: [(&str, &[u8], &str); 5] = [
+        ("bad-encoding", b"\xff\xfe", "UTF-8"),
+        ("truncated", br#"<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><r:Description xmlns:d="http://purl.org/dc/elements/1.1/" d:title="Partial title">"#, "malformed XMP"),
+        ("newer", br#"<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><r:Description xmlns:c="https://crema.photo/ns/1.0/" c:Version="999"/></r:RDF>"#, "newer Crema"),
+        ("damaged", br#"<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><r:Description xmlns:c="https://crema.photo/ns/1.0/" c:Edits="bad toml"/></r:RDF>"#, "crema:Edits"),
+        ("invalid", b"not a packet", "rdf:Description"),
+    ];
+    let mut items = Vec::new();
+    for (name, bytes, _) in changed {
+        let item = make(name);
+        fs::write(item.asset.sidecar_path(), bytes).unwrap();
+        items.push(item);
+    }
+    items.push(make("healthy"));
+    for metadata in [
+        MetadataPolicy::Keep,
+        MetadataPolicy::WithoutGps,
+        MetadataPolicy::Strip,
+    ] {
+        let settings = ExportSettings {
+            metadata,
+            format: ExportFormat::Png,
+            long_edge: NonZeroU32::new(48),
+            border: None,
+            dpi: Dpi::default(),
+            copyright: None,
+            folder: dir.path().join(format!("{metadata:?}")),
+        };
+        let mut results = Vec::new();
+        assert!(!export_batch(
+            &items,
+            &settings,
+            &AtomicBool::new(false),
+            |i, result| {
+                assert_eq!(results.len(), i);
+                results.push(result);
+            }
+        ));
+        assert_eq!(results.len(), items.len());
+        let mut expected = Vec::new();
+        for (i, item) in items.iter().enumerate() {
+            assert_eq!(fs::read(item.source()).unwrap(), original);
+            if let Some(&(_, bytes, reason)) = changed.get(i) {
+                assert_eq!(fs::read(item.asset.sidecar_path()).unwrap(), bytes);
+                if metadata != MetadataPolicy::Strip {
+                    let error = results[i].as_ref().unwrap_err();
+                    assert!(error.contains(&format!("{}.jpg", item.stem)), "{error}");
+                    assert!(error.contains(reason), "{error}");
+                    continue;
+                }
+            }
+            let name = format!("{}.png", item.stem);
+            assert_eq!(results[i].as_ref().unwrap(), &settings.folder.join(&name));
+            expected.push(name);
+        }
+        expected.sort();
+        assert_eq!(names(&settings.folder), expected);
+    }
+}

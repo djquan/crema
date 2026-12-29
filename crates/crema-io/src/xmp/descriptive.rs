@@ -47,9 +47,8 @@ fn is_ns(resolved: &ResolveResult, namespace: &str) -> bool {
     matches!(resolved, ResolveResult::Bound(Namespace(ns)) if *ns == namespace)
 }
 
-/// Reads the properties from `doc`, in attribute or element form. A malformed document
-/// yields what came before the fault: an export is no place to refuse a picture over a
-/// sidecar the scan has already warned about.
+/// Extracts completed fields up to the first XML fault. For exports,
+/// [`super::read_descriptive`] validates the packet before reading its fields.
 pub fn descriptive(doc: &str) -> Descriptive {
     let mut out = Descriptive::default();
     let mut reader = NsReader::from_str(doc);

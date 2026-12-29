@@ -80,6 +80,8 @@ If some files failed, choose **Review Failed**. Crema reopens the export setting
 
 Choose **Omit GPS** in the export sheet to remove GPS tags while keeping the camera, date, ratings, keywords, and descriptions. Text and filenames can still reveal a location. Choose **Strip All** to leave out source metadata. Crema still writes the DPI and any copyright you enter.
 
+When keeping metadata, Crema checks the current sidecar before rendering each photo. If it can no longer read the sidecar or its edits, the report names that photo and the batch continues. Repair the sidecar before retrying the failed photos.
+
 ## Supported files
 
 | Type | What opens |

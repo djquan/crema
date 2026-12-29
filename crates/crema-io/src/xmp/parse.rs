@@ -11,6 +11,9 @@ use super::{
 
 pub fn parse(doc: &str) -> Result<Sidecar, XmpError> {
     let scan = scan::scan(doc)?;
+    if scan.insertion.is_none() {
+        return Err(XmpError::NoDescription);
+    }
     let value = |prop: Prop| scan.found.iter().find(|f| f.prop == prop).map(|f| &f.value);
     let text = |prop: Prop| match value(prop) {
         Some(Value::Text(text)) => Some(text.as_str()),
