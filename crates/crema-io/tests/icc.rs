@@ -156,6 +156,39 @@ fn a_profile_crema_cannot_use_leaves_the_picture_as_srgb() {
 }
 
 #[test]
+fn a_broken_profile_cannot_recolour_a_picture_or_its_preview() {
+    let dir = TempDir::new("broken-profile");
+    let picture = DynamicImage::ImageRgb8(flat([200, 100, 50]));
+    let curve = adobe_curve();
+    let valid = profile(b"RGB ", ADOBE_RGB, [&curve; 3]);
+    let path = dir.path().join("picture.png");
+    picture.save(&path).unwrap();
+    let plain = decode(&path).unwrap().image;
+    let preview = encoded_preview(&path, 512).unwrap();
+    write(&path, &picture, &valid);
+    assert_ne!(decode(&path).unwrap().image, plain);
+    for (at, value) in [
+        (140, 8_u32.to_be_bytes()),   // The first primary lacks its XYZ values.
+        (140, 24_u32.to_be_bytes()),  // Red extends into the green primary.
+        (176, 12_u32.to_be_bytes()),  // The red curve lacks its gamma.
+        (0, 204_u32.to_be_bytes()),   // The profile ends at its directory.
+        (128, 400_u32.to_be_bytes()), // The directory does not fit.
+        (20, *b"Lab "),
+        (36, *b"nope"),
+    ] {
+        let mut broken = valid.clone();
+        broken[at..at + 4].copy_from_slice(&value);
+        write(&path, &picture, &broken);
+        assert_eq!(
+            decode(&path).unwrap().image.pixels[0],
+            plain.pixels[0],
+            "at {at}"
+        );
+        assert_eq!(encoded_preview(&path, 512).unwrap(), preview, "at {at}");
+    }
+}
+
+#[test]
 fn every_eight_bit_code_decodes_like_the_same_colour_in_sixteen_bits() {
     let dir = TempDir::new("curve-depth");
     let input = RgbImage::from_fn(256, 8, |x, _| {

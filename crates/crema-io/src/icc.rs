@@ -158,8 +158,18 @@ pub(crate) fn read_8(profile: &[u8]) -> Result<Conversion, &'static str> {
 }
 
 fn read_to(profile: &[u8], maximum: u16) -> Result<Conversion, &'static str> {
+    let profile = be32(profile, 0)
+        .and_then(|size| profile.get(..size as usize))
+        .filter(|p| p.get(36..40) == Some(b"acsp"))
+        .ok_or("its profile has no complete ICC header")?;
     if profile.get(16..20) != Some(b"RGB ") {
         return Err("its profile is not for RGB pictures");
+    }
+    if profile.get(20..24) != Some(b"XYZ ") {
+        return Err("its profile does not use XYZ coordinates");
+    }
+    if profile == SRGB.as_slice() {
+        return Ok(Conversion::default());
     }
     let [Some(red), Some(green), Some(blue)] =
         [b"rXYZ", b"gXYZ", b"bXYZ"].map(|name| colorant(profile, name))
@@ -182,20 +192,20 @@ fn read_to(profile: &[u8], maximum: u16) -> Result<Conversion, &'static str> {
 }
 
 /// The curves as tables, or `None` when all three are sRGB's.
-fn linear_tables(curves: [Curve; 3], maximum: u16) -> Option<[Vec<f32>; 3]> {
-    let is_srgb = |curve: &Curve| {
-        (0..=64).all(|i| {
-            let v = f64::from(i) / 64.0;
-            (curve(v) - srgb_to_linear(v)).abs() < 2e-3
-        })
+fn linear_tables(curves: [Curve<'_>; 3], maximum: u16) -> Option<[Vec<f32>; 3]> {
+    if curves.iter().all(Curve::is_srgb) {
+        return None;
+    }
+    let table = |curve: Curve<'_>| {
+        (0..=maximum)
+            .map(|v| finite(curve.light(f64::from(v) / f64::from(maximum))))
+            .collect::<Vec<_>>()
     };
-    (!curves.iter().all(is_srgb)).then(|| {
-        curves.map(|curve| {
-            (0..=maximum)
-                .map(|v| finite(curve(f64::from(v) / f64::from(maximum))))
-                .collect()
-        })
-    })
+    if curves[0] == curves[1] && curves[1] == curves[2] {
+        let shared = table(curves[0]);
+        return Some([shared.clone(), shared.clone(), shared]);
+    }
+    Some(curves.map(table))
 }
 
 /// A profile's curve, which may be nonsense, as a light level the pipeline can hold.
@@ -207,47 +217,77 @@ fn finite(light: f64) -> f32 {
     }
 }
 
-type Curve = Box<dyn Fn(f64) -> f64>;
+#[derive(Clone, Copy, PartialEq)]
+enum Curve<'a> {
+    Gamma(f64),
+    Sampled(&'a [[u8; 2]]),
+    Parametric([f64; 7]),
+}
+
+impl Curve<'_> {
+    /// Compare the actual fixed-point parameters. Spot checks can miss
+    /// differences between adjacent points on a sampled curve.
+    fn is_srgb(&self) -> bool {
+        let srgb: [f64; 7] = [
+            2.4,
+            1.0 / 1.055,
+            0.055 / 1.055,
+            1.0 / 12.92,
+            0.040_45,
+            0.0,
+            0.0,
+        ];
+        *self == Curve::Parametric(srgb.map(|x| (x * 65536.0).round() / 65536.0))
+    }
+
+    fn light(self, v: f64) -> f64 {
+        match self {
+            Self::Gamma(gamma) => v.powf(gamma),
+            Self::Sampled(table) => {
+                let value = |i| f64::from(u16::from_be_bytes(table[i])) / 65535.0;
+                let place = v * (table.len() - 1) as f64;
+                let low = place.floor() as usize;
+                let high = (low + 1).min(table.len() - 1);
+                let first = value(low);
+                first + (value(high) - first) * (place - low as f64)
+            }
+            Self::Parametric([g, a, b, c, d, e, f]) => {
+                if v >= d {
+                    (a * v + b).powf(g) + e
+                } else {
+                    c * v + f
+                }
+            }
+        }
+    }
+}
 
 /// A channel's curve tag, `curveType` or `parametricCurveType`.
-fn curve(profile: &[u8], name: &[u8; 4]) -> Option<Curve> {
-    let at = tag(profile, name)?;
-    match profile.get(at..at.checked_add(4)?)? {
-        b"curv" => sampled_curve(profile, at),
-        b"para" => parametric_curve(profile, at),
+fn curve<'a>(profile: &'a [u8], name: &[u8; 4]) -> Option<Curve<'a>> {
+    let data = tag(profile, name)?;
+    match data.get(..4)? {
+        b"curv" => sampled_curve(data),
+        b"para" => parametric_curve(data),
         _ => None,
     }
 }
 
-fn sampled_curve(profile: &[u8], at: usize) -> Option<Curve> {
-    let count = usize::try_from(be32(profile, at + 8)?).ok()?;
+fn sampled_curve(data: &[u8]) -> Option<Curve<'_>> {
+    let count = usize::try_from(be32(data, 8)?).ok()?;
     Some(match count {
-        0 => Box::new(|v| v),
-        1 => {
-            let gamma = f64::from(be16(profile, at + 12)?) / 256.0;
-            Box::new(move |v| v.powf(gamma))
-        }
-        _ => {
-            let table = (0..count.min(1 << 16))
-                .map(|i| be16(profile, at + 12 + i * 2).map(|p| f64::from(p) / 65535.0))
-                .collect::<Option<Vec<f64>>>()?;
-            Box::new(move |v| {
-                let place = v * (table.len() - 1) as f64;
-                let low = place.floor() as usize;
-                let high = (low + 1).min(table.len() - 1);
-                table[low] + (table[high] - table[low]) * (place - low as f64)
-            })
-        }
+        0 => Curve::Gamma(1.0),
+        1 => Curve::Gamma(f64::from(be16(data, 12)?) / 256.0),
+        _ => Curve::Sampled(data.get(12..)?.as_chunks::<2>().0.get(..count)?),
     })
 }
 
 /// ICC.1:2022 table 68. Each type is type 4, `(a v + b)^g + e` from `d` up and `c v + f`
 /// below it, with some of its numbers left out.
-fn parametric_curve(profile: &[u8], at: usize) -> Option<Curve> {
-    let number = |i: usize| read_s15_fixed16(profile, at + 12 + i * 4);
+fn parametric_curve(data: &[u8]) -> Option<Curve<'_>> {
+    let number = |i: usize| read_s15_fixed16(data, 12 + i * 4);
     let g = number(0)?;
-    let [a, b, c, d, e, f] = match be16(profile, at + 8)? {
-        0 => return Some(Box::new(move |v| v.powf(g))),
+    let [a, b, c, d, e, f] = match be16(data, 8)? {
+        0 => return Some(Curve::Gamma(g)),
         1 => {
             let (a, b) = (number(1)?, number(2)?);
             [a, b, 0.0, -b / a, 0.0, 0.0]
@@ -267,13 +307,7 @@ fn parametric_curve(profile: &[u8], at: usize) -> Option<Curve> {
         ],
         _ => return None,
     };
-    Some(Box::new(move |v| {
-        if v >= d {
-            (a * v + b).powf(g) + e
-        } else {
-            c * v + f
-        }
-    }))
+    Some(Curve::Parametric([g, a, b, c, d, e, f]))
 }
 
 fn be16(bytes: &[u8], at: usize) -> Option<u16> {
@@ -292,23 +326,42 @@ fn read_s15_fixed16(bytes: &[u8], at: usize) -> Option<f64> {
     Some(f64::from(be32(bytes, at)?.cast_signed()) / 65536.0)
 }
 
-/// Where an ICC tag's data begins.
-fn tag(profile: &[u8], name: &[u8; 4]) -> Option<usize> {
-    const TABLE: usize = 128;
-    let count = usize::try_from(be32(profile, TABLE)?).ok()?.min(256);
-    let entry = (0..count)
-        .map(|i| TABLE + 4 + i * 12)
-        .find(|&at| profile.get(at..at + 4) == Some(name))?;
-    usize::try_from(be32(profile, entry + 4)?).ok()
+/// Limit each reader to the data declared for its tag. Different channels
+/// can share one curve, but a signature must identify a single entry.
+fn tag<'a>(profile: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
+    let count = usize::try_from(be32(profile, 128)?).ok()?;
+    if count > 256 {
+        return None;
+    }
+    let end = 132 + 12 * count;
+    let entries = profile.get(132..end)?.as_chunks::<12>().0;
+    let range = |entry: &[u8; 12]| {
+        let start = usize::try_from(be32(entry, 4)?).ok()?;
+        let size = usize::try_from(be32(entry, 8)?).ok()?;
+        let stop = start.checked_add(size)?;
+        (start >= end && stop <= profile.len()).then_some(start..stop)
+    };
+    let mut matching = entries.iter().filter(|e| e[..4] == *name);
+    let data = range(matching.next()?)?;
+    if matching.next().is_some() {
+        return None;
+    }
+    for entry in entries {
+        let other = range(entry)?;
+        if data != other && data.start < other.end && other.start < data.end {
+            return None;
+        }
+    }
+    profile.get(data)
 }
 
 /// An ICC `XYZType` tag's first value.
 fn colorant(profile: &[u8], name: &[u8; 4]) -> Option<[f64; 3]> {
-    let at = tag(profile, name)?;
-    if profile.get(at..at.checked_add(4)?) != Some(b"XYZ ") {
+    let data = tag(profile, name)?;
+    if data.get(..4) != Some(b"XYZ ") {
         return None;
     }
-    let fixed = |i: usize| read_s15_fixed16(profile, at + 8 + i * 4);
+    let fixed = |i: usize| read_s15_fixed16(data, 8 + i * 4);
     Some([fixed(0)?, fixed(1)?, fixed(2)?])
 }
 
@@ -499,9 +552,73 @@ mod tests {
         let curve = adobe_curve();
         let whole = test_profile::profile(b"RGB ", ADOBE_RGB, [&curve; 3]);
         assert!(read(&whole).is_ok());
-        // The last curve is padded with two bytes.
-        for len in 0..whole.len() - 2 {
+        for len in 0..whole.len() {
             assert!(read(&whole[..len]).is_err(), "cut to {len} bytes");
+        }
+    }
+
+    #[test]
+    fn channels_can_share_a_whole_curve_but_not_part_of_one() {
+        let curve = adobe_curve();
+        let mut profile = test_profile::profile(b"RGB ", ADOBE_RGB, [&curve; 3]);
+        let separate = read_8(&profile).unwrap();
+        let red = u32_at(&profile, 172);
+        for offset in [184, 196] {
+            profile[offset..offset + 4].copy_from_slice(&red.to_be_bytes());
+        }
+        assert_eq!(read_8(&profile), Ok(separate));
+        profile[200..204].copy_from_slice(&16_u32.to_be_bytes());
+        assert!(read_8(&profile).is_err());
+    }
+
+    #[test]
+    fn a_curve_profile_needs_an_xyz_header_and_unambiguous_tags() {
+        let curve = adobe_curve();
+        let profile = test_profile::profile(b"RGB ", ADOBE_RGB, [&curve; 3]);
+        for (at, replacement) in [(20, b"Lab "), (36, b"    "), (132, b"gXYZ")] {
+            let mut invalid = profile.clone();
+            invalid[at..at + 4].copy_from_slice(replacement);
+            assert!(read_8(&invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn a_curve_cannot_take_samples_from_the_following_tag() {
+        let mut curve = adobe_curve();
+        curve[8..12].copy_from_slice(&5_u32.to_be_bytes());
+        assert!(read_rgb(ADOBE_RGB, [&curve, &adobe_curve(), &adobe_curve()]).is_err());
+        let short = para(4, &[2.2, 1.0]);
+        assert!(read_rgb(ADOBE_RGB, [&short, &adobe_curve(), &adobe_curve()]).is_err());
+    }
+
+    #[test]
+    fn a_long_sampled_curve_uses_its_entire_range() {
+        let mut curve = b"curv\0\0\0\0".to_vec();
+        curve.extend(131_071_u32.to_be_bytes());
+        for i in 0..131_071 {
+            curve.extend(((i / 2) as u16).to_be_bytes());
+        }
+        let result = read_rgb(SRGB_PRIMARIES, [&curve; 3]).unwrap();
+        for table in result.to_linear.unwrap() {
+            assert_eq!(table[65535], 1.0);
+            assert_eq!(table[32768], 32768.0 / 65535.0);
+        }
+    }
+
+    #[test]
+    fn a_curve_that_differs_between_srgb_checkpoints_keeps_its_own_shadows() {
+        let mut curve = b"curv\0\0\0\0".to_vec();
+        curve.extend(129_u32.to_be_bytes());
+        for i in 0..129 {
+            let code = if i == 31 { 30 } else { i };
+            let v = srgb_to_linear(f64::from(code) / 128.0);
+            curve.extend(((v * 65535.0).round() as u16).to_be_bytes());
+        }
+        let profile = test_profile::profile(b"RGB ", SRGB_PRIMARIES, [&curve; 3]);
+        for (conversion, index) in [(read_8(&profile), 61), (read(&profile), 61 * 257)] {
+            let tables = conversion.unwrap().to_linear.unwrap();
+            let expected = srgb_to_linear(30.0 / 128.0);
+            assert!((f64::from(tables[0][index]) - expected).abs() < 1e-5);
         }
     }
 
