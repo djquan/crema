@@ -184,3 +184,40 @@ fn scrolling_back_and_forth_keeps_the_warm_grid_ready() {
         );
     }
 }
+
+#[test]
+#[ignore = "release measurement of filtering a populated grid"]
+fn searching_a_large_grid_keeps_results_in_order() {
+    use std::time::Instant;
+
+    let names: Vec<_> = (0..10_000).map(|i| format!("IMG_{i:04}.jpg")).collect();
+    let mut h = Harness::generated(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    let all = h.app.library.shown().to_vec();
+    assert_eq!(all.len(), names.len());
+    let steps = [
+        ("i", 0..10_000),
+        ("IMg_", 0..10_000),
+        ("img_4", 4000..5000),
+        ("IMG_42", 4200..4300),
+        ("IMG_420", 4200..4210),
+        ("IMG_4209", 4209..4210),
+        ("missing", 0..0),
+        ("", 0..10_000),
+    ];
+    let mut times = Vec::new();
+    for (text, range) in steps.iter().cycle().take(240) {
+        let message = Message::Search((*text).to_owned());
+        let start = Instant::now();
+        let effects = h.app.update(message);
+        times.push(start.elapsed().as_micros());
+        assert_eq!(h.app.library.shown(), &all[range.clone()]);
+        drop(effects);
+    }
+    times.sort_unstable();
+    eprintln!(
+        "10,000 photos, {} searches, median {} us, p95 {} us",
+        times.len(),
+        times[times.len() / 2],
+        times[times.len() * 95 / 100],
+    );
+}

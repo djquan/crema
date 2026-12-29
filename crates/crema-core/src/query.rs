@@ -1,11 +1,14 @@
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::ops::Range;
-use std::path::Path;
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Asset, AssetId, AssetMeta, File, Flag, KeywordPath, Metadata, Rating};
+mod index;
+pub use index::QueryIndex;
+
+use crate::{Asset, AssetId, AssetMeta, CaptureTime, File, Flag, KeywordPath, Metadata, Rating};
 
 /// The rating half of the filter menu. "Unrated or Better" is `AtLeast(Rating::UNRATED)`,
 /// which keeps everything, and "★★★★★" is `AtLeast(Rating::MAX)`.
@@ -88,27 +91,54 @@ impl Query {
     /// A test of whether an asset passes the filters. One with no metadata counts as
     /// unrated, unflagged and without keywords.
     pub fn filter(&self) -> impl Fn(&Asset, Option<&AssetMeta>) -> bool {
-        let part = self.name_contains.to_lowercase();
-        let prefix = self.name_prefix.to_lowercase();
+        let filter = self.prepare();
         move |asset, meta| {
-            let rating = meta.map_or(Rating::UNRATED, |m| m.rating);
-            let flag = meta.map_or(Flag::None, |m| m.flag);
-            self.rating.matches(rating)
-                && self.flag.is_none_or(|wanted| wanted == flag)
-                && (part.is_empty() && prefix.is_empty()
-                    || asset.files().any(|file| {
-                        let name = lowercase_name(file);
-                        name.contains(&part) && name.starts_with(&prefix)
-                    }))
-                && self.keywords.iter().all(|wanted| {
-                    meta.is_some_and(|m| m.keywords.iter().any(|k| k.is_within(wanted)))
-                })
+            filter.metadata(meta)
+                && (!filter.uses_names()
+                    || asset
+                        .files()
+                        .any(|file| filter.name(&file.name().to_string_lossy().to_lowercase())))
+        }
+    }
+
+    fn prepare(&self) -> Filter<'_> {
+        Filter {
+            query: self,
+            part: self.name_contains.to_lowercase(),
+            prefix: self.name_prefix.to_lowercase(),
         }
     }
 }
 
-fn lowercase_name(file: &File) -> String {
-    file.name().to_string_lossy().to_lowercase()
+struct Filter<'a> {
+    query: &'a Query,
+    part: String,
+    prefix: String,
+}
+
+impl Filter<'_> {
+    fn uses_names(&self) -> bool {
+        !self.part.is_empty() || !self.prefix.is_empty()
+    }
+
+    fn name(&self, name: &str) -> bool {
+        name.contains(&self.part) && name.starts_with(&self.prefix)
+    }
+
+    fn metadata(&self, meta: Option<&AssetMeta>) -> bool {
+        self.query
+            .rating
+            .matches(meta.map_or(Rating::UNRATED, |m| m.rating))
+            && self
+                .query
+                .flag
+                .is_none_or(|wanted| wanted == meta.map_or(Flag::None, |m| m.flag))
+            && self
+                .query
+                .keywords
+                .iter()
+                .all(|wanted| meta.is_some_and(|m| m.keywords.iter().any(|k| k.is_within(wanted))))
+    }
 }
 
 /// Store sort keys together so ASCII camera names need no allocation of their own.
@@ -124,11 +154,97 @@ fn append_name(names: &mut String, file: &File) -> Range<usize> {
     start..names.len()
 }
 
-struct Row<'a, T> {
-    id: AssetId,
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SortValue {
+    Captured(CaptureTime),
+    Modified(SystemTime),
+}
+
+#[derive(Debug)]
+struct Row {
+    slot: usize,
     name: Range<usize>,
-    path: &'a Path,
-    date: Option<T>,
+    companion_end: usize,
+    value: Option<SortValue>,
+}
+
+impl Row {
+    fn matches(&self, names: &str, filter: &Filter<'_>, meta: Option<&AssetMeta>) -> bool {
+        filter.metadata(meta)
+            && (!filter.uses_names()
+                || filter.name(&names[self.name.clone()])
+                || self.companion_end > self.name.end
+                    && filter.name(&names[self.name.end..self.companion_end]))
+    }
+}
+
+#[derive(Debug, Default)]
+struct Order {
+    rows: Vec<Row>,
+    names: String,
+    sort: SortKey,
+    dir: Direction,
+}
+
+impl Order {
+    /// Existing rows stay sorted between scan batches. Only new photos need keys.
+    fn extend<'a>(
+        &mut self,
+        count: usize,
+        asset: impl Fn(usize) -> &'a Asset,
+        metadata: &Metadata,
+        query: &Query,
+    ) {
+        if self.sort != query.sort || self.dir != query.dir {
+            *self = Self {
+                sort: query.sort,
+                dir: query.dir,
+                ..Self::default()
+            };
+        }
+        if self.rows.len() == count {
+            return;
+        }
+        self.rows.extend((self.rows.len()..count).map(|slot| {
+            let photo = asset(slot);
+            let name = append_name(&mut self.names, photo.primary());
+            if let Asset::Pair { jpeg, .. } = photo {
+                append_name(&mut self.names, jpeg);
+            }
+            let value = match self.sort {
+                SortKey::Name => None,
+                SortKey::Captured => metadata
+                    .get(&photo.id())
+                    .and_then(|m| m.captured)
+                    .map(SortValue::Captured),
+                SortKey::Modified => metadata
+                    .get(&photo.id())
+                    .map(|m| SortValue::Modified(m.modified)),
+            };
+            Row {
+                slot,
+                name,
+                companion_end: self.names.len(),
+                value,
+            }
+        }));
+        let name_dir = if self.sort == SortKey::Name {
+            self.dir
+        } else {
+            Direction::Ascending
+        };
+        let names = &self.names;
+        self.rows.sort_by(|a, b| {
+            dated(a.value.as_ref(), b.value.as_ref(), self.dir)
+                .then_with(|| name_dir.apply(names[a.name.clone()].cmp(&names[b.name.clone()])))
+                .then_with(|| {
+                    asset(a.slot)
+                        .primary()
+                        .path()
+                        .cmp(asset(b.slot).primary().path())
+                })
+        });
+    }
 }
 
 /// Filters and sorts `assets`. An asset with no entry in `metadata` is undated.
@@ -153,40 +269,14 @@ pub fn arrange<'a>(
     metadata: &Metadata,
     query: &Query,
 ) -> Vec<AssetId> {
-    match query.sort {
-        SortKey::Name => ordered(assets, query, |_| None::<()>),
-        SortKey::Captured => ordered(assets, query, |id| metadata.get(&id)?.captured),
-        SortKey::Modified => ordered(assets, query, |id| Some(metadata.get(&id)?.modified)),
-    }
-}
-
-fn ordered<'a, T: Ord>(
-    assets: impl IntoIterator<Item = &'a Asset>,
-    query: &Query,
-    date: impl Fn(AssetId) -> Option<T>,
-) -> Vec<AssetId> {
-    let mut names = String::new();
-    let mut rows: Vec<_> = assets
+    let assets: Vec<_> = assets.into_iter().collect();
+    let mut order = Order::default();
+    order.extend(assets.len(), |i| assets[i], metadata, query);
+    order
+        .rows
         .into_iter()
-        .map(|asset| Row {
-            id: asset.id(),
-            name: append_name(&mut names, asset.primary()),
-            path: asset.primary().path(),
-            date: date(asset.id()),
-        })
-        .collect();
-
-    let name_dir = if query.sort == SortKey::Name {
-        query.dir
-    } else {
-        Direction::Ascending
-    };
-    rows.sort_by(|a, b| {
-        dated(a.date.as_ref(), b.date.as_ref(), query.dir)
-            .then_with(|| name_dir.apply(names[a.name.clone()].cmp(&names[b.name.clone()])))
-            .then_with(|| a.path.cmp(b.path))
-    });
-    rows.into_iter().map(|row| row.id).collect()
+        .map(|row| assets[row.slot].id())
+        .collect()
 }
 
 fn dated<T: Ord>(a: Option<T>, b: Option<T>, dir: Direction) -> Ordering {
@@ -200,6 +290,7 @@ fn dated<T: Ord>(a: Option<T>, b: Option<T>, dir: Direction) -> Ordering {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::path::PathBuf;
     use std::time::{Duration, SystemTime};
 
@@ -447,6 +538,99 @@ mod tests {
             ..Query::default()
         };
         assert!(library.names(&query).is_empty());
+    }
+
+    #[test]
+    fn searching_a_pair_never_matches_across_the_end_of_a_file_name() {
+        let mut index = QueryIndex::default();
+        let pair = Asset::Pair {
+            raw: File::new("/p/Café.ORF".into()).unwrap(),
+            jpeg: File::new("/p/CAFÉ.jpg".into()).unwrap(),
+            sidecar: SidecarName::Stem,
+        };
+        let id = pair.id();
+        index.insert(pair, meta(2, Flag::Picked));
+        let mut search = |part: &str, prefix: &str| {
+            let query = Query {
+                name_contains: part.into(),
+                name_prefix: prefix.into(),
+                ..Query::default()
+            };
+            index.matching(&query, None, |_| true, &HashSet::new()).0
+        };
+        assert_eq!(search("É.J", "ca"), [id]);
+        assert_eq!(search(".ORF", "CAFÉ"), [id]);
+        assert!(search("orfca", "").is_empty());
+        assert!(search(".jpg", "café.o").is_empty());
+    }
+
+    #[test]
+    fn search_follows_arrivals_renames_replacements_and_removals() {
+        let mut index = QueryIndex::default();
+        let query = Query::default();
+        let shown =
+            |index: &mut QueryIndex| index.matching(&query, None, |_| true, &HashSet::new()).0;
+        let a = single("a.jpg");
+        let b = single("b.jpg");
+        let (one, two) = (a.id(), b.id());
+        index.insert(b, meta(0, Flag::None));
+        assert_eq!(shown(&mut index), [two]);
+        index.insert(a, meta(5, Flag::Picked));
+        assert_eq!(shown(&mut index), [one, two]);
+        assert!(index.moved(&single("z.jpg").known_as(one), SystemTime::UNIX_EPOCH, 70));
+        assert_eq!(shown(&mut index), [two, one]);
+        assert_eq!(index.meta(one).unwrap().rating, Rating::MAX);
+        index.insert(single("c.png").known_as(two), meta(3, Flag::None));
+        let old = Query {
+            name_contains: "b.jpg".into(),
+            ..Query::default()
+        };
+        assert!(
+            index
+                .matching(&old, None, |_| true, &HashSet::new())
+                .0
+                .is_empty()
+        );
+        index.remove(&[two]);
+        let d = single("d.jpg");
+        let third = d.id();
+        index.insert(d, meta(0, Flag::None));
+        assert_eq!(shown(&mut index), [third, one]);
+        assert!(index.asset(two).is_none() && index.meta(two).is_none());
+    }
+
+    #[test]
+    fn refreshed_dates_and_flags_change_the_order_and_album_count() {
+        let mut index = QueryIndex::default();
+        let (a, b) = (single("a.jpg"), single("b.jpg"));
+        let (one, two) = (a.id(), b.id());
+        index.insert(a, meta(0, Flag::None));
+        index.insert(b, meta(0, Flag::Picked));
+        let mut query = Query {
+            sort: SortKey::Captured,
+            ..Query::default()
+        };
+        let matching = |index: &mut QueryIndex, query: &Query| {
+            index.matching(query, None, |_| true, &HashSet::new()).0
+        };
+        assert_eq!(matching(&mut index, &query), [one, two]);
+        index.meta_mut(two).unwrap().captured = time(1);
+        assert_eq!(matching(&mut index, &query), [two, one]);
+        query.sort = SortKey::Modified;
+        assert_eq!(matching(&mut index, &query), [one, two]);
+        index.meta_mut(one).unwrap().modified += Duration::from_secs(1);
+        assert_eq!(matching(&mut index, &query), [two, one]);
+        query.dir = Direction::Descending;
+        assert_eq!(matching(&mut index, &query), [one, two]);
+        let rules = Query {
+            flag: Some(Flag::Picked),
+            ..Query::default()
+        };
+        let held = HashSet::from([one]);
+        let album = |index: &mut QueryIndex| index.matching(&query, Some(&rules), |_| true, &held);
+        assert_eq!(album(&mut index), (vec![one, two], 1));
+        index.set_tags(one, (Rating::MAX, Flag::Picked));
+        assert_eq!(album(&mut index), (vec![one, two], 2));
     }
 
     #[test]

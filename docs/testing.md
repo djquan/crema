@@ -81,6 +81,17 @@ done
 
 Each batch uses 600 different seeds. The default is batch zero. If a test fails, divide the reported round number by 600 and round down to find the batch to rerun.
 
+### Measure search while typing
+
+```sh
+cargo test --locked --release -p crema-app --lib -- --ignored --nocapture searching_a_large_grid_keeps_results_in_order
+```
+
+This test generates 10,000 JPEGs in a temporary folder, then measures 240 search updates.
+Each update must return the expected photos in order, including an empty result and clearing the search.
+Compare median and 95th percentile times across runs on the same machine. The timer covers the app update,
+including thumbnail requests. It excludes setup, drawing and decoding.
+
 ### Measure scrolling with thumbnails in memory
 
 ```sh

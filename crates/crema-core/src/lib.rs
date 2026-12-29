@@ -24,6 +24,6 @@ pub use keyword::{Keyword, KeywordError, KeywordPath, is_invisible};
 pub use mask::{Brush, LinearGradient, Mask, MaskShape, Masks, RadialGradient, Stroke};
 pub use meta::{AssetMeta, CameraInfo, CaptureTime, ExposureInfo, Metadata};
 pub use orientation::Orientation;
-pub use query::{Direction, Query, RatingFilter, SortKey, arrange, select};
+pub use query::{Direction, Query, QueryIndex, RatingFilter, SortKey, arrange, select};
 pub use rating::{Flag, Rating};
 pub use spot::{Spot, Spots};

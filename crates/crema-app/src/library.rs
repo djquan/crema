@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 #[cfg(test)]
 use std::time::SystemTime;
 
-use crema_core::{Asset, AssetId, AssetMeta, Flag, KeywordPath, Metadata, Query, Rating, arrange};
+use crema_core::{Asset, AssetId, AssetMeta, Flag, KeywordPath, Query, QueryIndex, Rating};
 use crema_io::FileStamp;
 use crema_io::xmp::SidecarStamp;
 use crema_library::{PhotoKey, Scanned};
@@ -47,11 +47,9 @@ impl Files {
 /// order, and every keyword the folder's assets have.
 #[derive(Debug, Default)]
 pub struct Library {
-    assets: Vec<Asset>,
-    meta: Metadata,
+    index: QueryIndex,
     files: HashMap<AssetId, Files>,
     next_revision: u64,
-    by_id: HashMap<AssetId, usize>,
     shown: Vec<AssetId>,
     position: HashMap<AssetId, usize>,
     /// How many assets have each keyword. Collecting them all again would take longer than
@@ -89,31 +87,21 @@ impl Library {
     pub fn add(&mut self, arrivals: impl IntoIterator<Item = Scanned>) {
         self.recount_touched();
         for scanned in arrivals {
-            let id = scanned.asset.id();
             self.record_files(&scanned);
             count(&mut self.keywords, &scanned.meta.keywords);
-            if let Some(old) = self.meta.insert(id, scanned.meta) {
+            if let Some(old) = self.index.insert(scanned.asset, scanned.meta) {
                 uncount(&mut self.keywords, &old.keywords);
-            }
-            match self.by_id.get(&id) {
-                Some(&i) => self.assets[i] = scanned.asset,
-                None => {
-                    self.by_id.insert(id, self.assets.len());
-                    self.assets.push(scanned.asset);
-                }
             }
         }
     }
 
     /// Updates file locations and stamps without changing ratings, keywords or edits.
     pub fn moved(&mut self, scanned: &Scanned) {
-        let id = scanned.asset.id();
-        if let Some(&at) = self.by_id.get(&id) {
-            self.assets[at] = scanned.asset.clone();
+        if self
+            .index
+            .moved(&scanned.asset, scanned.meta.modified, scanned.meta.size)
+        {
             self.record_files(scanned);
-        }
-        if let Some(meta) = self.meta.get_mut(&id) {
-            (meta.modified, meta.size) = (scanned.meta.modified, scanned.meta.size);
         }
     }
 
@@ -128,19 +116,13 @@ impl Library {
     pub fn remove(&mut self, ids: &[AssetId]) {
         self.recount_touched();
         for id in ids {
-            if let Some(old) = self.meta.remove(id) {
+            if self.files.remove(id).is_some()
+                && let Some(old) = self.index.meta(*id)
+            {
                 uncount(&mut self.keywords, &old.keywords);
             }
-            self.files.remove(id);
         }
-        let ids: HashSet<&AssetId> = ids.iter().collect();
-        self.assets.retain(|a| !ids.contains(&a.id()));
-        self.by_id = self
-            .assets
-            .iter()
-            .enumerate()
-            .map(|(i, a)| (a.id(), i))
-            .collect();
+        self.index.remove(ids);
     }
 
     /// Has `new` be where `old` was among the shown ones, until the next `requery`.
@@ -162,26 +144,12 @@ impl Library {
         held: &HashSet<AssetId>,
     ) {
         self.recount_touched();
-        let needs_meta = query.filters_metadata() || rules.is_some_and(Query::filters_metadata);
-        let rules = rules.map(Query::filter);
-        let keep = query.filter();
-        let mut found = 0;
-        let shown: Vec<&Asset> = self
-            .assets
-            .iter()
-            .filter(|asset| {
-                let meta = if needs_meta {
-                    self.meta.get(&asset.id())
-                } else {
-                    None
-                };
-                let in_source = belongs(asset) && rules.as_ref().is_none_or(|r| r(asset, meta));
-                found += usize::from(in_source);
-                in_source && keep(asset, meta) || held.contains(&asset.id())
-            })
-            .collect();
-        self.shown = arrange(shown, &self.meta, query);
-        self.source_total = found;
+        let (shown, total) = self.index.matching(query, rules, belongs, held);
+        self.source_total = total;
+        if self.shown == shown {
+            return;
+        }
+        self.shown = shown;
         self.position = self
             .shown
             .iter()
@@ -197,7 +165,7 @@ impl Library {
 
     fn recount_touched(&mut self) {
         for (id, counted) in std::mem::take(&mut self.touched) {
-            if let Some(meta) = self.meta.get(&id)
+            if let Some(meta) = self.index.meta(id)
                 && meta.keywords != counted
             {
                 uncount(&mut self.keywords, &counted);
@@ -215,15 +183,15 @@ impl Library {
     }
 
     pub fn asset(&self, id: AssetId) -> Option<&Asset> {
-        self.by_id.get(&id).map(|&i| &self.assets[i])
+        self.index.asset(id)
     }
 
     pub fn assets(&self) -> &[Asset] {
-        &self.assets
+        self.index.assets()
     }
 
     pub fn meta(&self, id: AssetId) -> Option<&AssetMeta> {
-        self.meta.get(&id)
+        self.index.meta(id)
     }
 
     /// The file of the photo that is shown as `id`. Another one may have its name by now.
@@ -232,17 +200,16 @@ impl Library {
     }
 
     pub fn set_tags(&mut self, id: AssetId, tags: (Rating, Flag)) {
-        if let Some(meta) = self.meta.get_mut(&id) {
-            (meta.rating, meta.flag) = tags;
+        if self.index.set_tags(id, tags) {
             self.revise(id);
         }
     }
 
     pub fn meta_mut(&mut self, id: AssetId) -> Option<&mut AssetMeta> {
-        if self.meta.contains_key(&id) {
+        if self.index.meta(id).is_some() {
             self.revise(id);
         }
-        let meta = self.meta.get_mut(&id)?;
+        let meta = self.index.meta_mut(id)?;
         self.touched
             .entry(id)
             .or_insert_with(|| meta.keywords.clone());
@@ -387,6 +354,17 @@ mod tests {
             assert_eq!(library.shown(), &[a]);
             assert_eq!(library.source_total, 2);
         }
+    }
+
+    #[test]
+    fn removing_the_same_photo_twice_keeps_a_keyword_on_another_photo() {
+        let mut library = Library::default();
+        library.add([arrival("a.jpg", &["Dog"]), arrival("b.jpg", &["Dog"])]);
+        let a = library.assets()[0].id();
+        library.remove(&[a, a]);
+        library.requery(&Query::default(), None, |_| true, &HashSet::new());
+        assert_eq!(library.shown().len(), 1);
+        assert_eq!(library.keywords().next().unwrap().to_string(), "Dog");
     }
 
     #[test]

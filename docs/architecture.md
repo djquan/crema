@@ -42,6 +42,8 @@ The scanner sends each `Scanned` photo with the file and sidecar stamps sampled 
 | A new scan, move, or recheck for that photo | Older replacement results and metadata replies, including read failures |
 | A local edit or completed metadata update | Older metadata replies. A pending file replacement check still counts. |
 
+[`QueryIndex`](../crates/crema-core/src/query/index.rs) keeps the photos, their metadata, and a sorted list of positions together. Typing in search reuses that order and the lowercase names of both files in a RAW and JPEG pair. A new scan batch adds keys for the arrivals. Moving, replacing, or removing a photo invalidates the order. The grid checks smart album membership before applying its own filters, so narrowing a search leaves the album count intact.
+
 Focus checks first establish which roots are available. A separate five-second timer detects drives that return and retries waiting saves. After a scan, files modified within the last ten seconds get a follow-up check after two seconds. The timer carries photo IDs. When it fires, `begin_recheck` reads the current library state so an intervening focus check cannot cancel the follow-up.
 
 [`Saves`](../crates/crema-app/src/app/saving.rs) reconciles scan results with writes that landed during the scan and changes still waiting to save. A refreshed flag can appear beside a pending rating. A keyword list being edited stays stable until the writer returns the merged keywords. The reducer handles replacements separately so an edit follows the file the user saw.
