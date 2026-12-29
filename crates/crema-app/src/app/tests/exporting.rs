@@ -263,6 +263,7 @@ fn starting_saves_the_defaults_and_names_each_item_by_the_pattern() {
     assert_eq!(
         *settings,
         ExportSettings {
+            metadata: MetadataPolicy::Keep,
             format: ExportFormat::Jpeg(JpegQuality::new(90).unwrap()),
             long_edge: NonZeroU32::new(640),
             border: Some(border),
@@ -835,4 +836,27 @@ fn keeping_descriptive_metadata_reads_the_document_in_the_worker() {
         .unwrap()
         .unwrap();
     assert_eq!(xmp::descriptive(&packet).creators, ["Dan"]);
+}
+
+#[test]
+fn omitting_gps_keeps_the_rating_and_is_remembered_for_the_next_export() {
+    let mut h = Harness::generated(&["a.jpg"]);
+    let out = h.dir.path().join("out");
+    h.click(0, Mods::NONE);
+    h.key("4");
+    h.flush_writes();
+    open_over(&mut h, &[0], &out);
+    edit(&mut h, FormEdit::Metadata(MetadataPolicy::WithoutGps));
+    h.key("Enter");
+    let (_, items, settings) = &h.exports[0];
+    assert_eq!(settings.metadata, MetadataPolicy::WithoutGps);
+    assert_eq!(items[0].metadata.as_ref().unwrap().rating.stars(), 4);
+    assert_eq!(
+        h.saved.last().unwrap().export.metadata,
+        MetadataPolicy::WithoutGps
+    );
+    h.run_exports();
+    h.key("Escape");
+    h.key("cmd+e");
+    assert_eq!(sheet(&h).form.metadata, MetadataPolicy::WithoutGps);
 }

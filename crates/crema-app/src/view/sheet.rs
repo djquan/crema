@@ -98,15 +98,22 @@ impl App {
             .spacing(6)
             .push(segments(
                 &[
-                    (MetadataPolicy::Keep, "Keep EXIF, GPS, Rating, Keywords"),
+                    (MetadataPolicy::Keep, "Keep with GPS"),
+                    (MetadataPolicy::WithoutGps, "Omit GPS"),
                     (MetadataPolicy::Strip, "Strip All"),
                 ],
                 form.metadata,
                 |m| edit(FormEdit::Metadata(m)),
             ))
-            .push(muted(
-                "GPS keeps position, altitude, and time, not speed or heading.",
-            ));
+            .push(muted(match form.metadata {
+                MetadataPolicy::Keep => "Keeps camera, date, GPS, rating, keywords and text.",
+                MetadataPolicy::WithoutGps => {
+                    "Removes GPS tags. Text and keywords can still name a place."
+                }
+                MetadataPolicy::Strip => {
+                    "Keeps only export settings such as DPI and your copyright."
+                }
+            }));
         let mut border = Column::new().spacing(6).push(
             row![
                 checkbox(form.bordered)

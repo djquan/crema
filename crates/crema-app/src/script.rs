@@ -588,6 +588,7 @@ fn export_step(word: &str, arg: &str) -> Result<ExportStep, String> {
             one(FormEdit::Dpi(dpi))
         }
         ("copyright", _) => one(FormEdit::Copyright(value.into())),
+        ("metadata", "no-gps") => one(FormEdit::Metadata(MetadataPolicy::WithoutGps)),
         ("metadata", "keep") => one(FormEdit::Metadata(MetadataPolicy::Keep)),
         ("metadata", "strip") => one(FormEdit::Metadata(MetadataPolicy::Strip)),
         ("folder", _) => one(FormEdit::Folder(value.into())),
@@ -1877,7 +1878,7 @@ mod tests {
         let steps = parse(
             "export:open export:format=png export:format=tiff export:format=jpeg \
              export:quality=85 export:size=none export:size=2048 export:metadata=strip \
-             export:metadata=keep export:folder=/tmp/out export:name={name}-{n} \
+             export:metadata=no-gps export:metadata=keep export:folder=/tmp/out export:name={name}-{n} \
              export:after=reveal export:after=none export:border=2.5 export:border=none \
              export:border-color=black export:border-color=white export:border-color=gray \
              export:border-color=#1a2b3c export:dpi=240 export:copyright=©Dan \
@@ -1899,6 +1900,7 @@ mod tests {
                     FormEdit::LongEdge("2048".into())
                 ])),
                 edit(FormEdit::Metadata(MetadataPolicy::Strip)),
+                edit(FormEdit::Metadata(MetadataPolicy::WithoutGps)),
                 edit(FormEdit::Metadata(MetadataPolicy::Keep)),
                 edit(FormEdit::Folder("/tmp/out".into())),
                 edit(FormEdit::Pattern("{name}-{n}".into())),

@@ -20,6 +20,7 @@ use crema_io::{
 use crema_pipeline::{OutputSpec, clean_bytes, export_pixels16, export_size, orient, wanted_noise};
 
 use crate::border::{Border, add_border};
+use crate::config::MetadataPolicy;
 
 /// Decodes `file`, turns it upright, renders it with `edits` at full size or shrunk to
 /// `long_edge`, then frames it with `border`, whose width is a share of the rendered size.
@@ -390,6 +391,8 @@ impl ExportItem {
 /// How every file of a batch is written.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExportSettings {
+    /// Applied by the worker even when an item already carries metadata.
+    pub metadata: MetadataPolicy,
     pub format: ExportFormat,
     pub long_edge: Option<NonZeroU32>,
     pub border: Option<Border>,
@@ -507,7 +510,10 @@ fn render(
 ) -> Result<(Developed, Option<KeptMetadata>), String> {
     contained(item.source(), || {
         item.check_source()?;
-        let mut kept = item.metadata.clone();
+        let mut kept = match settings.metadata {
+            MetadataPolicy::Strip => None,
+            MetadataPolicy::Keep | MetadataPolicy::WithoutGps => item.metadata.clone(),
+        };
         if let Some(metadata) = &mut kept {
             metadata.descriptive = xmp::read_descriptive(&item.asset);
             item.check_source()?;
@@ -522,7 +528,10 @@ fn render(
         .map_err(|e| e.to_string())?;
         item.check_source()?;
         if let Some(metadata) = &mut kept {
-            metadata.gps = developed.gps.take();
+            metadata.gps = match settings.metadata {
+                MetadataPolicy::Keep => developed.gps.take(),
+                MetadataPolicy::WithoutGps | MetadataPolicy::Strip => None,
+            };
         }
         Ok((developed, kept))
     })

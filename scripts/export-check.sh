@@ -117,4 +117,31 @@ case $kept in
 esac
 
 [ "$(shasum -a 256 "$photos/DSC00294.ARW")" = "$original" ] || fail "the ARW changed"
+# Add a known position to a disposable JPEG so this check also works with cameras without GPS.
+mkdir "$work/location"
+located="$work/location/marked.jpg"
+exiftool -q -GPSLatitude=48.2 -GPSLatitudeRef=N -GPSLongitude=7.5 -GPSLongitudeRef=E \
+    -GPSAltitude=135 -o "$located" "$out/DSC00294-kept.jpg"
+start=$(shasum -a 256 "$located")
+XAUTHORITY="${XAUTHORITY:-${HOME:-}/.Xauthority}" HOME="$work" \
+    CREMA_CONFIG_DIR="$work/privacy" CREMA_CACHE_DIR="$work/cache" CREMA_DATA_DIR="$work/data" CREMA_WINDOW=1280x860 \
+    CREMA_SCREENSHOT="shots/omit-gps-finished.png" CREMA_SCRIPT="
+        wait-scan key:Home key:5 wait-writes
+        export:open export:folder=~/out export:format=jpeg export:size=640
+        export:metadata=keep export:name=located export:start wait-export key:Escape
+        export:open export:metadata=no-gps export:name=unlocated shot:shots/omit-gps.png
+        export:start wait-export key:Escape
+        export:open export:format=png export:start wait-export key:Escape
+        export:open export:format=tiff export:start wait-export" \
+    "$app" "$work/location" 2>&1 | tee "$work/locations.log"
+[ "$(grep -c '^crema: export: 1 written, 0 failed$' "$work/locations.log")" -eq 4 ] ||
+    fail "expected four location checks"
+[ -n "$(exiftool -s3 -GPSLatitude "$out/located.jpg")" ] || fail "the control lost its GPS"
+for ext in jpg png tif; do
+    file="$out/unlocated.$ext"
+    [ "$(exiftool -s3 -a -GPS:all '-XMP:GPS*' -XMP-xmp:Rating "$file")" = 5 ] ||
+        fail "Omit GPS left coordinates or lost the rating in $ext"
+done
+[ "$(shasum -a 256 "$located")" = "$start" ] || fail "the source JPEG changed"
+
 echo "export-check: OK"

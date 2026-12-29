@@ -277,12 +277,14 @@ pub fn default_export_folder() -> Option<PathBuf> {
     Some(pictures.join("Crema Exports"))
 }
 
-/// Whether an export keeps its source's camera, exposure, date, and rating.
+/// Which fields of the source go into exported copies.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MetadataPolicy {
     #[default]
     Keep,
+    /// Exclude GPS tags. Descriptions and keywords can still contain place names.
+    WithoutGps,
     Strip,
 }
 

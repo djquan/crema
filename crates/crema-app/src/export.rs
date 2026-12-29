@@ -290,7 +290,7 @@ pub fn items<'a>(
                 None => meta.edits.clone(),
             },
             stem: stem(asset, meta, i + 1, count, defaults),
-            metadata: (defaults.metadata == MetadataPolicy::Keep).then(|| KeptMetadata {
+            metadata: (defaults.metadata != MetadataPolicy::Strip).then(|| KeptMetadata {
                 camera: meta.camera.clone(),
                 exposure: meta.exposure.clone(),
                 captured: meta.captured,
@@ -306,6 +306,7 @@ pub fn items<'a>(
 /// The folder, format, size, border, resolution, and copyright every item is written with.
 pub fn settings(defaults: &ExportDefaults) -> ExportSettings {
     ExportSettings {
+        metadata: defaults.metadata,
         format: defaults.format(),
         long_edge: defaults.long_edge,
         border: defaults.chosen_border(),

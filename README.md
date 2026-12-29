@@ -72,6 +72,8 @@ Press `Esc` to return to the grid. Select a photo and press `Enter` to edit it. 
 
 Choose **Export…** to write JPEG, PNG, or 16-bit TIFF in sRGB. You can resize the result, add a border, set copyright and DPI, choose which metadata to keep, and apply a preset to the export alone.
 
+Choose **Omit GPS** in the export sheet to remove GPS tags while keeping the camera, date, ratings, keywords, and descriptions. Text and filenames can still reveal a location. Choose **Strip All** to leave out source metadata. Crema still writes the DPI and any copyright you enter.
+
 ## Supported files
 
 | Type | What opens |

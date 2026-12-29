@@ -10,6 +10,7 @@ fn a_busy_publisher_does_not_exhaust_file_handles() {
     let source = dir.path().join("p.jpg");
     image::RgbImage::new(12, 12).save(&source).unwrap();
     let settings = ExportSettings {
+        metadata: crema_library::MetadataPolicy::Strip,
         format: ExportFormat::Jpeg(JpegQuality::new(85).unwrap()),
         folder: dir.path().join("out"),
         dpi: Default::default(),

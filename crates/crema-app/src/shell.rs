@@ -1334,6 +1334,7 @@ mod tests {
         };
         let (mut shell, _) = Shell::new(options, Config::default());
         let settings = ExportSettings {
+            metadata: crema_library::MetadataPolicy::Strip,
             format: ExportFormat::Jpeg(JpegQuality::new(90).unwrap()),
             long_edge: None,
             border: None,

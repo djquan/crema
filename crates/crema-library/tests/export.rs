@@ -12,8 +12,8 @@ use common::TempDir;
 use crema_core::{EditParams, KeywordPath, Rating};
 use crema_io::{Copyright, Dpi, ExportFormat, JpegQuality, KeptMetadata, Tags, encode, read_exif};
 use crema_library::{
-    Border, BorderWidth, ExportItem, ExportSettings, Srgb8, add_border, develop, export_batch,
-    write_new,
+    Border, BorderWidth, ExportItem, ExportSettings, MetadataPolicy, Srgb8, add_border, develop,
+    export_batch, write_new,
 };
 
 fn names(dir: &std::path::Path) -> Vec<String> {
@@ -228,6 +228,7 @@ fn a_batch_clears_a_killed_exports_temp_files_but_never_its_own() {
         metadata: None,
     };
     let settings = ExportSettings {
+        metadata: MetadataPolicy::Keep,
         format: ExportFormat::Png,
         long_edge: None,
         border: None,
@@ -351,6 +352,7 @@ fn a_batch_renders_each_item_with_its_edits_and_lists_failures() {
     let source = dir.copy_fixture("IMG_4002.JPG", "photos/IMG_4002.JPG");
     let out = dir.path().join("exports");
     let settings = ExportSettings {
+        metadata: MetadataPolicy::Keep,
         format: ExportFormat::Png,
         long_edge: NonZeroU32::new(400),
         border: None,
@@ -425,6 +427,7 @@ fn cancelling_stops_before_the_next_item() {
     let dir = TempDir::new("batch-cancel");
     let source = dir.copy_fixture("IMG_4002.JPG", "IMG_4002.JPG");
     let settings = ExportSettings {
+        metadata: MetadataPolicy::Keep,
         format: ExportFormat::Jpeg(JpegQuality::new(80).unwrap()),
         long_edge: NonZeroU32::new(200),
         border: None,
@@ -459,6 +462,7 @@ fn a_panic_outside_any_item_ends_the_batch_instead_of_unwinding_into_the_caller(
     let dir = TempDir::new("batch-panic");
     let source = dir.copy_fixture("IMG_4002.JPG", "IMG_4002.JPG");
     let settings = ExportSettings {
+        metadata: MetadataPolicy::Keep,
         format: ExportFormat::Jpeg(JpegQuality::new(80).unwrap()),
         long_edge: NonZeroU32::new(100),
         border: None,
@@ -490,6 +494,7 @@ fn a_jpeg_cut_short_fails_its_export_by_name() {
     let cut = dir.path().join("cut.JPG");
     fs::write(&cut, &bytes[..bytes.len() / 2]).unwrap();
     let settings = ExportSettings {
+        metadata: MetadataPolicy::Keep,
         format: ExportFormat::Jpeg(JpegQuality::new(80).unwrap()),
         long_edge: NonZeroU32::new(100),
         border: None,
@@ -528,6 +533,7 @@ fn keeping_metadata_keeps_the_sources_position_and_stripping_drops_it() {
     let dir = TempDir::new("batch-gps");
     let source = dir.copy_fixture("IMG_4095.DNG", "IMG_4095.DNG");
     let settings = ExportSettings {
+        metadata: MetadataPolicy::Keep,
         format: ExportFormat::Jpeg(JpegQuality::new(80).unwrap()),
         long_edge: NonZeroU32::new(100),
         border: None,
@@ -558,10 +564,113 @@ fn keeping_metadata_keeps_the_sources_position_and_stripping_drops_it() {
 }
 
 #[test]
+fn omitting_gps_removes_every_position_tag_but_keeps_the_rating_and_keywords() {
+    use crema_io::{Altitude, Coordinate, Gps, GpsTime, Rgb16Image};
+
+    let dir = TempDir::new("export-privacy");
+    let source = dir.path().join("photo.jpg");
+    let kept = KeptMetadata {
+        gps: Some(Gps {
+            latitude: Coordinate {
+                hemisphere: 'N',
+                angle: [(48, 1), (12, 1), (0, 1)],
+            },
+            longitude: Coordinate {
+                hemisphere: 'E',
+                angle: [(7, 1), (30, 1), (20, 1)],
+            },
+            altitude: Some(Altitude {
+                below_sea_level: false,
+                meters: (135, 1),
+            }),
+            time: Some(GpsTime {
+                date: Some("2026:05:03".into()),
+                time: [(10, 1), (15, 1), (0, 1)],
+            }),
+        }),
+        rating: Rating::MAX,
+        keywords: [KeywordPath::parse("Forest").unwrap()].into(),
+        ..Default::default()
+    };
+    let jpeg = ExportFormat::Jpeg(JpegQuality::new(90).unwrap());
+    let pixels = Rgb16Image::new(16, 16, vec![32000; 16 * 16 * 3]).unwrap();
+    let tags = Tags {
+        dpi: Dpi::default(),
+        copyright: None,
+        kept: Some(&kept),
+    };
+    let original = encode(&pixels, jpeg, &tags).unwrap();
+    fs::write(&source, &original).unwrap();
+    assert_eq!(
+        read_exif(&source).unwrap().gps.as_deref(),
+        kept.gps.as_ref()
+    );
+
+    let item = ExportItem {
+        asset: asset(&source),
+        expected: crema_io::FileStamp::read(&source).unwrap(),
+        companion: None,
+        edits: EditParams::default(),
+        stem: "copy".into(),
+        metadata: Some(kept),
+    };
+    for format in [jpeg, ExportFormat::Png, ExportFormat::Tiff16] {
+        for metadata in [MetadataPolicy::WithoutGps, MetadataPolicy::Strip] {
+            let settings = ExportSettings {
+                format,
+                metadata,
+                long_edge: None,
+                border: None,
+                dpi: Dpi::default(),
+                copyright: Some(Copyright::new("Photographer").unwrap()),
+                folder: dir.path().join("out"),
+            };
+            let mut written = None;
+            export_batch(
+                std::slice::from_ref(&item),
+                &settings,
+                &AtomicBool::new(false),
+                |_, result| {
+                    written = Some(result.unwrap());
+                },
+            );
+            let path = written.unwrap();
+            let tags = std::process::Command::new("exiftool")
+                .args([
+                    "-s3",
+                    "-a",
+                    "-GPS:all",
+                    "-XMP:GPS*",
+                    "-XMP-xmp:Rating",
+                    "-XMP-dc:Subject",
+                    "-EXIF:Copyright",
+                ])
+                .arg(&path)
+                .output()
+                .unwrap();
+            assert!(tags.status.success(), "{:?}", tags.stderr);
+            let expected = if metadata == MetadataPolicy::Strip {
+                "Photographer\n"
+            } else {
+                "5\nForest\nPhotographer\n"
+            };
+            assert_eq!(
+                String::from_utf8(tags.stdout).unwrap(),
+                expected,
+                "{path:?}"
+            );
+            assert_eq!(read_exif(&path).unwrap().gps, None);
+        }
+    }
+    assert_eq!(fs::read(source).unwrap(), original);
+}
+
+#[test]
 fn a_cancel_after_the_last_write_is_not_a_cancelled_batch() {
     let dir = TempDir::new("batch-cancel-last");
     let source = dir.copy_fixture("IMG_4002.JPG", "IMG_4002.JPG");
     let settings = ExportSettings {
+        metadata: MetadataPolicy::Keep,
         format: ExportFormat::Jpeg(JpegQuality::new(80).unwrap()),
         long_edge: NonZeroU32::new(100),
         border: None,
@@ -599,6 +708,7 @@ fn a_folder_that_cannot_be_made_is_reported_against_the_folder() {
     let blocker = dir.write("file", b"not a folder");
     let folder = blocker.join("exports");
     let settings = ExportSettings {
+        metadata: MetadataPolicy::Keep,
         format: ExportFormat::Png,
         long_edge: NonZeroU32::new(50),
         border: None,
@@ -640,6 +750,7 @@ fn a_batch_refuses_a_path_as_a_name_and_numbers_shortened_names_in_order() {
     let dir = TempDir::new("batch-names");
     let path = tiny_jpeg(&dir.path().join("tiny.jpg"));
     let settings = ExportSettings {
+        metadata: MetadataPolicy::Keep,
         format: ExportFormat::Png,
         long_edge: None,
         border: None,
@@ -689,6 +800,7 @@ fn cancelling_a_long_batch_with_repeated_names_leaves_only_published_files() {
     let dir = TempDir::new("batch-window");
     let path = tiny_jpeg(&dir.path().join("tiny.jpg"));
     let settings = ExportSettings {
+        metadata: MetadataPolicy::Keep,
         format: ExportFormat::Jpeg(JpegQuality::new(90).unwrap()),
         long_edge: None,
         border: None,
@@ -735,6 +847,7 @@ fn a_batch_places_files_in_item_order_whichever_encodes_first() {
     fs::create_dir(&out).unwrap();
     fs::write(out.join("kept.jpg"), b"someone else's").unwrap();
     let settings = ExportSettings {
+        metadata: MetadataPolicy::Keep,
         format: ExportFormat::Jpeg(JpegQuality::new(90).unwrap()),
         long_edge: None,
         border: None,
@@ -822,6 +935,7 @@ fn a_batch_writes_the_bytes_encode_makes_in_every_format() {
     ] {
         let out = dir.path().join(ext);
         let settings = ExportSettings {
+            metadata: MetadataPolicy::Keep,
             format,
             long_edge: NonZeroU32::new(900),
             border: None,
@@ -876,6 +990,7 @@ fn an_encode_error_fails_only_its_item_and_leaves_nothing() {
         })
         .collect();
     let settings = ExportSettings {
+        metadata: MetadataPolicy::Keep,
         format: ExportFormat::Jpeg(JpegQuality::new(80).unwrap()),
         long_edge: NonZeroU32::new(200),
         border: None,
@@ -947,6 +1062,7 @@ fn cancelling_leaves_no_temporary_file() {
     let source = dir.copy_fixture("IMG_4002.JPG", "IMG_4002.JPG");
     let out = dir.path().join("out");
     let settings = ExportSettings {
+        metadata: MetadataPolicy::Keep,
         format: ExportFormat::Tiff16,
         long_edge: NonZeroU32::new(400),
         border: None,
@@ -989,6 +1105,7 @@ fn a_batch_cancelled_before_it_starts_writes_nothing() {
     let dir = TempDir::new("batch-cancel-first");
     let source = dir.copy_fixture("IMG_4002.JPG", "IMG_4002.JPG");
     let settings = ExportSettings {
+        metadata: MetadataPolicy::Keep,
         format: ExportFormat::Jpeg(JpegQuality::new(80).unwrap()),
         long_edge: NonZeroU32::new(200),
         border: None,
@@ -1023,6 +1140,7 @@ fn kept_metadata_border_resolution_and_copyright_reach_the_file() {
     let source = dir.copy_fixture("P8050110.JPG", "P8050110.JPG");
     let summary = read_exif(&source).unwrap();
     let settings = ExportSettings {
+        metadata: MetadataPolicy::Keep,
         format: ExportFormat::Jpeg(JpegQuality::new(80).unwrap()),
         long_edge: NonZeroU32::new(300),
         border: Some(Border {
@@ -1166,6 +1284,7 @@ fn keeping_metadata_refuses_a_replaced_companion_before_reading_its_packet() {
     };
     fs::write(&jpeg, b"replacement").unwrap();
     let settings = ExportSettings {
+        metadata: MetadataPolicy::Keep,
         format: ExportFormat::Png,
         long_edge: None,
         border: None,
@@ -1205,6 +1324,7 @@ fn a_replacement_with_the_same_size_and_time_is_not_exported() {
         .unwrap();
     fs::rename(next, &path).unwrap();
     let settings = ExportSettings {
+        metadata: MetadataPolicy::Keep,
         format: ExportFormat::Png,
         long_edge: None,
         border: None,
@@ -1231,6 +1351,7 @@ fn an_export_changed_in_place_is_not_published() {
     let dir = TempDir::new("batch-window");
     let path = tiny_jpeg(&dir.path().join("tiny.jpg"));
     let settings = ExportSettings {
+        metadata: MetadataPolicy::Keep,
         format: ExportFormat::Jpeg(JpegQuality::new(90).unwrap()),
         long_edge: None,
         border: None,
