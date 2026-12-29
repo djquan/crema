@@ -77,6 +77,7 @@ impl App {
         if typed.is_empty() {
             return Vec::new();
         }
+        let completes = completion(&typed);
         let targets = self.keyword_targets();
         let everywhere = |path: &KeywordPath| {
             !targets.is_empty()
@@ -88,7 +89,7 @@ impl App {
         };
         self.library
             .keywords()
-            .filter(|path| completes(path, &typed) && !everywhere(path))
+            .filter(|path| completes(path) && !everywhere(path))
             .take(SUGGESTIONS)
             .collect()
     }
@@ -322,14 +323,21 @@ fn normalize(typed: &str) -> String {
     joined.to_lowercase()
 }
 
-/// Whether some level of `path`, read from there to the leaf, starts with `typed`.
-fn completes(path: &KeywordPath, typed: &str) -> bool {
-    let levels: Vec<String> = path
-        .levels()
-        .iter()
-        .map(|k| k.as_str().to_lowercase())
-        .collect();
-    (0..levels.len()).any(|from| levels[from..].join(" > ").starts_with(typed))
+/// Match whole parent levels and the prefix of the last level, at any depth.
+fn completion(typed: &str) -> impl Fn(&KeywordPath) -> bool + '_ {
+    let (parents, last) = match typed.rsplit_once(" > ") {
+        Some((head, tail)) => (head.split(" > ").collect::<Vec<_>>(), tail),
+        None => (Vec::new(), typed),
+    };
+    move |path| {
+        path.levels().windows(parents.len() + 1).any(|levels| {
+            levels[parents.len()].lowercase().starts_with(last)
+                && parents
+                    .iter()
+                    .zip(levels)
+                    .all(|(part, level)| *part == level.lowercase())
+        })
+    }
 }
 
 #[cfg(test)]
@@ -359,12 +367,22 @@ mod tests {
             "animals > dog > p",
             "do",
             "dog > pu",
+            "dog|",
+            "Animals|Dog|",
             "pup",
         ] {
-            assert!(completes(&puppy, &normalize(typed)), "{typed}");
+            assert!(completion(&normalize(typed))(&puppy), "{typed}");
         }
-        for typed in ["nimals", "og", "animals > p", "puppy > x", "animals dog"] {
-            assert!(!completes(&puppy, &normalize(typed)), "{typed}");
+        for typed in [
+            "nimals",
+            "og",
+            "animals > p",
+            "puppy >",
+            "puppy > x",
+            "animals dog",
+            "ani > dog",
+        ] {
+            assert!(!completion(&normalize(typed))(&puppy), "{typed}");
         }
     }
 }

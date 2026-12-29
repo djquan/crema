@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 use std::fmt;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
@@ -9,7 +10,10 @@ use unicode_normalization::char::is_combining_mark;
 /// invisible characters, of the characters other apps use to separate keywords (`,` `;`) or
 /// levels (`|`), and of the `>` the panel shows between levels.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Keyword(String);
+pub struct Keyword {
+    spelling: Box<str>,
+    lowercase: Box<str>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeywordError {
@@ -67,21 +71,25 @@ impl Keyword {
         if text.chars().next().is_some_and(is_combining_mark) {
             return Err(KeywordError::LeadingMark);
         }
-        Ok(Keyword(text))
+        Ok(Keyword {
+            lowercase: text.to_lowercase().into_boxed_str(),
+            spelling: text.into_boxed_str(),
+        })
     }
 
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.spelling
     }
 
-    fn same_ignoring_case(&self, other: &Keyword) -> bool {
-        self.0.to_lowercase() == other.0.to_lowercase()
+    /// Lowercase spelling for matching keyword levels as the user types.
+    pub fn lowercase(&self) -> &str {
+        &self.lowercase
     }
 }
 
 impl fmt::Display for Keyword {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(self.as_str())
     }
 }
 
@@ -89,10 +97,9 @@ impl fmt::Display for Keyword {
 /// together but stay distinct.
 impl Ord for Keyword {
     fn cmp(&self, other: &Keyword) -> Ordering {
-        self.0
-            .to_lowercase()
-            .cmp(&other.0.to_lowercase())
-            .then_with(|| self.0.cmp(&other.0))
+        self.lowercase
+            .cmp(&other.lowercase)
+            .then_with(|| self.spelling.cmp(&other.spelling))
     }
 }
 
@@ -106,11 +113,11 @@ impl PartialOrd for Keyword {
 /// a flat keyword is one. Never empty.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
-pub struct KeywordPath(Vec<Keyword>);
+pub struct KeywordPath(Arc<[Keyword]>);
 
 impl KeywordPath {
     pub fn flat(keyword: Keyword) -> KeywordPath {
-        KeywordPath(vec![keyword])
+        KeywordPath(Arc::from([keyword]))
     }
 
     /// A keyword as a person types it, with levels separated by `>` or `|`:
@@ -129,7 +136,7 @@ impl KeywordPath {
             .split(separators)
             .map(Keyword::new)
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(KeywordPath(levels))
+        Ok(KeywordPath(levels.into()))
     }
 
     /// `Animals|Dog`, the form `lr:hierarchicalSubject` stores.
@@ -159,8 +166,8 @@ impl KeywordPath {
         known: impl IntoIterator<Item = &'a KeywordPath>,
     ) -> KeywordPath {
         let known: Vec<&Keyword> = known.into_iter().flat_map(KeywordPath::levels).collect();
-        for level in &mut self.0 {
-            if let Some(spelling) = known.iter().find(|k| k.same_ignoring_case(level)) {
+        for level in Arc::make_mut(&mut self.0) {
+            if let Some(spelling) = known.iter().find(|k| k.lowercase == level.lowercase) {
                 *level = (*spelling).clone();
             }
         }
@@ -382,6 +389,17 @@ mod tests {
             path("animals").respelled(std::iter::empty()).to_string(),
             "animals"
         );
+    }
+
+    #[test]
+    fn respelling_a_copy_preserves_the_original_path_and_unicode_case_order() {
+        let original = path("İstanbul > ΟΣ");
+        let known = path("i\u{307}stanbul > ος");
+        let changed = original.clone().respelled([&known]);
+        assert_eq!(changed, known);
+        assert_eq!(original.lightroom(), "İstanbul|ΟΣ");
+        assert_eq!(original.levels()[1].lowercase(), "ος");
+        assert_eq!(original.cmp(&known), Ordering::Greater);
     }
 
     #[test]

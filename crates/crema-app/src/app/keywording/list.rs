@@ -44,10 +44,16 @@ impl KeywordList {
 
     fn update(&mut self) {
         let part = normalize(&self.search);
+        let hierarchical = part.contains(" > ");
         self.matches.clear();
         self.matches
             .extend(self.all.iter().enumerate().filter_map(|(i, path)| {
-                (part.is_empty() || path.to_string().to_lowercase().contains(&part)).then_some(i)
+                let found = if hierarchical {
+                    path.to_string().to_lowercase().contains(&part)
+                } else {
+                    path.levels().iter().any(|k| k.lowercase().contains(&part))
+                };
+                found.then_some(i)
             }));
     }
 
