@@ -416,7 +416,7 @@ pub(crate) fn publish_synced(
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let directory = std::fs::File::open(dir)?;
+    let directory = crate::open_directory(dir)?;
     let published = |error| {
         io::Error::other(format!(
             "{} was published but could not be synced: {error}",

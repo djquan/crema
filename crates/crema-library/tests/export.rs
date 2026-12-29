@@ -1394,3 +1394,111 @@ fn an_export_changed_in_place_is_not_published() {
     assert_eq!(names(&settings.folder), ["shared.jpg"]);
     assert!(image::open(settings.folder.join("shared.jpg")).is_ok());
 }
+
+#[test]
+fn replacing_an_export_folder_cannot_redirect_the_rest_of_the_batch() {
+    use std::os::unix::fs::symlink;
+
+    for link in [false, true] {
+        let dir = TempDir::new("batch-destination");
+        let source = tiny_jpeg(&dir.path().join("tiny.jpg"));
+        let original = fs::read(&source).unwrap();
+        let out = dir.path().join("out");
+        let first = dir.path().join("first");
+        let other = dir.path().join("other");
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("existing.png"), b"untouched").unwrap();
+        if link {
+            fs::create_dir(&first).unwrap();
+            symlink(&first, &out).unwrap();
+        }
+        let settings = ExportSettings {
+            metadata: MetadataPolicy::Strip,
+            format: ExportFormat::Png,
+            long_edge: None,
+            border: None,
+            dpi: Dpi::default(),
+            copyright: None,
+            folder: out.clone(),
+        };
+        let item = ExportItem {
+            asset: asset(&source),
+            expected: crema_io::FileStamp::read(&source).unwrap(),
+            companion: None,
+            edits: EditParams::default(),
+            stem: "photo".into(),
+            metadata: None,
+        };
+        let mut results = Vec::new();
+        assert!(!export_batch(
+            &vec![item; 16],
+            &settings,
+            &AtomicBool::new(false),
+            |i, result| {
+                if i == 0 {
+                    assert_eq!(result, Ok(out.join("photo.png")));
+                    if link {
+                        fs::remove_file(&out).unwrap();
+                    } else {
+                        fs::rename(&out, &first).unwrap();
+                    }
+                    symlink(&other, &out).unwrap();
+                }
+                results.push(result);
+            }
+        ));
+        assert_eq!(names(&other), ["existing.png"]);
+        assert_eq!(fs::read(other.join("existing.png")).unwrap(), b"untouched");
+        assert_eq!(fs::read(&source).unwrap(), original);
+        assert_eq!(results.len(), 16);
+        for result in &results[1..] {
+            let reason = result.as_ref().unwrap_err();
+            assert!(reason.contains("destination folder changed"), "{reason}");
+        }
+        if link || cfg!(target_os = "linux") && std::path::Path::new("/proc/self/fd").is_dir() {
+            assert_eq!(names(&first), ["photo.png"]);
+        }
+    }
+}
+
+#[test]
+fn a_blocked_destination_is_reported_before_decoding_the_photos() {
+    let dir = TempDir::new("batch-preflight");
+    let source = dir.write("bad.jpg", b"not a jpeg");
+    let out = dir.write("not-a-directory", b"untouched");
+    let settings = ExportSettings {
+        metadata: MetadataPolicy::Strip,
+        format: ExportFormat::Png,
+        long_edge: None,
+        border: None,
+        dpi: Dpi::default(),
+        copyright: None,
+        folder: out.clone(),
+    };
+    let item = ExportItem {
+        asset: asset(&source),
+        expected: crema_io::FileStamp::read(&source).unwrap(),
+        companion: None,
+        edits: EditParams::default(),
+        stem: "photo".into(),
+        metadata: None,
+    };
+    let cancel = AtomicBool::new(false);
+    let mut results = Vec::new();
+    assert!(export_batch(
+        &[item.clone(), item],
+        &settings,
+        &cancel,
+        |i, result| {
+            assert_eq!(i, 0);
+            results.push(result);
+            cancel.store(true, Ordering::Relaxed);
+        }
+    ));
+    let error = results[0].as_ref().unwrap_err();
+    assert!(
+        error.starts_with(&format!("{}: ", out.display())),
+        "{error}"
+    );
+    assert_eq!(fs::read(out).unwrap(), b"untouched");
+}

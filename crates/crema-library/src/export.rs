@@ -3,7 +3,6 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs;
 use std::io::{self, Write};
 use std::num::NonZeroU32;
 use std::panic::{self, AssertUnwindSafe};
@@ -20,7 +19,10 @@ use crema_io::{
 use crema_pipeline::{OutputSpec, clean_bytes, export_pixels16, export_size, orient, wanted_noise};
 
 use crate::border::{Border, add_border};
+
+mod destination;
 use crate::config::MetadataPolicy;
+use destination::Destination;
 
 /// Decodes `file`, turns it upright, renders it with `edits` at full size or shrunk to
 /// `long_edge`, then frames it with `border`, whose width is a share of the rendered size.
@@ -424,7 +426,6 @@ pub fn export_batch(
         return !items.is_empty();
     }
     let mut finished = 0;
-    ExportTemp::cleanup(&settings.folder);
     let ran = panic::catch_unwind(AssertUnwindSafe(|| {
         run_batch(items, settings, cancel, &mut done, &mut finished)
     }));
@@ -438,6 +439,26 @@ fn run_batch(
     done: &mut impl FnMut(usize, Result<PathBuf, String>),
     finished: &mut usize,
 ) {
+    let folder = match Destination::new(&settings.folder) {
+        Ok(folder) => folder,
+        Err(error) => {
+            let reason = format!("{}: {error}", settings.folder.display());
+            for index in 0..items.len() {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                done(index, Err(reason.clone()));
+                *finished += 1;
+            }
+            return;
+        }
+    };
+    let folder = &folder;
+    let verify = move || {
+        folder
+            .check()
+            .map_err(|e| format!("{}: {e}", settings.folder.display()))
+    };
     let (rendered, renders) = mpsc::sync_channel(0);
     let renders = std::sync::Arc::new(Mutex::new(renders));
     thread::scope(|scope| {
@@ -451,7 +472,9 @@ fn run_batch(
             for (index, item) in items.iter().enumerate() {
                 if slots.recv().is_err()
                     || cancel.load(Ordering::Relaxed)
-                    || rendered.send((index, render(item, settings))).is_err()
+                    || rendered
+                        .send((index, verify().and_then(|()| render(item, settings))))
+                        .is_err()
                 {
                     return;
                 }
@@ -470,7 +493,9 @@ fn run_batch(
                     }
                     let item = &items[index];
                     let outcome: Result<ExportTemp, String> = image.and_then(|image| {
-                        contained(item.source(), || encode_temp(item, settings, &image))
+                        contained(item.source(), || {
+                            encode_temp(item, settings, folder, &image)
+                        })
                     });
                     let _ = encoded.send((index, outcome));
                 }
@@ -495,7 +520,10 @@ fn run_batch(
                 break;
             }
             let placed = outcome.and_then(|temp| {
-                contained(item.source(), || place(item, settings, temp, &mut suffixes))
+                verify()?;
+                contained(item.source(), || {
+                    place(item, settings, folder, temp, &mut suffixes)
+                })
             });
             done(index, placed);
             *finished += 1;
@@ -540,6 +568,7 @@ fn render(
 fn encode_temp(
     item: &ExportItem,
     settings: &ExportSettings,
+    folder: &Destination<'_>,
     (developed, kept): &(Developed, Option<KeptMetadata>),
 ) -> Result<ExportTemp, String> {
     let in_folder = |e: &dyn fmt::Display| format!("{}: {e}", settings.folder.display());
@@ -548,8 +577,7 @@ fn encode_temp(
         copyright: settings.copyright.as_ref(),
         kept: kept.as_ref(),
     };
-    fs::create_dir_all(&settings.folder).map_err(|e| in_folder(&e))?;
-    let mut temp = ExportTemp::new(&settings.folder).map_err(|e| in_folder(&e))?;
+    let mut temp = folder.stage().map_err(|e| in_folder(&e))?;
     encode_to(&mut temp, &developed.image, settings.format, &tags).map_err(|e| match e {
         ExportError::Write(e) => in_folder(&e),
         e => format!("{}: {e}", item.source().display()),
@@ -561,6 +589,7 @@ fn encode_temp(
 fn place<'a>(
     item: &'a ExportItem,
     settings: &ExportSettings,
+    folder: &Destination<'_>,
     temp: ExportTemp,
     suffixes: &mut BTreeMap<&'a str, u64>,
 ) -> Result<PathBuf, String> {
@@ -568,14 +597,17 @@ fn place<'a>(
     let ext = extension(settings.format);
     let in_folder = |e: io::Error| format!("{}: {e}", settings.folder.display());
     let stem = output_stem(&item.stem, ext).map_err(in_folder)?;
-    place_new(
+    let published = place_new(
         &temp,
-        &settings.folder,
+        folder.work_path().map_err(in_folder)?,
         stem,
         ext,
         suffixes.entry(stem).or_default(),
     )
-    .map_err(in_folder)
+    .map_err(in_folder)?;
+    Ok(settings
+        .folder
+        .join(published.file_name().expect("an export has a file name")))
 }
 
 /// Runs one picture's develop or write, turning a panic into an error naming `source`, so

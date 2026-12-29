@@ -14,6 +14,21 @@ pub(crate) const O_NONBLOCK: i32 = 0o4000;
 #[cfg(not(target_os = "linux"))]
 pub(crate) const O_NONBLOCK: i32 = 0x4;
 
+/// A directory that changes to a FIFO between the check and the open must not block an export.
+pub fn open_directory(path: &Path) -> io::Result<fs::File> {
+    if !fs::metadata(path)?.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    let file = fs::File::options()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    Ok(file)
+}
+
 /// Opens the regular file at `path`, following symlinks, and refuses anything else without
 /// waiting on it. The name is checked first because opening some devices has effects of its
 /// own, and the open file again because the name may have changed hands in between.

@@ -19,6 +19,7 @@ Crema opens folders directly on Linux and macOS. It keeps edits in XMP sidecars 
 
 ### Export
 
+- Stop publishing photos if the export folder changes during a batch. Check the destination before decoding the first photo.
 - Choose the destination in a native folder window and check the first output path before starting.
 - Omit GPS tags from JPEG, PNG, and TIFF copies while retaining ratings, keywords, and camera details. Crema remembers this choice for the next export.
 
