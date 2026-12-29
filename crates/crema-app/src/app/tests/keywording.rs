@@ -748,3 +748,115 @@ fn reopening_keyword_filters_puts_checked_words_first_and_clear_keeps_the_name_s
     assert!(app.config.last_query.keywords.is_empty());
     assert_eq!(app.library.shown().len(), 4);
 }
+
+#[test]
+fn undo_restores_each_photos_own_keywords_as_one_step_even_when_the_filter_hides_it() {
+    let mut h = tagged();
+    select(&mut h, &[0, 2]);
+    h.key("4");
+    h.send(Message::Keyword(KeywordEdit::Filter(path("Beach"))));
+    h.send(Message::Action(Action::EditKeywords));
+    h.send(Message::Keyword(KeywordEdit::Remove(path("Beach"))));
+    submit(&mut h, "Sunset");
+    submit(&mut h, "Places > Rome");
+    h.key("Enter");
+    assert!(h.names().is_empty());
+    h.flush_writes();
+    assert_eq!(
+        on_disk(&h, "DSC00294.ARW"),
+        ["Animals > Dog", "Places > Rome", "Sunset"]
+    );
+    h.key("cmd+z");
+    h.flush_writes();
+    assert_eq!(h.names(), ["DSC00294.ARW", "IMG_4002.JPG"]);
+    assert_eq!(on_disk(&h, "DSC00294.ARW"), ["Animals > Dog", "Beach"]);
+    assert_eq!(
+        on_disk(&h, "IMG_4002.JPG"),
+        ["Animals > Cat", "Beach", "Sunset"]
+    );
+    assert_eq!(h.meta("DSC00294.ARW").rating.stars(), 4);
+    h.key("cmd+z");
+    h.flush_writes();
+    assert_eq!(h.meta("DSC00294.ARW").rating.stars(), 0);
+}
+
+#[test]
+fn cancelling_a_batch_leaves_an_external_change_on_a_photo_already_tagged_alone() {
+    let mut h = tagged();
+    select(&mut h, &[0, 1]);
+    h.send(Message::Action(Action::EditKeywords));
+    submit(&mut h, "Beach");
+    h.flush_writes();
+    tag_on_disk(&h.dir, "DSC00294.ARW", &["Elsewhere"]);
+    h.send(Message::WindowFocused);
+    assert_eq!(keywords_of(&h, "DSC00294.ARW"), ["Elsewhere"]);
+    h.key("Escape");
+    h.flush_writes();
+    assert_eq!(on_disk(&h, "DSC00294.ARW"), ["Elsewhere"]);
+    assert!(on_disk(&h, "IMG_3324.HEIC").is_empty());
+    assert!(h.app.changes.is_empty());
+}
+
+#[test]
+fn undoing_pasted_keywords_leaves_other_apps_changes_and_preexisting_words_on_disk() {
+    let mut h = tagged();
+    select(&mut h, &[2]);
+    h.key("alt+cmd+c");
+    select(&mut h, &[0, 1]);
+    h.key("alt+cmd+v");
+    h.flush_writes();
+    tag_on_disk(
+        &h.dir,
+        "DSC00294.ARW",
+        &["Elsewhere", "Animals > Dog", "Beach", "Sunset"],
+    );
+    h.send(Message::WindowFocused);
+    h.key("cmd+z");
+    h.flush_writes();
+    assert_eq!(
+        on_disk(&h, "DSC00294.ARW"),
+        ["Animals > Dog", "Beach", "Elsewhere"]
+    );
+    assert!(on_disk(&h, "IMG_3324.HEIC").is_empty());
+    assert_eq!(
+        on_disk(&h, "IMG_4002.JPG"),
+        ["Animals > Cat", "Beach", "Sunset"]
+    );
+}
+
+#[test]
+fn adding_then_removing_the_same_keyword_in_one_sheet_leaves_no_step_to_undo() {
+    let mut h = tagged();
+    select(&mut h, &[1]);
+    h.key("5");
+    h.send(Message::Action(Action::EditKeywords));
+    submit(&mut h, "Lake");
+    h.send(Message::Keyword(KeywordEdit::Remove(path("Lake"))));
+    h.key("Enter");
+    h.key("cmd+z");
+    h.flush_writes();
+    assert_eq!(h.meta("IMG_3324.HEIC").rating.stars(), 0);
+    assert!(on_disk(&h, "IMG_3324.HEIC").is_empty());
+}
+
+#[test]
+fn a_late_keyword_reply_cannot_put_back_a_batch_that_has_been_undone() {
+    let mut h = Harness::generated(&["a.jpg", "b.jpg"]);
+    h.key("cmd+a");
+    h.send(Message::Action(Action::EditKeywords));
+    submit(&mut h, "Beach");
+    h.key("Enter");
+    let replies = h.write_replies();
+    assert_eq!(replies.len(), 2);
+    h.key("cmd+z");
+    for reply in replies {
+        h.send(reply);
+    }
+    for name in ["a.jpg", "b.jpg"] {
+        assert!(keywords_of(&h, name).is_empty());
+    }
+    h.flush_writes();
+    for name in ["a.jpg", "b.jpg"] {
+        assert!(on_disk(&h, name).is_empty());
+    }
+}

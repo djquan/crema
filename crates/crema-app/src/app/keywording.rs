@@ -1,7 +1,7 @@
 //! Keywords: the viewer's panel, the Add / Remove Keywords sheet, the keyword clipboard,
 //! and the keyword filter. Every change is written to the sidecars at once, as ratings are.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use crema_core::{AssetId, KeywordPath};
 use crema_io::xmp::{KeywordChange, SidecarChange};
@@ -37,17 +37,38 @@ pub enum KeywordEdit {
     ClearKeywords,
 }
 
-/// Add / Remove Keywords over the assets selected when it opened. Changes are written as
-/// they are made; Cancel writes back what each asset had at the start.
+/// The inverse of just the changes that took effect on each photo.
+pub(super) type KeywordUndo = BTreeMap<AssetId, KeywordChange>;
+
+/// Changes are written immediately. Cancel applies their inverse to the current sidecars.
 #[derive(Clone, Debug, PartialEq)]
 pub struct KeywordSheet {
     pub ids: Vec<AssetId>,
-    before: Vec<(AssetId, BTreeSet<KeywordPath>)>,
-    /// Every keyword that was added or removed in the sheet.
-    touched: BTreeSet<KeywordPath>,
+    undo: KeywordUndo,
     /// The rows: every keyword the assets had at the start or were given since, so one
     /// removed from all of them can be added back.
     pub listed: KeywordList,
+}
+
+impl KeywordSheet {
+    fn remember(&mut self, changes: KeywordUndo) {
+        for (id, change) in changes {
+            let back = self.undo.entry(id).or_default();
+            for word in change.add {
+                if !back.remove.remove(&word) {
+                    back.add.insert(word);
+                }
+            }
+            for word in change.remove {
+                if !back.add.remove(&word) {
+                    back.remove.insert(word);
+                }
+            }
+            if back.is_empty() {
+                self.undo.remove(&id);
+            }
+        }
+    }
 }
 
 impl App {
@@ -195,43 +216,69 @@ impl App {
 
     /// Makes `change` to the keywords of every target.
     fn retag(&mut self, change: KeywordChange) -> Vec<Effect> {
-        if let Some(Dialog::Keywords(sheet)) = &mut self.dialog {
-            let touched = change.add.iter().chain(&change.remove);
-            sheet.touched.extend(touched.cloned());
-        }
         let ids = self.keyword_targets();
-        self.change_keywords(ids.into_iter().map(|id| (id, change.clone())).collect())
+        let (effects, undo) = self.change_keywords(ids.into_iter().map(|id| (id, change.clone())));
+        if let Some(Dialog::Keywords(sheet)) = &mut self.dialog {
+            sheet.remember(undo);
+        } else if matches!(self.route, Route::Grid) {
+            self.keep_keywords(undo);
+        }
+        effects
     }
 
-    /// Changes each asset's keywords, in memory at once and in its sidecar through the
-    /// writer, skipping assets that stay as they were.
-    fn change_keywords(&mut self, changes: Vec<(AssetId, KeywordChange)>) -> Vec<Effect> {
+    fn change_keywords(
+        &mut self,
+        changes: impl IntoIterator<Item = (AssetId, KeywordChange)>,
+    ) -> (Vec<Effect>, KeywordUndo) {
         let mut effects = Vec::new();
+        let mut undo = KeywordUndo::new();
         for (id, keywords) in changes {
             let Some(asset) = self.library.asset(id).cloned() else {
                 continue;
             };
-            let Some(now) = self.library.meta(id).map(|meta| meta.keywords.clone()) else {
+            let Some(now) = self.library.meta(id).map(|meta| &meta.keywords) else {
                 continue;
             };
-            let after = keywords.apply(now.clone());
+            let back = KeywordChange {
+                add: keywords.remove.intersection(now).cloned().collect(),
+                remove: keywords.add.difference(now).cloned().collect(),
+            };
             let change = SidecarChange {
                 keywords,
                 ..SidecarChange::default()
             };
-            if now == after {
+            if back.is_empty() {
                 effects.extend(self.confirm(id, asset, change));
                 continue;
             }
+            undo.insert(id, back);
             if let Some(meta) = self.library.meta_mut(id) {
-                meta.keywords = after;
+                meta.keywords = change.keywords.apply(std::mem::take(&mut meta.keywords));
             }
             effects.extend(self.write(id, asset, SidecarChange::default(), change));
         }
-        if !effects.is_empty() {
+        if !undo.is_empty() {
             effects.extend(self.requery());
         }
-        effects
+        (effects, undo)
+    }
+
+    pub(super) fn undo_keywords(&mut self, mut undo: KeywordUndo) -> (Vec<Effect>, usize, usize) {
+        let mut changed = 0;
+        undo.retain(|&id, back| {
+            let Some(meta) = self.library.meta(id) else {
+                return false;
+            };
+            back.add.retain(|word| !meta.keywords.contains(word));
+            back.remove.retain(|word| meta.keywords.contains(word));
+            if back.is_empty() {
+                changed += 1;
+                return false;
+            }
+            true
+        });
+        let count = undo.len();
+        (self.change_keywords(undo).0, count, changed)
     }
 
     /// Cmd+K: the viewer's Keywords panel, with the cursor in its Add field.
@@ -250,36 +297,29 @@ impl App {
         if self.dialog.is_some() || ids.is_empty() {
             return Vec::new();
         }
-        let before: Vec<(AssetId, BTreeSet<KeywordPath>)> = ids
+        let listed = ids
             .iter()
-            .filter_map(|&id| Some((id, self.library.meta(id)?.keywords.clone())))
+            .filter_map(|&id| self.library.meta(id))
+            .flat_map(|meta| meta.keywords.iter().cloned())
             .collect();
-        let listed = before.iter().flat_map(|(_, k)| k.iter().cloned()).collect();
         self.keyword_entry.clear();
         self.dialog = Some(Dialog::Keywords(Box::new(KeywordSheet {
             ids,
-            before,
-            touched: BTreeSet::new(),
+            undo: KeywordUndo::new(),
             listed: KeywordList::new(listed),
         })));
         vec![Effect::Focus(KEYWORD_FIELD)]
     }
 
-    /// Done keeps what the sheet did; Cancel puts every keyword it touched back.
     pub(super) fn close_keyword_sheet(&mut self, sheet: KeywordSheet, keep: bool) -> Vec<Effect> {
         self.keyword_entry.clear();
-        if keep || sheet.touched.is_empty() {
+        if keep {
+            if matches!(self.route, Route::Grid) {
+                self.keep_keywords(sheet.undo);
+            }
             Vec::new()
         } else {
-            let back = |(id, before): (AssetId, BTreeSet<KeywordPath>)| {
-                let (add, remove) = sheet
-                    .touched
-                    .iter()
-                    .cloned()
-                    .partition(|k| before.contains(k));
-                (id, KeywordChange { add, remove })
-            };
-            self.change_keywords(sheet.before.into_iter().map(back).collect())
+            self.undo_keywords(sheet.undo).0
         }
     }
 

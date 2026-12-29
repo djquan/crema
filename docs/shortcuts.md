@@ -31,7 +31,7 @@ In the grid, rating and flag changes apply to the selection. In Compare they app
 | Grid | `Cmd+I` | Invert the selection among visible photos |
 | Grid | `Cmd+F` | Search file names |
 | Grid | `Cmd+L` | Clear the filter |
-| Grid | `Cmd+Z` | Undo the latest paste, grid rating or flag, or Bursts change |
+| Grid | `Cmd+Z` | Undo the latest paste, grid rating, flag, keyword edit, or Bursts change |
 | Grid | `Cmd+=`, `Cmd+-` | Larger, smaller thumbnails |
 | Grid | `Cmd+Option+A` | Add the selection to an album |
 | Grid | `O`, `Shift+O` | Cycle through name, capture date, modified date, and rating. Reverse the current sort |

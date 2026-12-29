@@ -1642,3 +1642,24 @@ fn undo_skips_a_replacement_with_the_same_rating_as_the_original() {
     assert_eq!(fs::read(&sidecar).unwrap(), before);
     assert_eq!(on_disk(&h, "b.jpg").rating, Rating::UNRATED);
 }
+
+#[test]
+fn undoing_a_keyword_batch_leaves_a_replacement_with_the_same_keyword_alone() {
+    let mut h = Harness::generated(&["a.jpg", "b.jpg"]);
+    h.key("cmd+a");
+    let word = KeywordPath::parse("Places > Home").unwrap();
+    h.send(Message::Keyword(KeywordEdit::Add(word.clone())));
+    h.flush_writes();
+    replace(&h, "a.jpg", 200);
+    let sidecar = h.path("a.jpg.xmp");
+    let asset = crema_library::asset_of(&h.path("a.jpg")).unwrap().unwrap();
+    let mut change = SidecarChange::default();
+    change.keywords.add.insert(word);
+    xmp::write(&asset, &change).unwrap();
+    let before = fs::read(&sidecar).unwrap();
+    h.send(Message::WindowFocused);
+    h.key("cmd+z");
+    h.flush_writes();
+    assert_eq!(fs::read(&sidecar).unwrap(), before);
+    assert!(on_disk(&h, "b.jpg").keywords.is_empty());
+}

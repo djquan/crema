@@ -70,7 +70,9 @@ A new smart album starts with your current file type, rating, flag, and keyword 
 
 Use **Keywords…** in the grid to search and check several keywords. **Apply** shows photos matching every checked keyword. A parent keyword also matches its children. **Cancel** leaves the current filters in place. Neither action writes to the photos or sidecars.
 
-Press `Shift+Cmd+K` to edit keywords on the selection. For long lists, **Find a keyword** searches existing rows and **Previous** and **Next** move between pages. Use **Add** to create a keyword or apply it to more photos.
+Press `Shift+Cmd+K` to edit keywords on the selection. In the grid, **Done** keeps the changes as one undo step. Press `Cmd+Z` (`Ctrl+Z` on Linux) to undo the batch or a keyword paste, even when the current filter hides the photos. Undo restores only the keywords that changed on each photo.
+
+For long lists, **Find a keyword** searches existing rows and **Previous** and **Next** move between pages. Use **Add** to create a keyword or apply it to more photos.
 
 ## Albums follow photos that move
 

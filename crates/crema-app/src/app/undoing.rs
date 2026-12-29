@@ -6,6 +6,7 @@ use crema_core::{AssetId, Flag, Rating};
 use crema_io::xmp::SidecarChange;
 
 use super::culling::Asked;
+use super::keywording::KeywordUndo;
 use super::pasting::{Pasted, pictures};
 use super::{App, Effect, Severity, thousands};
 
@@ -13,6 +14,7 @@ use super::{App, Effect, Severity, thousands};
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Change {
     Paste(Vec<Pasted>),
+    Keywords(KeywordUndo),
     Tags {
         tagged: Vec<Tagged>,
         bursts: bool,
@@ -56,6 +58,7 @@ impl Tag {
 impl Change {
     fn any(&self, matches: impl Fn(AssetId) -> bool) -> bool {
         match self {
+            Change::Keywords(words) => words.keys().copied().any(matches),
             Change::Paste(pasted) => pasted.iter().any(|paste| matches(paste.id)),
             Change::Tags { tagged, .. } => tagged.iter().any(|tag| matches(tag.id)),
             Change::Asked(asked) => matches(asked.id),
@@ -65,6 +68,10 @@ impl Change {
     /// Move the part for another folder aside without copying large edit histories.
     fn split_off(&mut self, away: impl Fn(AssetId) -> bool) -> Option<Change> {
         match self {
+            Change::Keywords(words) => {
+                let rest: KeywordUndo = words.extract_if(.., |&id, _| away(id)).collect();
+                (!rest.is_empty()).then_some(Change::Keywords(rest))
+            }
             Change::Paste(pasted) => {
                 let rest = pasted
                     .extract_if(.., |paste| away(paste.id))
@@ -87,6 +94,10 @@ impl Change {
     /// What of it is about the photos `keep` picks, if anything.
     fn only(self, keep: impl Fn(AssetId) -> bool) -> Option<Change> {
         match self {
+            Change::Keywords(mut words) => {
+                words.retain(|&id, _| keep(id));
+                (!words.is_empty()).then_some(Change::Keywords(words))
+            }
             Change::Paste(mut pasted) => {
                 pasted.retain(|paste| keep(paste.id));
                 (!pasted.is_empty()).then_some(Change::Paste(pasted))
@@ -113,23 +124,38 @@ impl App {
             return;
         }
         self.changes.insert(at, Change::Tags { tagged, bursts });
+        self.trim_marks();
+    }
+
+    pub(super) fn keep_keywords(&mut self, words: KeywordUndo) {
+        if !words.is_empty() {
+            self.changes.push(Change::Keywords(words));
+            self.trim_marks();
+        }
+    }
+
+    fn trim_marks(&mut self) {
         // Keep whole steps, including the latest even if it covered a very large folder.
         // Pending disk checks and the last paste have their own lifetimes.
         let (mut steps, mut photos) = (0, 0);
         let mut cutoff = None;
         for (i, change) in self.changes.iter().enumerate().rev() {
-            if let Change::Tags { tagged, .. } = change {
-                steps += 1;
-                photos += tagged.len();
-                if steps > 1 && (steps > 1_000 || photos > 100_000) {
-                    cutoff = Some(i);
-                    break;
-                }
+            photos += match change {
+                Change::Tags { tagged, .. } => tagged.len(),
+                Change::Keywords(words) => words.len(),
+                Change::Asked(_) | Change::Paste(_) => continue,
+            };
+            steps += 1;
+            if steps > 1 && (steps > 1_000 || photos > 100_000) {
+                cutoff = Some(i);
+                break;
             }
         }
         if let Some(last) = cutoff {
             self.changes
-                .extract_if(..=last, |step| matches!(step, Change::Tags { .. }))
+                .extract_if(..=last, |step| {
+                    matches!(step, Change::Tags { .. } | Change::Keywords(_))
+                })
                 .for_each(drop);
         }
     }
@@ -170,6 +196,7 @@ impl App {
         let mut whole = self.changes.remove(at);
         let away = whole.split_off(|id| self.library.asset(id).is_none());
         let waiting = match &away {
+            Some(Change::Keywords(words)) => words.len(),
             Some(Change::Paste(pasted)) => pasted.len(),
             Some(Change::Tags { tagged, .. }) => tagged.len(),
             _ => 0,
@@ -181,6 +208,10 @@ impl App {
             Change::Asked(_) => {
                 self.tell(Severity::Info, "Pick taken back");
                 return Vec::new();
+            }
+            Change::Keywords(words) => {
+                let (effects, undone, changed) = self.undo_keywords(words);
+                (effects, "Keyword edits undone on", undone, changed)
             }
             Change::Paste(pasted) => {
                 let (effects, undone, changed) = self.undo_paste(pasted);

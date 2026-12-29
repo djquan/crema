@@ -218,8 +218,7 @@ pub enum Action {
     Smaller,
     Auto,
     Undo,
-    /// Puts back what the last paste of edits, or the last flag or rating given on the Bursts
-    /// page, replaced on every picture it changed.
+    /// Undo a batch in the grid, or a flag or rating in Bursts.
     UndoChange,
     Redo,
     CopyEdits,
@@ -340,7 +339,7 @@ impl Action {
             Action::Smaller => "Smaller thumbnails".into(),
             Action::Auto => "Auto adjust tone and color".into(),
             Action::Undo => "Undo".into(),
-            Action::UndoChange => "Undo the last paste, flag or rating".into(),
+            Action::UndoChange => "Undo a paste, flag, rating or keyword edit".into(),
             Action::Redo => "Redo".into(),
             Action::CopyEdits => "Copy edits".into(),
             Action::PasteEdits => "Paste edits".into(),

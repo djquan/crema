@@ -2364,10 +2364,22 @@ impl Turns {
         let Some(n) = self.shown() else { return };
         let meta = self.h.meta("a.jpg");
         let before = (meta.rating.stars(), meta.flag);
+        let words = WORDS[n].map(|word| KeywordPath::parse(word).unwrap());
+        let old = words.each_ref().map(|word| meta.keywords.contains(word));
         self.h.key("cmd+z");
         let meta = self.h.meta("a.jpg");
         let (rating, flag) = (meta.rating.stars(), meta.flag);
-        assert!(rating == before.0 || flag == before.1);
+        let mut touched = usize::from(rating != before.0) + usize::from(flag != before.1);
+        for (i, word) in words.iter().enumerate() {
+            let now = meta.keywords.contains(word);
+            if now != old[i] {
+                touched += 1;
+                let story = &mut self.told[n].keywords[i];
+                assert!(story.decided.contains(&now));
+                story.decide(now);
+            }
+        }
+        assert!(touched <= 1);
         if rating != before.0 {
             assert!(self.told[n].rating.decided.contains(&rating));
             self.told[n].rating.decide(rating);
