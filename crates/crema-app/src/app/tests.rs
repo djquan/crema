@@ -24,6 +24,7 @@ use crate::recognizer::Order;
 use crate::relocator;
 use crate::shell::{ThumbJob, thumb_messages};
 use crate::testing::TempDir;
+use crate::viewer::NextPhoto;
 use crate::viewer::{
     Detail, DetailAsk, Frame, LensState, Opened, Panel, Picker, Pointer, RenderJob,
 };
@@ -47,7 +48,7 @@ struct Harness {
     /// Decodes and renders wait here until a test runs them, so it can interleave them.
     opens: Vec<(u64, PathBuf, LensCorrection)>,
     /// The file the latest open asked to decode ahead.
-    next: Option<PathBuf>,
+    next: Option<NextPhoto>,
     renders: Vec<RenderJob>,
     auto: Vec<Effect>,
     searches: Vec<Effect>,
@@ -1125,13 +1126,17 @@ fn the_viewer_decodes_ahead_in_the_direction_it_moves() {
     let mut h = Harness::fixtures();
     let shown = |h: &Harness, at: usize| {
         let id = h.app.library.shown()[at];
-        h.app
-            .library
-            .asset(id)
-            .unwrap()
-            .primary()
-            .path()
-            .to_path_buf()
+        NextPhoto {
+            path: h
+                .app
+                .library
+                .asset(id)
+                .unwrap()
+                .primary()
+                .path()
+                .to_path_buf(),
+            lens: LensCorrection::On,
+        }
     };
     h.click(2, Mods::NONE);
     h.key("Enter");
@@ -1148,6 +1153,28 @@ fn the_viewer_decodes_ahead_in_the_direction_it_moves() {
     h.key("Escape");
     h.send(Message::CellOpened(h.app.library.shown()[last]));
     assert_eq!(h.next, None, "nothing lies after the last picture");
+}
+
+#[test]
+fn a_step_back_prepares_the_next_picture_with_its_own_lens_edit() {
+    let mut h = Harness::fixtures();
+    h.click(2, Mods::NONE);
+    h.key("Enter");
+    let path = h.viewer().path.clone();
+    h.send(Message::ToggleSection(Section::Lens));
+    h.key("Right");
+    h.key("Right");
+    h.key("Left");
+    assert_eq!(
+        h.next,
+        Some(NextPhoto {
+            path,
+            lens: LensCorrection::Off
+        })
+    );
+    h.key("Left");
+    let (_, opened, lens) = h.opens.last().unwrap();
+    assert_eq!((opened, *lens), (&h.viewer().path, LensCorrection::Off));
 }
 
 #[test]

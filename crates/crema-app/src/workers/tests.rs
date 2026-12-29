@@ -387,12 +387,19 @@ fn a_preview_comes_before_the_decode() {
 
 /// Opens JPEG with `next` after it, and returns once the guess is held.
 fn guessed(next: &Path) -> (Decoder, Held) {
+    guessed_with(next, LensCorrection::On)
+}
+
+fn guessed_with(next: &Path, lens: LensCorrection) -> (Decoder, Held) {
     let (decoder, mut held) = decoder();
     decoder.watch(&[1]);
     decoder.open(
         1,
         fixture(JPEG),
-        Some(next.to_path_buf()),
+        Some(NextPhoto {
+            path: next.to_path_buf(),
+            lens,
+        }),
         LensCorrection::On,
     );
     until_decoded(&held);
@@ -440,6 +447,24 @@ fn a_held_picture_comes_without_a_preview() {
             other => panic!("{other:?}"),
         }
     }
+}
+
+#[test]
+fn opening_a_picture_with_correction_off_reuses_the_matching_preload() {
+    let dir = TempDir::new("ahead");
+    let next = dir.copy(JPEG);
+    let (decoder, held) = guessed_with(&next, LensCorrection::Off);
+    let ahead = cached(&decoder, &next);
+    decoder.watch(&[2]);
+    decoder.open(2, next, None, LensCorrection::Off);
+    let Some(Message::Decoded {
+        result: Ok(opened), ..
+    }) = until_decoded(&held).pop()
+    else {
+        panic!("the next picture opens");
+    };
+    assert_eq!(opened.lens, LensCorrection::Off);
+    assert!(Arc::ptr_eq(&ahead, &opened.pyramid));
 }
 
 #[test]
@@ -509,7 +534,15 @@ fn a_file_that_cannot_decode_leaves_nothing_held_and_its_open_reports_the_failur
     fs::write(&next, b"not a picture").unwrap();
     let (decoder, mut held) = decoder();
     decoder.watch(&[1]);
-    decoder.open(1, fixture(JPEG), Some(next.clone()), LensCorrection::On);
+    decoder.open(
+        1,
+        fixture(JPEG),
+        Some(NextPhoto {
+            path: next.clone(),
+            lens: LensCorrection::On,
+        }),
+        LensCorrection::On,
+    );
     until_decoded(&held);
     held.release();
     assert!(opened(&decoder, &held, &next).is_err());
@@ -610,7 +643,15 @@ fn going_back_and_forth_keeps_the_guess_rather_than_decoding_a_new_one_each_time
     };
     let step = |session, to: &PathBuf, next: &PathBuf| {
         decoder.watch(&[session]);
-        decoder.open(session, to.clone(), Some(next.clone()), LensCorrection::On);
+        decoder.open(
+            session,
+            to.clone(),
+            Some(NextPhoto {
+                path: next.clone(),
+                lens: LensCorrection::On,
+            }),
+            LensCorrection::On,
+        );
         until_decoded(&held);
     };
     let guessed = |path: &PathBuf| {
@@ -705,7 +746,15 @@ fn nothing_is_guessed_with_no_viewer_on_screen() {
     let next = dir.copy(JPEG);
     let (decoder, mut held) = decoder();
     decoder.watch(&[1]);
-    decoder.open(1, fixture(JPEG), Some(next), LensCorrection::On);
+    decoder.open(
+        1,
+        fixture(JPEG),
+        Some(NextPhoto {
+            path: next,
+            lens: LensCorrection::On,
+        }),
+        LensCorrection::On,
+    );
     until_decoded(&held);
     decoder.watch(&[]);
     held.release();

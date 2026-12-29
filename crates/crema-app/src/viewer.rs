@@ -66,6 +66,13 @@ pub enum Side {
     Jpeg,
 }
 
+/// The next picture to prepare, with its own lens setting.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NextPhoto {
+    pub path: PathBuf,
+    pub lens: LensCorrection,
+}
+
 /// A decoded picture, and what its lens correction was.
 #[derive(Clone, Debug)]
 pub struct Opened {

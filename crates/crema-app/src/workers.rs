@@ -35,7 +35,7 @@ use crema_pipeline::{NoiseProfile, Pyramid, Window, clean, clean_part};
 use crate::app::Message;
 use crate::disk;
 use crate::mailbox::{self, Mailbox};
-use crate::viewer::{Detail, DetailAsk, Opened, RenderJob};
+use crate::viewer::{Detail, DetailAsk, NextPhoto, Opened, RenderJob};
 
 pub struct Renderer {
     waiting: Mailbox<Box<RenderJob>>,
@@ -200,7 +200,7 @@ impl DetailReader {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Request {
     /// The picture, with its preview and info meanwhile, and the one likely to follow it.
-    Open(PathBuf, Option<PathBuf>, LensCorrection),
+    Open(PathBuf, Option<NextPhoto>, LensCorrection),
     /// A part of the upright picture at full resolution.
     Detail(PathBuf, DetailAsk, LensCorrection),
 }
@@ -368,16 +368,16 @@ impl Decoder {
         thread::spawn(move || {
             let sessions = live;
             let mut previews = previews::Readers::new(sessions.clone(), send.clone());
-            let mut wanted: Option<PathBuf> = None;
+            let mut wanted: Option<(u64, NextPhoto)> = None;
             let mut details = DetailReader::default();
             loop {
-                if let Some(path) = wanted.take()
+                if let Some((session, next)) = wanted.take()
                     && inbox.is_idle()
-                    && !sessions.lock().unwrap().is_empty()
+                    && sessions.lock().unwrap().contains(&session)
                 {
                     // Nobody asked for this file, so a failure costs only the guess, and
                     // the open that follows decodes it again and reports for itself.
-                    if let Ok((_, Some(picture))) = read(path, LensCorrection::On) {
+                    if let Ok((_, Some(picture))) = read(next.path, next.lens) {
                         let mut shelf = shelf.lock().unwrap();
                         let unwanted = shelf.expect(&sessions.lock().unwrap(), picture);
                         drop(shelf);
@@ -395,7 +395,9 @@ impl Decoder {
                     Request::Open(path, next, lens) => {
                         let now = FileStamp::read(&path).ok();
                         let taken = shelf.lock().unwrap().take(&path, now, lens);
-                        wanted = next.filter(|_| !taken.keeps_guess);
+                        wanted = next
+                            .filter(|_| !taken.keeps_guess)
+                            .map(|next| (session, next));
                         if let Err(error) =
                             previews.request(session, &path, now, taken.picture.is_none())
                             && live()
@@ -453,7 +455,7 @@ impl Decoder {
     }
 
     /// Asks for `path` as `session`, which `watch` has put on screen.
-    pub fn open(&self, session: u64, path: PathBuf, next: Option<PathBuf>, lens: LensCorrection) {
+    pub fn open(&self, session: u64, path: PathBuf, next: Option<NextPhoto>, lens: LensCorrection) {
         self.waiting.put(session, Request::Open(path, next, lens));
     }
 

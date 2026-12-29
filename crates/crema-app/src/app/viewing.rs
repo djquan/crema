@@ -1,11 +1,10 @@
 //! The viewer and editor half of `App::update`.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use crema_core::{Asset, AssetId, CurvePoint, EditParams, History};
-use crema_io::xmp::SidecarChange;
+use crema_io::{LensCorrection, xmp::SidecarChange};
 use crema_pipeline::wanted_noise;
 
 use super::cropping::{set_knob, shown_geometry};
@@ -13,8 +12,8 @@ use super::{App, Effect, FILM_H, Message, PANEL_W, RAIL_W, Route, STATUS_H, Seve
 use crate::compare::Pane;
 use crate::panel::Section;
 use crate::viewer::{
-    Channel, Cleaned, Drag, Frame, Picker, Placement, Pointer, Quality, Side, Source, Viewer,
-    WHEEL_STEP, ZoomTo, pan, zoom_at, zoom_to,
+    Channel, Cleaned, Drag, Frame, NextPhoto, Picker, Placement, Pointer, Quality, Side, Source,
+    Viewer, WHEEL_STEP, ZoomTo, pan, zoom_at, zoom_to,
 };
 
 /// Pictures whose undo history outlives the viewer leaving them.
@@ -495,7 +494,7 @@ impl App {
         &mut self,
         id: AssetId,
         side: Side,
-        next: Option<PathBuf>,
+        next: Option<NextPhoto>,
     ) -> Option<(Viewer, Effect)> {
         let (asset, meta) = (self.library.asset(id)?, self.library.meta(id)?);
         let path = match (asset, side) {
@@ -601,7 +600,7 @@ impl App {
     }
 
     /// The file a step in the direction the viewer last moved would open.
-    fn likely_next(&mut self, id: AssetId) -> Option<PathBuf> {
+    fn likely_next(&mut self, id: AssetId) -> Option<NextPhoto> {
         let at = self.library.position(id)?;
         let forward = self.last_opened.is_none_or(|last| at >= last);
         self.last_opened = Some(at);
@@ -611,7 +610,10 @@ impl App {
             at.checked_sub(1)
         }?;
         let next = *self.library.shown().get(next)?;
-        Some(self.library.asset(next)?.primary().path().to_path_buf())
+        Some(NextPhoto {
+            path: self.library.asset(next)?.primary().path().to_path_buf(),
+            lens: LensCorrection::when(self.library.meta(next)?.edits.lens.enabled),
+        })
     }
 
     /// Leaves the viewer, recording a drag still in progress and what the crop tool

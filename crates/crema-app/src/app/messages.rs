@@ -28,7 +28,8 @@ use crate::library::Recheck;
 use crate::panel::{Knob, Section};
 use crate::recognizer::{Heard, Order};
 use crate::viewer::{
-    Channel, Detail, DetailAsk, Frame, Info, Opened, Panel, Picker, Pointer, RenderJob, ZoomTo,
+    Channel, Detail, DetailAsk, Frame, Info, NextPhoto, Opened, Panel, Picker, Pointer, RenderJob,
+    ZoomTo,
 };
 use crate::writer::Written;
 use crate::{culler, journaler, relocator};
@@ -396,7 +397,7 @@ pub enum Effect {
     Open {
         session: u64,
         path: PathBuf,
-        next: Option<PathBuf>,
+        next: Option<NextPhoto>,
         lens: LensCorrection,
     },
     Render(Box<RenderJob>),
