@@ -35,6 +35,10 @@ impl App {
                 self.selection.select_all(self.library.shown());
                 Vec::new()
             }
+            Action::InvertSelection => {
+                self.selection.invert(self.library.shown());
+                self.reveal_focus()
+            }
             Action::DeselectAll => {
                 self.selection.clear();
                 Vec::new()
@@ -177,7 +181,8 @@ impl App {
                 let next = match self.config.last_query.sort {
                     SortKey::Name => SortKey::Captured,
                     SortKey::Captured => SortKey::Modified,
-                    SortKey::Modified => SortKey::Name,
+                    SortKey::Modified => SortKey::Rating,
+                    SortKey::Rating => SortKey::Name,
                 };
                 self.update(Message::Sort(SortChoice(next)))
             }

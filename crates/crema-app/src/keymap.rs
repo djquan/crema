@@ -201,11 +201,12 @@ pub enum Action {
     /// Moves the focus and selects the range from the anchor to it.
     Extend(Step),
     SelectAll,
+    InvertSelection,
     DeselectAll,
     /// Puts the keyboard focus in the file name search.
     FocusSearch,
     ChooseAlbum,
-    /// Moves the Quick Filter on: everything, flagged, unrated, rejected, and round again.
+    /// Moves the Quick Filter on: everything, flagged, unrated, rejected, unflagged.
     NextFilter,
     Open,
     Close,
@@ -321,6 +322,7 @@ impl Action {
             Action::Move(step) => format!("Move {}", step.describe()),
             Action::Extend(step) => format!("Extend selection {}", step.describe()),
             Action::SelectAll => "Select all".into(),
+            Action::InvertSelection => "Invert selection".into(),
             Action::DeselectAll => "Deselect all".into(),
             Action::ChooseAlbum => "Add to Album…".into(),
             Action::FocusSearch => "Search file names".into(),
@@ -467,6 +469,7 @@ pub const KEYMAP: &[Binding] = {
         bind(named(Named::Home), M::SHIFT, Grid, Extend(Step::First)),
         bind(named(Named::End), M::SHIFT, Grid, Extend(Step::Last)),
         bind(ch('a'), M::COMMAND, Grid, SelectAll),
+        bind(ch('i'), M::COMMAND, Grid, InvertSelection),
         bind(ch('a'), M::SHIFT_COMMAND, Grid, DeselectAll),
         bind(ch('a'), M::ALT_COMMAND, Grid, ChooseAlbum),
         bind(named(Named::Escape), M::NONE, Grid, DeselectAll),

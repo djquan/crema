@@ -40,6 +40,9 @@ impl QueryIndex {
         let Some(meta) = self.meta.get_mut(&id) else {
             return false;
         };
+        if self.order.sort == SortKey::Rating && meta.rating != tags.0 {
+            self.order = Order::default();
+        }
         (meta.rating, meta.flag) = tags;
         true
     }

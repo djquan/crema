@@ -182,10 +182,11 @@ pub enum FilterItem {
     Five,
     Flagged,
     Rejected,
+    Unflagged,
 }
 
 impl FilterItem {
-    pub const ALL: [FilterItem; 9] = [
+    pub const ALL: [FilterItem; 10] = [
         FilterItem::Unrated,
         FilterItem::UnratedOrBetter,
         FilterItem::AtLeast(1),
@@ -195,6 +196,7 @@ impl FilterItem {
         FilterItem::Five,
         FilterItem::Flagged,
         FilterItem::Rejected,
+        FilterItem::Unflagged,
     ];
 
     fn criteria(self) -> (RatingFilter, Option<Flag>) {
@@ -206,17 +208,18 @@ impl FilterItem {
             FilterItem::Five => (RatingFilter::AtLeast(Rating::MAX), None),
             FilterItem::Flagged => (RatingFilter::default(), Some(Flag::Picked)),
             FilterItem::Rejected => (RatingFilter::default(), Some(Flag::Rejected)),
+            FilterItem::Unflagged => (RatingFilter::default(), Some(Flag::None)),
         }
     }
 
-    /// What the Quick Filter key moves on to from `query`: a pass over the flagged and
-    /// the unrated without the mouse. Any other filter starts the round again.
+    /// Other filters return to showing every photo on the first press.
     fn next_quick(query: &Query) -> FilterItem {
-        const ROUND: [FilterItem; 4] = [
+        const ROUND: [FilterItem; 5] = [
             FilterItem::UnratedOrBetter,
             FilterItem::Flagged,
             FilterItem::Unrated,
             FilterItem::Rejected,
+            FilterItem::Unflagged,
         ];
         let at = FilterItem::of(query).and_then(|item| ROUND.iter().position(|&r| r == item));
         ROUND[at.map_or(0, |at| (at + 1) % ROUND.len())]
@@ -238,6 +241,7 @@ impl fmt::Display for FilterItem {
             FilterItem::Five => f.write_str("★★★★★"),
             FilterItem::Flagged => f.write_str("Flagged"),
             FilterItem::Rejected => f.write_str("Rejected"),
+            FilterItem::Unflagged => f.write_str("Unflagged"),
         }
     }
 }
@@ -246,10 +250,11 @@ impl fmt::Display for FilterItem {
 pub struct SortChoice(pub SortKey);
 
 impl SortChoice {
-    pub const ALL: [SortChoice; 3] = [
+    pub const ALL: [SortChoice; 4] = [
         SortChoice(SortKey::Name),
         SortChoice(SortKey::Captured),
         SortChoice(SortKey::Modified),
+        SortChoice(SortKey::Rating),
     ];
 }
 
@@ -259,6 +264,7 @@ impl fmt::Display for SortChoice {
             SortKey::Name => "Name",
             SortKey::Captured => "Capture Date",
             SortKey::Modified => "Modified Date",
+            SortKey::Rating => "Rating",
         })
     }
 }
@@ -1287,6 +1293,8 @@ impl App {
             _ => None,
         };
         let filters = [Some((query.rating, query.flag)), smart];
+        let by_rating = query.sort == SortKey::Rating;
+        let mut reordered = false;
         let mut requery = false;
         for (id, set) in tags {
             let Some(asset) = self.library.asset(id).cloned() else {
@@ -1311,13 +1319,17 @@ impl App {
                 };
                 matches(before) != matches(after)
             });
+            reordered |= by_rating && before.0 != after.0;
             self.library.set_tags(id, after);
             was.push(Tagged { id, was: old, set });
             effects.extend(self.write(id, asset, old.change(), set.change()));
         }
         if !was.is_empty() {
-            if requery {
+            if requery || reordered {
                 effects.extend(self.requery());
+                if reordered && matches!(self.route, Route::Grid) {
+                    effects.extend(self.reveal_focus());
+                }
             } else {
                 self.dismiss_photo_context();
                 self.album_drag = None;

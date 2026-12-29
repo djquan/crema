@@ -107,6 +107,16 @@ def check(app, work):
     run("reopen", "wait-scan wait-thumbs dump:reopened.txt")
     assert (work / "reopened.txt").read_text() == before_marks
 
+    run("review", """
+        wait-scan key:o key:o key:o key:shift+o key:End key:5 wait-writes dump:ranked.txt
+        key:cmd+i key:p wait-writes key:f key:f key:f key:f wait-thumbs dump:unflagged.txt
+    """)
+    ranked = (work / "ranked.txt").read_text().splitlines()
+    assert ranked == ["49.jpg 5 None", *before_marks.splitlines()[:-1]]
+    assert (work / "unflagged.txt").read_text().splitlines() == ["49.jpg 5 None"]
+    run("resume", "wait-scan wait-thumbs dump:resumed.txt")
+    assert (work / "resumed.txt").read_bytes() == (work / "unflagged.txt").read_bytes()
+
 
 if __name__ == "__main__":
     if not __debug__:

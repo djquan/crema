@@ -96,6 +96,18 @@ impl Selection {
         }
     }
 
+    /// Invert only the visible photos, anchoring the next range on the first new one.
+    pub fn invert(&mut self, order: &[AssetId]) {
+        let mut selected = order
+            .iter()
+            .copied()
+            .filter(|id| !self.set.contains(id))
+            .peekable();
+        self.focus = selected.peek().copied();
+        self.anchor = self.focus;
+        self.set = selected.collect();
+    }
+
     pub fn select_all(&mut self, order: &[AssetId]) {
         self.set = order.iter().copied().collect();
         if self.focus.is_none_or(|f| !self.set.contains(&f)) {

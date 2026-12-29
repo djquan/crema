@@ -809,7 +809,7 @@ fn every_filter_menu_item_round_trips_and_filters() {
     set(&mut h, 4, "x");
     set(&mut h, 4, "4");
 
-    let cases: [(FilterItem, &[&str]); 9] = [
+    let cases: [(FilterItem, &[&str]); 10] = [
         (
             FilterItem::Unrated,
             &["IMG_4095.DNG", "P8020007.ORF", "P8050110.ORF"],
@@ -833,6 +833,16 @@ fn every_filter_menu_item_round_trips_and_filters() {
         (FilterItem::Five, &["IMG_4002.JPG"]),
         (FilterItem::Flagged, &["IMG_4095.DNG"]),
         (FilterItem::Rejected, &["IMG_4103.DNG"]),
+        (
+            FilterItem::Unflagged,
+            &[
+                "DSC00294.ARW",
+                "IMG_3324.HEIC",
+                "IMG_4002.JPG",
+                "P8020007.ORF",
+                "P8050110.ORF",
+            ],
+        ),
     ];
     for (item, expected) in cases {
         h.send(Message::Filter(item));
@@ -855,7 +865,8 @@ fn every_filter_menu_item_round_trips_and_filters() {
             "★★★★ or Better",
             "★★★★★",
             "Flagged",
-            "Rejected"
+            "Rejected",
+            "Unflagged"
         ]
     );
 }
@@ -978,6 +989,8 @@ fn keys_cycle_the_sort_and_reverse_it_in_the_grid() {
     assert_eq!(status(&h), "Sort: Modified Date ↑");
     h.key("shift+o");
     assert_eq!(status(&h), "Sort: Modified Date ↓");
+    h.key("o");
+    assert_eq!(status(&h), "Sort: Rating ↓");
     h.key("o");
     assert_eq!(status(&h), "Sort: Name ↓", "round to the first key");
     assert_eq!(h.saved.last().unwrap().last_query.sort, SortKey::Name);
@@ -1530,6 +1543,7 @@ fn the_quick_filter_key_goes_round_and_cmd_f_focuses_the_search() {
         (FilterItem::Flagged, "Filter: Flagged"),
         (FilterItem::Unrated, "Filter: Unrated"),
         (FilterItem::Rejected, "Filter: Rejected"),
+        (FilterItem::Unflagged, "Filter: Unflagged"),
         (FilterItem::UnratedOrBetter, "Filter: Unrated or Better"),
     ] {
         h.key("f");
@@ -2049,6 +2063,7 @@ mod recognition;
 mod recovering;
 mod relocating;
 mod replacing;
+mod reviewing;
 mod saving;
 mod screen;
 mod scrolling;

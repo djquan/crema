@@ -10,7 +10,7 @@ In the grid, rating and flag changes apply to the selection. In Compare they app
 | Browse | `P`, `X`, `U` | Flag, reject, unflag |
 | Browse | Left, Right | Previous or next photo |
 | Browse | `Home`, `End` | First or last photo |
-| Browse | `F` | Next Quick Filter |
+| Browse | `F` | Cycle through flagged, unrated, rejected, unflagged, and all photos |
 | Browse | `K` | Compare two selected pictures |
 | Browse | `Cmd+E` | Export the selection |
 | Browse | `Backspace`, `Delete` | Move to Trash |
@@ -27,12 +27,13 @@ In the grid, rating and flag changes apply to the selection. In Compare they app
 | Grid | `Esc` | Clear the selection |
 | Grid | `Enter` | Open in the viewer |
 | Grid | `Cmd+A`, `Shift+Cmd+A` | Select all, deselect all |
+| Grid | `Cmd+I` | Invert the selection among visible photos |
 | Grid | `Cmd+F` | Search file names |
 | Grid | `Cmd+L` | Clear the filter |
 | Grid | `Cmd+Z` | Undo the latest paste, grid rating or flag, or Bursts change |
 | Grid | `Cmd+=`, `Cmd+-` | Larger, smaller thumbnails |
 | Grid | `Cmd+Option+A` | Add the selection to an album |
-| Grid | `O`, `Shift+O` | Next sort, reverse sort |
+| Grid | `O`, `Shift+O` | Cycle through name, capture date, modified date, and rating. Reverse the current sort |
 | Grid | `G` | Show the bursts among the photos shown, or among the selected photos |
 | Bursts | Left, Right | Previous, next frame |
 | Bursts | Up, Down | Same frame of the previous, next burst |

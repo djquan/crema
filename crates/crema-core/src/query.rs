@@ -42,6 +42,7 @@ pub enum SortKey {
     Name,
     Captured,
     Modified,
+    Rating,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,6 +159,7 @@ fn append_name(names: &mut String, file: &File) -> Range<usize> {
 enum SortValue {
     Captured(CaptureTime),
     Modified(SystemTime),
+    Rating(Rating),
 }
 
 #[derive(Debug)]
@@ -217,6 +219,11 @@ impl Order {
                     .get(&photo.id())
                     .and_then(|m| m.captured)
                     .map(SortValue::Captured),
+                SortKey::Rating => Some(SortValue::Rating(
+                    metadata
+                        .get(&photo.id())
+                        .map_or(Rating::UNRATED, |m| m.rating),
+                )),
                 SortKey::Modified => metadata
                     .get(&photo.id())
                     .map(|m| SortValue::Modified(m.modified)),
@@ -631,6 +638,35 @@ mod tests {
         assert_eq!(album(&mut index), (vec![one, two], 1));
         index.set_tags(one, (Rating::MAX, Flag::Picked));
         assert_eq!(album(&mut index), (vec![one, two], 2));
+    }
+
+    #[test]
+    fn ratings_sort_numerically_with_name_ties_and_missing_ratings_count_as_zero() {
+        let mut library = Library::new();
+        for (name, stars) in [
+            ("d.jpg", Some(0)),
+            ("a.jpg", None),
+            ("b.jpg", Some(5)),
+            ("c.jpg", Some(5)),
+            ("e.jpg", Some(2)),
+        ] {
+            library.add(single(name), stars.map(|n| meta(n, Flag::None)));
+        }
+        let sorted = |dir| {
+            library.names(&Query {
+                sort: SortKey::Rating,
+                dir,
+                ..Query::default()
+            })
+        };
+        assert_eq!(
+            sorted(Direction::Descending),
+            ["b.jpg", "c.jpg", "e.jpg", "a.jpg", "d.jpg"]
+        );
+        assert_eq!(
+            sorted(Direction::Ascending),
+            ["a.jpg", "d.jpg", "e.jpg", "b.jpg", "c.jpg"]
+        );
     }
 
     #[test]
