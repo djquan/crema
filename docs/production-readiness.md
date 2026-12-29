@@ -75,9 +75,10 @@ requested filename instead of silently choosing a suffix.
   is mounted under a new name, or bring a sidecar that was left behind. A guess by
   file name is offered as text only. An undone repair is not made again, also after a
   restart, until the photo is back where the album has it.
-- JPEG, PNG, and TIFF decoding applies matrix-and-curve ICC profiles. Files with
-  other profiles, or marked Adobe RGB only in EXIF, are read as sRGB without a
-  warning. Check such files before relying on their output.
+- JPEG, PNG, and TIFF decoding applies matrix-and-curve ICC profiles. When a profile is absent,
+  Crema recognizes Adobe RGB from the EXIF color space value 2 or the combination of
+  Uncalibrated and the R03 interoperability index. Unsupported ICC profiles and
+  ambiguous EXIF tags still fall back to sRGB without a warning.
 - Two sidecars whose names differ only by case or Unicode normalization are
   refused until one is left.
 - Rating-only legacy sidecars without Crema markers are indistinguishable from

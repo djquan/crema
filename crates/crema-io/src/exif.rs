@@ -364,26 +364,47 @@ pub(crate) fn from_container(
     path: &Path,
     file: impl Read + Seek,
 ) -> Result<ExifSummary, ExifError> {
-    let summary = match contain(path, || Ok(parse_container(file)))? {
-        Ok(exif) => from_kamadak(&exif),
-        Err(exif::Error::NotFound(_)) => ExifSummary::default(),
-        Err(source) => {
-            return Err(ExifError::Exif {
-                path: path.to_path_buf(),
-                source,
-            });
-        }
+    let mut summary = encoded_exif(path, file)?.summary;
+    // The HEIC decoder already applies the container orientation.
+    if path.extension().and_then(Format::from_extension) == Some(Format::Heic) {
+        summary.orientation = Orientation::Normal;
+    }
+    Ok(summary)
+}
+
+#[derive(Default)]
+pub(crate) struct EncodedExif {
+    pub summary: ExifSummary,
+    pub adobe_rgb: bool,
+}
+
+pub(crate) fn encoded_exif(path: &Path, file: impl Read + Seek) -> Result<EncodedExif, ExifError> {
+    match contain(path, || Ok(parse_container(file)))? {
+        Ok(exif) => Ok(EncodedExif {
+            summary: from_kamadak(&exif),
+            adobe_rgb: adobe_rgb(&exif),
+        }),
+        Err(exif::Error::NotFound(_)) => Ok(EncodedExif::default()),
+        Err(source) => Err(ExifError::Exif {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+/// DCF identifies Adobe RGB with R03 and Uncalibrated. Some writers use 2 directly.
+fn adobe_rgb(exif: &exif::Exif) -> bool {
+    let field = |tag| exif.get_field(tag, In::PRIMARY).map(|field| &field.value);
+    let Some(Value::Short(space)) = field(Tag::ColorSpace) else {
+        return false;
     };
-    // The decoder has applied what the container and this tag both say.
-    let upright = path.extension().and_then(Format::from_extension) == Some(Format::Heic);
-    Ok(if upright {
-        ExifSummary {
-            orientation: Orientation::Normal,
-            ..summary
+    match field(Tag::InteroperabilityIndex) {
+        Some(Value::Ascii(index)) if index.len() == 1 && index[0] == b"R03" => {
+            matches!(space.as_slice(), [0xffff] | [2])
         }
-    } else {
-        summary
-    })
+        None => space.as_slice() == [2],
+        _ => false,
+    }
 }
 
 fn is_dng(path: &Path) -> bool {

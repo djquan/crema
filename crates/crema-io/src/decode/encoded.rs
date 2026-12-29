@@ -26,9 +26,8 @@ pub(super) fn decode_encoded(
 ) -> Result<(Decoded, Permit), DecodeError> {
     let file = Encoded::open(path)?;
     let damage = file.damage();
-    with_encoded(path, &file, damage, |decoded, colour| {
+    with_encoded(path, &file, damage, |decoded, colour, summary| {
         let dimensions = (decoded.width(), decoded.height());
-        let summary = file.exif(path);
         let decoded = match stored_extent(extent, summary.orientation, dimensions) {
             Extent::Region(r) => decoded.crop_imm(r.x, r.y, r.width, r.height),
             _ => decoded,
@@ -81,8 +80,8 @@ fn read_preview(path: &Path, edge: u32, upright: bool) -> Result<Preview, Decode
                 reason,
             });
         }
-        with_encoded(path, &file, None, |mut decoded, colour| {
-            let mut orientation = file.exif(path).orientation;
+        with_encoded(path, &file, None, |mut decoded, colour, summary| {
+            let mut orientation = summary.orientation;
             if upright {
                 decoded.apply_orientation(image_orientation(orientation));
                 orientation = Orientation::Normal;
@@ -113,7 +112,7 @@ pub(super) fn ifd0_preview(path: &Path) -> Result<Option<Preview>, DecodeError> 
     };
     let reader = ImageReader::with_format(io::Cursor::new(&jpeg), ImageFormat::Jpeg);
     let mut decoder = sized_decoder(path, reader)?;
-    let colour = conversion(own_profile(&mut decoder), decoder.color_type());
+    let colour = conversion(None, &mut decoder).unwrap_or_default();
     let image = strict_jpeg(path, &jpeg, decoder)?;
     Ok(Some(Preview {
         image: to_srgb8(image, &colour),
@@ -225,10 +224,10 @@ impl Encoded {
         }
     }
 
-    fn exif(&self, path: &Path) -> ExifSummary {
+    fn exif(&self, path: &Path) -> exif::EncodedExif {
         self.reader()
             .ok()
-            .and_then(|reader| exif::from_container(path, reader).ok())
+            .and_then(|reader| exif::encoded_exif(path, reader).ok())
             .unwrap_or_default()
     }
 
@@ -257,7 +256,7 @@ fn with_encoded<T>(
     path: &Path,
     file: &Encoded,
     damage: Option<&'static str>,
-    use_image: impl FnOnce(DynamicImage, Conversion) -> Result<T, DecodeError>,
+    use_image: impl FnOnce(DynamicImage, Conversion, ExifSummary) -> Result<T, DecodeError>,
 ) -> Result<(T, Permit), DecodeError> {
     let profile = file.profile().map_err(|source| DecodeError::Io {
         path: path.to_path_buf(),
@@ -269,10 +268,8 @@ fn with_encoded<T>(
         + u64::from(width) * u64::from(height) * ENCODED_BYTES_PER_PIXEL
         + file.len * ENCODED_BYTES_PER_FILE_BYTE;
     let permit = GATE.admit(cost);
-    let colour = conversion(
-        profile.or_else(|| own_profile(&mut decoder)),
-        decoder.color_type(),
-    );
+    let samples = decoder.color_type();
+    let colour = conversion(profile, &mut decoder);
     let mut image = match &file.contents {
         // A missing end marker already carries a damage report for partial recovery.
         Contents::Whole(input) if damage.is_none() => strict_jpeg(path, &input.bytes, decoder)?,
@@ -283,7 +280,13 @@ fn with_encoded<T>(
         DynamicImage::ImageRgba32F(floats) => make_finite(floats),
         _ => {}
     }
-    use_image(image, colour).map(|result| (result, permit))
+    let exif = file.exif(path);
+    let colour = match colour {
+        Some(icc) => icc,
+        None if exif.adobe_rgb => Conversion::adobe_rgb(eight_bit(samples)),
+        None => Conversion::default(),
+    };
+    use_image(image, colour, exif.summary).map(|result| (result, permit))
 }
 
 /// Cache hits have their own bounded lane so a large RAW cannot stall the grid.
@@ -431,22 +434,26 @@ fn tiff_profile(file: &mut (impl Read + Seek)) -> io::Result<Option<Vec<u8>>> {
     profile.map_or(Ok(None), |entry| tiff.value(entry))
 }
 
-fn own_profile(decoder: &mut impl ImageDecoder) -> Option<Vec<u8>> {
-    decoder.icc_profile().ok().flatten()
+fn eight_bit(samples: image::ColorType) -> bool {
+    use image::ColorType::{L8, La8, Rgb8, Rgba8};
+    matches!(samples, L8 | La8 | Rgb8 | Rgba8)
 }
 
-/// What a picture's profile says of its colour. A picture without one, or with one Crema
-/// cannot use, is taken for sRGB.
-fn conversion(profile: Option<Vec<u8>>, samples: image::ColorType) -> Conversion {
-    use image::ColorType::{L8, La8, Rgb8, Rgba8};
-    let Some(profile) = profile else {
-        return Conversion::default();
+/// Only an absent ICC profile leaves the colour space up to EXIF.
+fn conversion(profile: Option<Vec<u8>>, decoder: &mut impl ImageDecoder) -> Option<Conversion> {
+    let profile = match profile {
+        Some(bytes) => bytes,
+        None => match decoder.icc_profile() {
+            Ok(bytes) => bytes?,
+            Err(_) => return Some(Conversion::default()),
+        },
     };
-    match samples {
-        L8 | La8 | Rgb8 | Rgba8 => icc::read_8(&profile),
-        _ => icc::read(&profile),
-    }
-    .unwrap_or_default()
+    let read = if eight_bit(decoder.color_type()) {
+        icc::read_8
+    } else {
+        icc::read
+    };
+    Some(read(&profile).unwrap_or_default())
 }
 
 /// What a decoding HEIC holds a pixel at its peak: coded planes, 16-bit RGB, and floats,

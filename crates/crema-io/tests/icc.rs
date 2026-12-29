@@ -180,3 +180,151 @@ fn every_eight_bit_code_decodes_like_the_same_colour_in_sixteen_bits() {
         assert_eq!(encoded_preview(&path, 256).unwrap().image, preview);
     }
 }
+
+/// Store the colour declaration the way a camera does, in the primary EXIF directory.
+fn camera_picture(
+    path: &Path,
+    colour: [u8; 3],
+    space: u16,
+    index: Option<&str>,
+    icc: Option<&[u8]>,
+) {
+    use exif::{Field, In, Tag, Value};
+    let field = |tag, value| Field {
+        tag,
+        ifd_num: In::PRIMARY,
+        value,
+    };
+    let short = |value| Value::Short(vec![value]);
+    let picture = flat(colour);
+    let mut fields = vec![
+        field(Tag::ColorSpace, short(space)),
+        field(Tag::Orientation, short(6)),
+    ];
+    if let Some(index) = index {
+        fields.push(field(
+            Tag::InteroperabilityIndex,
+            Value::Ascii(vec![index.as_bytes().to_vec()]),
+        ));
+    }
+    let tiff = path.extension().unwrap() == "tif";
+    if tiff {
+        fields.extend([
+            field(Tag::ImageWidth, Value::Long(vec![picture.width()])),
+            field(Tag::ImageLength, Value::Long(vec![picture.height()])),
+            field(Tag::BitsPerSample, Value::Short(vec![8; 3])),
+            field(Tag::Compression, short(1)),
+            field(Tag::PhotometricInterpretation, short(2)),
+            field(Tag::SamplesPerPixel, short(3)),
+            field(Tag::RowsPerStrip, Value::Long(vec![picture.height()])),
+            field(Tag::PlanarConfiguration, short(1)),
+        ]);
+        if let Some(profile) = icc {
+            fields.push(field(
+                Tag(exif::Context::Tiff, 34675),
+                Value::Undefined(profile.to_vec(), 0),
+            ));
+        }
+    }
+    let strips = [picture.as_raw().as_slice()];
+    let mut writer = exif::experimental::Writer::new();
+    for f in &fields {
+        writer.push_field(f);
+    }
+    if tiff {
+        writer.set_strips(&strips, In::PRIMARY);
+    }
+    let mut data = std::io::Cursor::new(Vec::new());
+    writer.write(&mut data, tiff).unwrap();
+    let data = data.into_inner();
+    if tiff {
+        fs::write(path, data).unwrap();
+        return;
+    }
+    fn tagged(
+        mut encoder: impl ImageEncoder,
+        picture: RgbImage,
+        data: Vec<u8>,
+        icc: Option<&[u8]>,
+    ) {
+        encoder.set_exif_metadata(data).unwrap();
+        if let Some(profile) = icc {
+            encoder.set_icc_profile(profile.to_vec()).unwrap();
+        }
+        DynamicImage::ImageRgb8(picture)
+            .write_with_encoder(encoder)
+            .unwrap();
+    }
+    let out = BufWriter::new(File::create(path).unwrap());
+    match path.extension().unwrap().to_str().unwrap() {
+        "jpg" => tagged(JpegEncoder::new_with_quality(out, 100), picture, data, icc),
+        "png" => tagged(PngEncoder::new(out), picture, data, icc),
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn an_adobe_rgb_camera_file_needs_no_embedded_profile_for_the_right_colours() {
+    let dir = TempDir::new("exif-adobe");
+    for ext in ["jpg", "png", "tif"] {
+        let path = dir.path().join(format!("camera.{ext}"));
+        for (space, index) in [(65535, Some("R03")), (2, None)] {
+            for (input, linear, srgb) in IN_ADOBE_RGB {
+                camera_picture(&path, input, space, index, None);
+                let original = fs::read(&path).unwrap();
+                let full = decode(&path).unwrap();
+                let thumb = encoded_preview(&path, 12).unwrap();
+                assert_eq!(thumb.orientation, crema_core::Orientation::Rotate90);
+                let values = full.image.pixels[25];
+                let shown = thumb.image.get_pixel(3, 4).0;
+                let slack = if ext == "jpg" { 0.02 } else { 0.002 };
+                assert!(
+                    values
+                        .into_iter()
+                        .zip(linear)
+                        .all(|(a, b)| (a - b).abs() < slack),
+                    "{ext} {space} {input:?} {values:?} vs {linear:?}"
+                );
+                let codes = if ext == "jpg" { 5 } else { 1 };
+                assert!(
+                    shown
+                        .into_iter()
+                        .zip(srgb)
+                        .all(|(a, b)| a.abs_diff(b) <= codes),
+                    "{ext} {space} {input:?} {shown:?} vs {srgb:?}"
+                );
+                assert_eq!(fs::read(&path).unwrap(), original);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_icc_profile_wins_and_an_uncalibrated_tag_alone_never_implies_adobe_rgb() {
+    let dir = TempDir::new("exif-uncalibrated");
+    let curve = srgb_curve();
+    let p3 = profile(b"RGB ", DISPLAY_P3, [&curve; 3]);
+    let (input, _, srgb) = IN_DISPLAY_P3[0];
+    for ext in ["jpg", "png", "tif"] {
+        let path = dir.path().join(format!("camera.{ext}"));
+        let read = |space, index, icc: Option<&[u8]>| {
+            camera_picture(&path, input, space, index, icc);
+            encoded_preview(&path, 128).unwrap().image.get_pixel(3, 4).0
+        };
+        let plain = read(1, None, None);
+        for (space, index) in [
+            (65535, None),
+            (65535, Some("R98")),
+            (1, Some("R03")),
+            (2, Some("R98")),
+            (65534, None),
+        ] {
+            assert_eq!(read(space, index, None), plain, "{ext} {space} {index:?}");
+        }
+        let seen = read(65535, Some("R03"), Some(&p3));
+        assert!(
+            seen.into_iter().zip(srgb).all(|(a, b)| a.abs_diff(b) <= 5),
+            "{ext} {seen:?}"
+        );
+    }
+}

@@ -28,6 +28,7 @@ Crema opens folders directly on Linux and macOS. It keeps edits in XMP sidecars 
 
 ### Edit
 
+- Show Adobe RGB colors in photos marked through EXIF alone, from thumbnails to exports.
 - Start with Auto or adjust white balance, tone, color, detail, levels, curves, HSL, black and white, split toning, and vignette.
 - Crop, straighten, and rotate. Apply lens corrections recorded in supported Sony ARW and DNG files.
 - Adjust grain and color speckle separately. Remove spots with an automatic or manually selected source.

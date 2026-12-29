@@ -125,6 +125,28 @@ pub(crate) struct Conversion {
     pub to_rec709: Option<Matrix>,
 }
 
+impl Conversion {
+    /// Adobe RGB (1998) and Rec.709 share D65 and the red and blue primaries.
+    pub(crate) fn adobe_rgb(eight_bit: bool) -> Self {
+        let max = if eight_bit {
+            u16::from(u8::MAX)
+        } else {
+            u16::MAX
+        };
+        let curve: Vec<_> = (0..=max)
+            .map(|v| (f64::from(v) / f64::from(max)).powf(563.0 / 256.0) as f32)
+            .collect();
+        Self {
+            to_linear: Some([curve.clone(), curve.clone(), curve]),
+            to_rec709: Some([
+                [1.398_355_744, -0.398_355_744, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, -0.042_928_989, 1.042_928_989],
+            ]),
+        }
+    }
+}
+
 /// Reads the matrix and curves of an RGB profile, or says why Crema cannot use it.
 pub(crate) fn read(profile: &[u8]) -> Result<Conversion, &'static str> {
     read_to(profile, u16::MAX)

@@ -125,7 +125,7 @@ crema --version
 
 ## Limits
 
-- **Color.** Output is sRGB. Crema applies matrix-and-curve ICC profiles to JPEG, PNG, and TIFF. It assumes sRGB for other profiles and for Adobe RGB marked only in EXIF.
+- **Color.** Output is sRGB. Crema applies matrix-and-curve ICC profiles to JPEG, PNG, and TIFF. If there is no ICC profile, Crema also recognizes Adobe RGB in EXIF. It assumes sRGB for unsupported profiles or ambiguous tags.
 - **HEIC.** Crema ignores HDR gain maps and alpha. It rejects 4:2:2 and 4:4:4, PQ or HLG HDR, AV1 or JPEG inside HEIF, and image sequences.
 - **RAW.** Apple's tone mapping can make an iPhone ProRAW preview differ from Crema's rendering. [Lens correction](docs/editing.md#lens-correction) depends on the camera data in each file.
 - **Large exports.** Reduce the long edge or border if the estimated output buffers exceed 2 GiB. JPEG also limits each side to 65,535 pixels.

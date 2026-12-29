@@ -8,7 +8,8 @@ use std::io::{self, Read, Seek, SeekFrom};
 const MOST_ENTRIES: usize = 4096;
 
 /// The pointers from IFD0 to the EXIF IFD and the GPS IFD.
-const CHILD_IFD_TAGS: [u16; 2] = [0x8769, 0x8825];
+const EXIF_IFD: u16 = 0x8769;
+const CHILD_IFD_TAGS: [u16; 2] = [EXIF_IFD, 0x8825];
 const INTEROP_IFD_TAG: u16 = 0xA005;
 
 /// One IFD entry. Its value sits in `inline` when it fits in four bytes, else at `value_at`.
@@ -232,7 +233,24 @@ impl<R: Read + Seek> Tiff<R> {
                 && let Some(offset) = self.number(pointer)?
             {
                 let (child, _) = self.entries(offset)?;
-                children.push((tag, self.append_ifd(&mut out, &child, &[], &mut room)?));
+                // The four bytes of InteroperabilityIndex distinguish Adobe RGB from sRGB.
+                let mut interop = Vec::new();
+                if tag == EXIF_IFD
+                    && let Some(entry) = child
+                        .iter()
+                        .find(|e| e.tag == INTEROP_IFD_TAG && e.kind == 4 && e.count == 1)
+                    && let Some(at) = self.number(entry)?
+                {
+                    let (entries, _) = self.entries(at)?;
+                    if let Some(index) = entries
+                        .into_iter()
+                        .find(|e| e.tag == 1 && e.kind == 2 && e.count == 4)
+                    {
+                        let offset = self.append_ifd(&mut out, &[index], &[], &mut room)?;
+                        interop.push((INTEROP_IFD_TAG, offset));
+                    }
+                }
+                children.push((tag, self.append_ifd(&mut out, &child, &interop, &mut room)?));
             }
         }
         let at = self.append_ifd(&mut out, &ifd0, &children, &mut room)?;

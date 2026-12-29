@@ -26,7 +26,7 @@ const JPEG_QUALITY: u8 = 85;
 /// photo takes.
 const BUDGET_BYTES: u64 = 4 << 30;
 /// Bumped whenever thumbnail rendering changes, so old cache entries stop matching.
-const KEY_VERSION: &str = "crema-thumb-9";
+const KEY_VERSION: &str = "crema-thumb-10";
 
 /// Where a thumbnail's pixels came from, cheapest first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]

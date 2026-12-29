@@ -12,7 +12,7 @@ use crema_io::{FileStamp, cached_png, read_regular, write_atomically};
 
 use super::{EDGE, Pair, ReferenceSource};
 
-const MAGIC: &[u8] = b"crema-lookcheck-4\n";
+const MAGIC: &[u8] = b"crema-lookcheck-5\n";
 const MAX_LINEAR: u64 = 4 << 20;
 const MAX_PNG: u64 = 1 << 20;
 
