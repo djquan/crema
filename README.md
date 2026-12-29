@@ -72,6 +72,8 @@ Press `Esc` to return to the grid. Select a photo and press `Enter` to edit it. 
 
 Choose **Export…** to write JPEG, PNG, or 16-bit TIFF in sRGB. Use **Choose…** beside **Folder** or type a destination. Check the full path under **First file** before exporting. You can resize the result, add a border, set copyright and DPI, choose which metadata to keep, and apply a preset to the export alone.
 
+In **File name**, combine `{name}` (original stem), `{n}` (batch number), `{date}`, `{time}`, and `{rating}`. For example, `{date}_{time}_{name}` gives `2026-01-01_00-05-07_IMG_4002.jpg` using the camera’s local time. Missing capture times give `undated` and `unknown-time`. Crema replaces path separators, colons, line breaks, and direction controls with underscores in output names.
+
 After a batch, choose **Show in Finder** on macOS or **Show in Files** on Linux to find the exported copies. Use **Previous** and **Next** to page through long lists of export failures or scan warnings.
 
 If some files failed, choose **Review Failed**. Crema reopens the export settings for just those photos, with their original `{n}` numbers. Check the destination and select **Export** to try again. Crema uses current edits and skips photos that changed on disk. If an earlier write left a partial file, the next copy gets a new name.

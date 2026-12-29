@@ -121,14 +121,15 @@ esac
 mkdir "$work/location"
 located="$work/location/marked.jpg"
 exiftool -q -GPSLatitude=48.2 -GPSLatitudeRef=N -GPSLongitude=7.5 -GPSLongitudeRef=E \
-    -GPSAltitude=135 -o "$located" "$out/DSC00294-kept.jpg"
+    -GPSAltitude=135 -EXIF:DateTimeOriginal="2026:01:01 00:05:07" -EXIF:OffsetTimeOriginal=+09:00 \
+    -o "$located" "$out/DSC00294-kept.jpg"
 start=$(shasum -a 256 "$located")
 XAUTHORITY="${XAUTHORITY:-${HOME:-}/.Xauthority}" HOME="$work" \
     CREMA_CONFIG_DIR="$work/privacy" CREMA_CACHE_DIR="$work/cache" CREMA_DATA_DIR="$work/data" CREMA_WINDOW=1280x860 \
     CREMA_SCREENSHOT="shots/omit-gps-finished.png" CREMA_SCRIPT="
         wait-scan key:Home key:5 wait-writes
         export:open export:folder=~/out export:format=jpeg export:size=640
-        export:metadata=keep export:name=located export:start wait-export key:Escape
+        export:metadata=keep export:name=located-{date}_{time} export:start wait-export key:Escape
         export:open export:metadata=no-gps export:name=unlocated shot:shots/omit-gps.png
         export:start wait-export key:Escape
         export:open export:format=png export:start wait-export key:Escape
@@ -136,7 +137,9 @@ XAUTHORITY="${XAUTHORITY:-${HOME:-}/.Xauthority}" HOME="$work" \
     "$app" "$work/location" 2>&1 | tee "$work/locations.log"
 [ "$(grep -c '^crema: export: 1 written, 0 failed$' "$work/locations.log")" -eq 4 ] ||
     fail "expected four location checks"
-[ -n "$(exiftool -s3 -GPSLatitude "$out/located.jpg")" ] || fail "the control lost its GPS"
+control="$out/located-2026-01-01_00-05-07.jpg"
+[ -f "$control" ] || fail "the name lost the camera date or local time"
+[ -n "$(exiftool -s3 -GPSLatitude "$control")" ] || fail "the control lost its GPS"
 for ext in jpg png tif; do
     file="$out/unlocated.$ext"
     [ "$(exiftool -s3 -a -GPS:all '-XMP:GPS*' -XMP-xmp:Rating "$file")" = 5 ] ||

@@ -170,7 +170,7 @@ The individual window scripts use copies from `fixtures/raw/` or the staged fold
 | `scripts/sidecar-check.sh` | Culling and keywords change only their own sidecar fields, and exiftool's changes read back |
 | `scripts/viewer-check.sh` | Slider drags reach 30 fps, crop and compare drags reach 60 UI fps, and rotation and panning show at least 59 rendered frames per second per side during movement. The edited thumbnail must change. |
 | `scripts/release-check.sh ARCHIVE` | An archive from `release-linux.sh` installs, runs, updates, and goes away again, and leaves files of others alone |
-| `scripts/export-check.sh` | App exports match `crema render` byte for byte. ExifTool verifies that Omit GPS removes coordinates and keeps the rating across JPEG, PNG, and TIFF |
+| `scripts/export-check.sh` | App exports match `crema render` byte for byte. A capture near midnight checks that filenames use camera time. ExifTool verifies that Omit GPS removes coordinates and keeps the rating across JPEG, PNG, and TIFF |
 | `python3 scripts/auto-check.py` | Auto changes real RAW and JPEG pixels and thumbnails; undo, redo, reopen, stable repeat, preserved XMP, and exports match the CLI |
 | `python3 -I scripts/window-check.py [binary]` | Scroll to the end of 50 photos, cancel a crop, pan in compare, edit and undo, check thumbnail brightness and verify the files on disk |
 | `scripts/organization-check.sh [binary]` | Cross-folder albums, smart membership after rating changes, removal recovery, rename and restart persistence, unchanged photo bytes, and no sidecars from organization-only actions |

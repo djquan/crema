@@ -126,6 +126,10 @@ fn an_export_name_cannot_choose_another_folder() {
     for (stem, extension) in [
         (outside.to_str().unwrap(), "jpg"),
         ("nested/x", "png"),
+        ("nested\\x", "png"),
+        ("x\nother", "png"),
+        ("x\u{202e}gpj", "png"),
+        ("x", "jpg\u{2066}"),
         ("photo", "jpg/other"),
         ("photo", &"x".repeat(254)),
     ] {

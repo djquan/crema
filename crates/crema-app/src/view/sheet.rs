@@ -220,7 +220,7 @@ impl App {
                 .size(12)
                 .padding([4, 6])
                 .style(style::search),
-            muted("{name}  {n}  {date}  {rating}"),
+            muted("{name}  {n}  {date}  {time}  {rating}"),
         ]
         .spacing(4);
         let status: Element<'a, Message> = match (&sheet.destination, &valid) {

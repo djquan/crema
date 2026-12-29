@@ -146,7 +146,8 @@ pub fn extension(format: ExportFormat) -> &'static str {
 }
 
 /// An output file name without its extension, with tokens: `{name}` the source's file stem,
-/// `{n}` the position in the batch, `{date}` the capture date, `{rating}` the stars.
+/// `{n}` the position in the batch, `{date}` the capture date,
+/// `{time}` the camera clock, and `{rating}` the stars.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct NamePattern {
@@ -160,6 +161,7 @@ enum Piece {
     Name,
     Index,
     Date,
+    Time,
     Rating,
 }
 
@@ -167,7 +169,7 @@ enum Piece {
 pub enum PatternError {
     #[error("the file name is empty")]
     Empty,
-    #[error("unknown token {{{0}}}; use {{name}}, {{n}}, {{date}}, or {{rating}}")]
+    #[error("unknown token {{{0}}}; use {{name}}, {{n}}, {{date}}, {{time}}, or {{rating}}")]
     UnknownToken(String),
     #[error("a {{ is not closed")]
     Unclosed,
@@ -211,6 +213,7 @@ impl NamePattern {
                 "name" => Piece::Name,
                 "n" => Piece::Index,
                 "date" => Piece::Date,
+                "time" => Piece::Time,
                 "rating" => Piece::Rating,
                 other => return Err(PatternError::UnknownToken(other.to_owned())),
             });
@@ -231,7 +234,7 @@ impl NamePattern {
 
         const ROOM: usize = NAME_MAX - ".jpg".len();
         let mut out = String::with_capacity(self.text.len().max(fields.stem.len()).min(ROOM));
-        for piece in &self.pieces {
+        'pieces: for piece in &self.pieces {
             if out.len() >= ROOM {
                 break;
             }
@@ -251,23 +254,31 @@ impl NamePattern {
                     }
                     None => "undated",
                 },
+                Piece::Time => match fields.captured {
+                    Some(time) => {
+                        let (_, _, _, h, m, s) = time.civil();
+                        write!(out, "{h:02}-{m:02}-{s:02}").unwrap();
+                        continue;
+                    }
+                    None => "unknown-time",
+                },
                 Piece::Rating => {
                     write!(out, "{}", fields.rating.stars()).unwrap();
                     continue;
                 }
             };
             let text = if out.is_empty() {
-                text.trim_start_matches('.')
+                visible_start(text)
             } else {
                 text
             };
-            let room = ROOM - out.len();
-            if text.len() > room {
-                out.reserve_exact(room);
-                out.push_str(&text[..text.floor_char_boundary(room)]);
-                break;
+            for c in text.chars() {
+                let c = if forbidden(c) { '_' } else { c };
+                if out.len() + c.len_utf8() > ROOM {
+                    break 'pieces;
+                }
+                out.push(c);
             }
-            out.push_str(text);
         }
         out.truncate(out.floor_char_boundary(ROOM));
         if out.is_empty() {
@@ -320,12 +331,22 @@ pub fn write_new(dir: &Path, stem: &str, ext: &str, bytes: &[u8]) -> io::Result<
 /// The longest file name, in bytes, that APFS, HFS+, and exFAT all take.
 const NAME_MAX: usize = 255;
 
+// Direction overrides can make a file appear to have a different extension.
+fn forbidden(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '/' | '\\' | ':' | '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+fn visible_start(stem: &str) -> &str {
+    stem.trim_start_matches(|c: char| c == '.' || c.is_whitespace())
+}
+
 fn output_stem<'a>(stem: &'a str, ext: &str) -> io::Result<&'a str> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "expected one export file name");
-    if stem.contains(['/', '\0']) || ext.is_empty() || ext.contains(['/', '\0']) {
+    if stem.contains(forbidden) || ext.is_empty() || ext.contains(forbidden) {
         return Err(invalid());
     }
-    let stem = match stem.trim_start_matches('.') {
+    let stem = match visible_start(stem) {
         "" => "export",
         stem => stem,
     };
@@ -681,12 +702,41 @@ mod tests {
 
     #[test]
     fn every_token_expands() {
-        let pattern = NamePattern::parse("{date}_{name}-{n} ({rating}★)").unwrap();
+        let pattern = NamePattern::parse("{date}_{time}_{name}-{n} ({rating}★)").unwrap();
         assert_eq!(
             pattern.expand(&fields("DSC00294", 7, 120)),
-            "2026-09-02_DSC00294-007 (3★)"
+            "2026-09-02_10-15-30_DSC00294-007 (3★)"
         );
-        assert_eq!(pattern.to_string(), "{date}_{name}-{n} ({rating}★)");
+        assert_eq!(pattern.to_string(), "{date}_{time}_{name}-{n} ({rating}★)");
+    }
+
+    #[test]
+    fn the_export_clock_follows_the_camera_across_midnight() {
+        let pattern = NamePattern::parse("{date}_{time}_{n}").unwrap();
+        let mut item = fields("photo", 3, 10);
+        item.captured = CaptureTime::from_civil(2026, 1, 1, 0, 5, 7)
+            .unwrap()
+            .at_offset(540);
+        assert_eq!(pattern.expand(&item), "2026-01-01_00-05-07_03");
+        item.captured = None;
+        assert_eq!(pattern.expand(&item), "undated_unknown-time_03");
+    }
+
+    #[test]
+    fn a_source_cannot_hide_the_export_extension_or_split_the_file_name_across_lines() {
+        let pattern = NamePattern::default();
+        for (name, expected) in [
+            ("safe\u{202e}gnp.jpg", "safe_gnp.jpg"),
+            (" . .\u{2066}旅行\u{2069}", "_旅行_"),
+            ("رحلة", "رحلة"),
+            ("a\rb\nc\u{2028}d", "a_b_c_d"),
+            ("a:b\\c/d", "a_b_c_d"),
+            ("   ", "export"),
+        ] {
+            assert_eq!(pattern.expand(&fields(name, 1, 1)), expected);
+        }
+        let pattern = NamePattern::parse("Trip\u{202e}{name}").unwrap();
+        assert_eq!(pattern.expand(&fields("秋", 1, 1)), "Trip_秋");
     }
 
     #[test]
