@@ -114,6 +114,21 @@ The writer reads the current document under a folder lock and patches the proper
 - A stem sidecar containing Crema edits, flags, or a version without a source owner is refused. External Lightroom metadata without Crema properties keeps the normal RAW sidecar convention.
 - Legacy rating-only or keyword-only sidecars without Crema markers are indistinguishable from external Lightroom metadata. Their original owner cannot be recovered automatically.
 
+### Sidecar size and complexity
+
+Small XML tags can use more memory than their file size suggests. In addition to the 64 MiB file limit, Crema checks the following before applying changes. When a limit is exceeded, the original document stays on disk.
+
+| Per document unless specified | Maximum |
+| --- | ---: |
+| Nested elements | 256 |
+| Bytes in an element or attribute name | 256 |
+| Attributes on one element | 4,096 |
+| Namespace declarations in scope at once | 512 |
+| Rating, flag, keyword, owner, version, and edit properties combined | 4,096 |
+| RDF list items | 524,288 |
+| Items in keyword lists | 131,072 |
+| Keyword levels across flat and hierarchical lists | 262,144 |
+
 ## Assign edits from an older Crema
 
 Version 1 stem sidecars do not identify whether their edits and culling metadata belong to a RAW or a JPEG.

@@ -5,7 +5,7 @@ use quick_xml::events::{BytesStart, Event};
 use quick_xml::name::{Namespace, ResolveResult};
 use quick_xml::reader::NsReader;
 
-use super::scan::{DC_NS, RDF_NS};
+use super::scan::{DC_NS, MAX_DEPTH, MAX_LIST_ITEMS, RDF_NS};
 
 /// A language alternative reads as its `x-default` entry, else its first.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -22,20 +22,12 @@ impl Descriptive {
     }
 
     fn set(&mut self, property: &str, values: Vec<(bool, String)>) {
-        let first = |values: &[(bool, String)]| {
-            values
-                .iter()
-                .find(|(default, _)| *default)
-                .or(values.first())
-                .map(|(_, value)| value.clone())
-        };
+        let mut values = values.into_iter().map(|(_, text)| text);
         match property {
-            "title" => self.title = self.title.take().or(first(&values)),
-            "description" => self.description = self.description.take().or(first(&values)),
-            "rights" => self.rights = self.rights.take().or(first(&values)),
-            "creator" if self.creators.is_empty() => {
-                self.creators = values.into_iter().map(|(_, value)| value).collect();
-            }
+            "title" if self.title.is_none() => self.title = values.next(),
+            "description" if self.description.is_none() => self.description = values.next(),
+            "rights" if self.rights.is_none() => self.rights = values.next(),
+            "creator" if self.creators.is_empty() => self.creators = values.collect(),
             _ => {}
         }
     }
@@ -68,7 +60,8 @@ pub fn descriptive(doc: &str) -> Descriptive {
     }
     use Scope::*;
     let mut stack = Vec::new();
-    let mut values = Vec::new();
+    let mut values: Vec<(bool, String)> = Vec::new();
+    let mut creators = false;
     let mut item: Option<(bool, String)> = None;
     loop {
         let Ok((resolved, event)) = reader.read_resolved_event() else {
@@ -77,6 +70,9 @@ pub fn descriptive(doc: &str) -> Descriptive {
         match event {
             Event::Eof => return out,
             Event::Start(e) => {
+                if stack.len() >= MAX_DEPTH {
+                    return out;
+                }
                 let parent = stack.last().copied().unwrap_or(Document);
                 let rdf = is_ns(&resolved, RDF_NS);
                 let local = e.local_name();
@@ -90,6 +86,7 @@ pub fn descriptive(doc: &str) -> Descriptive {
                     (Description, _, name)
                         if is_ns(&resolved, DC_NS) && PROPERTIES.contains(&name) =>
                     {
+                        creators = name == "creator";
                         item = Some((true, String::new()));
                         Field
                     }
@@ -130,7 +127,16 @@ pub fn descriptive(doc: &str) -> Descriptive {
                     && let Some(done) = item.take()
                     && !done.1.trim().is_empty()
                 {
-                    values.push(done);
+                    // Only creators are cumulative. Keep a single alternative
+                    // until the first nonempty x-default replaces it.
+                    if creators || values.is_empty() {
+                        if values.len() >= MAX_LIST_ITEMS {
+                            return out;
+                        }
+                        values.push(done);
+                    } else if done.0 && !values[0].0 {
+                        values[0] = done;
+                    }
                 }
                 if matches!(scope, Some(Field)) {
                     out.set(e.local_name().as_ref(), std::mem::take(&mut values));

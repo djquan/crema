@@ -19,6 +19,23 @@ use quick_xml::events::Event;
 
 use super::XmpError;
 
+// Small tags can allocate many more bytes of parser state than their XML.
+pub(super) const MAX_DEPTH: usize = 256;
+const MAX_NAME_BYTES: usize = 256;
+const MAX_ATTRIBUTES: usize = 4096;
+const MAX_NAMESPACES: usize = 512;
+const MAX_PROPERTIES: usize = 4096;
+const MAX_KEYWORD_ITEMS: usize = 131_072;
+const MAX_KEYWORD_LEVELS: usize = 262_144;
+pub(super) const MAX_LIST_ITEMS: usize = 524_288;
+
+fn limit(what: &'static str, actual: usize, maximum: usize) -> Result<(), XmpError> {
+    if actual > maximum {
+        return Err(XmpError::Limit { what, maximum });
+    }
+    Ok(())
+}
+
 pub(super) const RDF_NS: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 pub(super) const XMP_NS: &str = "http://ns.adobe.com/xap/1.0/";
 pub(super) const DC_NS: &str = "http://purl.org/dc/elements/1.1/";
@@ -273,6 +290,8 @@ pub(super) fn scan(doc: &str) -> Result<Scan, XmpError> {
     };
     let mut seen_root = false;
     let mut seen_packet = false;
+    let mut list_items = 0;
+    let mut keyword_items = 0;
 
     loop {
         let start = base + position(&reader);
@@ -288,9 +307,16 @@ pub(super) fn scan(doc: &str) -> Result<Scan, XmpError> {
                     }
                     seen_root = true;
                 }
+                limit("element nesting", stack.len() + 1, MAX_DEPTH)?;
                 let is_empty = matches!(event, Event::Empty(_));
                 let tag = lex_tag(doc, start..end)?;
                 let declared = tag.declarations().count();
+                // Exclude the built-in xml prefix.
+                limit(
+                    "active namespaces",
+                    bindings.len() - 1 + declared,
+                    MAX_NAMESPACES,
+                )?;
                 bindings.extend(
                     tag.declarations()
                         .map(|(prefix, uri)| (prefix.to_string(), uri.to_string())),
@@ -304,6 +330,10 @@ pub(super) fn scan(doc: &str) -> Result<Scan, XmpError> {
                 }
                 let parent_role = stack.last_mut().map(|f| &mut f.role);
                 let (namespace, local) = resolve_element(&bindings, tag.name)?;
+                if namespace == Some(RDF_NS) && local == "li" {
+                    list_items += 1;
+                    limit("list items", list_items, MAX_LIST_ITEMS)?;
+                }
                 let role = match (parent_role, namespace, local) {
                     // An editing history may contain an entire second packet.
                     (None | Some(Role::Envelope), Some(RDF_NS), "RDF") => {
@@ -362,11 +392,15 @@ pub(super) fn scan(doc: &str) -> Result<Scan, XmpError> {
                         *list = Some(start + 1..end - if is_empty { 2 } else { 1 });
                         Role::Container
                     }
-                    (Some(Role::Container), Some(RDF_NS), "li") => Role::Item {
-                        start,
-                        has_markup: false,
-                        text: String::new(),
-                    },
+                    (Some(Role::Container), Some(RDF_NS), "li") => {
+                        keyword_items += 1;
+                        limit("keyword list items", keyword_items, MAX_KEYWORD_ITEMS)?;
+                        Role::Item {
+                            start,
+                            has_markup: false,
+                            text: String::new(),
+                        }
+                    }
                     (Some(Role::Container | Role::BagProperty { .. }), _, _) => {
                         scan.unsupported_keywords = true;
                         Role::Other
@@ -470,9 +504,23 @@ pub(super) fn scan(doc: &str) -> Result<Scan, XmpError> {
             Event::Eof => break,
             _ => {}
         }
+        limit("recognized properties", scan.found.len(), MAX_PROPERTIES)?;
     }
     if !stack.is_empty() {
         return Err(XmpError::Xml("unclosed element".into()));
+    }
+    // A single hierarchical item can expand into many allocated keyword levels.
+    let mut levels = 0;
+    for found in &scan.found {
+        if let Value::Items(items) = &found.value {
+            for text in items.iter().filter_map(|item| item.text.as_deref()) {
+                levels += 1;
+                if found.prop == Prop::HierarchicalSubject {
+                    levels += text.bytes().filter(|&byte| byte == b'|').count();
+                }
+                limit("keyword levels", levels, MAX_KEYWORD_LEVELS)?;
+            }
+        }
     }
     Ok(scan)
 }
@@ -661,6 +709,7 @@ fn lex_tag(doc: &str, range: Range<usize>) -> Result<Tag<'_>, XmpError> {
         i += 1;
     }
     let name_end = i;
+    limit("XML name bytes", name_end - name_start, MAX_NAME_BYTES)?;
     let mut attrs = Vec::new();
     loop {
         let space_start = i;
@@ -675,6 +724,12 @@ fn lex_tag(doc: &str, range: Range<usize>) -> Result<Tag<'_>, XmpError> {
             i += 1;
         }
         let attr_name_end = i;
+        limit("attributes per tag", attrs.len() + 1, MAX_ATTRIBUTES)?;
+        limit(
+            "XML name bytes",
+            attr_name_end - attr_name_start,
+            MAX_NAME_BYTES,
+        )?;
         while i < end && bytes[i].is_ascii_whitespace() {
             i += 1;
         }

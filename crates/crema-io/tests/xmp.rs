@@ -3949,3 +3949,89 @@ fn unfamiliar_keyword_structures_survive_unrelated_changes_and_refuse_replacemen
         assert_eq!(xmp::parse(&rated).unwrap().rating, rating(4));
     }
 }
+
+#[test]
+fn extreme_xml_structures_are_refused_without_changing_the_photo_or_sidecar() {
+    let dir = TempDir::new("xmp-structure");
+    let image = dir.path().join("limited.jpg");
+    image::RgbImage::new(8, 8).save(&image).unwrap();
+    let original = fs::read(&image).unwrap();
+    let asset = Asset::Single {
+        file: File::new(image.clone()).unwrap(),
+        sidecar: SidecarName::FileName,
+    };
+    let attrs = (0..4097).map(|i| format!(" a{i}='1'")).collect::<String>();
+    let namespaces = (0..513)
+        .map(|i| format!(" xmlns:x{i}='urn:x{i}'"))
+        .collect::<String>();
+    let level = "a|".repeat(262144);
+    let long = "e".repeat(257);
+    for (case, content) in [
+        (
+            "nesting",
+            format!("{}{}", "<v>".repeat(257), "</v>".repeat(257)),
+        ),
+        ("attributes", format!("<v{attrs}/>")),
+        ("namespaces", format!("<v{namespaces}/>")),
+        ("name", format!("<{long}/>")),
+        ("properties", "<p:Rating>4</p:Rating>".repeat(4097)),
+        (
+            "keyword levels",
+            format!(
+                "<l:hierarchicalSubject><r:Bag><r:li>{level}z</r:li></r:Bag></l:hierarchicalSubject>"
+            ),
+        ),
+        (
+            "keyword list items",
+            format!(
+                "<d:subject><r:Bag>{}</r:Bag></d:subject>",
+                "<r:li/>".repeat(131_073)
+            ),
+        ),
+        (
+            "list items",
+            format!(
+                "<d:title><r:Alt>{}</r:Alt></d:title>",
+                "<r:li/>".repeat(524_289)
+            ),
+        ),
+    ] {
+        let doc = format!(
+            r#"<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:d="http://purl.org/dc/elements/1.1/" xmlns:p="http://ns.adobe.com/xap/1.0/" xmlns:l="http://ns.adobe.com/lightroom/1.0/"><r:Description>{content}</r:Description></r:RDF>"#
+        );
+        fs::write(asset.sidecar_path(), &doc).unwrap();
+        let error = xmp::read(&asset).unwrap_err().to_string();
+        assert!(error.contains(case), "{case}: {error}");
+        assert!(xmp::write(&asset, &add(&["New"])).is_err(), "{case}");
+        assert_eq!(fs::read_to_string(asset.sidecar_path()).unwrap(), doc);
+    }
+    // A valid document at the limit can exceed it when a new field is inserted.
+    let doc = format!(
+        r#"<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:p="http://ns.adobe.com/xap/1.0/"><r:Description>{}</r:Description></r:RDF>"#,
+        "<p:Rating>4</p:Rating>".repeat(4096)
+    );
+    fs::write(asset.sidecar_path(), &doc).unwrap();
+    assert_eq!(xmp::read(&asset).unwrap().rating, rating(4));
+    assert!(matches!(
+        xmp::write(&asset, &add(&["New"])),
+        Err(XmpError::Limit { .. })
+    ));
+    assert_eq!(fs::read_to_string(asset.sidecar_path()).unwrap(), doc);
+    assert_eq!(fs::read(image).unwrap(), original);
+}
+
+#[test]
+fn large_flat_keyword_lists_and_late_default_translations_still_work() {
+    let words = (0..50000)
+        .map(|i| format!("<r:li>Tag{i}</r:li>"))
+        .collect::<String>();
+    let translations = "<r:li>Fallback</r:li>".repeat(5000);
+    let doc = format!(
+        r#"<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:d="http://purl.org/dc/elements/1.1/"><r:Description>
+    <d:subject><r:Bag>{words}</r:Bag></d:subject>
+    <d:title><r:Alt>{translations}<r:li xml:lang="x-default">Preferred</r:li><r:li xml:lang="x-default">Later</r:li></r:Alt></d:title>
+    </r:Description></r:RDF>"#
+    );
+    assert_eq!(xmp::parse(&doc).unwrap().keywords.len(), 50000);
+    assert_eq!(xmp::descriptive(&doc).title.as_deref(), Some("Preferred"));
+}
