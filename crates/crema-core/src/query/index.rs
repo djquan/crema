@@ -1,17 +1,21 @@
 //! Keep file names and sort keys across changes to the active filter.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::num::NonZeroUsize;
 use std::time::SystemTime;
 
 use super::{Order, Query, SortKey};
-use crate::{Asset, AssetId, AssetMeta, Flag, Metadata, Rating};
+use crate::{Asset, AssetId, AssetMeta, Flag, Rating};
 
 /// Own the indexed files so a cached position cannot outlive a move or removal.
 #[derive(Debug, Default)]
 pub struct QueryIndex {
     assets: Vec<Asset>,
     by_id: HashMap<AssetId, usize>,
-    meta: Metadata,
+    // Assets and metadata share a slot, even when the grid order changes.
+    meta: Vec<AssetMeta>,
+    // One-based so a hidden photo and a visible position each cost one word.
+    positions: Vec<Option<NonZeroUsize>>,
     order: Order,
 }
 
@@ -20,28 +24,36 @@ impl QueryIndex {
         &self.assets
     }
 
+    /// The photo's position in the last result, until the index is compacted.
+    pub fn position(&self, id: AssetId) -> Option<usize> {
+        let position = self.positions.get(*self.by_id.get(&id)?)?;
+        position.map(|p| p.get() - 1)
+    }
+
     pub fn asset(&self, id: AssetId) -> Option<&Asset> {
         self.by_id.get(&id).map(|&slot| &self.assets[slot])
     }
 
     pub fn meta(&self, id: AssetId) -> Option<&AssetMeta> {
-        self.meta.get(&id)
+        self.by_id.get(&id).map(|&slot| &self.meta[slot])
     }
 
     pub fn meta_mut(&mut self, id: AssetId) -> Option<&mut AssetMeta> {
-        let meta = self.meta.get_mut(&id)?;
+        let slot = *self.by_id.get(&id)?;
+        let meta = &mut self.meta[slot];
         if self.order.sort != SortKey::Name {
-            self.order.mark_changed(self.by_id[&id]);
+            self.order.mark_changed(slot);
         }
         Some(meta)
     }
 
     pub fn set_tags(&mut self, id: AssetId, tags: (Rating, Flag)) -> bool {
-        let Some(meta) = self.meta.get_mut(&id) else {
+        let Some(&slot) = self.by_id.get(&id) else {
             return false;
         };
+        let meta = &mut self.meta[slot];
         if self.order.sort == SortKey::Rating && meta.rating != tags.0 {
-            self.order.mark_changed(self.by_id[&id]);
+            self.order.mark_changed(slot);
         }
         (meta.rating, meta.flag) = tags;
         true
@@ -53,13 +65,15 @@ impl QueryIndex {
             Some(&slot) => {
                 self.order = Order::default();
                 self.assets[slot] = asset;
+                Some(std::mem::replace(&mut self.meta[slot], meta))
             }
             None => {
                 self.by_id.insert(id, self.assets.len());
                 self.assets.push(asset);
+                self.meta.push(meta);
+                None
             }
         }
-        self.meta.insert(id, meta)
     }
 
     pub fn moved(&mut self, asset: &Asset, modified: SystemTime, size: u64) -> bool {
@@ -69,7 +83,7 @@ impl QueryIndex {
         };
         self.order = Order::default();
         self.assets[slot] = asset.clone();
-        let meta = self.meta.get_mut(&id).expect("indexed asset has metadata");
+        let meta = &mut self.meta[slot];
         (meta.modified, meta.size) = (modified, size);
         true
     }
@@ -78,17 +92,30 @@ impl QueryIndex {
         if ids.is_empty() {
             return;
         }
+        let mut keep = vec![true; self.assets.len()];
         for id in ids {
-            self.meta.remove(id);
+            if let Some(slot) = self.by_id.remove(id) {
+                keep[slot] = false;
+            }
+        }
+        if self.by_id.len() == self.assets.len() {
+            return;
         }
         self.order = Order::default();
-        self.assets.retain(|a| self.meta.contains_key(&a.id()));
-        self.by_id = self
-            .assets
-            .iter()
-            .enumerate()
-            .map(|(i, a)| (a.id(), i))
-            .collect();
+        self.positions.clear();
+        // Compact both columns in scan order using the original slots.
+        let mut retained = keep.into_iter();
+        self.meta.retain(|_| retained.next().unwrap());
+        let mut next = 0;
+        self.assets.retain(|asset| {
+            if let Some(slot) = self.by_id.get_mut(&asset.id()) {
+                *slot = next;
+                next += 1;
+                true
+            } else {
+                false
+            }
+        });
     }
 
     /// Return the visible photos in order and the source count before filtering.
@@ -105,7 +132,7 @@ impl QueryIndex {
         self.order.update(
             self.assets.len(),
             |slot| &self.assets[slot],
-            &self.meta,
+            |slot| Some(&self.meta[slot]),
             query,
         );
         let query_needs_meta = query.filters_metadata();
@@ -115,12 +142,13 @@ impl QueryIndex {
         let keep = query.prepare();
         let mut total = 0;
         let mut shown = Vec::new();
+        self.positions.resize(self.assets.len(), None);
         for row in &self.order.rows {
             let asset = &self.assets[row.slot];
             let id = row.id;
             let readable = !needs_meta || !unknown.contains(&id);
             let meta = if needs_meta && readable {
-                self.meta.get(&id)
+                Some(&self.meta[row.slot])
             } else {
                 None
             };
@@ -130,9 +158,12 @@ impl QueryIndex {
                 && rules.as_ref().is_none_or(matches);
             total += usize::from(in_source);
             let visible = in_source && (readable || !query_needs_meta) && matches(&keep);
-            if visible || held.contains(&id) {
+            self.positions[row.slot] = if visible || held.contains(&id) {
                 shown.push(id);
-            }
+                NonZeroUsize::new(shown.len())
+            } else {
+                None
+            };
         }
         (shown, total)
     }

@@ -51,7 +51,7 @@ pub struct Library {
     files: HashMap<AssetId, Files>,
     next_revision: u64,
     shown: Vec<AssetId>,
-    position: HashMap<AssetId, usize>,
+    before_removal: Option<HashMap<AssetId, usize>>,
     /// How many assets have each keyword. Collecting them all again would take longer than
     /// the rest of a requery.
     keywords: BTreeMap<KeywordPath, usize>,
@@ -114,6 +114,10 @@ impl Library {
     }
 
     pub fn remove(&mut self, ids: &[AssetId]) {
+        if ids.is_empty() {
+            return;
+        }
+        self.keep_positions();
         self.recount_touched();
         for id in ids {
             if self.files.remove(id).is_some()
@@ -125,11 +129,23 @@ impl Library {
         self.index.remove(ids);
     }
 
+    // Selection and replacements still refer to the old grid until the next query.
+    fn keep_positions(&mut self) -> &mut HashMap<AssetId, usize> {
+        self.before_removal.get_or_insert_with(|| {
+            self.shown
+                .iter()
+                .enumerate()
+                .map(|(i, &id)| (id, i))
+                .collect()
+        })
+    }
+
     /// Has `new` be where `old` was among the shown ones, until the next `requery`.
     pub fn take_place(&mut self, old: AssetId, new: AssetId) {
-        if let Some(at) = self.position.remove(&old) {
+        let positions = self.keep_positions();
+        if let Some(at) = positions.remove(&old) {
+            positions.insert(new, at);
             self.shown[at] = new;
-            self.position.insert(new, at);
         }
     }
 
@@ -147,13 +163,8 @@ impl Library {
         self.recount_touched();
         let (shown, total) = self.index.matching(query, rules, belongs, unknown, held);
         self.source_total = total;
-        if self.shown == shown {
-            return;
-        }
         self.shown = shown;
-        self.position.clear();
-        self.position
-            .extend(self.shown.iter().enumerate().map(|(i, &id)| (id, i)));
+        self.before_removal = None;
     }
 
     /// Every keyword of every asset, shown or not, as of the last `requery`.
@@ -177,7 +188,10 @@ impl Library {
     }
 
     pub fn position(&self, id: AssetId) -> Option<usize> {
-        self.position.get(&id).copied()
+        match &self.before_removal {
+            Some(positions) => positions.get(&id).copied(),
+            None => self.index.position(id),
+        }
     }
 
     pub fn asset(&self, id: AssetId) -> Option<&Asset> {
@@ -407,5 +421,42 @@ mod tests {
         library.meta_mut(b).unwrap().keywords.clear();
         library.remove(&[b]);
         assert_eq!(known(&mut library), ["Fish"]);
+    }
+
+    #[test]
+    fn replacements_keep_the_old_grid_positions_until_the_new_query() {
+        let mut library = Library::default();
+        let photos = ["d.jpg", "a.jpg", "c.jpg", "b.jpg"].map(|name| arrival(name, &[]));
+        let [d, a, c, b] = photos.each_ref().map(|photo| photo.asset.id());
+        library.add(photos);
+        let query = |library: &mut Library| {
+            library.requery(
+                &Query::default(),
+                None,
+                |_| true,
+                &BTreeSet::new(),
+                &HashSet::new(),
+            )
+        };
+        query(&mut library);
+        assert_eq!(library.shown(), &[a, b, c, d]);
+        library.remove(&[a, a]);
+        library.remove(&[c]);
+        assert_eq!(library.position(a), Some(0));
+        assert_eq!(library.position(c), Some(2));
+        let replacement = arrival("e.jpg", &["new"]);
+        let e = replacement.asset.id();
+        library.add([replacement]);
+        library.take_place(c, e);
+        assert_eq!(library.shown(), &[a, b, e, d]);
+        assert_eq!(library.position(e), Some(2));
+        assert_eq!(library.position(c), None);
+        assert_eq!(library.position(d), Some(3));
+        query(&mut library);
+        assert_eq!(library.shown(), &[b, d, e]);
+        assert_eq!(library.position(a), None);
+        for (at, id) in [b, d, e].into_iter().enumerate() {
+            assert_eq!(library.position(id), Some(at));
+        }
     }
 }

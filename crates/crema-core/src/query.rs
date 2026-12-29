@@ -198,17 +198,14 @@ enum SortValue {
 }
 
 impl SortKey {
-    fn value(self, id: AssetId, metadata: &Metadata) -> Option<SortValue> {
+    fn value(self, meta: Option<&AssetMeta>) -> Option<SortValue> {
         match self {
             SortKey::Name => None,
-            SortKey::Captured => metadata
-                .get(&id)
-                .and_then(|m| m.captured)
-                .map(SortValue::Captured),
+            SortKey::Captured => meta.and_then(|m| m.captured).map(SortValue::Captured),
             SortKey::Rating => Some(SortValue::Rating(
-                metadata.get(&id).map_or(Rating::UNRATED, |m| m.rating),
+                meta.map_or(Rating::UNRATED, |m| m.rating),
             )),
-            SortKey::Modified => metadata.get(&id).map(|m| SortValue::Modified(m.modified)),
+            SortKey::Modified => meta.map(|m| SortValue::Modified(m.modified)),
         }
     }
 }
@@ -223,13 +220,7 @@ struct Row {
 }
 
 impl Row {
-    fn new(
-        slot: usize,
-        photo: &Asset,
-        names: &mut String,
-        sort: SortKey,
-        metadata: &Metadata,
-    ) -> Self {
+    fn new(slot: usize, photo: &Asset, names: &mut String, value: Option<SortValue>) -> Self {
         let name = append_name(names, photo.primary());
         if let Asset::Pair { jpeg, .. } = photo {
             append_name(names, jpeg);
@@ -239,7 +230,7 @@ impl Row {
             slot,
             name,
             companion_end: names.len(),
-            value: sort.value(photo.id(), metadata),
+            value,
         }
     }
 
@@ -291,7 +282,7 @@ impl Order {
         &mut self,
         count: usize,
         asset: impl Fn(usize) -> &'a Asset,
-        metadata: &Metadata,
+        meta: impl Fn(usize) -> Option<&'a AssetMeta>,
         query: &Query,
     ) {
         let changed = std::mem::take(&mut self.changed);
@@ -304,13 +295,17 @@ impl Order {
         self.dir = query.dir;
         if refresh_all {
             for row in &mut self.rows {
-                row.value = self.sort.value(row.id, metadata);
+                row.value = self.sort.value(meta(row.slot));
             }
         }
-        self.rows.extend(
-            (self.rows.len()..count)
-                .map(|slot| Row::new(slot, asset(slot), &mut self.names, self.sort, metadata)),
-        );
+        self.rows.extend((self.rows.len()..count).map(|slot| {
+            Row::new(
+                slot,
+                asset(slot),
+                &mut self.names,
+                self.sort.value(meta(slot)),
+            )
+        }));
         let name_dir = if self.sort == SortKey::Name {
             self.dir
         } else {
@@ -337,7 +332,7 @@ impl Order {
                 .iter()
                 .position(|row| row.slot == slot)
                 .expect("the changed slot was indexed");
-            let value = query.sort.value(self.rows[at].id, metadata);
+            let value = query.sort.value(meta(slot));
             if !reorder && self.rows[at].value == value {
                 return;
             }
@@ -378,8 +373,14 @@ pub fn arrange<'a>(
     query: &Query,
 ) -> Vec<AssetId> {
     let assets: Vec<_> = assets.into_iter().collect();
+    let sort_data = (query.sort != SortKey::Name).then_some(metadata);
     let mut order = Order::default();
-    order.update(assets.len(), |i| assets[i], metadata, query);
+    order.update(
+        assets.len(),
+        |i| assets[i],
+        |i| sort_data.and_then(|data| data.get(&assets[i].id())),
+        query,
+    );
     order.rows.into_iter().map(|row| row.id).collect()
 }
 
@@ -1198,5 +1199,57 @@ mod tests {
     #[test]
     fn empty_input_gives_empty_output() {
         assert!(select(&[], &Metadata::new(), &Query::default()).is_empty());
+    }
+
+    #[test]
+    fn removing_rows_keeps_each_photos_own_marks_and_visible_position() {
+        let mut index = QueryIndex::default();
+        let mut photos = Vec::new();
+        for step in 0..120 {
+            let photo = single(&format!("shot-{step:03}.jpg"));
+            let rating = (step % 6) as u8;
+            let flag = if step % 4 == 0 {
+                Flag::Picked
+            } else {
+                Flag::None
+            };
+            photos.push((photo.id(), meta(rating, flag)));
+            index.insert(photo, meta(rating, flag));
+        }
+        for turn in 0..28 {
+            let query = Query {
+                rating: RatingFilter::AtLeast(Rating::new((turn % 6) as u8).unwrap()),
+                sort: if turn % 2 == 0 {
+                    SortKey::Name
+                } else {
+                    SortKey::Rating
+                },
+                ..Query::default()
+            };
+            let gone = photos.remove((turn * 17) % photos.len()).0;
+            let second = photos.remove((turn * 11) % photos.len()).0;
+            index.remove(&[second, gone, second]);
+            let (shown, total) =
+                index.matching(&query, None, |_| true, &BTreeSet::new(), &HashSet::new());
+            assert_eq!(total, photos.len());
+            assert_eq!(
+                index.assets().iter().map(Asset::id).collect::<Vec<_>>(),
+                photos.iter().map(|p| p.0).collect::<Vec<_>>()
+            );
+            for (id, data) in &photos {
+                assert_eq!(index.meta(*id), Some(data));
+                assert_eq!(
+                    index.position(*id),
+                    shown.iter().position(|shown| shown == id)
+                );
+                assert_eq!(
+                    index.position(*id).is_some(),
+                    query.rating.matches(data.rating)
+                );
+            }
+            for removed in [gone, second] {
+                assert!(index.meta(removed).is_none() && index.position(removed).is_none());
+            }
+        }
     }
 }
