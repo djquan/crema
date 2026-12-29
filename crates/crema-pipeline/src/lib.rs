@@ -266,11 +266,7 @@ fn linear<'a>(
             src.image, src.rect, src.size, fw, fh, outer,
         )),
         Some(g) if shaped == frame => Cow::Owned(geometry::window_of(src, g, outer)),
-        Some(g) => {
-            let rect = resample::source_rect(shaped, fw, fh, outer);
-            let part = geometry::window_of(src, g, rect);
-            Cow::Owned(resample::resize_part(&part, rect, shaped, fw, fh, outer))
-        }
+        Some(g) => Cow::Owned(resample::resize_shaped(src, g, shaped, frame, outer)),
     };
     finish(placed, src.size, edits, frame, outer, window)
 }

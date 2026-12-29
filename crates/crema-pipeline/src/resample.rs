@@ -1,7 +1,7 @@
-use crema_core::LinearImage;
+use crema_core::{Geometry, LinearImage};
 use rayon::prelude::*;
 
-use crate::Window;
+use crate::{Part, Window, geometry};
 
 /// Output rows a task resizes at a time.
 const BAND_ROWS: usize = 16;
@@ -38,6 +38,25 @@ impl Footprints {
             })
             .collect();
         Footprints { prints, weights }
+    }
+
+    fn for_window(source: (u32, u32), frame: (u32, u32), window: Window) -> (Self, Self) {
+        let axis = |src: u32, dst: u32, start: u32, len: u32| {
+            Self::new(src as usize, dst as usize, start as usize, len as usize)
+        };
+        (
+            axis(source.0, frame.0, window.x, window.width),
+            axis(source.1, frame.1, window.y, window.height),
+        )
+    }
+
+    fn narrow(&self, src_row: &[[f32; 3]], start: usize, row: &mut [[f32; 3]]) {
+        for (p, (first, weights)) in row.iter_mut().zip(self.after(0)) {
+            let under = &src_row[first - start..][..weights.len()];
+            *p = under.iter().zip(weights).fold([0.0; 3], |acc, (s, wt)| {
+                std::array::from_fn(|c| acc[c] + s[c] * wt)
+            });
+        }
     }
 
     /// The first source index and the weights of each output pixel after the first `skip`.
@@ -118,32 +137,65 @@ pub fn resize_part(
     if width.checked_mul(2) == Some(source.0) && height.checked_mul(2) == Some(source.1) {
         return halve(part, rect, window);
     }
-    let xs = &Footprints::new(sw, width as usize, window.x as usize, ww);
-    let ys = &Footprints::new(sh, height as usize, window.y as usize, wh);
+    let (xs, ys) = Footprints::for_window(source, (width, height), window);
     let (px, py, pw) = (rect.x as usize, rect.y as usize, part.width as usize);
-    let narrow = |y: usize, row: &mut [[f32; 3]]| {
+    filtered(part, window, &ys, 0, |y, _, row| {
         let src_row = &part.pixels[(y - py) * pw..(y - py + 1) * pw];
-        for (p, (first, weights)) in row.iter_mut().zip(xs.after(0)) {
-            let under = &src_row[first - px..][..weights.len()];
-            *p = under.iter().zip(weights).fold([0.0; 3], |acc, (s, wt)| {
-                std::array::from_fn(|c| acc[c] + s[c] * wt)
-            });
-        }
-    };
+        xs.narrow(src_row, px, row);
+    })
+}
+
+/// Resize a shaped window without materializing a second full-size image.
+pub fn resize_shaped(
+    part: Part<'_>,
+    geometry: &Geometry,
+    shaped: (u32, u32),
+    frame: (u32, u32),
+    window: Window,
+) -> LinearImage {
+    if window.width == 0 || window.height == 0 {
+        return part
+            .image
+            .with_pixels(window.width, window.height, Vec::new())
+            .expect("empty window");
+    }
+    let rect = source_rect(shaped, frame.0, frame.1, window);
+    let draw = geometry::rows(part, geometry, rect.x);
+    let (xs, ys) = Footprints::for_window(shaped, frame, window);
+    filtered(
+        part.image,
+        window,
+        &ys,
+        rect.width as usize,
+        |y, scratch, row| {
+            draw(y, scratch);
+            xs.narrow(scratch, rect.x as usize, row);
+        },
+    )
+}
+
+/// Each band keeps the last filtered row and, for transformed sources, one input row.
+fn filtered(
+    part: &LinearImage,
+    window: Window,
+    ys: &Footprints,
+    scratch_width: usize,
+    narrow: impl Fn(usize, &mut [[f32; 3]], &mut [[f32; 3]]) + Sync,
+) -> LinearImage {
+    let (ww, wh) = (window.width as usize, window.height as usize);
     let mut pixels = vec![[0.0f32; 3]; ww * wh];
     pixels
         .par_chunks_mut(ww * BAND_ROWS)
         .enumerate()
         .for_each(|(band, rows)| {
-            // Neighbouring output rows share at most the one source row between them, so
-            // holding the last one narrowed is all a band needs.
+            let mut scratch = vec![[0.0; 3]; scratch_width];
             let mut held = vec![[0.0f32; 3]; ww];
             let mut held_y = None;
             let rows = rows.chunks_exact_mut(ww);
             for (row, (first, weights)) in rows.zip(ys.after(band * BAND_ROWS)) {
                 for (y, wt) in (first..).zip(weights) {
                     if held_y != Some(y) {
-                        narrow(y, &mut held);
+                        narrow(y, &mut scratch, &mut held);
                         held_y = Some(y);
                     }
                     for (p, s) in row.iter_mut().zip(&held) {
@@ -183,6 +235,58 @@ fn halve(part: &LinearImage, rect: Window, window: Window) -> LinearImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resizing_shaped_rows_matches_resizing_the_whole_crop() {
+        use crema_core::{CropRect, Rotation};
+        let (width, height) = (240, 160);
+        let pixels = (0..width * height)
+            .map(|i| [i % 13, i % 61, i % 101].map(|v| v as f32 / 100.0))
+            .collect();
+        let image = LinearImage::new(width, height, pixels).unwrap();
+        for rotation in [
+            Rotation::Deg0,
+            Rotation::Deg90,
+            Rotation::Deg180,
+            Rotation::Deg270,
+        ] {
+            for angle in [0.0, -5.7] {
+                let geometry = Geometry {
+                    rotation,
+                    straighten_deg: angle,
+                    crop: Some(CropRect {
+                        x: 0.1,
+                        y: 0.1,
+                        width: 0.8,
+                        height: 0.8,
+                    }),
+                    ..Geometry::default()
+                };
+                let size = geometry::shaped_size(width, height, &geometry);
+                let whole = Window::whole(size.0, size.1);
+                let crop = geometry::window(&image, &geometry, whole);
+                for frame in [(size.0 / 2, size.1 / 2), (103, 97), (1, 1), (4, 0), (0, 8)] {
+                    let all = Window::whole(frame.0, frame.1);
+                    let inner = Window {
+                        x: 7,
+                        y: 11,
+                        width: 31,
+                        height: 47,
+                    }
+                    .clamp(frame.0, frame.1);
+                    for window in [all, inner] {
+                        let expected = resize_window(&crop, frame.0, frame.1, window);
+                        let actual =
+                            resize_shaped(Part::whole(&image), &geometry, size, frame, window);
+                        assert!(
+                            actual.pixels == expected.pixels,
+                            "{geometry:?} {frame:?} {window:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn footprint_weights_sum_to_one() {

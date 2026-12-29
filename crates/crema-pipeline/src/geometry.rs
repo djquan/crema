@@ -111,50 +111,53 @@ pub fn window(src: &LinearImage, geometry: &Geometry, window: Window) -> LinearI
 /// `window` of the shaped image of the picture `part` belongs to, reading only `part`.
 /// `part` must hold `source_rect(.., geometry, window)` of the picture.
 pub fn window_of(part: Part, geometry: &Geometry, window: Window) -> LinearImage {
-    let src = part.image;
+    let size = shaped_size(part.size.0, part.size.1, geometry);
+    let window = window.clamp(size.0, size.1);
+    let (ww, wh) = (window.width as usize, window.height as usize);
+    let draw = rows(part, geometry, window.x);
+    let mut pixels = vec![[0.0f32; 3]; ww * wh];
+    pixels
+        .par_chunks_mut(ww.max(1))
+        .enumerate()
+        .for_each(|(y, row)| draw(window.y as usize + y, row));
+    part.image
+        .with_pixels(window.width, window.height, pixels)
+        .expect("sized to match")
+}
+
+/// Read shaped rows directly into the resampler when a full intermediate would be discarded.
+pub fn rows(part: Part<'_>, geometry: &Geometry, x: u32) -> impl Fn(usize, &mut [[f32; 3]]) + Sync {
     let turned = Turned::new(part, geometry.rotation);
     let shape = Shape::new(part.size.0 as usize, part.size.1 as usize, geometry);
     let (w, h) = (turned.width, turned.height);
     let (sw, sh) = shape.frame;
     let (cx, cy) = shape.origin;
     let angle = shape.angle;
-    let window = window.clamp(shape.size.0 as u32, shape.size.1 as u32);
-    let (ww, wh) = (window.width as usize, window.height as usize);
-    if angle == 0.0 && geometry.rotation == Rotation::Deg0 && ww > 0 && wh > 0 {
-        return crate::trim(
-            src,
-            Window {
-                x: window.x + cx as u32 - part.rect.x,
-                y: window.y + cy as u32 - part.rect.y,
-                ..window
-            },
-        );
-    }
-    let mut pixels = vec![[0.0f32; 3]; ww * wh];
     let (sin, cos) = angle.to_radians().sin_cos();
-    pixels
-        .par_chunks_mut(ww.max(1))
-        .enumerate()
-        .for_each(|(y, row)| {
-            let sy = i64::from(window.y) + y as i64 + cy;
-            let left = i64::from(window.x) + cx;
-            if angle == 0.0 {
-                for (x, p) in row.iter_mut().enumerate() {
-                    *p = turned.at((left + x as i64) as usize, sy as usize);
-                }
-            } else {
-                let v = sy as f64 + 0.5 - sh as f64 / 2.0;
-                for (x, p) in row.iter_mut().enumerate() {
-                    let u = (left + x as i64) as f64 + 0.5 - sw as f64 / 2.0;
-                    *p = turned.sample(
-                        cos * u + sin * v + w as f64 / 2.0,
-                        -sin * u + cos * v + h as f64 / 2.0,
-                    );
-                }
+    let left = i64::from(x) + cx;
+    move |y, row| {
+        let sy = y as i64 + cy;
+        if angle == 0.0 && geometry.rotation == Rotation::Deg0 {
+            let start = (sy as usize - part.rect.y as usize) * part.image.width as usize
+                + (left as usize - part.rect.x as usize);
+            row.copy_from_slice(&part.image.pixels[start..start + row.len()]);
+            return;
+        }
+        if angle == 0.0 {
+            for (x, p) in row.iter_mut().enumerate() {
+                *p = turned.at((left + x as i64) as usize, sy as usize);
             }
-        });
-    src.with_pixels(window.width, window.height, pixels)
-        .expect("sized to match")
+        } else {
+            let v = sy as f64 + 0.5 - sh as f64 / 2.0;
+            for (x, p) in row.iter_mut().enumerate() {
+                let u = (left + x as i64) as f64 + 0.5 - sw as f64 / 2.0;
+                *p = turned.sample(
+                    cos * u + sin * v + w as f64 / 2.0,
+                    -sin * u + cos * v + h as f64 / 2.0,
+                );
+            }
+        }
+    }
 }
 
 /// The source read through its quarter turn, without copying it.
