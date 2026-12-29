@@ -1455,17 +1455,22 @@ pub(crate) fn format_label(asset: &Asset) -> String {
 /// `name` shortened to `max` characters with an ellipsis in the middle, so both the start
 /// (what the search matches) and the extension stay visible.
 fn fit(name: &str, max: usize) -> String {
-    let chars: Vec<char> = name.chars().collect();
-    if chars.len() <= max {
+    if name.len() <= max || name.chars().nth(max).is_none() {
         return name.to_owned();
     }
     let keep = max.saturating_sub(1);
     let tail = keep / 2;
     let head = keep - tail;
-    let mut out: String = chars[..head].iter().collect();
-    out.push('…');
-    out.extend(&chars[chars.len() - tail..]);
-    out
+    let left = name
+        .char_indices()
+        .nth(head)
+        .map_or(name.len(), |(at, _)| at);
+    let right = name
+        .char_indices()
+        .rev()
+        .nth(tail)
+        .map_or(0, |(at, c)| at + c.len_utf8());
+    format!("{}…{}", &name[..left], &name[right..])
 }
 
 /// The status bar's count of scan warnings, which lists them when pressed.
@@ -1518,6 +1523,10 @@ mod tests {
         );
         assert_eq!(fit("abcdefgh", 5).chars().count(), 5);
         assert_eq!(fit("abcdefgh", 1), "…");
+        assert_eq!(fit("小鳥🌲.jpg", 7), "小鳥🌲.jpg");
+        assert_eq!(fit("小鳥🌲森春.jpg", 7), "小鳥🌲…jpg");
+        assert_eq!(fit("小鳥🌲.jpg", 2), "小…");
+        assert_eq!(fit("小鳥森🌲", 3), "小…🌲");
     }
 
     #[test]

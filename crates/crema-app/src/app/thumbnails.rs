@@ -74,17 +74,32 @@ impl Visible {
         }
     }
 
+    fn contains(&self, index: usize) -> bool {
+        match self {
+            Self::Continuous(range) => range.contains(&index),
+            Self::Bursts(indices) => indices.binary_search(&index).is_ok(),
+        }
+    }
+
+    fn indices(self) -> impl Iterator<Item = usize> {
+        let (range, bursts) = match self {
+            Self::Continuous(range) => (range, Vec::new()),
+            Self::Bursts(indices) => (0..0, indices),
+        };
+        range.chain(bursts)
+    }
+
     /// Prefetch a screen on either side. The burst shelf already includes its neighbors.
-    fn prefetch(self, count: usize) -> (Vec<usize>, usize) {
+    fn prefetch(self, count: usize) -> (Self, usize) {
         match self {
             Self::Continuous(range) => {
                 let margin = range.len();
                 let want = range.start.saturating_sub(margin)..(range.end + margin).min(count);
-                (want.collect(), margin * 3)
+                (Self::Continuous(want), margin * 3)
             }
             Self::Bursts(indices) => {
                 let held = indices.len();
-                (indices, held)
+                (Self::Bursts(indices), held)
             }
         }
     }
@@ -181,6 +196,8 @@ pub(crate) struct Thumbnails {
     clock: u64,
     next_ticket: u64,
     priority: Option<Range<usize>>,
+    /// Only pending or failed tiles need checking when the visible rows change.
+    needs_check: bool,
 }
 
 impl Thumbnails {
@@ -201,6 +218,7 @@ impl Thumbnails {
         self.tiles.clear();
         self.abandoned.clear();
         self.priority = None;
+        self.needs_check = false;
     }
 
     pub(super) fn retry_failed(&mut self) {
@@ -296,7 +314,7 @@ impl Thumbnails {
         let seen = self.clock;
         self.retain_current(library, &want);
         let mut requests = Vec::new();
-        for index in want {
+        for index in want.indices() {
             let id = library.shown()[index];
             let entry = self.tiles.entry(id).and_modify(|tile| tile.seen = seen);
             let Entry::Vacant(entry) = entry else {
@@ -305,6 +323,7 @@ impl Thumbnails {
             let Some((asset, meta)) = library.asset(id).zip(library.meta(id)) else {
                 continue;
             };
+            self.needs_check = true;
             self.next_ticket += 1;
             let ticket = self.next_ticket;
             self.abandoned.remove(&id);
@@ -332,26 +351,34 @@ impl Thumbnails {
         vec![Effect::Thumbs { requests, visible }]
     }
 
-    fn retain_current(&mut self, library: &Library, want: &[usize]) {
-        self.tiles.retain(|&id, tile| match &tile.thumb {
-            Thumb::Ready(_) => true,
-            Thumb::Pending { ticket, index, .. } => {
-                let kept = want.binary_search(index).is_ok();
-                if !kept {
-                    self.abandoned.insert(
-                        id,
-                        Abandoned {
-                            ticket: *ticket,
-                            seen: tile.seen,
-                        },
-                    );
+    fn retain_current(&mut self, library: &Library, want: &Visible) {
+        if !self.needs_check {
+            return;
+        }
+        self.needs_check = false;
+        self.tiles.retain(|&id, tile| {
+            let keep = match &tile.thumb {
+                Thumb::Ready(_) => return true,
+                Thumb::Pending { ticket, index, .. } => {
+                    let kept = want.contains(*index);
+                    if !kept {
+                        self.abandoned.insert(
+                            id,
+                            Abandoned {
+                                ticket: *ticket,
+                                seen: tile.seen,
+                            },
+                        );
+                    }
+                    kept
                 }
-                kept
-            }
-            Thumb::Failed { from, .. } => {
-                library.asset(id) == Some(&from.asset)
-                    && library.meta(id).is_some_and(|m| m.edits == from.edits)
-            }
+                Thumb::Failed { from, .. } => {
+                    library.asset(id) == Some(&from.asset)
+                        && library.meta(id).is_some_and(|m| m.edits == from.edits)
+                }
+            };
+            self.needs_check |= keep;
+            keep
         });
     }
 

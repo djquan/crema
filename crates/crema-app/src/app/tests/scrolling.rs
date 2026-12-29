@@ -221,3 +221,49 @@ fn searching_a_large_grid_keeps_results_in_order() {
         times[times.len() * 95 / 100],
     );
 }
+
+#[test]
+fn leaving_a_warm_grid_and_returning_requeues_only_the_unfinished_rows() {
+    let names: Vec<_> = (0..240).map(|i| format!("{i:03}.jpg")).collect();
+    let mut h = Harness::generated(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    let dir = TempDir::new("warm-return");
+    let cache = ThumbCache::new(dir.path().to_owned());
+    for effect in std::mem::take(&mut h.thumbs) {
+        let Effect::Thumbs { requests, .. } = effect else {
+            unreachable!()
+        };
+        for job in requests {
+            h.send(decode(&cache, &job));
+        }
+    }
+    assert!(h.app.visible_thumbs_settled());
+    assert!(h.app.refresh_thumbs().is_empty());
+    let viewport = h.app.grid_size;
+    let away = Message::Scrolled {
+        offset_y: h.app.layout().row_top(30),
+        viewport,
+    };
+    h.send(away.clone());
+    let id = h.app.library.shown()[h.app.grid_range().start];
+    let ticket = request(&h, id).ticket;
+    let late = decode(&cache, request(&h, id));
+    h.thumbs.clear();
+    h.send(Message::Scrolled {
+        offset_y: 0.0,
+        viewport,
+    });
+    assert!(h.app.visible_thumbs_settled());
+    assert!(
+        h.thumbs
+            .iter()
+            .all(|effect| matches!(effect,Effect::Thumbs{requests,..} if requests.is_empty()))
+    );
+    h.send(away);
+    let replacement = request(&h, id);
+    assert_ne!(replacement.ticket, ticket);
+    let current = decode(&cache, replacement);
+    h.send(late);
+    assert!(h.app.thumbs.picture(&id).is_none());
+    h.send(current);
+    assert!(h.app.thumbs.picture(&id).is_some());
+}
