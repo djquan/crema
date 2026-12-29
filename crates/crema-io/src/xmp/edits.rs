@@ -5,6 +5,8 @@ use crema_core::EditParams;
 /// could not read.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum EditsError {
+    #[error("the sidecar has more than one crema:Edits property")]
+    Multiple,
     #[error("crema:Edits holds markup, not text")]
     NotText,
     #[error("crema:Edits is not valid: {0}")]

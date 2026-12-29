@@ -3,10 +3,10 @@
 use crema_core::Flag;
 
 use super::{
-    BEFORE_LENS_VERSION, CREMA_VERSION, EditsError, EditsLock, SidecarChange, XmpError,
+    BEFORE_LENS_VERSION, CREMA_VERSION, EditsLock, SidecarChange, XmpError,
     edits::{MergeError, merge_edits},
     encode_edits, escape_text, keyword_bags,
-    parse::{keywords, newer_version, unread_items},
+    parse::{edits_text, keywords, newer_version, unread_items},
     scan::{self, Children, InsertionPoint, Prop, RDF_NS, Site, Value, indent_at},
 };
 
@@ -43,6 +43,11 @@ pub(super) fn patch_with_source(
     source: Option<&str>,
 ) -> Result<String, XmpError> {
     let scan = scan::scan(doc)?;
+    if scan.unsupported_keywords && !change.keywords.is_empty() {
+        return Err(XmpError::Xml(
+            "cannot replace an unrecognized keyword list".into(),
+        ));
+    }
     let layout = Layout::of(doc);
     let value = |prop: Prop| scan.found.iter().find(|f| f.prop == prop).map(|f| &f.value);
     let stored_version = match value(Prop::Version) {
@@ -57,15 +62,13 @@ pub(super) fn patch_with_source(
         .as_ref()
         .map(|ours| match newer_version(&scan) {
             Some(version) => Err(XmpError::EditsLocked(EditsLock::Newer(version))),
-            None => match value(Prop::Edits) {
-                None => Ok(encode_edits(ours)?),
-                Some(Value::Text(stored)) => merge_edits(stored, ours).map_err(|e| match e {
+            None => match edits_text(&scan) {
+                Ok(None) => Ok(encode_edits(ours)?),
+                Ok(Some(stored)) => merge_edits(stored, ours).map_err(|e| match e {
                     MergeError::Unreadable(e) => XmpError::EditsLocked(EditsLock::Unreadable(e)),
                     MergeError::Encode(e) => XmpError::EncodeEdits(e),
                 }),
-                Some(Value::Markup | Value::Items(_)) => Err(XmpError::EditsLocked(
-                    EditsLock::Unreadable(EditsError::NotText),
-                )),
+                Err(e) => Err(XmpError::EditsLocked(EditsLock::Unreadable(e))),
             },
         })
         .transpose()?;

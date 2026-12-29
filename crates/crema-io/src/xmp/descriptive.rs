@@ -57,7 +57,8 @@ pub fn descriptive(doc: &str) -> Descriptive {
     // belong in the export. A reference image can have its own description.
     #[derive(Clone, Copy)]
     enum Scope {
-        Outside,
+        Document,
+        Envelope,
         Rdf,
         Description,
         Field,
@@ -76,12 +77,12 @@ pub fn descriptive(doc: &str) -> Descriptive {
         match event {
             Event::Eof => return out,
             Event::Start(e) => {
-                let parent = stack.last().copied().unwrap_or(Outside);
+                let parent = stack.last().copied().unwrap_or(Document);
                 let rdf = is_ns(&resolved, RDF_NS);
                 let local = e.local_name();
                 let scope = match (parent, rdf, local.as_ref()) {
-                    (Outside, true, "RDF") => Rdf,
-                    (Outside, ..) => Outside,
+                    (Document | Envelope, true, "RDF") => Rdf,
+                    (Document, ..) => Envelope,
                     (Rdf, true, "Description") => {
                         attributes(&reader, &e, &mut out);
                         Description

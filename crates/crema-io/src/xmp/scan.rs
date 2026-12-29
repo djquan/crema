@@ -163,6 +163,7 @@ pub(super) struct InsertionPoint {
     pub children: Children,
     /// New elements must stay where these namespace bindings apply.
     pub end: usize,
+    subject: String,
     /// The whitespace that starts the tag's line.
     pub indent: String,
 }
@@ -220,10 +221,11 @@ pub(super) fn indent_at(doc: &str, at: usize) -> &str {
 pub(super) struct Scan {
     pub found: Vec<Found>,
     pub insertion: Option<InsertionPoint>,
+    pub unsupported_keywords: bool,
 }
 
 enum Role {
-    Outside,
+    Envelope,
     Other,
     Rdf,
     TopDescription,
@@ -267,7 +269,10 @@ pub(super) fn scan(doc: &str) -> Result<Scan, XmpError> {
     let mut scan = Scan {
         found: Vec::new(),
         insertion: None,
+        unsupported_keywords: false,
     };
+    let mut seen_root = false;
+    let mut seen_packet = false;
 
     loop {
         let start = base + position(&reader);
@@ -277,6 +282,12 @@ pub(super) fn scan(doc: &str) -> Result<Scan, XmpError> {
         let end = base + position(&reader);
         match event {
             Event::Start(_) | Event::Empty(_) => {
+                if stack.is_empty() {
+                    if seen_root {
+                        return Err(XmpError::Xml("more than one document root".into()));
+                    }
+                    seen_root = true;
+                }
                 let is_empty = matches!(event, Event::Empty(_));
                 let tag = lex_tag(doc, start..end)?;
                 let declared = tag.declarations().count();
@@ -295,8 +306,14 @@ pub(super) fn scan(doc: &str) -> Result<Scan, XmpError> {
                 let (namespace, local) = resolve_element(&bindings, tag.name)?;
                 let role = match (parent_role, namespace, local) {
                     // An editing history may contain an entire second packet.
-                    (None | Some(Role::Outside), Some(RDF_NS), "RDF") => Role::Rdf,
-                    (None | Some(Role::Outside), _, _) => Role::Outside,
+                    (None | Some(Role::Envelope), Some(RDF_NS), "RDF") => {
+                        if seen_packet {
+                            return Err(XmpError::Xml("more than one top-level RDF packet".into()));
+                        }
+                        seen_packet = true;
+                        Role::Rdf
+                    }
+                    (None, _, _) => Role::Envelope,
                     (Some(Role::Rdf), Some(RDF_NS), "Description") => {
                         record_description(&mut scan, &tag, &bindings, doc, start..end, is_empty)?;
                         Role::TopDescription
@@ -350,6 +367,10 @@ pub(super) fn scan(doc: &str) -> Result<Scan, XmpError> {
                         has_markup: false,
                         text: String::new(),
                     },
+                    (Some(Role::Container | Role::BagProperty { .. }), _, _) => {
+                        scan.unsupported_keywords = true;
+                        Role::Other
+                    }
                     _ => Role::Other,
                 };
                 if is_empty {
@@ -427,6 +448,13 @@ pub(super) fn scan(doc: &str) -> Result<Scan, XmpError> {
                 bindings.truncate(bindings.len() - frame.declared);
             }
             Event::Text(_) | Event::GeneralRef(_) | Event::CData(_) => {
+                if matches!(
+                    stack.last().map(|f| &f.role),
+                    Some(Role::Container | Role::BagProperty { .. })
+                ) && !doc[start..end].trim().is_empty()
+                {
+                    scan.unsupported_keywords = true;
+                }
                 if let Some(Frame {
                     role: Role::Property { text, .. } | Role::Item { text, .. },
                     ..
@@ -487,6 +515,7 @@ fn record_description(
     range: Range<usize>,
     is_empty: bool,
 ) -> Result<(), XmpError> {
+    let mut subject = None;
     for attr in &tag.attrs {
         let Some((prefix, local)) = attr.name.split_once(':') else {
             continue;
@@ -496,6 +525,12 @@ fn record_description(
         }
         let namespace = lookup(bindings, prefix)
             .ok_or_else(|| XmpError::Xml(format!("undeclared prefix {prefix:?}")))?;
+        if namespace == RDF_NS && local == "about" {
+            if subject.is_some() {
+                return Err(XmpError::Xml("repeated rdf:about".into()));
+            }
+            subject = Some(unescape(&doc[attr.value.clone()])?);
+        }
         if let Some(prop) = Prop::lookup(namespace, local) {
             let text = unescape(&doc[attr.value.clone()])?;
             scan.found.push(Found {
@@ -518,7 +553,14 @@ fn record_description(
             });
         }
     }
-    if scan.insertion.is_none() {
+    let subject = subject.unwrap_or_default();
+    if let Some(first) = &scan.insertion {
+        if first.subject != subject {
+            return Err(XmpError::Xml(
+                "descriptions refer to different photos".into(),
+            ));
+        }
+    } else {
         let children = if is_empty {
             let close = range.end - 2..range.end;
             if &doc[close.clone()] != "/>" {
@@ -535,6 +577,7 @@ fn record_description(
             Children::After(range.end)
         };
         scan.insertion = Some(InsertionPoint {
+            subject,
             at: tag.attrs.last().map_or(tag.name_end, |a| a.value.end + 1),
             separator: tag
                 .attrs

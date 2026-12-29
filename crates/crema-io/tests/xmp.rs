@@ -3832,3 +3832,120 @@ fn two_lists_in_one_keyword_property_never_get_combined_under_one_namespace() {
         Err(XmpError::Xml(_))
     ));
 }
+
+#[test]
+fn conflicting_edits_stay_locked_without_preventing_a_rating_change() {
+    let dir = TempDir::new("two-edits");
+    let path = dir.path().join("photo.jpg");
+    image::RgbImage::new(9, 8).save(&path).unwrap();
+    let source = fs::read(&path).unwrap();
+    let asset = Asset::Single {
+        file: File::new(path.clone()).unwrap(),
+        sidecar: SidecarName::FileName,
+    };
+    let sidecar = asset.sidecar_path();
+    for second in [
+        "<c:Edits>[tone]\nenabled = false</c:Edits>",
+        "<c:Edits><rdf:value>newer</rdf:value></c:Edits>",
+        "<c:Edits>damaged</c:Edits>",
+    ] {
+        let doc = ELEMENT_FORM.replace("</c:Edits>", &format!("</c:Edits>{second}"));
+        fs::write(&sidecar, &doc).unwrap();
+        let locked = xmp::read(&asset)
+            .unwrap()
+            .edits_lock()
+            .expect("ambiguous edits");
+        assert!(
+            matches!(xmp::write(&asset, &full_change()), Err(XmpError::EditsLocked(ref why)) if why == &locked)
+        );
+        assert_eq!(fs::read_to_string(&sidecar).unwrap(), doc);
+        let rated = xmp::write(
+            &asset,
+            &SidecarChange {
+                rating: Some(rating(3)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rated.rating, rating(3));
+        assert_eq!(rated.edits_lock(), Some(locked));
+        let saved = fs::read_to_string(&sidecar).unwrap();
+        assert!(saved.contains(second));
+        assert!(saved.contains("exposure_ev = 0.5"));
+    }
+    assert_eq!(fs::read(&path).unwrap(), source);
+}
+
+#[test]
+fn descriptions_of_different_photos_never_share_edits_or_export_credits() {
+    let dir = TempDir::new("two-subjects");
+    let path = dir.path().join("photo.jpg");
+    image::RgbImage::new(9, 8).save(&path).unwrap();
+    let asset = single(path);
+    let doc = r#"<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:d="http://purl.org/dc/elements/1.1/">
+        <r:Description r:about="a&amp;b" d:title="Portrait"/>
+        <r:Description r:about="other" d:description="Private notes"/>
+    </r:RDF>"#;
+    fs::write(asset.sidecar_path(), doc).unwrap();
+    assert!(xmp::read(&asset).is_err());
+    assert!(xmp::read_descriptive(&asset).is_err());
+    assert!(xmp::write(&asset, &full_change()).is_err());
+    assert_eq!(fs::read_to_string(asset.sidecar_path()).unwrap(), doc);
+    let same = doc.replace("other", "a&#38;b");
+    fs::write(asset.sidecar_path(), same).unwrap();
+    let fields = xmp::read_descriptive(&asset).unwrap();
+    assert_eq!(fields.title.as_deref(), Some("Portrait"));
+    assert_eq!(fields.description.as_deref(), Some("Private notes"));
+}
+
+#[test]
+fn a_reference_outside_the_main_rdf_packet_is_never_the_photo() {
+    let packet = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/" xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:d="http://purl.org/dc/elements/1.1/" xmlns:p="http://ns.adobe.com/xap/1.0/">
+    <extra xmlns="urn:history"><r:RDF><r:Description d:title="Reference" p:Rating="5"/></r:RDF></extra>
+    <r:RDF><r:Description d:title="Portrait"/></r:RDF>
+    </x:xmpmeta>"#;
+    assert_eq!(xmp::parse(packet).unwrap().rating, Rating::UNRATED);
+    assert_eq!(xmp::descriptive(packet).title.as_deref(), Some("Portrait"));
+    let patched = xmp::patch(
+        packet,
+        &SidecarChange {
+            rating: Some(rating(2)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(patched.contains(r#"d:title="Reference" p:Rating="5""#));
+    assert_eq!(xmp::parse(&patched).unwrap().rating, rating(2));
+    assert!(xmp::parse(&format!("{packet}{packet}")).is_err());
+    let extra = packet.replace(
+        "</x:xmpmeta>",
+        r#"<r:RDF><r:Description p:Rating="5"/></r:RDF></x:xmpmeta>"#,
+    );
+    assert!(xmp::parse(&extra).is_err());
+}
+
+#[test]
+fn unfamiliar_keyword_structures_survive_unrelated_changes_and_refuse_replacement() {
+    for payload in [
+        "<r:Description><r:value>Unusual</r:value></r:Description>",
+        "<r:Bag><r:_1>Unusual</r:_1></r:Bag>",
+        "Unusual",
+        "<![CDATA[Unusual]]>",
+    ] {
+        let doc = format!(
+            r#"<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:d="http://purl.org/dc/elements/1.1/">
+        <r:Description><d:subject>{payload}</d:subject></r:Description></r:RDF>"#
+        );
+        assert!(xmp::patch(&doc, &add(&["Cat"])).is_err(), "{payload}");
+        let rated = xmp::patch(
+            &doc,
+            &SidecarChange {
+                rating: Some(rating(4)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(rated.contains(payload));
+        assert_eq!(xmp::parse(&rated).unwrap().rating, rating(4));
+    }
+}

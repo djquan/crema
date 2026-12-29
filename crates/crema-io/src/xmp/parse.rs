@@ -23,13 +23,27 @@ pub fn parse(doc: &str) -> Result<Sidecar, XmpError> {
         rating: text(Prop::Rating).map_or(Rating::UNRATED, parse_rating),
         flag: text(Prop::Flag).map_or(Flag::None, parse_flag),
         keywords: keywords(&scan),
-        edits: match value(Prop::Edits) {
+        edits: edits_text(&scan).and_then(|stored| match stored {
             None => Ok(EditParams::default()),
-            Some(Value::Text(text)) => decode_stored_edits(text, before_lens(&scan)),
-            Some(Value::Markup | Value::Items(_)) => Err(EditsError::NotText),
-        },
+            Some(text) => decode_stored_edits(text, before_lens(&scan)),
+        }),
         newer_version: newer_version(&scan),
     })
+}
+
+/// Reading the first and writing to every copy would discard the other edits.
+pub(super) fn edits_text(scan: &scan::Scan) -> Result<Option<&str>, EditsError> {
+    let mut edits = scan.found.iter().filter(|f| f.prop == Prop::Edits);
+    let Some(first) = edits.next() else {
+        return Ok(None);
+    };
+    if edits.next().is_some() {
+        return Err(EditsError::Multiple);
+    }
+    match &first.value {
+        Value::Text(text) => Ok(Some(text)),
+        Value::Markup | Value::Items(_) => Err(EditsError::NotText),
+    }
 }
 
 /// Whether the sidecar's edits were written before the lens correction existed: it has no
