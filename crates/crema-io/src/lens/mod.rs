@@ -440,7 +440,77 @@ impl Correction {
             return None;
         }
         let mut out = vec![[0.0f32; 3]; to.width.checked_mul(to.height)?];
+        self.warp_rows(&self.table(), source, from, to, 0, &mut out);
+        Some(out)
+    }
+
+    /// A whole picture has the same lattice on both sides. Keep each output band
+    /// until the following band has finished reading its original pixels.
+    pub(crate) fn apply_whole(&self, pixels: &mut Vec<[f32; 3]>, grid: Grid) {
+        if pixels.is_empty() || grid.width.checked_mul(grid.height) != Some(pixels.len()) {
+            return;
+        }
         let table = self.table();
+        let rows = self.band_rows(&table, grid);
+        if rows >= grid.height.div_ceil(2) {
+            let mut out = vec![[0.0; 3]; pixels.len()];
+            self.warp_rows(&table, pixels, grid, grid, 0, &mut out);
+            *pixels = out;
+            return;
+        }
+        let copy = |dst: &mut [[f32; 3]], src: &[[f32; 3]]| {
+            dst.par_chunks_mut(32 * 1024)
+                .zip(src.par_chunks(32 * 1024))
+                .for_each(|(out, data)| out.copy_from_slice(data));
+        };
+        let count = rows * grid.width;
+        let mut previous = vec![[0.0; 3]; count];
+        let mut current = vec![[0.0; 3]; count];
+        for start in (0..pixels.len()).step_by(count) {
+            let len = count.min(pixels.len() - start);
+            self.warp_rows(
+                &table,
+                pixels,
+                grid,
+                grid,
+                start / grid.width,
+                &mut current[..len],
+            );
+            if start > 0 {
+                copy(&mut pixels[start - count..start], &previous);
+            }
+            if start + len == pixels.len() {
+                copy(&mut pixels[start..], &current[..len]);
+                break;
+            }
+            std::mem::swap(&mut previous, &mut current);
+        }
+    }
+
+    /// Bound the vertical displacement of every channel by the farthest row
+    /// times the largest scale change. Allow for interpolation and bicubic taps.
+    fn band_rows(&self, table: &[[f32; 4]], grid: Grid) -> usize {
+        let centre = self.centre.1 - self.place.top;
+        let distance = centre.abs().max((self.place.height - centre).abs()) / grid.step.1;
+        let change = table
+            .iter()
+            .flat_map(|row| &row[..3])
+            .map(|&k| (self.zoom * f64::from(k) - 1.0).abs())
+            .fold(0.0, f64::max);
+        let reach = distance * (change + 4.0 * f64::from(f32::EPSILON)) + REACH;
+        // Give rayon enough independent rows even for a mild correction.
+        (reach.ceil() as usize).max(512)
+    }
+
+    fn warp_rows(
+        &self,
+        table: &[[f32; 4]],
+        source: &[[f32; 3]],
+        from: Grid,
+        to: Grid,
+        start: usize,
+        out: &mut [[f32; 3]],
+    ) {
         let [red, green, blue] = &self.profile.scale;
         let fringing = red != green || blue != green;
         let per_step = (1.0 / from.step.0, 1.0 / from.step.1);
@@ -449,12 +519,11 @@ impl Correction {
         out.par_chunks_mut(to.width.max(1))
             .enumerate()
             .for_each(|(j, row)| {
-                let y = to.y + (j as f64 + 0.5) * to.step.1;
+                let y = to.y + ((start + j) as f64 + 0.5) * to.step.1;
                 for (i, pixel) in row.iter_mut().enumerate() {
                     let x = to.x + (i as f64 + 0.5) * to.step.0;
                     let (dx, dy) = self.offset(self.zoom, x, y);
-                    let [red, green, blue, gain] =
-                        between(&table, (dx * dx + dy * dy) * per_square);
+                    let [red, green, blue, gain] = between(table, (dx * dx + dy * dy) * per_square);
                     let taps = |scale: f32| {
                         let (sx, sy) = self.at(dx * f64::from(scale), dy * f64::from(scale));
                         Taps::at(
@@ -470,7 +539,6 @@ impl Correction {
                     *pixel = std::array::from_fn(|c| taps[c].read(source, from, c) * gain);
                 }
             });
-        Some(out)
     }
 
     /// Each channel's scale and the gain, at `TABLE + 1` even steps of the squared radius,
@@ -995,10 +1063,48 @@ mod tests {
     }
 
     #[test]
+    fn correcting_bands_preserves_every_sample_even_across_the_last_short_band() {
+        let mut lens = profile([1.0, -0.18, 0.0, 0.0]);
+        lens.scale[0] = Curve::Even([1.0, 0.05, 0.0, 0.0]);
+        lens.scale[2] = Curve::Even([1.0, -0.08, 0.0, 0.0]);
+        lens.gain = Some(Curve::Knots(vec![1.0, 1.0, 1.3]));
+        lens.centre = (0.43, 0.63);
+        let place = Placement {
+            frame: (510.0, 2600.0),
+            left: 13.0,
+            top: 55.0,
+            width: 441.0,
+            height: 2007.0,
+        };
+        for profile in [lens, profile([1.0, 0.04, 0.0, 0.0])] {
+            let correction = Correction::new(profile, place).unwrap();
+            for height in [4099, 2048, 2007, 1004, 513, 256, 1] {
+                let grid = Grid::whole((place.width, place.height), 67, height);
+                let mut pixels: Vec<_> = (0..grid.width * height)
+                    .map(|i| {
+                        let v = (i % 997) as f32 / 997.0;
+                        [v, 1.0 - v, v * v]
+                    })
+                    .collect();
+                let expected = correction.apply(&pixels, grid, grid).unwrap();
+                let original = pixels.as_ptr();
+                correction.apply_whole(&mut pixels, grid);
+                if height >= 2007 {
+                    assert_eq!(pixels.as_ptr(), original);
+                }
+                assert_eq!(pixels, expected, "{height} rows");
+            }
+        }
+    }
+
+    #[test]
     fn a_picture_that_is_not_the_size_its_lattice_says_is_refused() {
         let correction = Correction::new(profile([1.0, 0.04, 0.0, 0.0]), picture()).unwrap();
-        let short = vec![[0.0f32; 3]; W * H - 1];
+        let mut short = vec![[0.5f32; 3]; W * H - 1];
         assert_eq!(correction.apply(&short, whole(), whole()), None);
+        let original = short.clone();
+        correction.apply_whole(&mut short, whole());
+        assert_eq!(short, original);
         assert_eq!(
             correction.apply(
                 &[],

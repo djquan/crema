@@ -405,7 +405,7 @@ fn placed(profile: Profile, raw: &RawImage, full: Rect) -> Option<Correction> {
 /// it came when it is not the size the develop was asked for.
 fn corrected(
     correction: &Correction,
-    image: LinearImage,
+    mut image: LinearImage,
     picture: (f64, f64),
     developed: Extent,
     region: Option<Region>,
@@ -414,7 +414,8 @@ fn corrected(
         (Extent::Region(wide), Some(region)) => (Grid::of_region(wide), Grid::of_region(region)),
         _ => {
             let whole = Grid::whole(picture, image.width as usize, image.height as usize);
-            (whole, whole)
+            correction.apply_whole(&mut image.pixels, whole);
+            return image;
         }
     };
     let Some(pixels) = correction.apply(&image.pixels, from, to) else {
