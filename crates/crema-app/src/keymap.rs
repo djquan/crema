@@ -196,6 +196,7 @@ pub enum Action {
     /// Stars, 0 to 5.
     Rate(u8),
     SetFlag(Flag),
+    FlagAndAdvance(Flag),
     /// Moves the focus and selects only it.
     Move(Step),
     /// Moves the focus and selects the range from the anchor to it.
@@ -319,6 +320,9 @@ impl Action {
             Action::SetFlag(Flag::Picked) => "Flag".into(),
             Action::SetFlag(Flag::Rejected) => "Reject".into(),
             Action::SetFlag(Flag::None) => "Unflag".into(),
+            Action::FlagAndAdvance(Flag::Picked) => "Pick and advance".into(),
+            Action::FlagAndAdvance(Flag::Rejected) => "Reject and advance".into(),
+            Action::FlagAndAdvance(Flag::None) => "Unflag and advance".into(),
             Action::Move(step) => format!("Move {}", step.describe()),
             Action::Extend(step) => format!("Extend selection {}", step.describe()),
             Action::SelectAll => "Select all".into(),
@@ -449,6 +453,12 @@ pub const KEYMAP: &[Binding] = {
         bind(ch('p'), M::NONE, Browse, SetFlag(Flag::Picked)),
         bind(ch('x'), M::NONE, Browse, SetFlag(Flag::Rejected)),
         bind(ch('u'), M::NONE, Browse, SetFlag(Flag::None)),
+        bind(ch('p'), M::SHIFT, Grid, FlagAndAdvance(Flag::Picked)),
+        bind(ch('x'), M::SHIFT, Grid, FlagAndAdvance(Flag::Rejected)),
+        bind(ch('u'), M::SHIFT, Grid, FlagAndAdvance(Flag::None)),
+        bind(ch('p'), M::SHIFT, Viewer, FlagAndAdvance(Flag::Picked)),
+        bind(ch('x'), M::SHIFT, Viewer, FlagAndAdvance(Flag::Rejected)),
+        bind(ch('u'), M::SHIFT, Viewer, FlagAndAdvance(Flag::None)),
         bind(named(Named::ArrowLeft), M::NONE, Browse, Move(Step::Left)),
         bind(named(Named::ArrowRight), M::NONE, Browse, Move(Step::Right)),
         bind(named(Named::ArrowUp), M::NONE, Grid, Move(Step::Up)),
@@ -725,6 +735,21 @@ pub fn held(key: KeySpec) -> bool {
     KEYMAP
         .iter()
         .any(|b| b.key == key && b.action == Action::ShowOriginal)
+}
+
+/// A filter can advance after a single mark. Never mark the next photo by holding a key.
+pub fn marks_photos(key: KeySpec, mods: Mods) -> bool {
+    KEYMAP.iter().any(|b| {
+        b.key == key
+            && b.mods == mods
+            && matches!(
+                b.action,
+                Action::Rate(_)
+                    | Action::SetFlag(_)
+                    | Action::FlagAndAdvance(_)
+                    | Action::AcceptSuggestion
+            )
+    })
 }
 
 pub fn lookup(key: KeySpec, mods: Mods, scope: Scope) -> Option<Action> {

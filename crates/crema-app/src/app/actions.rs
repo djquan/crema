@@ -29,6 +29,7 @@ impl App {
                 None => Vec::new(),
             },
             Action::SetFlag(flag) => self.tag(Tag::Flag(flag)),
+            Action::FlagAndAdvance(flag) => self.flag_and_advance(flag),
             Action::Move(step) => self.step(step, false),
             Action::Extend(step) => self.step(step, true),
             Action::SelectAll => {

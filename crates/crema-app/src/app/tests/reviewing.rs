@@ -88,3 +88,83 @@ fn the_viewer_keeps_showing_the_same_photo_when_its_rating_moves_it() {
     h.key("Left");
     assert_eq!(h.viewing().as_deref(), Some("c.jpg"));
 }
+
+#[test]
+fn flag_and_advance_reaches_the_last_photo_without_wrapping_and_undo_stays_in_order() {
+    let mut h = Harness::generated(&["a.jpg", "b.jpg", "c.jpg"]);
+    h.key("Home");
+    h.key("shift+p");
+    assert_eq!(h.focused().as_deref(), Some("b.jpg"));
+    h.key("shift+x");
+    assert_eq!(h.focused().as_deref(), Some("c.jpg"));
+    h.key("p");
+    h.key("shift+u");
+    assert_eq!(h.focused().as_deref(), Some("c.jpg"));
+    h.flush_writes();
+    for (name, expected) in [
+        ("a.jpg", Flag::Picked),
+        ("b.jpg", Flag::Rejected),
+        ("c.jpg", Flag::None),
+    ] {
+        let asset = h.app.library.asset(h.id(name)).unwrap();
+        assert_eq!(xmp::read(asset).unwrap().flag, expected);
+    }
+    h.key("cmd+z");
+    assert_eq!(h.meta("c.jpg").flag, Flag::Picked);
+    h.key("cmd+z");
+    h.key("cmd+z");
+    assert_eq!(h.meta("b.jpg").flag, Flag::None);
+    assert_eq!(h.meta("a.jpg").flag, Flag::Picked);
+}
+
+#[test]
+fn flag_and_advance_never_skips_a_photo_that_a_filter_brings_into_focus() {
+    let mut h = Harness::generated(&["a.jpg", "b.jpg", "c.jpg"]);
+    h.send(Message::Filter(FilterItem::Unflagged));
+    h.key("Home");
+    h.key("shift+p");
+    assert_eq!(h.focused().as_deref(), Some("b.jpg"));
+    h.view("b.jpg");
+    h.key("shift+x");
+    assert_eq!(h.viewing().as_deref(), Some("c.jpg"));
+    h.key("shift+p");
+    assert!(h.names().is_empty());
+    assert!(matches!(h.app.route, Route::Grid));
+    assert_eq!(h.meta("b.jpg").flag, Flag::Rejected);
+    assert_eq!(h.meta("c.jpg").flag, Flag::Picked);
+}
+
+#[test]
+fn advancing_in_the_viewer_moves_past_an_existing_mark_without_writing_it_again() {
+    let mut h = Harness::generated(&["a.jpg", "b.jpg", "c.jpg"]);
+    h.view("a.jpg");
+    h.key("p");
+    h.flush_writes();
+    h.key("shift+p");
+    assert_eq!(h.viewing().as_deref(), Some("b.jpg"));
+    assert!(h.writes.is_empty());
+    h.key("shift+x");
+    assert_eq!(h.viewing().as_deref(), Some("c.jpg"));
+    assert_eq!(h.meta("b.jpg").flag, Flag::Rejected);
+}
+
+#[test]
+fn flag_and_advance_spares_a_batch_and_leaves_text_and_tools_alone() {
+    let mut h = Harness::generated(&["a.jpg", "b.jpg"]);
+    h.key("cmd+a");
+    h.key("shift+x");
+    assert_eq!(h.selected(), ["a.jpg", "b.jpg"]);
+    assert!(h.writes.is_empty());
+    h.key("Home");
+    h.send(Message::TextFocus(true));
+    h.key("shift+p");
+    h.send(Message::TextFocus(false));
+    assert_eq!(h.focused().as_deref(), Some("a.jpg"));
+    h.view("a.jpg");
+    h.key("c");
+    h.key("shift+x");
+    assert!(h.viewer().crop.is_some());
+    assert_eq!(h.viewing().as_deref(), Some("a.jpg"));
+    assert!(h.writes.is_empty());
+    assert_eq!(h.meta("a.jpg").flag, Flag::None);
+}

@@ -1282,6 +1282,24 @@ impl App {
         effects
     }
 
+    fn flag_and_advance(&mut self, flag: Flag) -> Vec<Effect> {
+        let Some(id) = self.current_asset() else {
+            return Vec::new();
+        };
+        if self.selection.len() != 1 || self.selection.focus() != Some(id) {
+            self.tell(Severity::Info, "Select one photo to flag and advance.");
+            return Vec::new();
+        }
+        let mut effects = self.tag(Tag::Flag(flag));
+        // The filter or a smart album may have already selected the next photo.
+        if self.current_asset() == Some(id) {
+            effects.extend(self.step(Step::Right, false));
+        } else {
+            effects.extend(self.reveal_focus());
+        }
+        effects
+    }
+
     /// Rebuild the visible grid at most once, even for a batch of different ratings.
     fn tag_ids(
         &mut self,

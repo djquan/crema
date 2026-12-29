@@ -117,6 +117,14 @@ def check(app, work):
     run("resume", "wait-scan wait-thumbs dump:resumed.txt")
     assert (work / "resumed.txt").read_bytes() == (work / "unflagged.txt").read_bytes()
 
+    run("advance", """
+        wait-scan key:cmd+l key:Home key:shift+x open wait-render key:shift+u wait-render
+        key:shift+x wait-render key:Escape wait-writes dump:advanced.txt
+    """)
+    advanced = (work / "advanced.txt").read_text().splitlines()
+    assert advanced[:3] == ["49.jpg 5 Rejected", "00.jpg 0 None", "01.jpg 0 Rejected"]
+    assert all(line.endswith(" 0 Picked") for line in advanced[3:])
+
 
 if __name__ == "__main__":
     if not __debug__:

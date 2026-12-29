@@ -937,12 +937,14 @@ fn heard(event: iced::Event, status: event::Status, id: window::Id) -> Option<Ev
             key,
             modified_key,
             modifiers,
+            repeat,
             ..
         }) if status == event::Status::Ignored
             || key == keyboard::Key::Named(keyboard::key::Named::Escape) =>
         {
             let mods = Mods::from_iced(modifiers);
             KeySpec::pressed(&key, &modified_key, mods)
+                .filter(|&key| !repeat || !keymap::marks_photos(key, mods))
                 .map(|key| Event::App(Message::Key(key, mods)))
         }
         iced::Event::Keyboard(keyboard::Event::KeyReleased { key, .. }) => KeySpec::from_iced(&key)
@@ -1062,6 +1064,42 @@ mod tests {
         assert_eq!(
             keymap::lookup(key, mods, keymap::Scope::Grid),
             Some(keymap::Action::Help)
+        );
+    }
+
+    #[test]
+    fn holding_a_marking_key_cannot_mark_the_next_picture_but_arrows_repeat() {
+        use keyboard::key::{Code, Named, Physical};
+        use keyboard::{Key, Modifiers};
+        let repeat = |key: Key, code, modifiers| {
+            let press = keyboard::Event::KeyPressed {
+                modified_key: key.clone(),
+                key,
+                physical_key: Physical::Code(code),
+                location: keyboard::Location::Standard,
+                modifiers,
+                text: None,
+                repeat: true,
+            };
+            heard(
+                iced::Event::Keyboard(press),
+                event::Status::Ignored,
+                window::Id::unique(),
+            )
+        };
+        for (text, code) in [("x", Code::KeyX), ("p", Code::KeyP), ("u", Code::KeyU)] {
+            for mods in [Modifiers::empty(), Modifiers::SHIFT] {
+                assert!(repeat(Key::Character(text.into()), code, mods).is_none());
+            }
+        }
+        assert!(repeat(Key::Character("4".into()), Code::Digit4, Modifiers::empty()).is_none());
+        assert!(
+            repeat(
+                Key::Named(Named::ArrowRight),
+                Code::ArrowRight,
+                Modifiers::empty()
+            )
+            .is_some()
         );
     }
 

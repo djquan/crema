@@ -8,6 +8,7 @@ In the grid, rating and flag changes apply to the selection. In Compare they app
 | --- | --- | --- |
 | Browse | `0` to `5` | Rate, or clear the rating with `0` |
 | Browse | `P`, `X`, `U` | Flag, reject, unflag |
+| Grid, Viewer | `Shift+P`, `Shift+X`, `Shift+U` | Pick, reject, or unflag one selected photo and advance once |
 | Browse | Left, Right | Previous or next photo |
 | Browse | `Home`, `End` | First or last photo |
 | Browse | `F` | Cycle through flagged, unrated, rejected, unflagged, and all photos |
