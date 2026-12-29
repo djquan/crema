@@ -551,6 +551,29 @@ fn many_folders_are_looked_at_a_few_at_a_time_and_all_in_the_end() {
 }
 
 #[test]
+fn later_keeps_every_conflict_pending_when_the_recovery_list_overflows_a_small_window() {
+    let names: Vec<_> = (0..30).map(|i| format!("frame-{i}.jpg")).collect();
+    let mut h = Harness::generated(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    h.key("cmd+a");
+    h.key("4");
+    for name in &names {
+        elsewhere(&h, name, stars(2));
+    }
+    let mut h = h.crash();
+    assert_eq!(h.app.recovering().rows().len(), names.len());
+    h.send(Message::WindowResized(Size::new(640.0, 400.0)));
+    let mut screen = Screen::new(h.app);
+    let sent = screen.click("Later");
+    assert!(
+        matches!(sent[..], [Message::Action(Action::Cancel)]),
+        "{sent:?}"
+    );
+    let app = screen.into_app();
+    assert!(app.dialog.is_none());
+    assert_eq!(app.recovering().rows().len(), names.len());
+}
+
+#[test]
 fn the_dialog_says_what_changed_and_its_buttons_work() {
     fn asked() -> Harness {
         let h = rated(&["a.jpg", "b.jpg"], "4");

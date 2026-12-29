@@ -186,6 +186,32 @@ fn quitting_with_nothing_unsaved_exits_at_once() {
 }
 
 #[test]
+fn dont_quit_stays_reachable_above_a_long_list_of_failed_saves() {
+    let names: Vec<_> = (0..12)
+        .map(|i| format!("view-{i}-{}.jpg", "overlook".repeat(18)))
+        .collect();
+    let mut h = Harness::generated(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    h.send(Message::WindowResized(Size::new(640.0, 400.0)));
+    for name in &names {
+        block(&h, name);
+    }
+    h.key("cmd+a");
+    h.key("2");
+    h.send(Message::Closing);
+    h.flush_writes();
+    assert_eq!(h.app.quit(), Some(Quit::Asking));
+    let mut screen = screen::Screen::new(h.app);
+    let sent = screen.click("Don't Quit");
+    assert!(
+        matches!(sent[..], [Message::Action(Action::Cancel)]),
+        "{sent:?}"
+    );
+    let app = screen.into_app();
+    assert_eq!(app.quit(), None);
+    assert_eq!(app.saves().iter().count(), names.len());
+}
+
+#[test]
 fn quitting_with_a_failed_write_asks_instead_of_exiting() {
     let mut h = Harness::fixtures();
     block(&h, A);
@@ -1111,6 +1137,26 @@ fn a_panicked_trash_cancels_quit_and_releases_the_library() {
     rate(&mut h, &[A], "4");
     h.flush_writes();
     assert_eq!(rating_on_disk(&h, A), 4);
+}
+
+#[test]
+fn a_long_settings_error_leaves_the_choice_to_stay_open_in_view() {
+    let mut h = trash_harness();
+    h.send(Message::WindowResized(Size::new(640.0, 400.0)));
+    h.send(Message::Closing);
+    h.send(Message::ExitFailed(format!(
+        "{}/config.toml is read-only",
+        "/photos".repeat(160)
+    )));
+    assert_eq!(h.app.quit(), Some(Quit::AskingSettings));
+    let mut screen = screen::Screen::new(h.app);
+    let sent = screen.click("Don't Quit");
+    assert!(
+        matches!(sent[..], [Message::Action(Action::Cancel)]),
+        "{sent:?}"
+    );
+    let app = screen.into_app();
+    assert_eq!((app.quit(), app.dialog), (None, None));
 }
 
 #[test]

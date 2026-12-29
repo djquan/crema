@@ -1,6 +1,7 @@
 //! The card for changes an earlier session could not save.
 
-use iced::widget::{Column, Row, Space, button, column, container, row, scrollable, text};
+use iced::widget::text::Wrapping;
+use iced::widget::{Column, Row, Space, button, column, row, text};
 use iced::{Alignment, Element, Fill};
 
 use super::plain_button;
@@ -16,11 +17,9 @@ impl App {
     pub(super) fn recovered_card(&self) -> Element<'_, Message> {
         let lines = self.recovering().rows();
         let usable = lines.iter().filter(|line| line.usable).count();
-        let mut card = Column::new()
-            .spacing(12)
-            .push(text("Recovered changes").size(15));
+        let mut details = Column::new().spacing(12);
         if !lines.is_empty() {
-            card = card.push(quiet(if usable > 0 {
+            details = details.push(quiet(if usable > 0 {
                 "Crema did not get to save these, and the photos were changed since. Use puts \
                  the recovered change in place of what the photo has now. Discard keeps the \
                  photo as it is."
@@ -29,7 +28,7 @@ impl App {
             }));
         }
         if let Some(path) = self.recovering().unread() {
-            card = card.push(quiet(format!(
+            details = details.push(quiet(format!(
                 "Part of what was not saved last time cannot be read. It is kept in {}",
                 path.display()
             )));
@@ -47,20 +46,23 @@ impl App {
         }
         buttons.push(plain_button("Later", Message::Action(Action::Cancel)));
         if !listed.is_empty() {
-            card = card
-                .push(scrollable(Column::with_children(listed).spacing(10)).height(iced::Shrink));
+            details = details.push(Column::with_children(listed).spacing(10));
         }
-        container(card.push(Row::with_children(buttons).spacing(8)))
-            .padding(20)
-            .width(560)
-            .max_height(520)
-            .style(style::dialog)
-            .into()
+        self.save_notice(
+            560.0,
+            "Recovered changes".to_owned(),
+            details,
+            Row::with_children(buttons),
+        )
     }
 }
 
 fn quiet<'a>(words: impl text::IntoFragment<'a>) -> Element<'a, Message> {
-    text(words).size(12).color(style::MUTED).into()
+    text(words)
+        .size(12)
+        .wrapping(Wrapping::WordOrGlyph)
+        .color(style::MUTED)
+        .into()
 }
 
 fn line<'a>(line: Line) -> Element<'a, Message> {
@@ -79,17 +81,22 @@ fn line<'a>(line: Line) -> Element<'a, Message> {
         .style(style::danger);
     row![
         column![
-            text(format!("{}: {}", name.to_string_lossy(), line.what)).size(12),
-            text(line.why).size(11).color(style::MUTED),
+            text(format!("{}: {}", name.to_string_lossy(), line.what))
+                .size(12)
+                .wrapping(Wrapping::WordOrGlyph),
+            text(line.why)
+                .size(11)
+                .wrapping(Wrapping::WordOrGlyph)
+                .color(style::MUTED),
             text(folder.display().to_string())
                 .size(11)
+                .wrapping(Wrapping::WordOrGlyph)
                 .color(style::MUTED),
         ]
         .width(Fill),
         buttons.push(discard),
     ]
     .spacing(10)
-    .padding(iced::Padding::ZERO.right(12))
     .align_y(Alignment::Center)
     .into()
 }

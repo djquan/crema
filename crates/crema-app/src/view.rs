@@ -1165,29 +1165,47 @@ impl App {
             .into()
     }
 
+    /// Only the details scroll. The title and choices stay in view even for a long error.
+    fn save_notice<'a>(
+        &self,
+        width: f32,
+        title: String,
+        details: Column<'a, Message>,
+        choices: Row<'a, Message>,
+    ) -> Element<'a, Message> {
+        let height = (self.window.height - 32.0).clamp(160.0, 520.0);
+        // Leave room for the title, buttons, gaps and card padding.
+        let details = container(scrollable(details).height(iced::Shrink).spacing(4))
+            .max_height(height - 112.0);
+        container(column![text(title).size(15), details, choices.spacing(8)].spacing(12))
+            .padding(20)
+            .width(width)
+            .style(style::dialog)
+            .into()
+    }
+
     fn settings_unsaved_card(&self) -> Element<'_, Message> {
         let reason = self.settings_error.clone().unwrap_or_default();
-        container(
+        self.save_notice(
+            460.0,
+            "Albums and settings could not be saved".to_owned(),
             column![
-                text("Albums and settings could not be saved").size(15),
                 text("Quitting now loses what changed in them since they last saved.")
                     .size(12)
                     .color(style::MUTED),
-                text(reason).size(11).color(style::MUTED),
-                row![
-                    Space::new().width(Fill),
-                    quit_anyway_button(),
-                    plain_button("Don't Quit", Message::Action(Action::Cancel)),
-                    plain_button("Retry", Message::Action(Action::Confirm)),
-                ]
-                .spacing(8),
+                text(reason)
+                    .size(11)
+                    .wrapping(Wrapping::WordOrGlyph)
+                    .color(style::MUTED),
             ]
             .spacing(12),
+            row![
+                Space::new().width(Fill),
+                quit_anyway_button(),
+                plain_button("Don't Quit", Message::Action(Action::Cancel)),
+                plain_button("Retry", Message::Action(Action::Confirm)),
+            ],
         )
-        .padding(20)
-        .width(460)
-        .style(style::dialog)
-        .into()
     }
 
     /// The changes that could not be saved, each file with its reason.
@@ -1218,8 +1236,11 @@ impl App {
             .take(LISTED)
             .map(|(name, reason)| {
                 column![
-                    text(name.clone()).size(12),
-                    text(reason.clone()).size(11).color(style::MUTED),
+                    text(name.clone()).size(12).wrapping(Wrapping::WordOrGlyph),
+                    text(reason.clone())
+                        .size(11)
+                        .wrapping(Wrapping::WordOrGlyph)
+                        .color(style::MUTED),
                 ]
                 .into()
             })
@@ -1255,20 +1276,19 @@ impl App {
         let close = if quitting { "Don't Quit" } else { "Close" };
         buttons.push(plain_button(close, Message::Action(Action::Cancel)));
         buttons.push(plain_button("Retry", Message::Retry));
-        container(
+        self.save_notice(
+            440.0,
+            headline,
             column![
-                text(headline).size(15),
-                text(explain).size(12).color(style::MUTED),
-                scrollable(Column::with_children(rows).spacing(6)).height(iced::Shrink),
-                Row::with_children(buttons).spacing(8),
+                text(explain)
+                    .size(12)
+                    .wrapping(Wrapping::WordOrGlyph)
+                    .color(style::MUTED),
+                Column::with_children(rows).spacing(6),
             ]
             .spacing(12),
+            Row::with_children(buttons),
         )
-        .padding(20)
-        .width(440)
-        .max_height(520)
-        .style(style::dialog)
-        .into()
     }
 }
 
