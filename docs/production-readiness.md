@@ -57,8 +57,10 @@ The settings writer holds the configuration lease until the last save finishes. 
 
 Crema publishes complete exports using hard links when available. On filesystems
 without hard links, including exFAT, it streams the output to a new file opened
-with exclusive creation. A crash can leave a partial new export there, but publication never
-replaces an existing photo. Refusing an occupied CLI path preserves the exact
+with exclusive creation. Crema checks the copy against the encoded bytes and
+verifies that the destination still names the file it wrote. A failed copy or
+crash can leave a partial file. Crema never replaces an existing photo.
+Refusing an occupied CLI path preserves the exact
 requested filename instead of silently choosing a suffix.
 
 ## Limits before broad adoption
