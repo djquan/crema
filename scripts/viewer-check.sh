@@ -11,11 +11,12 @@ set -euo pipefail
 unset CDPATH
 root=$(cd "$(dirname "$0")/.." && pwd)
 
+source "$root/scripts/check-workdir.sh"
+check_workspace viewer "${1:-}"
 cargo build --quiet --release -p crema-app --manifest-path "$root/Cargo.toml"
 app="$root/target/release/crema-app"
 
-source "$root/scripts/check-workdir.sh"
-check_workspace viewer "${1:-}"
+cd -- "$work"
 
 # App Nap throttles a long unattended run. Leave any existing preference alone.
 if [[ $(uname -s) == Darwin ]] && ! defaults read crema-app NSAppSleepDisabled >/dev/null 2>&1; then

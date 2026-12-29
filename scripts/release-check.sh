@@ -9,6 +9,9 @@ unset CDPATH
 fail() { echo "release-check: FAIL: $*" >&2; exit 1; }
 [ "$#" -eq 1 ] || fail 'usage: scripts/release-check.sh ARCHIVE.tar.gz'
 archive=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+root=$(cd "$(dirname "$0")/.." && pwd)
+source "$root/scripts/check-workdir.sh"
+check_artifact_paths
 work=$(mktemp -d "${TMPDIR:-/tmp}/crema-release-check.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 

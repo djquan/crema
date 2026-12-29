@@ -12,10 +12,35 @@ if (( $# > 1 )) || [[ $# == 1 && $1 != --workspace ]]; then
 fi
 unset CDPATH
 root=$(cd "$(dirname "$0")/.." && pwd)
+source "$root/scripts/check-workdir.sh"
+check_artifact_paths
 work=$(mktemp -d "${TMPDIR:-/tmp}/crema-ci-smoke.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 fail() { echo "ci-smoke: FAIL: $*" >&2; exit 1; }
 sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
+
+# Even a check that fails to find its first photo must leave the folder untouched.
+mkdir "$work/empty photos"
+ln -s "$work/empty photos" "$work/alias"
+for check in organization-check.sh window-check.py auto-check.py; do
+    case $check in
+        *.py) runner=(python3 -I) ;;
+        *.sh) runner=(bash) ;;
+    esac
+    if CREMA_TEST_PHOTOS="$work/empty photos" TMPDIR="$work/alias" \
+        "${runner[@]}" "$root/scripts/$check" >"$work/path-check" 2>&1; then
+        fail "$check accepted a temporary directory inside the photo folder"
+    fi
+    grep -qF "outside fixtures and test photos: $work/empty photos" "$work/path-check" ||
+        fail "$check did not refuse the photo folder by name"
+    [ -z "$(ls -A "$work/empty photos")" ] || fail "$check wrote to the photo folder"
+done
+if CREMA_TEST_PHOTOS="$work/empty photos" check_artifact_paths "$work/alias/new/../../out" \
+    >"$work/path-check" 2>&1; then
+    fail "a screenshot path could create intermediate folders inside the photo folder"
+fi
+grep -qF "outside fixtures and test photos: $work/empty photos/new" "$work/path-check" ||
+    fail "the intermediate folder was not refused by name"
 
 cargo build --quiet --release --locked -p crema-cli --manifest-path "$root/Cargo.toml"
 crema="$root/target/release/crema"

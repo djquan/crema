@@ -11,6 +11,8 @@ fail() { echo "stage-photos: FAIL: $*" >&2; exit 1; }
 sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
 crema="$root/target/release/crema"
 
+source "$root/scripts/check-workdir.sh"
+check_artifact_paths "$work" "$samples"
 [ ! -L "$samples" ] || fail "the sample cache is a symlink"
 mkdir -p "$samples"
 mkdir "$work/photos"

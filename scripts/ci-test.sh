@@ -12,6 +12,10 @@ if [[ -n ${CREMA_TEST_PHOTOS:-} ]]; then
     MIN_PASSED=2400
 fi
 
+unset CDPATH
+root=$(cd "$(dirname "$0")/.." && pwd) || exit 1
+source "$root/scripts/check-workdir.sh"
+check_artifact_paths || exit 1
 log=$(mktemp "${TMPDIR:-/tmp}/crema-ci-test.XXXXXX") || exit 1
 trap 'rm -f "$log"' EXIT
 

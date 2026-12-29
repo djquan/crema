@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
+unset CDPATH
+root=$(cd "$(dirname "$0")/.." && pwd)
+source "$root/scripts/check-workdir.sh"
+check_artifact_paths
 python3 -I - "$0" "$@" <<'PY'
 import hashlib
 import os
@@ -11,10 +15,10 @@ import tempfile
 import tomllib
 
 repo = Path(sys.argv.pop(1)).resolve().parent.parent
-raw = Path(os.environ.get("CREMA_TEST_PHOTOS", repo / "fixtures/raw"))
+raw = Path(os.environ.get("CREMA_TEST_PHOTOS") or repo / "fixtures/raw")
 binary = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else repo / "target/debug/crema-app"
 assert binary.is_file(), "Build crema-app before running this check"
-work = Path(tempfile.mkdtemp(prefix="crema-organization-check-")).resolve()
+work = Path(tempfile.mkdtemp(dir=os.environ["TMPDIR"], prefix="crema-organization-check-")).resolve()
 photos = work / "photos"
 for name in ["a/one.jpg", "b/two.jpg"]:
     path = photos / name

@@ -4,6 +4,7 @@
 import hashlib
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
@@ -11,7 +12,8 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parent.parent
-RAW = Path(os.environ.get("CREMA_TEST_PHOTOS") or ROOT / "fixtures/raw").resolve()
+PATHS = runpy.run_path(str(ROOT / "scripts/check-workdir.py"))
+RAW = PATHS["RAW"]
 
 
 def run(args, log, env=None, timeout=300, cwd=ROOT):
@@ -116,13 +118,11 @@ def check_case(name, work):
 
 
 def main():
-    work = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else None
-    if work is not None:
-        if work.is_relative_to((ROOT / "fixtures").resolve()) or work.is_relative_to(RAW):
-            raise ValueError("the artifact directory must be outside fixtures and test photos")
+    if len(sys.argv) > 1:
+        work = PATHS["checked"](sys.argv[1])
         work.mkdir(mode=0o700)
     else:
-        work = Path(tempfile.mkdtemp(prefix="crema-auto-check-")).resolve()
+        work = Path(tempfile.mkdtemp(dir=PATHS["TEMP"], prefix="crema-auto-check-")).resolve()
     print(f"Auto check artifacts in {work}", flush=True)
     run(
         ["cargo", "build", "--release", "-p", "crema-app", "-p", "crema-cli"],

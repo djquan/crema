@@ -4,6 +4,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -11,7 +12,8 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parent.parent
-RAW = Path(os.environ.get("CREMA_TEST_PHOTOS", ROOT / "fixtures/raw"))
+PATHS = runpy.run_path(str(ROOT / "scripts/check-workdir.py"))
+RAW = PATHS["RAW"]
 CLI = ROOT / "target/release/crema"
 
 
@@ -142,6 +144,6 @@ if __name__ == "__main__":
     if not __debug__:
         sys.exit("Run without Python optimization so the checks are active")
     binary = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / "target/debug/crema-app"
-    with tempfile.TemporaryDirectory(prefix="crema-window-check-") as directory:
+    with tempfile.TemporaryDirectory(dir=PATHS["TEMP"], prefix="crema-window-check-") as directory:
         check(binary, Path(directory))
     print("Window check passed")

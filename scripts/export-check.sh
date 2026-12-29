@@ -13,12 +13,13 @@ set -euo pipefail
 unset CDPATH
 root=$(cd "$(dirname "$0")/.." && pwd)
 command -v exiftool >/dev/null || { echo "export-check: needs exiftool" >&2; exit 2; }
+source "$root/scripts/check-workdir.sh"
+check_workspace export "${1:-}"
 cargo build --quiet --release -p crema-app -p crema-cli --manifest-path "$root/Cargo.toml"
 app="$root/target/release/crema-app"
 cli="$root/target/release/crema"
 
-source "$root/scripts/check-workdir.sh"
-check_workspace export "${1:-}"
+cd -- "$work"
 out="$work/out"
 cp "$raw/DSC00294.ARW" "$raw/DSC00294.xmp" "$photos/"
 original=$(shasum -a 256 "$photos/DSC00294.ARW")

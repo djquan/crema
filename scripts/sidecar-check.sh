@@ -12,11 +12,12 @@ set -euo pipefail
 unset CDPATH
 root=$(cd "$(dirname "$0")/.." && pwd)
 command -v exiftool >/dev/null || { echo "sidecar-check: needs exiftool" >&2; exit 2; }
+source "$root/scripts/check-workdir.sh"
+check_workspace sidecar "${1:-}"
 cargo build --quiet --release -p crema-app --manifest-path "$root/Cargo.toml"
 app="$root/target/release/crema-app"
 
-source "$root/scripts/check-workdir.sh"
-check_workspace sidecar "${1:-}"
+cd -- "$work"
 mkdir "$work/before"
 cp "$raw"/{DSC00294.ARW,DSC00294.xmp,IMG_3324.HEIC,IMG_4002.JPG,IMG_4095.DNG,IMG_4103.DNG} \
     "$raw"/{P8020007.ORF,P8050110.ORF,P8050110.JPG,P8050110.xmp} "$photos/"
