@@ -124,7 +124,7 @@ The release CLI renders, rates, flags and scans public photos, makes thumbnails 
 
 In [the test helpers](../tests/photos.rs), `sample` accepts a staged file and `camera` always requires the original capture. Without a staging folder both read the private fixtures. A missing staged input fails the run. With staged photos, only three comparisons can skip for missing originals. They check iPhone DNG rendering against Apple previews, upright HEIC colors against Apple reference pixels, and the pixels of an upside-down HEIC. Any new reliance on a private capture fails the staged run. Other failures, interrupted runs and incomplete logs also fail the check. The minimum pass count is 2,400 with staged photos and 1,800 for the standalone checker.
 
-The Linux job starts the debug app on a virtual display with the software renderer. It runs the organization and window checks on copies of the staged photos. To repeat that job locally, install Xvfb and xauth and use Python 3.11 or newer.
+The Linux job starts the debug app on a virtual display with the software renderer. It runs the organization and window checks on copies of the staged photos. To repeat that job locally, use Python 3.11 or newer and install the virtual display and X11 keyboard runtime. On Ubuntu, run `sudo apt-get install xvfb xauth libxkbcommon-x11-0`.
 
 ```bash
 CREMA_TEST_DESKTOP=1 scripts/ci-smoke.sh --workspace
