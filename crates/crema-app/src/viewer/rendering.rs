@@ -69,6 +69,17 @@ pub struct RenderJob {
 }
 
 impl RenderJob {
+    fn level<'a>(&self, source: &'a Pyramid) -> &'a LinearImage {
+        let last = source.levels().len() - 1;
+        if self.quality == Quality::Draft
+            && self.plan.level == last
+            && let Some(proxy) = source.draft_proxy(&self.edits, self.plan.frame)
+        {
+            return proxy;
+        }
+        &source.levels()[self.plan.level.min(last)]
+    }
+
     /// Renders on the calling thread; the shell calls this on a worker.
     pub fn run(&self) -> Frame {
         let started = std::time::Instant::now();
@@ -80,13 +91,10 @@ impl RenderJob {
                 rect: detail.rect,
                 size: self.source.size(),
             },
-            None => {
-                let level = self.plan.level.min(self.source.levels().len() - 1);
-                Part {
-                    cleaned: self.cleaned.as_ref().map(|c| &c.levels()[level]),
-                    ..Part::whole(&self.source.levels()[level])
-                }
-            }
+            None => Part {
+                cleaned: self.cleaned.as_ref().map(|c| self.level(c)),
+                ..Part::whole(self.level(&self.source))
+            },
         };
         let mut out = render_part(part, &self.edits, frame, window, self.clipping);
         if let Some(index) = self.show_mask {
@@ -363,6 +371,22 @@ mod tests {
             clipping: false,
             show_mask: None,
         }
+    }
+
+    #[test]
+    fn releasing_a_drag_goes_back_to_the_regular_level_even_for_a_small_window() {
+        let mut job = job();
+        let image = LinearImage::new(1024, 768, vec![[0.3; 3]; 1024 * 768]).unwrap();
+        let source = Pyramid::build(image);
+        job.plan.level = source.levels().len() - 1;
+        job.plan.frame = (60, 45);
+        job.quality = Quality::Draft;
+        assert_eq!(job.level(&source).width, 64);
+        job.quality = Quality::Full;
+        assert_eq!(job.level(&source).width, 128);
+        job.quality = Quality::Draft;
+        job.plan.frame = (90, 67);
+        assert_eq!(job.level(&source).width, 128);
     }
 
     #[test]

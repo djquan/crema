@@ -112,6 +112,8 @@ Each kind of work has its own policy, because each has a different idea of what 
 
 [`viewer/viewport.rs`](../crates/crema-app/src/viewer/viewport.rs) calculates the visible region and selects the pyramid level for a frame. [`viewer/rendering.rs`](../crates/crema-app/src/viewer/rendering.rs) tracks each request until its frame reaches the screen or it fails. A late failure cannot replace a newer notice. A current failure leaves the previous frame visible and gives the script the filename and reason. A new request clears that failure. A detail that returns after zooming out causes no redraw.
 
+During a drag, a large photo can still have far more pixels than the preview needs at the smallest regular level. The render worker caches a [smaller copy](../crates/crema-pipeline/src/pyramid.rs) on first use. It uses that copy only when the cropped and rotated image covers the entire draft at its requested resolution. Full renders, exports, white balance samples and spot selection use the same sources as before the drag.
+
 [Crop sessions](../crates/crema-app/src/app/cropping.rs) keep temporary geometry outside edit history. A drag uses the coordinate mapping captured at press time. Moving the crop rectangle updates its overlay. Straightening requests draft renders while moving and a full render on release. Finishing a changed crop records one undo step. Canceling discards the session.
 
 Pictures over 64 MP are held at one third size and read at full size by region when you zoom, which keeps a panorama from holding gigabytes of floats.

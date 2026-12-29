@@ -115,6 +115,9 @@ pub fn resize_part(
             },
         );
     }
+    if width.checked_mul(2) == Some(source.0) && height.checked_mul(2) == Some(source.1) {
+        return halve(part, rect, window);
+    }
     let xs = &Footprints::new(sw, width as usize, window.x as usize, ww);
     let ys = &Footprints::new(sh, height as usize, window.y as usize, wh);
     let (px, py, pw) = (rect.x as usize, rect.y as usize, part.width as usize);
@@ -153,6 +156,30 @@ pub fn resize_part(
         .expect("sized to match")
 }
 
+/// An exact half scale has disjoint 2 by 2 footprints. Keep the separable
+/// filter's order of operations, including scaling before addition.
+fn halve(part: &LinearImage, rect: Window, window: Window) -> LinearImage {
+    let stride = part.width as usize;
+    let width = window.width as usize;
+    let first = (2 * window.y - rect.y) as usize * stride + (2 * window.x - rect.x) as usize;
+    let mut pixels = vec![[0.0; 3]; width * window.height as usize];
+    pixels
+        .par_chunks_mut(width)
+        .enumerate()
+        .for_each(|(y, row)| {
+            let start = first + 2 * y * stride;
+            let pairs = |i| part.pixels[i..i + 2 * width].as_chunks::<2>().0;
+            let average = |a: f32, b: f32| (0.0 + a * 0.5) + b * 0.5;
+            for ((pixel, [a, b]), [c, d]) in
+                row.iter_mut().zip(pairs(start)).zip(pairs(start + stride))
+            {
+                *pixel = std::array::from_fn(|i| average(average(a[i], b[i]), average(c[i], d[i])));
+            }
+        });
+    part.with_pixels(window.width, window.height, pixels)
+        .expect("sized to match")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,6 +210,35 @@ mod tests {
         let src = LinearImage::new(4, 2, (0..8).map(|i| [i as f32, 1.0, 0.0]).collect()).unwrap();
         let out = resize(&src, 2, 1);
         assert_eq!(out.pixels, vec![[2.5, 1.0, 0.0], [4.5, 1.0, 0.0]]);
+    }
+
+    #[test]
+    fn a_half_size_window_reads_only_its_pairs_even_in_a_padded_region() {
+        let source = (102, 78);
+        let window = Window {
+            x: 3,
+            y: 2,
+            width: 48,
+            height: 37,
+        };
+        let rect = Window {
+            x: 5,
+            y: 1,
+            width: 97,
+            height: 77,
+        };
+        let pixels = (0..rect.width * rect.height)
+            .map(|i| [i as f32, f32::MAX, -0.0])
+            .collect();
+        let part = LinearImage::new(rect.width, rect.height, pixels).unwrap();
+        let out = resize_part(&part, rect, source, 51, 39, window);
+        for (i, pixel) in out.pixels.iter().enumerate() {
+            let first = (3 + 2 * (i / 48)) * 97 + 1 + 2 * (i % 48);
+            assert_eq!(
+                pixel.map(f32::to_bits),
+                [(first + 49) as f32, f32::MAX, 0.0].map(f32::to_bits)
+            );
+        }
     }
 
     #[test]

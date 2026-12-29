@@ -1,6 +1,9 @@
-use crema_core::LinearImage;
+use std::sync::OnceLock;
+
+use crema_core::{EditParams, LinearImage};
 
 use crate::resample::resize;
+use crate::{OutputSpec, frame_size, on_viewer};
 
 /// The decoded image plus proxies at 1/2, 1/4, and 1/8 scale, largest first. The decoded
 /// image may itself be a shrunk copy of a picture too big to hold whole; `size` is the
@@ -8,6 +11,7 @@ use crate::resample::resize;
 #[derive(Clone, Debug)]
 pub struct Pyramid {
     levels: Vec<LinearImage>,
+    draft: OnceLock<LinearImage>,
     size: (u32, u32),
 }
 
@@ -28,7 +32,11 @@ impl Pyramid {
             let next = resize(prev, half(prev.width), half(prev.height));
             levels.push(next);
         }
-        Pyramid { levels, size }
+        Pyramid {
+            levels,
+            draft: OnceLock::new(),
+            size,
+        }
     }
 
     /// The largest level held.
@@ -49,6 +57,19 @@ impl Pyramid {
     /// Level `i` is downscaled by `2^i`.
     pub fn levels(&self) -> &[LinearImage] {
         &self.levels
+    }
+
+    /// A smaller source for a moving preview when even the last regular level
+    /// has twice the pixels needed along both axes. Keep it out of full renders,
+    /// white balance sampling and spot selection.
+    pub fn draft_proxy(&self, edits: &EditParams, frame: (u32, u32)) -> Option<&LinearImage> {
+        let last = self.levels.last()?;
+        let (w, h) = (last.width.div_ceil(2), last.height.div_ceil(2));
+        let (width, height) = frame_size(w, h, edits, OutputSpec::Full);
+        if width < frame.0 || height < frame.1 || (w, h) == (last.width, last.height) {
+            return None;
+        }
+        Some(self.draft.get_or_init(|| on_viewer(|| resize(last, w, h))))
     }
 
     /// The smallest level at least `width` by `height`, or the full image when none is.
@@ -80,6 +101,26 @@ mod tests {
                 .iter()
                 .all(|l| l.pixels.iter().all(|px| (px[0] - 0.5).abs() < 1e-6))
         );
+    }
+
+    #[test]
+    fn a_draft_is_built_once_only_if_the_turned_picture_covers_the_frame() {
+        let p = Pyramid::build(flat(1601, 800, 0.5));
+        let mut edits = EditParams::default();
+        edits.geometry.enabled = true;
+        edits.geometry.params.rotation = crema_core::Rotation::Deg90;
+        assert!(p.draft_proxy(&edits, (51, 100)).is_none());
+        assert!(p.draft_proxy(&edits, (50, 102)).is_none());
+        assert!(p.draft.get().is_none());
+        let draft = p.draft_proxy(&edits, (50, 101)).unwrap();
+        assert_eq!((draft.width, draft.height), (101, 50));
+        assert!(std::ptr::eq(
+            draft,
+            p.draft_proxy(&edits, (40, 65)).unwrap()
+        ));
+        assert_eq!(p.covering(50, 40).width, 201);
+        edits.geometry.params.straighten_deg = 20.0;
+        assert!(p.draft_proxy(&edits, (50, 101)).is_none());
     }
 
     #[test]
