@@ -296,7 +296,7 @@ pub struct Journal {
     /// The size at which the file is next looked at for waste.
     roomy: u64,
     /// Held while the journal is open: two instances would each cut off what the other noted.
-    _lock: File,
+    _lock: private_dir::Lease,
 }
 
 /// An opened journal, and what the last session left in it.
@@ -311,9 +311,8 @@ impl Journal {
     /// Opens the journal in `dir`, starting one if there is none.
     pub fn open(dir: &Path) -> io::Result<OpenedJournal> {
         private_dir::create(dir)?;
-        let lock = crema_io::open_private(&dir.join("recovery.lock"))?;
-        match lock.try_lock() {
-            Ok(()) => {}
+        let lock = match private_dir::Lease::acquire(&dir.join("recovery.lock")) {
+            Ok(lock) => lock,
             Err(TryLockError::WouldBlock) => {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
@@ -321,7 +320,7 @@ impl Journal {
                 ));
             }
             Err(TryLockError::Error(e)) => return Err(e),
-        }
+        };
         let path = dir.join("recovery.log");
         let (live, places, log) = read(&path)?;
         let mut journal = Journal {
@@ -814,6 +813,28 @@ mod tests {
         let mut kept = Kept::new(n as u64, format!("/p/{n}.jpg").into());
         kept.add(&SidecarChange::default(), change);
         Note::Keep(Box::new(kept))
+    }
+
+    #[test]
+    fn reopening_the_journal_does_not_wait_for_a_copy_of_the_old_lock_handle() {
+        let folder = Folder::new("journal-duplicate");
+        let mut first = Journal::open(&folder.0).unwrap().journal;
+        first.note(vec![tagged(1)]).unwrap();
+        let copy = first._lock.copy_handle().unwrap();
+        assert_eq!(
+            Journal::open(&folder.0).err().unwrap().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(first);
+        let next = Journal::open(&folder.0).unwrap();
+        assert_eq!(next.found.len(), 1);
+        drop(copy);
+        assert_eq!(
+            Journal::open(&folder.0).err().unwrap().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(next);
+        assert_eq!(Journal::open(&folder.0).unwrap().found.len(), 1);
     }
 
     #[test]

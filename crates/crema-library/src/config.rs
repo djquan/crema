@@ -83,7 +83,7 @@ pub enum ConfigError {
 #[derive(Debug)]
 pub struct ConfigLease {
     path: PathBuf,
-    lock: fs::File,
+    _lock: private_dir::Lease,
 }
 
 impl ConfigLease {
@@ -113,12 +113,8 @@ impl ConfigLease {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         private_dir::create(dir).map_err(io_error)?;
-        let lock = crema_io::open_private(&dir.join(".crema-config.lock")).map_err(io_error)?;
-        match lock.try_lock() {
-            Ok(()) => Ok(Self {
-                path: path.clone(),
-                lock,
-            }),
+        match private_dir::Lease::acquire(&dir.join(".crema-config.lock")) {
+            Ok(lock) => Ok(Self { path, _lock: lock }),
             Err(fs::TryLockError::WouldBlock) => Err(ConfigError::InUse { path }),
             Err(fs::TryLockError::Error(source)) => Err(io_error(source)),
         }
@@ -126,14 +122,6 @@ impl ConfigLease {
 
     pub fn path(&self) -> &Path {
         &self.path
-    }
-}
-
-impl Drop for ConfigLease {
-    /// Closing the file is not enough: a process being started at that moment holds a copy of
-    /// it, and the lock with it, until its own program runs.
-    fn drop(&mut self) {
-        let _ = self.lock.unlock();
     }
 }
 

@@ -3,6 +3,31 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
+/// A single writer owns this private file until the lease drops.
+#[derive(Debug)]
+pub(crate) struct Lease(fs::File);
+
+impl Lease {
+    pub fn acquire(path: &Path) -> Result<Self, fs::TryLockError> {
+        let file = crema_io::open_private(path).map_err(fs::TryLockError::Error)?;
+        file.try_lock()?;
+        Ok(Self(file))
+    }
+
+    #[cfg(test)]
+    pub fn copy_handle(&self) -> io::Result<fs::File> {
+        self.0.try_clone()
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        // A child starting concurrently can hold a copy until exec. Closing
+        // our descriptor alone would leave the next launch locked out.
+        let _ = self.0.unlock();
+    }
+}
+
 /// Creates `dir` and its missing parents for this user alone, as the XDG base directory
 /// specification asks. Thumbnails are copies of the photos and settings name their folders,
 /// so neither may be easier to read than the photos are. A folder that exists keeps its mode.
