@@ -699,31 +699,59 @@ pub enum Verdict {
 
 /// Looks at the photos of `kept`, reading each folder once.
 pub fn check_kept(kept: &[Kept]) -> Vec<(u64, Verdict)> {
-    let mut folders: HashMap<&Path, Result<Vec<Asset>, String>> = HashMap::new();
-    kept.iter()
-        .map(|kept| {
-            let folder = kept.photo.parent().unwrap_or(Path::new("/"));
-            let assets = folders.entry(folder).or_insert_with(|| {
-                assets_in(folder).map_err(|e| match e.kind() {
-                    io::ErrorKind::NotFound => "its folder is not there".to_owned(),
-                    _ => format!("its folder cannot be read: {e}"),
-                })
-            });
-            let verdict = match assets {
-                // A panic over one file must not leave the others without an answer.
-                Ok(assets) => caught(|| look(kept, assets)).flatten(),
-                Err(reason) => Err(reason.clone()),
+    let mut folders: HashMap<&Path, Vec<usize>> = HashMap::new();
+    for (index, change) in kept.iter().enumerate() {
+        let folder = change.photo.parent().unwrap_or(Path::new("/"));
+        folders.entry(folder).or_default().push(index);
+    }
+    let mut checked = Vec::with_capacity(kept.len());
+    for (folder, requests) in folders {
+        let assets = match assets_in(folder) {
+            Ok(assets) => assets,
+            Err(error) => {
+                let reason = match error.kind() {
+                    io::ErrorKind::NotFound => "its folder is not there",
+                    _ => "its folder cannot be read",
+                };
+                checked.extend(
+                    requests
+                        .into_iter()
+                        .map(|i| (i, Verdict::Waiting(reason.into()))),
+                );
+                continue;
+            }
+        };
+        // Both paths of a pair lead to one asset. Index only the names awaiting recovery.
+        let mut wanted: HashMap<&Path, Option<&Asset>> = requests
+            .iter()
+            .map(|&i| (kept[i].photo.as_path(), None))
+            .collect();
+        for asset in &assets {
+            for file in asset.files() {
+                if let Some(found) = wanted.get_mut(file.path()) {
+                    *found = Some(asset);
+                }
+            }
+        }
+        for i in requests {
+            let change = &kept[i];
+            let verdict = match wanted[change.photo.as_path()] {
+                Some(asset) => caught(|| look(change, asset))
+                    .flatten()
+                    .unwrap_or_else(Verdict::Waiting),
+                None => Verdict::Waiting("it is not in its folder".into()),
             };
-            (kept.id, verdict.unwrap_or_else(Verdict::Waiting))
-        })
+            checked.push((i, verdict));
+        }
+    }
+    checked.sort_unstable_by_key(|&(i, _)| i);
+    checked
+        .into_iter()
+        .map(|(i, verdict)| (kept[i].id, verdict))
         .collect()
 }
 
-fn look(kept: &Kept, assets: &[Asset]) -> Result<Verdict, String> {
-    let asset = assets
-        .iter()
-        .find(|asset| asset.files().any(|file| file.path() == kept.photo))
-        .ok_or("it is not in its folder")?;
+fn look(kept: &Kept, asset: &Asset) -> Result<Verdict, String> {
     let joined = asset.primary().path() != kept.photo;
     if joined && kept.change.edits.is_some() {
         return Err(

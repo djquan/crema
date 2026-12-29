@@ -128,7 +128,7 @@ Other editors may ignore the lock, so simultaneous saves to the same sidecar are
 
 `Saves` in `app/saving.rs` holds every change until its sidecar has it. The recovery journal mirrors it in the data folder, so that a crash, or a quit while a drive is away, loses nothing. The reducer never waits for the journal. Each `update` hands over what became unsaved and what was saved as one `Effect::Journal`, and a thread writes it down. The thread answers with how many of these it has written, which is how **Quit Anyway** knows when the window may close. A second thread syncs the file, because a sync can take seconds on a busy disk and notes must not wait for it. While nothing is unsaved the journal is empty.
 
-What a new session finds is not an unsaved change yet, because the photo may have moved on without it. `App` keeps these apart in `app/recovering.rs` until `check_kept` has looked at each photo:
+The photo or its sidecar may have changed while Crema was closed. `App` keeps recovered changes separate in `app/recovering.rs` until `check_kept` verifies them. It lists each folder once and matches the requested paths against both files of each pair. It returns one answer per change in the original order, even for repeated paths.
 
 ```mermaid
 flowchart LR

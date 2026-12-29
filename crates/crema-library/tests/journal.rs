@@ -1116,3 +1116,35 @@ fn undo_still_prevents_automatic_replay_when_the_new_record_no_longer_fits() {
     assert!(matches!(verdict(recovered.clone()), Verdict::Changed(_)));
     assert!(!dir.path().join("a.png.xmp").exists());
 }
+
+#[test]
+fn recovery_checks_keep_request_order_across_folders_and_repeated_paths() {
+    let first = TempDir::new("journal-order-a");
+    let second = TempDir::new("journal-order-b");
+    let a = photo(&first, "same.jpg");
+    let b = photo(&second, "same.jpg");
+    let c = photo(&first, "gone.jpg");
+    let d = photo(&first, "paired.jpg");
+    let mut changes = [&a, &b, &c, &a, &d, &b].map(|path| kept(path, rate(0), rate(5)));
+    for (index, change) in changes.iter_mut().enumerate() {
+        change.id = 20 - index as u64;
+    }
+    fs::remove_file(&c).unwrap();
+    fs::write(first.path().join("paired.arw"), b"RAW").unwrap();
+    write(&b, &rate(5));
+    let verdicts = check_kept(&changes);
+    let ids: Vec<_> = verdicts.iter().map(|(id, _)| *id).collect();
+    assert_eq!(ids, [20, 19, 18, 17, 16, 15]);
+    for i in [0, 3] {
+        assert!(
+            matches!(&verdicts[i].1,Verdict::Ready(current) if current.asset.primary().path()==a)
+        );
+    }
+    assert!(matches!(&verdicts[1].1, Verdict::Saved));
+    assert!(matches!(&verdicts[2].1, Verdict::Waiting(_)));
+    assert!(
+        matches!(&verdicts[4].1,Verdict::Changed(current) if current.asset.primary().path()==first.path().join("paired.arw"))
+    );
+    assert!(matches!(&verdicts[5].1, Verdict::Saved));
+    assert!(!first.path().join("same.jpg.xmp").exists());
+}
