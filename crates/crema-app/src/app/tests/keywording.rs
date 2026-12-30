@@ -862,3 +862,29 @@ fn a_late_keyword_reply_cannot_put_back_a_batch_that_has_been_undone() {
         assert!(on_disk(&h, name).is_empty());
     }
 }
+
+#[test]
+fn redoing_keyword_changes_restores_only_the_words_undo_took_back() {
+    let mut h = Harness::generated(&["a.jpg", "b.jpg"]);
+    h.key("cmd+a");
+    h.send(Message::Action(Action::EditKeywords));
+    submit(&mut h, "Travel");
+    submit(&mut h, "Summer");
+    h.key("Enter");
+    h.flush_writes();
+    tag_on_disk(&h.dir, "a.jpg", &["Travel", "Beach"]);
+    h.send(Message::WindowFocused);
+    h.key("cmd+z");
+    h.flush_writes();
+    assert_eq!(on_disk(&h, "a.jpg"), ["Beach"]);
+    tag_on_disk(&h.dir, "b.jpg", &["Travel", "Elsewhere"]);
+    h.send(Message::WindowFocused);
+    h.key("cmd+y");
+    h.flush_writes();
+    assert_eq!(on_disk(&h, "a.jpg"), ["Beach", "Travel"]);
+    assert_eq!(on_disk(&h, "b.jpg"), ["Elsewhere", "Summer", "Travel"]);
+    h.key("cmd+z");
+    h.flush_writes();
+    assert_eq!(on_disk(&h, "a.jpg"), ["Beach"]);
+    assert_eq!(on_disk(&h, "b.jpg"), ["Elsewhere", "Travel"]);
+}

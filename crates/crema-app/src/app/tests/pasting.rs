@@ -248,3 +248,36 @@ fn a_paste_in_the_viewer_onto_its_picture_alone_keeps_the_earlier_batch_to_undo(
     h.key("cmd+z");
     assert_eq!((exposure(&h, "b.jpg"), exposure(&h, "c.jpg")), (0.0, 0.0));
 }
+
+#[test]
+fn redoing_a_paste_keeps_later_viewer_edits_and_restores_the_others_on_disk() {
+    let mut h = exposure_copied();
+    select(&mut h, &["b.jpg", "c.jpg"]);
+    h.key("shift+cmd+v");
+    h.key("cmd+z");
+    h.flush_writes();
+    h.view("c.jpg");
+    h.send(Message::SetKnob(Knob::Exposure, -0.5));
+    h.key("Escape");
+    h.key("shift+cmd+z");
+    assert_eq!(
+        h.app.notice_words(),
+        Some("Paste redone on 1 picture; 1 edited since left alone")
+    );
+    h.flush_writes();
+    for (name, ev) in [("b.jpg", 1.0), ("c.jpg", -0.5)] {
+        let asset = h.app.library.asset(h.id(name)).unwrap();
+        assert_eq!(
+            xmp::read(asset)
+                .unwrap()
+                .edits
+                .unwrap()
+                .tone
+                .params
+                .exposure_ev,
+            ev
+        );
+    }
+    h.key("cmd+z");
+    assert_eq!((exposure(&h, "b.jpg"), exposure(&h, "c.jpg")), (0.0, -0.5));
+}

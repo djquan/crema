@@ -224,6 +224,7 @@ pub enum Action {
     Undo,
     /// Undo a batch in the grid, or a flag or rating in Bursts.
     UndoChange,
+    RedoChange,
     Redo,
     CopyEdits,
     PasteEdits,
@@ -346,6 +347,7 @@ impl Action {
             Action::Auto => "Auto adjust tone and color".into(),
             Action::Undo => "Undo".into(),
             Action::UndoChange => "Undo a paste, flag, rating or keyword edit".into(),
+            Action::RedoChange => "Redo a paste, flag, rating or keyword edit".into(),
             Action::Redo => "Redo".into(),
             Action::CopyEdits => "Copy edits".into(),
             Action::PasteEdits => "Paste edits".into(),
@@ -524,9 +526,13 @@ pub const KEYMAP: &[Binding] = {
         bind(named(Named::Enter), M::NONE, Cull, Open),
         bind(named(Named::Escape), M::NONE, Cull, Close),
         bind(ch('z'), M::COMMAND, Cull, UndoChange),
+        bind(ch('z'), M::SHIFT_COMMAND, Cull, RedoChange),
+        bind(ch('y'), M::COMMAND, Cull, RedoChange),
         bind(ch('d'), M::COMMAND, Dialog, QuitAnyway),
         bind(ch('u'), M::COMMAND, Viewer, Auto),
         bind(ch('z'), M::COMMAND, Grid, UndoChange),
+        bind(ch('z'), M::SHIFT_COMMAND, Grid, RedoChange),
+        bind(ch('y'), M::COMMAND, Grid, RedoChange),
         bind(ch('z'), M::COMMAND, Viewer, Undo),
         bind(ch('z'), M::SHIFT_COMMAND, Viewer, Redo),
         bind(ch('y'), M::COMMAND, Viewer, Redo),
@@ -1237,6 +1243,17 @@ mod tests {
         for scope in [Grid, Viewer, Compare, Crop, Dialog] {
             assert_eq!(lookup(ch('q'), M::COMMAND, scope), Some(Quit), "{scope:?}");
         }
-        assert_eq!(lookup(ch('y'), M::COMMAND, Viewer), Some(Redo));
+        for scope in [Grid, Cull] {
+            assert_eq!(lookup(ch('y'), M::COMMAND, scope), Some(RedoChange));
+            assert_eq!(lookup(ch('z'), M::SHIFT_COMMAND, scope), Some(RedoChange));
+        }
+        for scope in [Viewer, Mask, Spots] {
+            assert_eq!(lookup(ch('y'), M::COMMAND, scope), Some(Redo));
+            assert_eq!(lookup(ch('z'), M::SHIFT_COMMAND, scope), Some(Redo));
+        }
+        for scope in [Compare, Dialog, People, Crop] {
+            assert_eq!(lookup(ch('y'), M::COMMAND, scope), None);
+            assert_eq!(lookup(ch('z'), M::SHIFT_COMMAND, scope), None);
+        }
     }
 }

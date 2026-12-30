@@ -34,12 +34,15 @@ Use `Ctrl` in place of `Cmd` on Linux.
 | `P`, `X`, `U`, `0` to `5` | Pick, reject, unflag, or rate the frame in focus |
 | `Enter`, `Esc` | Open the frame, back to the grid |
 | `Cmd+Z` | Undo the last flag or rating given on this page |
+| `Shift+Cmd+Z` or `Cmd+Y` | Redo the last step you undid here |
 
 The **Pick Suggested, Reject Unmarked** button on a card does the same as `A` for that burst. Picks and rejects are ordinary flags, written to the sidecar like the grid's.
 
 `A` never overrides you. It leaves alone every frame that already has a flag or a rating, and every frame that could not be judged, and says how many it left. It changes nothing, and says why, when you rejected the suggested frame yourself, when that frame has left the library, when its photo is not on the disk, or when its sidecar cannot be written. It asks the disk first, which can take a moment on a slow card or a network share. `Cmd+Z` meanwhile takes the pick back, and a frame that joins the burst meanwhile is not rejected.
 
-Undo puts back only what the step changed, and only where it is still as the step left it: a rating you gave later in the viewer stays. After you leave the page, `Cmd+Z` in the grid takes the same steps back, in order with grid ratings, flags, and pasted edits. A batch counts as one step, even if a filter hid the photos when you marked them. Crema remembers the latest paste and up to 1,000 marking steps covering 100,000 photos in this session. It always keeps the latest marking step whole.
+Undo and Redo leave later changes alone. For example, a rating you gave later in the viewer stays. Redo restores only what Undo changed. If you cancel a pick before the disk answers, press `A` again to ask for a fresh check. Making a new change in the grid or Bursts, including requesting a pick, clears Redo.
+
+After you leave the page, use Undo and Redo in the grid to revisit the same steps, in order with grid ratings, flags, keywords, and pasted edits. A batch counts as one step, even if a filter hid the photos when you marked them. Crema remembers the latest paste and up to 1,000 marking steps covering 100,000 photos in this session. It always keeps the latest marking step whole.
 
 A photo you move to the Trash leaves its burst, and a burst with one frame left leaves the page. When the frame that led is gone, the burst suggests nothing: Crema does not move the suggestion to the next best by itself. When photos arrive later, the burst is ranked again with the frames it has, and may then suggest another.
 

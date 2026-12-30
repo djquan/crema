@@ -35,6 +35,7 @@ To review one photo at a time, select a photo in the grid or viewer and hold `Sh
 | Grid | `Cmd+F` | Search file names |
 | Grid | `Cmd+L` | Clear the filter |
 | Grid | `Cmd+Z` | Undo the latest paste, grid rating, flag, keyword edit, or Bursts change |
+| Grid, Bursts | `Shift+Cmd+Z` or `Cmd+Y` | Redo what Undo just changed. In Bursts, only steps from those bursts are available |
 | Grid | `Cmd+=`, `Cmd+-` | Larger, smaller thumbnails |
 | Grid | `Cmd+Option+A` | Add the selection to an album |
 | Grid | `O`, `Shift+O` | Cycle through name, capture date, modified date, rating, and file size. Reverse the current sort |

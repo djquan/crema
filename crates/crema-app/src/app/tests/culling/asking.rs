@@ -297,3 +297,32 @@ fn undo_then_accept_again_needs_the_second_disk_reply() {
     }
     assert_eq!(flags, [Flag::None; 2]);
 }
+
+#[test]
+fn a_late_pick_answer_keeps_redo_for_a_later_flag() {
+    let mut h = bursting(two_bursts());
+    let asked = held(&mut h, "a");
+    h.key("End");
+    h.key("x");
+    h.key("cmd+z");
+    answer(&mut h, &asked);
+    assert!(h.app.can_redo_here());
+    h.key("cmd+y");
+    assert_eq!(h.meta("e.jpg").flag, Flag::Rejected);
+    assert_eq!(h.meta("b.jpg").flag, Flag::Picked);
+    h.key("cmd+z");
+    assert_eq!(h.meta("e.jpg").flag, Flag::None);
+    assert_eq!(h.meta("b.jpg").flag, Flag::Picked);
+}
+
+#[test]
+fn redo_cannot_approve_a_pick_cancelled_before_the_disk_check() {
+    let mut h = bursting(two_bursts());
+    let asked = held(&mut h, "a");
+    h.key("cmd+z");
+    h.key("cmd+y");
+    answer(&mut h, &asked);
+    assert_eq!(flags(&h), [Flag::None; 6]);
+    assert!(h.writes.is_empty());
+    assert!(!h.app.can_redo_here());
+}

@@ -223,6 +223,7 @@ pub struct App {
     last_edited: Option<AssetId>,
     /// What Undo in the grid and on the Bursts page takes back, newest last.
     changes: Vec<undoing::Change>,
+    undone: Vec<undoing::Change>,
     histories: viewing::Histories,
     pub(crate) keyword_clipboard: Option<BTreeSet<KeywordPath>>,
     /// What the keyword Add field holds.
@@ -306,6 +307,7 @@ impl App {
             clipboard: None,
             last_edited: None,
             changes: Vec::new(),
+            undone: Vec::new(),
             histories: viewing::Histories::default(),
             keyword_clipboard: None,
             keyword_entry: String::new(),
@@ -1220,7 +1222,7 @@ impl App {
         let bursts = self.bursts_page();
         let (effects, before) = self.tag_ids(ids.into_iter().map(|id| (id, tag)));
         if grid || bursts {
-            self.keep_tags(self.changes.len(), before, bursts);
+            self.keep_tags(before, bursts);
         }
         effects
     }

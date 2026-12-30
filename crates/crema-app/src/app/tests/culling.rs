@@ -1713,3 +1713,35 @@ fn undo_on_bursts_never_changes_another_photo_in_a_grid_selection() {
     h.key("cmd+z");
     assert_eq!(flags(&h), [Flag::None; 6]);
 }
+
+#[test]
+fn redo_on_bursts_restores_a_suggestion_except_for_a_trashed_photo() {
+    let mut h = bursting(two_bursts());
+    h.key("a");
+    h.key("cmd+z");
+    trash(&mut h);
+    h.key("shift+cmd+z");
+    assert_eq!(h.app.notice_words(), Some("Flag redone on 2 pictures"));
+    assert_eq!(h.meta("b.jpg").flag, Flag::Picked);
+    assert_eq!(h.meta("c.jpg").flag, Flag::Rejected);
+    h.key("Escape");
+    h.key("cmd+z");
+    assert_eq!(h.meta("b.jpg").flag, Flag::None);
+    assert_eq!(h.meta("c.jpg").flag, Flag::None);
+}
+
+#[test]
+fn redo_on_bursts_never_replays_a_grid_batch() {
+    let mut h = Harness::generated(&NAMES);
+    h.key("cmd+a");
+    h.key("p");
+    h.key("cmd+z");
+    h.key("cmd+d");
+    h.key("g");
+    tell(&mut h, two_bursts());
+    h.key("cmd+y");
+    assert_eq!(flags(&h), [Flag::None; 6]);
+    h.key("Escape");
+    h.key("cmd+y");
+    assert_eq!(flags(&h), [Flag::Picked; 6]);
+}

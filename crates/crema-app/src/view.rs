@@ -430,11 +430,17 @@ impl App {
             return toolbar_strip(bar.push(tool("?", Action::Help, below)));
         }
         if self.bursts_page() {
-            bar = bar.push(action_button(
-                "Undo",
-                Action::UndoChange,
-                self.can_undo_here(),
-            ));
+            bar = bar
+                .push(action_button(
+                    "Undo",
+                    Action::UndoChange,
+                    self.can_undo_here(),
+                ))
+                .push(action_button(
+                    "Redo",
+                    Action::RedoChange,
+                    self.can_redo_here(),
+                ));
             return toolbar_strip(bar.push(tool("?", Action::Help, below)));
         }
         if room >= Room::Some && self.compare().is_none() {

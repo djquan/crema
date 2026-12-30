@@ -1,6 +1,6 @@
 //! Commands shared by keyboard shortcuts, menus and buttons.
 
-use super::undoing::Tag;
+use super::undoing::{Replay, Tag};
 use crema_core::Rating;
 
 use super::{
@@ -172,7 +172,8 @@ impl App {
             }
             Action::Auto => self.update_viewer(Message::Auto),
             Action::Undo => self.undo(),
-            Action::UndoChange => self.undo_change(),
+            Action::UndoChange => self.replay(Replay::Undo),
+            Action::RedoChange => self.replay(Replay::Redo),
             Action::Redo => self.redo(),
             Action::CopyEdits => {
                 self.copy_edits();

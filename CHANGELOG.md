@@ -15,7 +15,7 @@ Crema opens folders directly on Linux and macOS. It keeps edits in XMP sidecars 
 - Keep photos with unreadable sidecars out of rating, flag, and keyword results until their metadata can be verified.
 - Filter the grid and smart albums by file type, including RAW + JPEG pairs.
 - Search long keyword lists and apply several keyword filters together.
-- Undo a batch of ratings, flags, or keywords from the grid, even after a filter hides the photos.
+- Undo and redo a batch of ratings, flags, keywords, or pasted edits in the grid, even after a filter hides the photos. Use the same shortcuts for ratings and flags in Bursts.
 - Review bursts and compare two photos. Crema suggests a sharp frame and waits for you to accept it.
 - Optionally download models for local people and pet recognition.
 - Page through scan warnings without loading the full list into the window.

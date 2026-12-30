@@ -1685,3 +1685,21 @@ fn sorting_by_file_size_tracks_a_replacement_and_keeps_the_focused_photo() {
     );
     assert!(!h.path("b.jpg.xmp").exists());
 }
+
+#[test]
+fn redo_never_writes_a_rating_to_a_replacement_with_the_same_name() {
+    let mut h = Harness::generated(&["a.jpg", "b.jpg"]);
+    h.key("cmd+a");
+    h.key("4");
+    h.key("cmd+z");
+    h.flush_writes();
+    replace(&h, "a.jpg", 200);
+    elsewhere(&h, "a.jpg", 0);
+    let sidecar = h.path("a.jpg.xmp");
+    let before = fs::read(&sidecar).unwrap();
+    h.send(Message::WindowFocused);
+    h.key("cmd+y");
+    h.flush_writes();
+    assert_eq!(fs::read(&sidecar).unwrap(), before);
+    assert_eq!(on_disk(&h, "b.jpg").rating.stars(), 4);
+}

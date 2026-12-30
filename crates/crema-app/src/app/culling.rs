@@ -605,6 +605,8 @@ impl App {
             .filter(|&(&frame, _)| frame != id)
             .map(|(&frame, mark)| (frame, !matches!(mark, Mark::Left(_))))
             .collect();
+        // Start the new history branch now. The disk reply can arrive after a later undo.
+        self.undone.clear();
         self.changes
             .push(Change::Asked(Asked { ticket, id, others }));
         vec![check]
@@ -702,7 +704,7 @@ impl App {
             words += &format!("; left alone {}", left.join(", "));
         }
         self.tell(Severity::Info, words);
-        self.keep_tags(at, before, true);
+        self.keep_suggestion(at, before);
         effects
     }
 

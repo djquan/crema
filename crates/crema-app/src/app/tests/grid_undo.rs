@@ -112,3 +112,101 @@ fn a_long_session_keeps_the_latest_thousand_grid_steps_whole() {
         assert_eq!(saved(&h, name), (2, Flag::None));
     }
 }
+
+#[test]
+fn redo_restores_batches_in_order_even_before_their_writes_have_finished() {
+    let mut h = Harness::generated(&["a.jpg", "b.jpg"]);
+    h.key("Home");
+    h.key("2");
+    h.key("cmd+a");
+    h.key("4");
+    h.key("p");
+    h.key("cmd+z");
+    h.key("cmd+z");
+    assert_eq!(h.meta("a.jpg").rating.stars(), 2);
+    assert_eq!(h.meta("b.jpg").rating.stars(), 0);
+    h.key("Home");
+    h.key("shift+cmd+z");
+    assert_eq!(h.app.notice_words(), Some("Rating redone on 2 pictures"));
+    assert_eq!(h.meta("b.jpg").flag, Flag::None);
+    h.key("cmd+y");
+    h.flush_writes();
+    for name in ["a.jpg", "b.jpg"] {
+        assert_eq!(saved(&h, name), (4, Flag::Picked));
+    }
+    h.key("cmd+z");
+    h.key("cmd+z");
+    h.flush_writes();
+    assert_eq!(saved(&h, "a.jpg"), (2, Flag::None));
+    assert_eq!(saved(&h, "b.jpg"), (0, Flag::None));
+}
+
+#[test]
+fn only_an_actual_new_change_discards_the_redo_steps() {
+    let mut h = Harness::generated(&["a.jpg"]);
+    h.key("Home");
+    h.key("3");
+    h.key("cmd+z");
+    h.key("0");
+    h.key("cmd+y");
+    assert_eq!(h.meta("a.jpg").rating.stars(), 3);
+    h.key("cmd+z");
+    h.key("p");
+    h.key("cmd+y");
+    assert_eq!(h.app.notice_words(), Some("Nothing to redo"));
+    h.flush_writes();
+    assert_eq!(saved(&h, "a.jpg"), (0, Flag::Picked));
+}
+
+#[test]
+fn redo_and_the_next_undo_affect_only_the_ratings_the_previous_step_changed() {
+    let mut h = Harness::generated(&["a.jpg", "b.jpg", "c.jpg"]);
+    h.key("cmd+a");
+    h.key("4");
+    h.flush_writes();
+    let external = |h: &mut Harness, name, stars| {
+        let asset = h.app.library.asset(h.id(name)).unwrap();
+        xmp::write(
+            asset,
+            &SidecarChange {
+                rating: Rating::new(stars),
+                ..SidecarChange::default()
+            },
+        )
+        .unwrap();
+        h.rescan();
+    };
+    external(&mut h, "a.jpg", 2);
+    h.key("cmd+z");
+    h.flush_writes();
+    external(&mut h, "a.jpg", 0);
+    external(&mut h, "b.jpg", 3);
+    h.key("cmd+y");
+    assert_eq!(
+        h.app.notice_words(),
+        Some("Rating redone on 1 picture; 1 edited since left alone")
+    );
+    h.flush_writes();
+    assert_eq!(saved(&h, "a.jpg").0, 0);
+    assert_eq!(saved(&h, "b.jpg").0, 3);
+    assert_eq!(saved(&h, "c.jpg").0, 4);
+    external(&mut h, "b.jpg", 4);
+    h.key("cmd+z");
+    h.flush_writes();
+    assert_eq!(saved(&h, "b.jpg").0, 4);
+    assert_eq!(saved(&h, "c.jpg").0, 0);
+}
+
+#[test]
+fn redo_removes_a_photo_from_the_filtered_grid_and_undo_brings_it_back() {
+    let mut h = Harness::generated(&["a.jpg", "b.jpg"]);
+    h.send(Message::FilterRating(RuleRating::Unrated));
+    h.key("Home");
+    h.key("shift+5");
+    h.key("cmd+z");
+    h.key("cmd+y");
+    assert_eq!(h.names(), ["b.jpg"]);
+    assert_eq!(h.selected(), ["b.jpg"]);
+    h.key("cmd+z");
+    assert_eq!(h.names(), ["a.jpg", "b.jpg"]);
+}

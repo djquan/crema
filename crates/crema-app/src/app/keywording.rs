@@ -263,7 +263,10 @@ impl App {
         (effects, undo)
     }
 
-    pub(super) fn undo_keywords(&mut self, mut undo: KeywordUndo) -> (Vec<Effect>, usize, usize) {
+    pub(super) fn undo_keywords(
+        &mut self,
+        mut undo: KeywordUndo,
+    ) -> (Vec<Effect>, KeywordUndo, usize) {
         let mut changed = 0;
         undo.retain(|&id, back| {
             let Some(meta) = self.library.meta(id) else {
@@ -277,8 +280,8 @@ impl App {
             }
             true
         });
-        let count = undo.len();
-        (self.change_keywords(undo).0, count, changed)
+        let (effects, inverse) = self.change_keywords(undo);
+        (effects, inverse, changed)
     }
 
     /// Cmd+K: the viewer's Keywords panel, with the cursor in its Add field.
