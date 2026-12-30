@@ -387,10 +387,11 @@ impl App {
             let left = self.photo_name(compare.left.asset);
             let right = self.photo_name(compare.right.asset);
             let full = format!("{left}  |  {right}");
+            let place = title::pair(&left, &right);
             let names = row![
-                label(left.into(), Toolbar),
+                label(left.into(), place),
                 text("|").size(12).color(style::MUTED),
-                label(right.into(), Toolbar)
+                label(right.into(), place)
             ]
             .spacing(4)
             .align_y(Alignment::Center);
@@ -441,7 +442,11 @@ impl App {
             back,
             self.toolbar_title(),
         ]
-        .spacing(8)
+        .spacing(if self.compare().is_some() && room == Room::Little {
+            4
+        } else {
+            8
+        })
         .align_y(Alignment::Center);
         if self.people_page().is_some() {
             return toolbar_strip(bar.push(tool("?", Action::Help, below)));
@@ -1577,7 +1582,11 @@ fn fit(name: &str, max: usize) -> String {
         return name.to_owned();
     }
     let keep = max.saturating_sub(1);
-    let tail = keep / 2;
+    // Leave at least the first letter, then favor the last four frame digits.
+    let tail = title::numbered(name).map_or(keep / 2, |(_, number, extension)| {
+        let frame = number.len().min(4) + 1 + extension.chars().count();
+        (keep / 2).max(frame.min(keep.saturating_sub(1)))
+    });
     let head = keep - tail;
     let left = name
         .char_indices()
@@ -1635,6 +1644,8 @@ mod tests {
     fn long_names_keep_their_start_and_extension() {
         assert_eq!(fit("DSC00012.ARW", 20), "DSC00012.ARW");
         assert_eq!(fit("DSC00012.ARW", 12), "DSC00012.ARW");
+        assert_eq!(fit("DSC00012.ARW", 10), "D…0012.ARW");
+        assert_eq!(fit("旅行と夏の海-05182.jpg", 11), "旅行…5182.jpg");
         assert_eq!(
             fit("142FF6AC-9905-441F-87A0-35D16AFAF.HEIC", 21),
             "142FF6AC-9…6AFAF.HEIC"

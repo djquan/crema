@@ -13,8 +13,43 @@ use crate::style;
 pub(super) enum Place {
     #[default]
     Toolbar,
+    Sequence {
+        differing_digit: usize,
+    },
     Caption,
     Tile,
+}
+
+pub(super) fn numbered(name: &str) -> Option<(&str, &str, &str)> {
+    let (stem, ext) = name.rsplit_once('.')?;
+    let prefix = stem.trim_end_matches(|c: char| c.is_ascii_digit());
+    let number = &stem[prefix.len()..];
+    (!number.is_empty()).then_some((prefix, number, ext))
+}
+
+/// A shared camera prefix and extension can leave two identical abbreviated names.
+pub(super) fn pair(left: &str, right: &str) -> Place {
+    if let (Some((a, x, ext)), Some((b, y, other))) = (numbered(left), numbered(right))
+        && a == b
+        && ext == other
+        && x.len() == y.len()
+        && let Some(differing_digit) = x.bytes().zip(y.bytes()).position(|(l, r)| l != r)
+    {
+        Place::Sequence { differing_digit }
+    } else {
+        Place::Toolbar
+    }
+}
+
+fn frame_excerpt(number: &str, digit: usize, keep: usize) -> String {
+    if keep == 0 {
+        return String::new();
+    }
+    let start = digit.saturating_sub(keep / 2).min(number.len() - keep);
+    let end = start + keep;
+    let prefix = if start == 0 { "" } else { "…" };
+    let suffix = if end == number.len() { "" } else { "…" };
+    format!("{prefix}{}{suffix}", &number[start..end])
 }
 
 pub(super) fn label(mut words: Cow<'_, str>, place: Place) -> Element<'_, Message> {
@@ -46,7 +81,7 @@ impl Title<'_> {
         state.place = self.place;
         self.words.as_ref().clone_into(&mut state.words);
         let size = match self.place {
-            Place::Toolbar => 13.,
+            Place::Toolbar | Place::Sequence { .. } => 13.,
             Place::Caption => 12.,
             Place::Tile => 11.,
         };
@@ -68,17 +103,37 @@ impl Title<'_> {
         if fits(&self.words) {
             return;
         }
+        let frame = if let Place::Sequence { differing_digit } = self.place
+            && let Some((_, number, _)) = numbered(&self.words)
+        {
+            if fits(number) {
+                return;
+            }
+            let digits = number.trim_start_matches('0');
+            if digits != number && fits(if digits.is_empty() { "0" } else { digits }) {
+                return;
+            }
+            Some((number, differing_digit))
+        } else {
+            None
+        };
+        let shorten = |keep| match frame {
+            Some((number, digit)) => frame_excerpt(number, digit, keep),
+            None => super::fit(&self.words, keep),
+        };
         let mut low = 0;
-        let mut high = self.words.chars().count().saturating_sub(1);
+        let mut high = frame
+            .map_or_else(|| self.words.chars().count(), |(n, _)| n.len())
+            .saturating_sub(1);
         while low < high {
             let mid = (low + high).div_ceil(2);
-            if fits(&super::fit(&self.words, mid)) {
+            if fits(&shorten(mid)) {
                 low = mid;
             } else {
                 high = mid - 1;
             }
         }
-        fits(&super::fit(&self.words, low));
+        fits(&shorten(low));
     }
 }
 

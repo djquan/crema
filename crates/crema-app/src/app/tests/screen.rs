@@ -1427,3 +1427,54 @@ fn narrow_tiles_keep_the_extension_and_compare_keeps_both_names() {
     }
     assert!(titles.iter().any(|s| s == "|"));
 }
+
+#[test]
+fn compare_keeps_frame_numbers_distinct_after_resizing_and_swapping() {
+    for (a, b, first, second) in [
+        ("frame-000.jpg", "frame-001.jpg", "000", "001"),
+        ("DSC_4081.JPG", "DSC_4082.JPG", "4081", "4082"),
+        ("IMG_002547.jpg", "IMG_003547.jpg", "2547", "3547"),
+        (
+            "旅行と夏の海-05182.jpg",
+            "旅行と夏の海-05183.jpg",
+            "5182",
+            "5183",
+        ),
+        ("IMG_11131111.jpg", "IMG_11141111.jpg", "3", "4"),
+    ] {
+        let mut h = Harness::generated(&[a, b]);
+        h.app.sidebar = true;
+        let mut screen = Screen::new(h.app);
+        screen.act(Action::SelectAll);
+        screen.act(Action::ToggleCompare);
+        for width in [640., 760., 1800., 640.] {
+            screen.send(Message::WindowResized(Size::new(width, 440.)));
+            for _ in 0..2 {
+                screen.draw();
+                let divider = screen.find("|");
+                let names = screen.labels();
+                let (mut l, mut r) = if width == 1800. {
+                    (a, b)
+                } else {
+                    (first, second)
+                };
+                if screen.app.title().starts_with(b) {
+                    std::mem::swap(&mut l, &mut r);
+                }
+                assert!(
+                    names.iter().any(|(s, at)| at.y < TOOLBAR_H
+                        && s.contains(l)
+                        && at.x + at.width <= divider.x),
+                    "{width} {l} {names:?}"
+                );
+                assert!(
+                    names.iter().any(|(s, at)| at.y < TOOLBAR_H
+                        && s.contains(r)
+                        && at.x >= divider.x + divider.width),
+                    "{width} {r} {names:?}"
+                );
+                screen.act(Action::SwapCompare);
+            }
+        }
+    }
+}

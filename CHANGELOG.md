@@ -18,7 +18,8 @@ Crema opens folders directly on Linux and macOS. It keeps edits in XMP sidecars 
 - Search long keyword lists and apply several keyword filters together.
 - Rotate selected photos together with `[` and `]`. Skip unreadable sidecars when rotating or pasting edits.
 - Undo and redo a batch of ratings, flags, rotations, keywords, or pasted edits in the grid, even after a filter hides the photos. Use the same shortcuts for ratings and flags in Bursts.
-- Keep long photo names readable in the grid and Compare. Rapid clicks on different photos no longer count as a double-click.
+- Keep frame numbers visible in shortened photo names. In a narrow Compare window, the toolbar shows the numbers that distinguish two frames from the same sequence.
+- Rapid clicks on different photos no longer count as a double-click.
 - In Compare, press `Shift+S` to swap sides and `J` to show clipping on both photos. Hold `\` to see both originals. Moving to a new photo keeps the pinned image in place without rendering it again.
 - Review bursts and pick a sharp frame from Crema’s suggestions.
 - Optionally download models for local people and pet recognition.
