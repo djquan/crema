@@ -753,7 +753,8 @@ impl App {
         if before != edits.any_enabled() {
             self.edit_membership_changed(id, before);
         }
-        let mut effects = self.write(
+        self.thumbs.invalidate(id);
+        self.write(
             id,
             asset,
             SidecarChange {
@@ -764,9 +765,7 @@ impl App {
                 edits: Some(edits),
                 ..SidecarChange::default()
             },
-        );
-        effects.extend(self.forget_thumbs(&[id]));
-        effects
+        )
     }
 
     /// Edits `id` got from outside its open session, in the viewer or on a side of compare,

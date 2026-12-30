@@ -299,9 +299,8 @@ impl App {
             return Vec::new();
         };
         entry.known = Some(SidecarStamp::Unverified(None));
-        let mut effects = self.forget_thumbs(&[id]);
-        effects.extend(self.recheck_all(vec![entry]));
-        effects
+        self.thumbs.invalidate(id);
+        self.recheck_all(vec![entry])
     }
 
     /// Shows `arrivals`, which have the names of the photos `others` that are shown so far and
@@ -429,7 +428,6 @@ impl App {
     /// Callers handling moves rebuild the grid only after handing over the selection.
     pub(super) fn apply_metadata(&mut self, rereads: Vec<Reread>) -> (Vec<Effect>, bool) {
         let mut changed = false;
-        let mut redo = Vec::new();
         let mut effects = Vec::new();
         self.note_rereads(&rereads);
         for reread in rereads {
@@ -453,13 +451,12 @@ impl App {
                     if before != edits.any_enabled() {
                         self.edit_membership_changed(reread.id, before);
                     }
-                    redo.push(reread.id);
+                    self.thumbs.invalidate(reread.id);
                     effects.extend(self.adopt_edits(reread.id, &edits));
                 }
             }
             self.library.set_sidecar_stamp(reread.id, reread.sidecar);
         }
-        effects.extend(self.forget_thumbs(&redo));
         (effects, changed)
     }
 }

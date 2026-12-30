@@ -1,7 +1,7 @@
 use iced::Size;
 
 use super::super::{
-    Message,
+    Copied, EditChoice, Message,
     tests::{big_library, picture, ticket},
 };
 use super::*;
@@ -265,11 +265,85 @@ fn a_thumbnail_of_edits_since_replaced_is_not_kept() {
     let first = app.library.shown()[0];
     let late = ticket(&app, first);
     scroll_to_row(&mut app, 400);
-    app.forget_thumbs(&[first]);
+    app.thumbs.invalidate(first);
     app.update(Message::Thumb {
         ticket: late,
         id: first,
         result: Ok(picture(0)),
     });
     assert!(app.thumbs.get(&first).is_none());
+}
+
+fn selection_with_copied_edits() -> App {
+    let mut app = big_library(250);
+    let mut edits = EditParams::default();
+    edits.tone.enabled = true;
+    edits.tone.params.exposure_ev = 1.75;
+    app.clipboard = Some(Copied { edits, raw: false });
+    app.update(Message::Action(Action::SelectAll));
+    app
+}
+
+#[test]
+fn a_paste_undo_and_redo_each_replace_visible_thumbnails_in_one_batch() {
+    let mut app = selection_with_copied_edits();
+    let wanted = pending(&app).len();
+    let first = app.library.shown()[0];
+    deliver_pending(&mut app);
+    let old = app.thumbs.picture(&first).unwrap().handle.id();
+    let mut late = None;
+    for (action, active) in [
+        (Action::PasteEdits, true),
+        (Action::UndoChange, false),
+        (Action::RedoChange, true),
+    ] {
+        let effects = app.update(Message::Action(action));
+        let mut groups = effects.iter().filter_map(|e| match e {
+            Effect::Thumbs { requests, .. } => Some(requests),
+            _ => None,
+        });
+        let requests = groups.next().unwrap();
+        assert!(groups.next().is_none(), "one batch for {action:?}");
+        assert_eq!(requests.len(), wanted);
+        for request in requests {
+            assert_eq!(request.edits.tone.enabled, active);
+            assert_eq!(app.library.position(request.id), Some(request.index));
+            assert_eq!(ticket(&app, request.id), request.ticket);
+        }
+        let latest = ticket(&app, first);
+        if let Some(ticket) = late.replace(latest) {
+            app.update(Message::Thumb {
+                ticket,
+                id: first,
+                result: Ok(picture(87)),
+            });
+        }
+        assert_eq!(app.thumbs.picture(&first).unwrap().handle.id(), old);
+    }
+    deliver_pending(&mut app);
+    assert_ne!(app.thumbs.picture(&first).unwrap().handle.id(), old);
+}
+
+#[test]
+fn a_filtered_paste_requests_no_thumbnails_for_photos_it_hides() {
+    let mut app = selection_with_copied_edits();
+    app.update(Message::FilterEdits(EditChoice(Some(false))));
+    let first = app.library.shown()[0];
+    let late = ticket(&app, first);
+    let effects = app.update(Message::Action(Action::PasteEdits));
+    assert!(app.library.shown().is_empty());
+    assert!(effects.iter().all(|effect| !matches!(effect,
+        Effect::Thumbs { requests, .. } if !requests.is_empty()
+    )));
+    app.update(Message::Thumb {
+        ticket: late,
+        id: first,
+        result: Ok(picture(30)),
+    });
+    assert!(app.thumbs.get(&first).is_none());
+    let effects = app.update(Message::Action(Action::UndoChange));
+    let (visible, requested) = thumbs_effect(&effects).unwrap();
+    assert_eq!(visible, app.grid_range());
+    assert!(requested.contains(&0));
+    assert_ne!(ticket(&app, first), late);
 }

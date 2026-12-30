@@ -143,8 +143,7 @@ impl App {
     }
 
     pub(super) fn refresh_thumbs(&mut self) -> Vec<Effect> {
-        self.thumbs
-            .refresh(&self.library, self.visible_thumbs(), HashMap::new())
+        self.thumbs.refresh(&self.library, self.visible_thumbs())
     }
 
     /// Scrolling within the same rows changes no requests or priorities.
@@ -155,26 +154,21 @@ impl App {
         {
             return Vec::new();
         }
-        self.thumbs.refresh(&self.library, visible, HashMap::new())
+        self.thumbs.refresh(&self.library, visible)
     }
 
     pub(super) fn reorder_thumbs(&mut self) -> Vec<Effect> {
-        let stale = self.thumbs.reordered(&self.library);
-        self.thumbs
-            .refresh(&self.library, self.visible_thumbs(), stale)
+        self.thumbs.reordered(&self.library);
+        self.refresh_thumbs()
     }
 
-    /// Keep the old pictures on screen while their replacements are on the way.
-    pub(crate) fn forget_thumbs(&mut self, ids: &[AssetId]) -> Vec<Effect> {
-        if ids.is_empty() {
-            return Vec::new();
+    /// A filter change may already have refreshed the tiles in their new order.
+    pub(super) fn refresh_changed_thumbs(&mut self) -> Vec<Effect> {
+        if self.thumbs.changed.is_empty() {
+            Vec::new()
+        } else {
+            self.refresh_thumbs()
         }
-        let stale = ids
-            .iter()
-            .filter_map(|id| self.thumbs.remove(id).map(|picture| (*id, picture)))
-            .collect();
-        self.thumbs
-            .refresh(&self.library, self.visible_thumbs(), stale)
     }
 }
 
@@ -191,6 +185,8 @@ struct Abandoned {
 #[derive(Default)]
 pub(crate) struct Thumbnails {
     tiles: HashMap<AssetId, Tile>,
+    /// Keep old pixels on screen while a batch of edits gets new tickets.
+    changed: HashMap<AssetId, Option<ThumbImage>>,
     /// Recent offscreen jobs may still finish. Jobs dropped from the queue never reply.
     abandoned: HashMap<AssetId, Abandoned>,
     clock: u64,
@@ -216,6 +212,7 @@ impl Thumbnails {
     pub(super) fn clear(&mut self) {
         // A worker can still reply after the same folder has been reopened.
         self.tiles.clear();
+        self.changed.clear();
         self.abandoned.clear();
         self.priority = None;
         self.needs_check = false;
@@ -226,18 +223,27 @@ impl Thumbnails {
             .retain(|_, tile| !matches!(tile.thumb, Thumb::Failed { .. }));
     }
 
-    pub(super) fn remove(&mut self, id: &AssetId) -> Option<ThumbImage> {
+    pub(super) fn remove(&mut self, id: &AssetId) {
         self.abandoned.remove(id);
-        match self.tiles.remove(id)?.thumb {
-            Thumb::Ready(image) => Some(image),
-            Thumb::Pending { stale, .. } => stale,
-            Thumb::Failed { .. } => None,
+        self.tiles.remove(id);
+        self.changed.remove(id);
+    }
+
+    /// Reject late replies immediately. The last grid layout in this update decides what to fetch.
+    pub(super) fn invalidate(&mut self, id: AssetId) {
+        self.abandoned.remove(&id);
+        if let Some(tile) = self.tiles.remove(&id) {
+            let old = match tile.thumb {
+                Thumb::Ready(image) => Some(image),
+                Thumb::Pending { stale, .. } => stale,
+                Thumb::Failed { .. } => None,
+            };
+            self.changed.insert(id, old);
         }
     }
 
     /// Keep waiting jobs in place when a scan batch leaves their grid positions unchanged.
-    fn reordered(&mut self, library: &Library) -> HashMap<AssetId, ThumbImage> {
-        let mut stale = HashMap::new();
+    fn reordered(&mut self, library: &Library) {
         self.tiles.retain(|&id, tile| {
             let Some(position) = library.position(id) else {
                 return false;
@@ -254,11 +260,10 @@ impl Thumbnails {
                 return true;
             }
             if let Some(picture) = picture.take() {
-                stale.insert(id, picture);
+                self.changed.insert(id, Some(picture));
             }
             false
         });
-        stale
     }
 
     pub(super) fn deliver(
@@ -302,12 +307,7 @@ impl Thumbnails {
         }
     }
 
-    fn refresh(
-        &mut self,
-        library: &Library,
-        view: Visible,
-        mut stale: HashMap<AssetId, ThumbImage>,
-    ) -> Vec<Effect> {
+    fn refresh(&mut self, library: &Library, view: Visible) -> Vec<Effect> {
         let visible = view.priority();
         let (want, wanted) = view.prefetch(library.shown().len());
         self.clock += 1;
@@ -332,7 +332,7 @@ impl Thumbnails {
                 thumb: Thumb::Pending {
                     ticket,
                     index,
-                    stale: stale.remove(&id),
+                    stale: self.changed.remove(&id).flatten(),
                 },
             });
             requests.push(ThumbRequest {
@@ -343,6 +343,7 @@ impl Thumbnails {
                 edits: meta.edits.clone(),
             });
         }
+        self.changed.clear();
         self.evict(library, wanted);
         if requests.is_empty() && self.priority.as_ref() == Some(&visible) {
             return Vec::new();

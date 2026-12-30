@@ -353,6 +353,7 @@ impl App {
     pub fn update(&mut self, message: Message) -> Vec<Effect> {
         let mut effects = self.handle(message);
         effects.extend(self.refresh_edit_filter());
+        effects.extend(self.refresh_changed_thumbs());
         effects.extend(self.sync_lens());
         effects.extend(self.sync_cleaning());
         effects.extend(self.continue_trash());
