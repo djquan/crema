@@ -550,3 +550,108 @@ fn waiting_for_compare_names_the_broken_picture_even_when_the_other_side_renders
     h.key("Escape");
     assert!(h.app.render_failure().is_none());
 }
+
+#[test]
+fn compare_only_renders_a_picture_when_it_changes() {
+    let mut h = two_selected();
+    h.key("k");
+    h.load();
+    let left = h.compare().left.session;
+    let right = h.compare().right.session;
+    assert_eq!(
+        h.renders.iter().map(|job| job.session).collect::<Vec<_>>(),
+        [left, right]
+    );
+    h.render_all();
+    for event in [Pointer::Pressed(90., 80.), Pointer::Released] {
+        h.send(Message::PanePointer(Pane::Left, event));
+    }
+    h.key("s");
+    h.key("s");
+    h.send(Message::Action(Action::SwapCompare));
+    assert!(
+        h.renders.is_empty(),
+        "click, link equal zooms and swap keep the displayed frames"
+    );
+    assert!(h.app.settled());
+    h.send(Message::FilmPressed(h.id(OTHER)));
+    h.load();
+    assert_eq!(h.renders.len(), 1);
+    assert_eq!(h.renders[0].session, h.compare().right.session);
+    assert_eq!(h.compare().left.session, right);
+    h.send(Message::Action(Action::SwapCompare));
+    assert_eq!(h.renders.len(), 1, "the pending frame follows its photo");
+    h.render_all();
+    assert!(h.app.settled());
+    assert_eq!(h.sides(), (OTHER.to_owned(), DNG.to_owned()));
+}
+
+#[test]
+fn leaving_compare_twice_cannot_reopen_it_or_drop_the_viewer() {
+    let mut h = two_selected();
+    h.send(Message::Action(Action::Open));
+    h.load();
+    h.render_all();
+    let first = h.viewer().session;
+    for action in [Action::LeaveCompare, Action::SelectLeft] {
+        h.send(Message::Action(action));
+        assert_eq!(h.viewer().session, first);
+    }
+    assert!(h.opens.is_empty());
+    assert!(h.renders.is_empty());
+    h.send(Message::Before(true));
+    h.compare_loaded();
+    assert!(
+        !h.compare().left.before,
+        "a held key must not leave a pane showing the original"
+    );
+    h.send(Message::Action(Action::SelectLeft));
+    h.send(Message::Action(Action::SelectLeft));
+    assert_eq!(h.viewer().session, first);
+    assert!(!h.viewer().before);
+}
+
+#[test]
+fn swapping_during_a_pan_finishes_the_draft_on_its_own_photo() {
+    let mut h = two_selected();
+    h.compare_loaded();
+    h.key("cmd+1");
+    h.render_all();
+    for event in [Pointer::Pressed(210., 220.), Pointer::Moved(160., 180.)] {
+        h.send(Message::PanePointer(Pane::Right, event));
+    }
+    let moving = h.compare().right.session;
+    assert_eq!(h.renders.len(), 1);
+    assert_eq!(h.renders[0].quality, Quality::Draft);
+    h.send(Message::Action(Action::SwapCompare));
+    assert_eq!(h.renders.len(), 2);
+    assert_eq!(h.renders[1].session, moving);
+    assert_eq!(h.renders[1].quality, Quality::Full);
+    h.send(Message::PanePointer(Pane::Right, Pointer::Released));
+    h.render_all();
+    assert!(h.app.settled());
+    let zoom = h.compare().left.zoom;
+    h.send(Message::PanePointer(Pane::Left, Pointer::Moved(210., 260.)));
+    assert!(h.renders.is_empty());
+    assert_eq!(h.compare().left.zoom, zoom);
+}
+
+#[test]
+fn changing_the_other_picture_mid_pan_still_finishes_the_pinned_frame() {
+    let mut h = two_selected();
+    h.compare_loaded();
+    h.key("s");
+    h.key("cmd+1");
+    h.render_all();
+    for event in [Pointer::Pressed(300., 280.), Pointer::Moved(220., 190.)] {
+        h.send(Message::PanePointer(Pane::Right, event));
+    }
+    h.render_all();
+    assert!(!h.app.settled());
+    h.send(Message::FilmPressed(h.id(OTHER)));
+    h.send(Message::PanePointer(Pane::Right, Pointer::Released));
+    h.load();
+    h.render_all();
+    assert!(h.app.settled());
+    assert_eq!(h.compare().left.zoom, h.compare().right.zoom);
+}

@@ -13,7 +13,7 @@ use crate::compare::Pane;
 use crate::panel::Section;
 use crate::viewer::{
     Channel, Cleaned, Drag, Frame, NextPhoto, Picker, Placement, Pointer, Quality, Side, Source,
-    Viewer, WHEEL_STEP, ZoomTo, pan, zoom_at, zoom_to,
+    Viewer, ZoomTo,
 };
 
 /// Pictures whose undo history outlives the viewer leaving them.
@@ -125,7 +125,7 @@ impl App {
                     }
                     Err(reason) => viewer.source = Source::Failed(reason),
                 }
-                self.render(Quality::Full)
+                self.render_session(session)
             }
             Message::Detailed {
                 session,
@@ -144,7 +144,7 @@ impl App {
                     Ok(true) => {}
                     Err(reason) => self.tell(Severity::Error, reason),
                 }
-                self.render(Quality::Full)
+                self.render_session(session)
             }
             Message::Cleaned {
                 session,
@@ -164,7 +164,7 @@ impl App {
                         self.tell(Severity::Error, reason);
                     }
                 }
-                self.render(Quality::Full)
+                self.render_session(session)
             }
             Message::Info { session, result } => {
                 if let Some(viewer) = self.session_mut(session) {
@@ -663,6 +663,21 @@ impl App {
         self.render(Quality::Full)
     }
 
+    fn session_viewport(&self) -> (f32, f32) {
+        match self.compare() {
+            Some(_) => self.pane_viewport(),
+            None => self.viewport(),
+        }
+    }
+
+    /// A decoded photo, detail or noise reduction result belongs to just one session.
+    fn render_session(&mut self, session: u64) -> Vec<Effect> {
+        let viewport = self.session_viewport();
+        self.session_mut(session)
+            .map(|viewer| render_effects(viewer, Quality::Full, viewport))
+            .unwrap_or_default()
+    }
+
     /// Renders what is on screen: the viewer, or both sides of compare.
     pub(super) fn render(&mut self, quality: Quality) -> Vec<Effect> {
         if self.compare().is_some() {
@@ -771,10 +786,7 @@ impl App {
     /// Edits `id` got from outside its open session, in the viewer or on a side of compare,
     /// become that session's next history entry, unless the user is in the middle of a drag.
     pub(super) fn adopt_edits(&mut self, id: AssetId, edits: &EditParams) -> Vec<Effect> {
-        let viewport = match self.compare() {
-            Some(_) => self.pane_viewport(),
-            None => self.viewport(),
-        };
+        let viewport = self.session_viewport();
         let mut effects = Vec::new();
         for viewer in self.sessions_mut() {
             if viewer.asset == id && viewer.drag().is_none() {
@@ -839,17 +851,11 @@ impl App {
         let Some(viewer) = self.viewer_mut() else {
             return Vec::new();
         };
-        let Some(full) = viewer.full() else {
-            return Vec::new();
-        };
-        let middle = (viewport.0 / 2.0, viewport.1 / 2.0);
-        viewer.zoom = match to {
-            ZoomTo::Fit => crate::viewer::Zoom::Fit,
-            ZoomTo::Scale(scale) => zoom_to(viewer.zoom, scale, full, viewport),
-            ZoomTo::In => zoom_at(viewer.zoom, WHEEL_STEP.powi(3), middle, full, viewport),
-            ZoomTo::Out => zoom_at(viewer.zoom, WHEEL_STEP.powi(-3), middle, full, viewport),
-        };
-        self.render(Quality::Full)
+        if viewer.zoom_to(to, viewport) {
+            self.render(Quality::Full)
+        } else {
+            Vec::new()
+        }
     }
 
     fn pointer(&mut self, pointer: Pointer) -> Vec<Effect> {
@@ -895,43 +901,16 @@ impl App {
                 viewer.panning = Some((x * k, y * k));
                 Vec::new()
             }
-            Pointer::Moved(x, y) => {
-                let at = (x * k, y * k);
-                let (Some(last), Some(full)) = (viewer.panning, viewer.full()) else {
-                    return Vec::new();
-                };
-                viewer.panning = Some(at);
-                let zoom = pan(viewer.zoom, (at.0 - last.0, at.1 - last.1), full, viewport);
-                if zoom == viewer.zoom {
-                    return Vec::new();
-                }
-                viewer.zoom = zoom;
+            Pointer::Moved(x, y) if viewer.pan_to((x * k, y * k), viewport) => {
                 self.render(Quality::Draft)
             }
-            Pointer::Released => {
-                if viewer.panning.take().is_some() {
-                    self.render(Quality::Full)
-                } else {
-                    Vec::new()
-                }
-            }
-            Pointer::Wheel(lines, x, y) => {
-                let Some(full) = viewer.full() else {
-                    return Vec::new();
-                };
-                let zoom = zoom_at(
-                    viewer.zoom,
-                    WHEEL_STEP.powf(lines),
-                    (x * k, y * k),
-                    full,
-                    viewport,
-                );
-                if zoom == viewer.zoom {
-                    return Vec::new();
-                }
-                viewer.zoom = zoom;
+            Pointer::Released if viewer.panning.take().is_some() && viewer.renders.needs_full() => {
                 self.render(Quality::Full)
             }
+            Pointer::Wheel(lines, x, y) if viewer.zoom_wheel(lines, (x * k, y * k), viewport) => {
+                self.render(Quality::Full)
+            }
+            Pointer::Moved(..) | Pointer::Released | Pointer::Wheel(..) => Vec::new(),
         }
     }
 

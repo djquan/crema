@@ -568,6 +568,51 @@ impl Viewer {
         Some(frame_size(width, height, &edits, OutputSpec::Full))
     }
 
+    /// Keyboard zoom is centered on the viewport. Return whether the view changed.
+    pub fn zoom_to(&mut self, to: ZoomTo, viewport: (f32, f32)) -> bool {
+        let Some(full) = self.full() else {
+            return false;
+        };
+        let middle = (viewport.0 / 2.0, viewport.1 / 2.0);
+        let zoom = match to {
+            ZoomTo::Fit => Zoom::Fit,
+            ZoomTo::Scale(scale) => zoom_to(self.zoom, scale, full, viewport),
+            ZoomTo::In => zoom_at(self.zoom, WHEEL_STEP.powi(3), middle, full, viewport),
+            ZoomTo::Out => zoom_at(self.zoom, WHEEL_STEP.powi(-3), middle, full, viewport),
+        };
+        self.set_zoom(zoom)
+    }
+
+    pub fn zoom_wheel(&mut self, lines: f32, at: (f32, f32), viewport: (f32, f32)) -> bool {
+        let Some(full) = self.full() else {
+            return false;
+        };
+        self.set_zoom(zoom_at(
+            self.zoom,
+            WHEEL_STEP.powf(lines),
+            at,
+            full,
+            viewport,
+        ))
+    }
+
+    pub fn pan_to(&mut self, at: (f32, f32), viewport: (f32, f32)) -> bool {
+        let (Some(last), Some(full)) = (self.panning, self.full()) else {
+            return false;
+        };
+        self.panning = Some(at);
+        self.set_zoom(pan(
+            self.zoom,
+            (at.0 - last.0, at.1 - last.1),
+            full,
+            viewport,
+        ))
+    }
+
+    pub fn set_zoom(&mut self, zoom: Zoom) -> bool {
+        std::mem::replace(&mut self.zoom, zoom) != zoom
+    }
+
     pub fn view(&self, viewport: (f32, f32)) -> Option<View> {
         Some(view(self.zoom, self.full()?, viewport))
     }

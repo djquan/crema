@@ -187,7 +187,7 @@ impl App {
             Action::Zoom(to) if self.compare().is_some() => self.compare_zoom(to),
             Action::Zoom(to) => self.update_viewer(Message::Zoom(to)),
             Action::ToggleCompare => self.toggle_compare(),
-            Action::LeaveCompare => self.toggle_compare(),
+            Action::LeaveCompare => self.leave_compare(),
             Action::ToggleSidebar => self.update(Message::ToggleSidebar),
             Action::ToggleSide => self.update_viewer(Message::ToggleSide),
             Action::ClearFilter => self.clear_filter(),

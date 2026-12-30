@@ -921,3 +921,22 @@ fn leaving_mid_drag_records_the_drag() {
     assert_eq!(h.meta(JPEG).edits.tone.params.shadows, 0.3);
     assert_eq!(written_edits(&h).len(), 1);
 }
+
+#[test]
+fn aiming_at_the_picture_without_moving_it_keeps_the_existing_frame() {
+    let mut h = Harness::generated(&["plain.jpg"]);
+    h.view("plain.jpg");
+    let generation = on_screen(&h).generation;
+    h.key("cmd+0");
+    for event in [
+        Pointer::Pressed(40., 30.),
+        Pointer::Moved(48., 33.),
+        Pointer::Released,
+    ] {
+        h.send(Message::Pointer(event));
+    }
+    assert!(h.renders.is_empty());
+    assert!(h.viewer().panning.is_none());
+    assert_eq!(generation, on_screen(&h).generation);
+    assert!(h.app.settled());
+}

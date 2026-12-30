@@ -184,6 +184,7 @@ fn grow(rect: Window, (dx, dy): (u32, u32), size: (u32, u32)) -> Window {
 pub struct Renders {
     next: u64,
     completed: u64,
+    draft: bool,
     failure: Option<String>,
 }
 
@@ -191,6 +192,7 @@ impl Renders {
     /// Numbers `job`.
     pub fn submit(&mut self, mut job: RenderJob) -> RenderJob {
         self.next += 1;
+        self.draft = job.quality == Quality::Draft;
         self.failure = None;
         job.generation = self.next;
         job
@@ -219,6 +221,11 @@ impl Renders {
         self.completed = generation;
         self.failure = Some(reason);
         self.failure.as_deref()
+    }
+
+    /// A full frame is still needed even if the draft has yet to arrive.
+    pub fn needs_full(&self) -> bool {
+        self.draft
     }
 
     pub fn idle(&self) -> bool {

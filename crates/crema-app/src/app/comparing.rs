@@ -5,7 +5,7 @@ use crema_core::AssetId;
 
 use super::{App, Effect, FILM_H, Route, STATUS_H, Severity, TOOLBAR_H};
 use crate::compare::{Back, Compare, Pane, pair};
-use crate::viewer::{Pointer, Quality, Side, WHEEL_STEP, Zoom, ZoomTo, pan, zoom_at, zoom_to};
+use crate::viewer::{Pointer, Quality, Side, ZoomTo};
 
 /// The control bar over the two sides, each side's caption, and the gap between them.
 pub const COMPARE_BAR_H: f32 = 34.0;
@@ -61,6 +61,8 @@ impl App {
         self.keep_history();
         if let Some(viewer) = self.viewer_mut() {
             viewer.cancel_analysis();
+            viewer.before = false;
+            viewer.panning = None;
             viewer.mask = None;
             viewer.spotting = None;
         }
@@ -95,10 +97,24 @@ impl App {
         effects
     }
 
+    fn take_compare(&mut self) -> Option<Box<Compare>> {
+        match std::mem::replace(&mut self.route, Route::Grid) {
+            Route::Compare(mut compare) => {
+                compare.left.panning = None;
+                compare.right.panning = None;
+                Some(compare)
+            }
+            other => {
+                self.route = other;
+                None
+            }
+        }
+    }
+
     /// Back where compare was entered from, showing the selection, which the right side
     /// follows.
-    fn leave_compare(&mut self) -> Vec<Effect> {
-        let Route::Compare(compare) = std::mem::replace(&mut self.route, Route::Grid) else {
+    pub(super) fn leave_compare(&mut self) -> Vec<Effect> {
+        let Some(compare) = self.take_compare() else {
             return Vec::new();
         };
         let mut effects = Vec::new();
@@ -113,7 +129,7 @@ impl App {
 
     /// Leaves compare for the one-up viewer on the left side's picture.
     pub(super) fn select_left(&mut self) -> Vec<Effect> {
-        let Route::Compare(compare) = std::mem::replace(&mut self.route, Route::Grid) else {
+        let Some(compare) = self.take_compare() else {
             return Vec::new();
         };
         self.selection.select_only(compare.left.asset);
@@ -137,7 +153,7 @@ impl App {
         } else {
             self.selection.select_only(right);
         }
-        let mut effects = self.render(Quality::Full);
+        let mut effects = self.finish_compare_pan();
         effects.extend(self.refresh_thumbs());
         effects
     }
@@ -152,7 +168,9 @@ impl App {
         }
         let zoom = compare.focused().zoom;
         let other = compare.focus.other();
-        compare.pane_mut(other).zoom = zoom;
+        if !compare.pane_mut(other).set_zoom(zoom) {
+            return Vec::new();
+        }
         self.render_pane(other, Quality::Full)
     }
 
@@ -208,7 +226,9 @@ impl App {
         if let Some(zoom) = zoom {
             compare.right.zoom = zoom;
         }
-        vec![open]
+        let mut effects = self.finish_compare_pan();
+        effects.push(open);
+        effects
     }
 
     /// The one picture the user is looking at: compare's focused side, the viewer's, or
@@ -245,17 +265,11 @@ impl App {
         };
         let focus = compare.focus;
         let viewer = compare.pane_mut(focus);
-        let Some(full) = viewer.full() else {
-            return Vec::new();
-        };
-        let middle = (viewport.0 / 2.0, viewport.1 / 2.0);
-        viewer.zoom = match to {
-            ZoomTo::Fit => Zoom::Fit,
-            ZoomTo::Scale(scale) => zoom_to(viewer.zoom, scale, full, viewport),
-            ZoomTo::In => zoom_at(viewer.zoom, WHEEL_STEP.powi(3), middle, full, viewport),
-            ZoomTo::Out => zoom_at(viewer.zoom, WHEEL_STEP.powi(-3), middle, full, viewport),
-        };
-        self.mirror(focus, Quality::Full)
+        if viewer.zoom_to(to, viewport) {
+            self.mirror(focus, Quality::Full)
+        } else {
+            Vec::new()
+        }
     }
 
     /// A press, drag, or wheel on one side. A press focuses that side.
@@ -271,44 +285,32 @@ impl App {
                 compare.focus = pane;
                 Vec::new()
             }
-            Pointer::Moved(x, y) => {
-                let at = (x * k, y * k);
-                let (Some(last), Some(full)) = (viewer.panning, viewer.full()) else {
-                    return Vec::new();
-                };
-                viewer.panning = Some(at);
-                let zoom = pan(viewer.zoom, (at.0 - last.0, at.1 - last.1), full, viewport);
-                if zoom == viewer.zoom {
-                    return Vec::new();
-                }
-                viewer.zoom = zoom;
+            Pointer::Moved(x, y) if viewer.pan_to((x * k, y * k), viewport) => {
                 self.mirror(pane, Quality::Draft)
             }
-            Pointer::Released => {
-                if viewer.panning.take().is_some() {
-                    self.mirror(pane, Quality::Full)
-                } else {
-                    Vec::new()
-                }
-            }
-            Pointer::Wheel(lines, x, y) => {
-                let Some(full) = viewer.full() else {
-                    return Vec::new();
-                };
-                let zoom = zoom_at(
-                    viewer.zoom,
-                    WHEEL_STEP.powf(lines),
-                    (x * k, y * k),
-                    full,
-                    viewport,
-                );
-                if zoom == viewer.zoom {
-                    return Vec::new();
-                }
-                viewer.zoom = zoom;
+            Pointer::Released if viewer.panning.is_some() => self.finish_compare_pan(),
+            Pointer::Wheel(lines, x, y) if viewer.zoom_wheel(lines, (x * k, y * k), viewport) => {
                 self.mirror(pane, Quality::Full)
             }
+            Pointer::Moved(..) | Pointer::Released | Pointer::Wheel(..) => Vec::new(),
         }
+    }
+
+    /// The panes can swap, unlink or change photos between a pan and its release.
+    fn finish_compare_pan(&mut self) -> Vec<Effect> {
+        let viewport = self.pane_viewport();
+        let mut effects = Vec::new();
+        for viewer in self.sessions_mut() {
+            viewer.panning = None;
+            if viewer.renders.needs_full() {
+                effects.extend(super::viewing::render_effects(
+                    viewer,
+                    Quality::Full,
+                    viewport,
+                ));
+            }
+        }
+        effects
     }
 
     /// Renders `pane` after its zoom changed, and while synchronized gives the other side
@@ -345,13 +347,13 @@ impl App {
         if self.library.asset(left).is_none() {
             return self.leave_compare();
         }
-        let shown = self.library.shown();
-        if shown.contains(&right) {
+        if self.library.position(right).is_some() {
             return match self.selection.focus() {
                 Some(focus) if focus != left => self.follow(focus),
                 _ => Vec::new(),
             };
         }
+        let shown = self.library.shown();
         let at = gone.unwrap_or(0).min(shown.len());
         let next = shown[at..]
             .iter()

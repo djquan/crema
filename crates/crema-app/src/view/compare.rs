@@ -38,7 +38,7 @@ impl App {
                     .on_toggle(|_| Message::Action(Action::SyncPan))
                     .size(16)
                     .text_size(12),
-                action("Done", Action::ToggleCompare),
+                action("Done", Action::LeaveCompare),
             ]
             .spacing(10)
             .align_y(Alignment::Center),
