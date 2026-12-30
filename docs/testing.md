@@ -115,8 +115,9 @@ cargo test --locked -p crema-library --test export_handles --no-run
 
 Run each executable Cargo prints in a subshell with `ulimit -n 64`. The sidecar test
 reads back 96 ratings in one folder, then repeats with four concurrent folders.
-A separate child process checks a single batch with a 24-file limit so the final
-photo checks still have a free file handle.
+A child process checks a single batch with a 24-file limit so the final photo
+checks still have a free file handle. On Linux it repeats the four-folder run
+under the same limit.
 The export test pauses the first callback while the encoders work and checks that
 all 128 outputs arrive. Both tests generate their own photos.
 

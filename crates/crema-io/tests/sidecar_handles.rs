@@ -6,6 +6,10 @@ use crema_io::xmp::{self, Job, SidecarChange};
 #[test]
 fn large_rating_batches_leave_handles_for_commit() {
     write_ratings();
+    rate_in_parallel();
+}
+
+fn rate_in_parallel() {
     std::thread::scope(|scope| {
         for _ in 0..4 {
             scope.spawn(write_ratings);
@@ -42,6 +46,8 @@ fn a_small_file_limit_still_leaves_room_to_recheck_the_first_photo() {
     const LIMITED: &str = "CREMA_TEST_SIDECAR_LIMIT";
     if std::env::var_os(LIMITED).is_some() {
         write_ratings();
+        #[cfg(target_os = "linux")]
+        rate_in_parallel();
         return;
     }
     // Setting the limit here would also constrain other tests in this process.
@@ -56,7 +62,7 @@ fn a_small_file_limit_still_leaves_room_to_recheck_the_first_photo() {
         .output()
         .unwrap();
     assert!(
-        result.status.success(),
+        result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
         "{}{}",
         String::from_utf8_lossy(&result.stdout),
         String::from_utf8_lossy(&result.stderr),

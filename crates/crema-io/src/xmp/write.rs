@@ -77,6 +77,7 @@ pub fn write_batch(jobs: &[Job]) -> Vec<Result<Sidecar, XmpError>> {
         }
     }
     let workers = OnceCell::new();
+    let limit = staging_limit();
     for (dir, indices) in by_dir {
         let turn = match lock_dir(&dir) {
             Ok(turn) => turn,
@@ -93,7 +94,7 @@ pub fn write_batch(jobs: &[Job]) -> Vec<Result<Sidecar, XmpError>> {
         sweep_stale_temps(&dir);
         // Keep disk waits off the image workers. A stalled volume must not occupy
         // the threads that other folders use to save.
-        let pool = if cfg!(target_os = "linux") && indices.len() >= 16 {
+        let pool = if cfg!(target_os = "linux") && indices.len() >= 16 && limit >= 4 {
             workers
                 .get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(4).build().ok())
                 .as_ref()
@@ -115,7 +116,7 @@ pub fn write_batch(jobs: &[Job]) -> Vec<Result<Sidecar, XmpError>> {
                 .asset
                 .old_sidecar_path()
                 .and_then(|old| follow_links(&old).ok());
-            if STAGED_FILES.load(Ordering::Relaxed) >= 32
+            if STAGED_FILES.load(Ordering::Relaxed) >= limit
                 || bytes >= 8 << 20
                 || destinations.contains(path)
                 || old.is_some_and(|old| destinations.contains(&old))
@@ -191,9 +192,32 @@ impl<'a> Job<'a> {
     }
 }
 
-// Folder writers share this limit so validation and other workers can still open files.
 // A writer can finish staging its current job before it sees another writer hit the limit.
 static STAGED_FILES: AtomicUsize = AtomicUsize::new(0);
+
+fn staging_limit() -> usize {
+    const MAX: usize = 32;
+    #[cfg(target_os = "linux")]
+    {
+        // Four folder writers can each need a lock, a photo and a temporary file
+        // at the same time. Leave as much again for readers and the desktop.
+        const RESERVED: usize = 24;
+        static LIMIT: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+            let soft = fs::read_to_string("/proc/self/limits")
+                .ok()
+                .and_then(|limits| {
+                    let row = limits
+                        .lines()
+                        .find_map(|line| line.strip_prefix("Max open files"))?;
+                    row.split_whitespace().next()?.parse::<usize>().ok()
+                });
+            soft.map_or(MAX, |n| n.saturating_sub(RESERVED).clamp(1, MAX))
+        });
+        *LIMIT
+    }
+    #[cfg(not(target_os = "linux"))]
+    MAX
+}
 
 /// A job's patched document in a temporary file beside its sidecar, waiting for [`commit`].
 struct Staged {
