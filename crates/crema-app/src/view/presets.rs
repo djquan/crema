@@ -110,12 +110,17 @@ impl App {
                 "{are} damaged or from a newer Crema. {them} kept in the settings file."
             )));
         }
-        let current = self.current_asset().is_some();
+        let current = self.current_asset();
+        let problem = current.and_then(|id| self.edit_source_problem(id));
+        let can_save = current.is_some() && problem.is_none();
+        if let Some(problem) = problem {
+            body = body.push(note(format!("Cannot save edits from {problem}")));
+        }
         body.push(
             row![
                 small(
                     "Save Current Edits…",
-                    current.then_some(Message::Preset(PresetEdit::New))
+                    can_save.then_some(Message::Preset(PresetEdit::New))
                 ),
                 Space::new().width(Fill),
                 button(text("Done").size(13))

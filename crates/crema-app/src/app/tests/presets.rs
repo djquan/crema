@@ -318,3 +318,24 @@ fn an_export_can_carry_a_preset_that_no_sidecar_gets() {
     let asset = h.app.library.asset(h.id("b.png")).unwrap();
     assert!(!asset.sidecar_path().exists());
 }
+
+#[test]
+fn an_unreadable_photo_cannot_supply_the_settings_for_a_new_preset() {
+    use super::screen::Screen;
+    let h = Harness::generated(&["a.jpg"]);
+    fs::write(h.path("a.jpg.xmp"), saving::NEWER_EDITS).unwrap();
+    let mut h = Harness::open(h.dir);
+    h.click(0, Mods::NONE);
+    open(&mut h);
+    preset(&mut h, PresetEdit::New);
+    assert_eq!(h.app.preset_sheet(), Some(&PresetSheet::List));
+    let mut screen = Screen::new(h.app);
+    assert!(
+        screen
+            .texts()
+            .iter()
+            .any(|s| s.contains("a.jpg") && s.contains("newer Crema"))
+    );
+    assert!(screen.click("Save Current Edits…").is_empty());
+    assert!(screen.into_app().config.presets.iter().next().is_none());
+}

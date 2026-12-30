@@ -437,3 +437,80 @@ fn an_unchanged_pane_and_its_tiles_need_no_new_work_after_a_paste() {
     h.key("cmd+z");
     assert_eq!((exposure(&h, "a.jpg"), exposure(&h, "b.jpg")), (1.0, 0.0));
 }
+
+#[test]
+fn a_failed_copy_cannot_paste_defaults_or_leave_an_older_copy_armed() {
+    for text in [saving::NEWER_EDITS, "<broken>"] {
+        let mut h = exposure_copied();
+        h.flush_writes();
+        h.view("b.jpg");
+        h.send(Message::SetKnob(Knob::Exposure, -0.5));
+        h.key("Escape");
+        h.flush_writes();
+        let target = h.app.library.asset(h.id("b.jpg")).unwrap().sidecar_path();
+        let original = fs::read(&target).unwrap();
+        let bad = h.app.library.asset(h.id("c.jpg")).unwrap().sidecar_path();
+        fs::write(&bad, text).unwrap();
+        h.send(Message::WindowFocused);
+        select(&mut h, &["c.jpg"]);
+        h.key("shift+cmd+c");
+        let message = h.app.notice_words().unwrap_or_default();
+        assert!(
+            message.contains("c.jpg") && message.contains("Could not copy"),
+            "{message}"
+        );
+        select(&mut h, &["b.jpg"]);
+        h.key("shift+cmd+v");
+        h.key("alt+shift+cmd+v");
+        assert!(h.app.paste_sheet().is_none());
+        assert_eq!(exposure(&h, "b.jpg"), -0.5);
+        assert!(h.writes.is_empty());
+        assert_eq!(fs::read(&target).unwrap(), original);
+        assert_eq!(fs::read_to_string(&bad).unwrap(), text);
+
+        fs::remove_file(&bad).unwrap();
+        h.send(Message::WindowFocused);
+        select(&mut h, &["c.jpg"]);
+        h.key("shift+cmd+c");
+        select(&mut h, &["b.jpg"]);
+        h.key("shift+cmd+v");
+        h.flush_writes();
+        assert!(
+            !h.meta("b.jpg").edits.tone.enabled,
+            "a verified blank copy can clear tone"
+        );
+    }
+}
+
+#[test]
+fn paste_recent_refuses_a_source_that_has_become_unreadable() {
+    let mut h = exposure_copied();
+    h.flush_writes();
+    let source = h.app.library.asset(h.id("a.jpg")).unwrap().sidecar_path();
+    fs::write(&source, saving::NEWER_EDITS).unwrap();
+    h.send(Message::WindowFocused);
+    select(&mut h, &["c.jpg"]);
+    h.key("shift+cmd+r");
+    let message = h.app.notice_words().unwrap_or_default();
+    assert!(
+        message.contains("a.jpg") && message.contains("newer Crema"),
+        "{message}"
+    );
+    assert!(h.writes.is_empty());
+    assert!(
+        !h.app
+            .library
+            .asset(h.id("c.jpg"))
+            .unwrap()
+            .sidecar_path()
+            .exists()
+    );
+    assert_eq!(fs::read_to_string(source).unwrap(), saving::NEWER_EDITS);
+    h.key("shift+cmd+v");
+    h.flush_writes();
+    assert_eq!(
+        exposure(&h, "c.jpg"),
+        1.0,
+        "a deliberate copy is a snapshot"
+    );
+}

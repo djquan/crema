@@ -50,9 +50,29 @@ impl App {
         }
     }
 
+    pub(crate) fn edit_source_problem(&self, id: AssetId) -> Option<String> {
+        let reason = self.unreadable_edits(id)?;
+        let file = self.library.asset(id)?.primary().name();
+        Some(format!("{}: {reason}", file.display()))
+    }
+
+    fn check_edit_source(&mut self, id: AssetId) -> bool {
+        if let Some(problem) = self.edit_source_problem(id) {
+            self.tell(
+                Severity::Warning,
+                format!("Could not copy edits from {problem}"),
+            );
+            return false;
+        }
+        true
+    }
+
     /// The current picture's edits, as the viewer shows them if it is open.
-    pub(super) fn current_edits(&self) -> Option<Copied> {
+    pub(super) fn current_edits(&mut self) -> Option<Copied> {
         let id = self.current_asset()?;
+        if !self.check_edit_source(id) {
+            return None;
+        }
         let raw = self.library.asset(id)?.primary().format().is_raw();
         let edits = match self.viewer() {
             Some(viewer) => viewer.history().current().clone(),
@@ -62,8 +82,9 @@ impl App {
     }
 
     pub(super) fn copy_edits(&mut self) {
-        if let Some(copied) = self.current_edits() {
-            self.clipboard = Some(copied);
+        if self.current_asset().is_some() {
+            // A failed copy must not leave Paste armed with a different photo.
+            self.clipboard = self.current_edits();
         }
     }
 
@@ -129,6 +150,9 @@ impl App {
         let Some(source) = self.last_edited else {
             return Vec::new();
         };
+        if !self.check_edit_source(source) {
+            return Vec::new();
+        }
         let Some(edits) = self.library.meta(source).map(|m| m.edits.clone()) else {
             return Vec::new();
         };
@@ -176,25 +200,16 @@ impl App {
             if Some(id) == source {
                 return false;
             }
-            if let Some(reason) = self.unreadable_edits(id) {
+            if self.unreadable_edits(id).is_some() {
                 skipped += 1;
-                first.get_or_insert((id, reason));
+                first.get_or_insert(id);
                 return false;
             }
             true
         });
-        let warning = first.map(|(id, reason)| {
-            let file = self
-                .library
-                .asset(id)
-                .map(|asset| asset.primary().name())
-                .unwrap_or_default();
-            format!(
-                "{refused} {}: {}: {reason}",
-                pictures(skipped),
-                file.to_string_lossy()
-            )
-        });
+        let warning = first
+            .and_then(|id| self.edit_source_problem(id))
+            .map(|problem| format!("{refused} {}: {problem}", pictures(skipped)));
         (selected, warning)
     }
 
