@@ -5,8 +5,8 @@ use crema_core::{BaseLook, LinearImage, Referred};
 use rayon::prelude::*;
 
 use crate::color::encode;
-use crate::look;
 use crate::lut::SqrtLut;
+use crate::{Window, look};
 
 /// Counts of display-encoded 8-bit values per channel, over the rendered pixels.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,11 +100,15 @@ pub struct Encoded<T> {
 /// encoded pixel and whether it clipped, after the histogram counted it.
 fn finish<T: Copy + Default + Send + Sync, const C: usize>(
     image: &LinearImage,
+    window: Window,
     quantize: impl Fn(f32) -> T + Sync,
     bin: impl Fn(T) -> usize + Sync,
     paint: impl Fn(&mut [T; C], bool) + Sync,
 ) -> Encoded<T> {
-    let (w, h) = (image.width as usize, image.height as usize);
+    let (w, h) = (window.width as usize, window.height as usize);
+    let stride = image.width as usize;
+    let left = window.x as usize;
+    let start = window.y as usize * stride;
     let words_per_row = w.div_ceil(64);
     let mut samples = vec![T::default(); w * h * C];
     let mut bits = vec![0u64; words_per_row * h];
@@ -117,10 +121,11 @@ fn finish<T: Copy + Default + Send + Sync, const C: usize>(
         samples
             .par_chunks_mut(w * C)
             .zip(bits.par_chunks_mut(words_per_row))
-            .zip(image.pixels.par_chunks(w))
+            .zip(image.pixels[start..start + h * stride].par_chunks(stride))
             .fold(
                 || Box::new(Histogram::empty()),
                 |mut hist, ((out, mask), row)| {
+                    let row = &row[left..left + w];
                     for (x, (o, p)) in out.as_chunks_mut::<C>().0.iter_mut().zip(row).enumerate() {
                         let encoded = p.map(|v| transfer.sample(v)[0]);
                         for c in 0..3 {
@@ -145,8 +150,8 @@ fn finish<T: Copy + Default + Send + Sync, const C: usize>(
         samples,
         histogram,
         clipped: ClipMask {
-            width: image.width,
-            height: image.height,
+            width: window.width,
+            height: window.height,
             words_per_row,
             bits,
         },
@@ -172,14 +177,20 @@ fn mark(o: &mut [u8; 4], clipped: bool) {
     }
 }
 
-pub fn rgba8(image: &LinearImage, mark_clipping: bool) -> Encoded<u8> {
+pub fn rgba8(image: &LinearImage, window: Window, mark_clipping: bool) -> Encoded<u8> {
     let paint = |o: &mut [u8; 4], clipped: bool| {
         o[3] = u8::MAX;
         if mark_clipping {
             mark(o, clipped);
         }
     };
-    finish::<u8, 4>(image, |v| (v * 255.0 + 0.5) as u8, usize::from, paint)
+    finish::<u8, 4>(
+        image,
+        window,
+        |v| (v * 255.0 + 0.5) as u8,
+        usize::from,
+        paint,
+    )
 }
 
 fn quantize16(v: f32) -> u16 {
@@ -201,6 +212,7 @@ pub fn pixels16(image: &LinearImage) -> Vec<u16> {
 pub fn rgb16(image: &LinearImage) -> Encoded<u16> {
     finish::<u16, 3>(
         image,
+        Window::whole(image.width, image.height),
         quantize16,
         |q| ((u32::from(q) * 255 + 32767) / 65535) as usize,
         |_, _| {},
@@ -251,7 +263,7 @@ mod tests {
                 let linear = look.map_or(x, |l| look::apply(&l, x));
                 encode(linear)
             });
-            let out = rgba8(&image, false);
+            let out = rgba8(&image, Window::whole(1, 1), false);
             let samples = pixels16(&image);
             assert_eq!(out.samples[3], 255);
             for (i, x) in expected.into_iter().enumerate() {
@@ -298,8 +310,8 @@ mod tests {
     #[test]
     fn clipping_marks_paint_blown_and_crushed_pixels_and_leave_the_histogram_alone() {
         let img = LinearImage::new(3, 1, vec![[0.0; 3], [0.2, 0.3, 0.4], [1.0, 0.5, 0.5]]).unwrap();
-        let plain = rgba8(&img, false);
-        let marked = rgba8(&img, true);
+        let plain = rgba8(&img, Window::whole(img.width, img.height), false);
+        let marked = rgba8(&img, Window::whole(img.width, img.height), true);
         assert_eq!(marked.histogram, plain.histogram);
         assert_eq!(marked.clipped, plain.clipped);
         assert_eq!(
@@ -325,7 +337,7 @@ mod tests {
     #[test]
     fn empty_image_encodes_to_nothing() {
         let img = LinearImage::new(0, 4, Vec::new()).unwrap();
-        let out = rgba8(&img, true);
+        let out = rgba8(&img, Window::whole(img.width, img.height), true);
         assert!(out.samples.is_empty());
         assert_eq!(out.clipped.count(), 0);
         assert_eq!(out.histogram, Histogram::empty());

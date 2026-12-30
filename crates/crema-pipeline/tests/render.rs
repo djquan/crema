@@ -1518,6 +1518,56 @@ fn a_window_without_neighbourhood_ops_is_exact() {
 }
 
 #[test]
+fn a_native_window_keeps_its_pixels_histogram_and_clip_mask_inside_a_larger_part() {
+    let mut rng = Rng::new(0xC0FFEE);
+    let mut src = noise_image(&mut rng, 183, 37);
+    let rect = Window {
+        x: 9,
+        y: 4,
+        width: 160,
+        height: 29,
+    };
+    let window = Window {
+        x: 19,
+        y: 11,
+        width: 129,
+        height: 21,
+    };
+    for x in [0, 63, 64, 128] {
+        src.pixels[(window.y * src.width + window.x + x) as usize] = [100.0; 3];
+    }
+    let edits = EditParams::default();
+    for referred in [Referred::Display, Referred::Scene(BaseLook::default())] {
+        src.referred = referred;
+        let piece = cut(&src, rect);
+        let visible = cut(&src, window);
+        let part = Part {
+            image: &piece,
+            rect,
+            size: (src.width, src.height),
+            cleaned: None,
+        };
+        for mark in [false, true] {
+            let got = render_part(part, &edits, part.size, window, mark);
+            let want = render_part(
+                Part::whole(&visible),
+                &edits,
+                (window.width, window.height),
+                Window::whole(window.width, window.height),
+                mark,
+            );
+            assert_eq!((got.width, got.height), (window.width, window.height));
+            assert_eq!(got.rgba8, want.rgba8);
+            assert_eq!(got.histogram, want.histogram);
+            assert_eq!(got.clipped, want.clipped);
+            for x in [0, 63, 64, 128] {
+                assert!(got.clipped.is_clipped(x, 0));
+            }
+        }
+    }
+}
+
+#[test]
 fn a_window_reaching_past_the_frame_is_cut_to_it() {
     let src = flat(20, 10, [0.5; 3]);
     let out = render_window(

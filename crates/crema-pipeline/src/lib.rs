@@ -120,6 +120,15 @@ impl Window {
         }
     }
 
+    /// Coordinates in the image holding `outer`.
+    fn relative_to(self, outer: Window) -> Window {
+        Window {
+            x: self.x - outer.x,
+            y: self.y - outer.y,
+            ..self
+        }
+    }
+
     fn grow(self, margin: u32, width: u32, height: u32) -> Window {
         let x = self.x.saturating_sub(margin);
         let y = self.y.saturating_sub(margin);
@@ -208,20 +217,13 @@ fn prepared<'a>(src: Cow<'a, LinearImage>, edits: &EditParams) -> Cow<'a, Linear
 
 /// The pixels of `rect` of the picture `part` belongs to, with `noise` reduced.
 fn quieted_part(part: Part, noise: Option<(&Noise, &LinearImage)>, rect: Window) -> LinearImage {
+    let inner = rect.relative_to(part.rect);
     let Some((noise, cleaned)) = noise else {
-        let inner = Window {
-            x: rect.x - part.rect.x,
-            y: rect.y - part.rect.y,
-            ..rect
-        };
         return trim(part.image, inner);
     };
     let blend = noise::blend(noise);
     let (from, across) = (part.rect.width as usize, rect.width as usize);
-    let (left, top) = (
-        (rect.x - part.rect.x) as usize,
-        (rect.y - part.rect.y) as usize,
-    );
+    let (left, top) = (inner.x as usize, inner.y as usize);
     let mut pixels = vec![[0.0; 3]; across * rect.height as usize];
     pixels
         .par_chunks_mut(across.max(1))
@@ -290,12 +292,7 @@ fn finish<'a>(
         local::apply_detail(image.to_mut(), &edits.detail.params, frame.0.max(frame.1));
     }
     if outer != window {
-        let inner = Window {
-            x: window.x - outer.x,
-            y: window.y - outer.y,
-            ..window
-        };
-        image = Cow::Owned(trim(&image, inner));
+        image = Cow::Owned(trim(&image, window.relative_to(outer)));
     }
     if edits.vignette.enabled && local::vignette_has_effect(&edits.vignette.params) {
         local::apply_vignette(
@@ -500,6 +497,13 @@ fn draw_window(
     window: Window,
     mark_clipping: bool,
 ) -> RenderOutput {
+    // At 100% the unedited rows already hold the pixels the encoder needs.
+    if part.size == frame && !edits.any_enabled() {
+        let window = window.clamp(frame.0, frame.1);
+        if window.width != 0 && window.height != 0 {
+            return encode_window(part.image, window.relative_to(part.rect), mark_clipping);
+        }
+    }
     let noise = wanted_noise(edits).zip(part.cleaned);
     let needed = needed(part.size, edits, frame, window);
     if noise.is_none() && needed.is_untouched() {
@@ -517,10 +521,18 @@ fn draw_window(
 }
 
 fn encode8(image: &LinearImage, mark_clipping: bool) -> RenderOutput {
-    let out = output::rgba8(image, mark_clipping);
+    encode_window(
+        image,
+        Window::whole(image.width, image.height),
+        mark_clipping,
+    )
+}
+
+fn encode_window(image: &LinearImage, window: Window, mark_clipping: bool) -> RenderOutput {
+    let out = output::rgba8(image, window, mark_clipping);
     RenderOutput {
-        width: image.width,
-        height: image.height,
+        width: window.width,
+        height: window.height,
         rgba8: out.samples,
         histogram: out.histogram,
         clipped: out.clipped,

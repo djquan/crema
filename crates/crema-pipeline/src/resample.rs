@@ -125,14 +125,7 @@ pub fn resize_part(
             .expect("sized to match");
     }
     if source == (width, height) {
-        return crate::trim(
-            part,
-            Window {
-                x: window.x - rect.x,
-                y: window.y - rect.y,
-                ..window
-            },
-        );
+        return crate::trim(part, window.relative_to(rect));
     }
     if width.checked_mul(2) == Some(source.0) && height.checked_mul(2) == Some(source.1) {
         return halve(part, rect, window);

@@ -1,13 +1,15 @@
 use crate::color::smoothstep;
 
-pub const LUT_SIZE: usize = 4096;
+// The grid fits in a small index, so sampling avoids a float-to-usize
+// conversion for each color channel.
+const LUT_SIZE: u16 = 4096;
 
 /// A function of a non-negative linear value, sampled on a square-root grid so the dark
 /// end, where the eye is most sensitive, gets most of the entries. Inputs past `max`
 /// clamp to the last entry.
 #[derive(Clone, Debug)]
 pub struct SqrtLut<const K: usize> {
-    table: Vec<[f32; K]>,
+    table: Box<[[f32; K]; LUT_SIZE as usize + 1]>,
     index_scale: f32,
 }
 
@@ -18,7 +20,9 @@ impl<const K: usize> SqrtLut<K> {
                 let t = i as f64 / LUT_SIZE as f64;
                 f(max * t * t).map(|v| v as f32)
             })
-            .collect();
+            .collect::<Vec<_>>()
+            .try_into()
+            .expect("one entry at every grid point");
         SqrtLut {
             table,
             index_scale: (LUT_SIZE as f64 / max.sqrt()) as f32,
@@ -28,7 +32,7 @@ impl<const K: usize> SqrtLut<K> {
     #[inline]
     pub fn sample(&self, x: f32) -> [f32; K] {
         let t = (x.max(0.0).sqrt() * self.index_scale).min(LUT_SIZE as f32);
-        let i = (t as usize).min(LUT_SIZE - 1);
+        let i = usize::from((t as u16).min(LUT_SIZE - 1));
         let frac = t - i as f32;
         let (a, b) = (self.table[i], self.table[i + 1]);
         std::array::from_fn(|k| a[k] + (b[k] - a[k]) * frac)
