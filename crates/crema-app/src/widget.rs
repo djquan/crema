@@ -134,6 +134,7 @@ impl FirstRow {
 
 /// What a `Watched` widget reports, or keeps in place.
 enum Watch<Message> {
+    ClipPickList,
     Rows(Range<usize>),
     /// iced's slider reports a change from the arrow keys or the wheel with `on_change`
     /// alone, never `on_release`, so such a change is followed by this message at once.
@@ -169,6 +170,15 @@ enum Watch<Message> {
 pub struct Watched<'a, Message, Theme, Renderer> {
     content: Element<'a, Message, Theme, Renderer>,
     watch: Watch<Message>,
+}
+
+pub fn clip_pick_list<'a, Message, Theme, Renderer>(
+    picker: impl Into<Element<'a, Message, Theme, Renderer>>,
+) -> Watched<'a, Message, Theme, Renderer> {
+    Watched {
+        content: picker.into(),
+        watch: Watch::ClipPickList,
+    }
 }
 
 /// `slider` with every change made from the keyboard or the wheel released by `release`.
@@ -495,7 +505,7 @@ where
                     );
                 }
             }
-            Watch::Rows(_) | Watch::ScrolledTo { .. } => content.update(
+            Watch::ClipPickList | Watch::Rows(_) | Watch::ScrolledTo { .. } => content.update(
                 &mut tree.children[0],
                 event,
                 layout,
@@ -635,15 +645,27 @@ where
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        self.content.as_widget().draw(
-            &tree.children[0],
-            renderer,
-            theme,
-            style,
-            layout,
-            cursor,
-            viewport,
-        );
+        let draw = |renderer: &mut Renderer, viewport: &Rectangle| {
+            self.content.as_widget().draw(
+                &tree.children[0],
+                renderer,
+                theme,
+                style,
+                layout,
+                cursor,
+                viewport,
+            );
+        };
+        if matches!(self.watch, Watch::ClipPickList) && !layout.bounds().is_within(viewport) {
+            let bounds = layout.bounds();
+            if let Some(visible) = bounds.intersection(viewport) {
+                // Tiny-skia skips the glyph mask when the entire text viewport fits the
+                // layer. The label occupies the full control even when only part is visible.
+                renderer.with_layer(visible, |renderer| draw(renderer, &bounds));
+            }
+        } else {
+            draw(renderer, viewport);
+        }
     }
 
     fn overlay<'b>(
@@ -745,6 +767,66 @@ mod tests {
                 &Rectangle::with_size(Size::new(200.0, 40.0)),
             );
             messages
+        }
+    }
+
+    #[test]
+    fn a_scrolled_dropdown_keeps_its_label_and_arrow_inside_the_visible_rows() {
+        use iced::advanced::Renderer as _;
+        use iced::advanced::renderer::Headless;
+
+        let choices = iced::widget::pick_list(["300 dpi", "72 dpi"], Some("300 dpi"), |_| {
+            Msg::Changed(0.0)
+        });
+        let mut h = Harness::new(clip_pick_list(choices).into());
+        let full = Rectangle::with_size(Size::new(200.0, 40.0));
+        let mut draw = |viewport: Rectangle| {
+            h.renderer.reset(full);
+            h.renderer.with_layer(viewport, |renderer| {
+                h.root.as_widget().draw(
+                    &h.tree,
+                    renderer,
+                    &Theme::Dark,
+                    &renderer::Style::default(),
+                    Layout::new(&h.node),
+                    mouse::Cursor::Unavailable,
+                    &viewport,
+                );
+            });
+            h.renderer
+                .screenshot(Size::new(200, 40), 1.0, iced::Color::BLACK)
+        };
+        let all = draw(full);
+        let split = 15 * 200 * 4;
+        let top = draw(Rectangle {
+            height: 15.0,
+            ..full
+        });
+        let bottom = draw(Rectangle {
+            y: 15.0,
+            height: 25.0,
+            ..full
+        });
+        // The rounded border blends slightly differently when clipped. Compare the lettering.
+        let ink = |bytes: &[u8]| {
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| p[0] > 128)
+                .collect::<Vec<_>>()
+        };
+        assert!(ink(&all[..split]).contains(&true) && ink(&all[split..]).contains(&true));
+        assert!(ink(&all[..split]) == ink(&top[..split]));
+        assert!(ink(&all[split..]) == ink(&bottom[split..]));
+        for hidden in [&top[split..], &bottom[..split]] {
+            assert!(
+                hidden
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|pixel| *pixel == [0, 0, 0, 255])
+            );
         }
     }
 

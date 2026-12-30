@@ -17,6 +17,7 @@ use crate::export::{
 };
 use crate::keymap::{self, Action, HelpSection};
 use crate::style;
+use crate::widget::clip_pick_list;
 
 const LABEL_W: f32 = 104.0;
 const SHOW_FILES: &str = if cfg!(target_os = "macos") {
@@ -170,11 +171,13 @@ impl App {
         ]
         .spacing(4);
         let dpi = row![
-            pick_list(&Dpi::PRESETS[..], Some(form.dpi), |d| edit(FormEdit::Dpi(
-                d
-            )))
-            .text_size(12)
-            .padding([3, 8]),
+            clip_pick_list(
+                pick_list(&Dpi::PRESETS[..], Some(form.dpi), |d| edit(FormEdit::Dpi(
+                    d
+                )))
+                .text_size(12)
+                .padding([3, 8])
+            ),
             muted("Recorded in the file for printing; pixels are unchanged"),
         ]
         .spacing(8)
@@ -247,11 +250,13 @@ impl App {
             .collect();
         let chosen = PresetChoice(sheet.preset.clone());
         let preset = column![
-            pick_list(presets, Some(chosen), |choice| Message::ExportPreset(
-                choice.0
-            ))
-            .text_size(12)
-            .padding([3, 8]),
+            clip_pick_list(
+                pick_list(presets, Some(chosen), |choice| Message::ExportPreset(
+                    choice.0
+                ))
+                .text_size(12)
+                .padding([3, 8])
+            ),
             muted("Put over each photo's edits in the exported files only"),
         ]
         .spacing(4);

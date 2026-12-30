@@ -13,6 +13,7 @@ use crate::app::{
 };
 use crate::keymap::Action;
 use crate::style;
+use crate::widget::clip_pick_list;
 
 use super::{ALBUM_NAME, ALBUM_SEARCH, clipped, tip};
 
@@ -113,42 +114,50 @@ impl App {
                     text("Match all rules across My Folders").size(13),
                     row![
                         text("Rating").size(13).width(90),
-                        pick_list(
-                            RuleRating::ALL,
-                            Some(RuleRating::from_filter(rules.rating)),
-                            |r| { Message::AlbumEdit(AlbumEdit::Rating(r)) }
-                        )
-                        .text_size(13)
-                        .padding(6),
+                        clip_pick_list(
+                            pick_list(
+                                RuleRating::ALL,
+                                Some(RuleRating::from_filter(rules.rating)),
+                                |r| { Message::AlbumEdit(AlbumEdit::Rating(r)) }
+                            )
+                            .text_size(13)
+                            .padding(6)
+                        ),
                     ]
                     .align_y(Alignment::Center),
                     row![
                         text("Flag").size(13).width(90),
-                        pick_list(RuleFlag::ALL, Some(RuleFlag::from_flag(rules.flag)), |f| {
-                            Message::AlbumEdit(AlbumEdit::Flag(f))
-                        })
-                        .text_size(13)
-                        .padding(6),
+                        clip_pick_list(
+                            pick_list(RuleFlag::ALL, Some(RuleFlag::from_flag(rules.flag)), |f| {
+                                Message::AlbumEdit(AlbumEdit::Flag(f))
+                            })
+                            .text_size(13)
+                            .padding(6)
+                        ),
                     ]
                     .align_y(Alignment::Center),
                     row![
                         text("Edits").size(13).width(90),
-                        pick_list(EditChoice::ALL, Some(EditChoice(rules.edited)), |choice| {
-                            Message::AlbumEdit(AlbumEdit::Edits(choice))
-                        })
-                        .text_size(13)
-                        .padding(6),
+                        clip_pick_list(
+                            pick_list(EditChoice::ALL, Some(EditChoice(rules.edited)), |choice| {
+                                Message::AlbumEdit(AlbumEdit::Edits(choice))
+                            })
+                            .text_size(13)
+                            .padding(6)
+                        ),
                     ]
                     .align_y(Alignment::Center),
                     row![
                         text("File type").size(13).width(90),
-                        pick_list(
-                            &TypeChoice::ALL[..],
-                            Some(TypeChoice(rules.file_type)),
-                            |choice| { Message::AlbumEdit(AlbumEdit::FileType(choice)) }
-                        )
-                        .text_size(13)
-                        .padding(6),
+                        clip_pick_list(
+                            pick_list(
+                                &TypeChoice::ALL[..],
+                                Some(TypeChoice(rules.file_type)),
+                                |choice| { Message::AlbumEdit(AlbumEdit::FileType(choice)) }
+                            )
+                            .text_size(13)
+                            .padding(6)
+                        ),
                     ]
                     .align_y(Alignment::Center),
                     column![

@@ -11,6 +11,7 @@ use iced::{Alignment, Element, Fill};
 use crate::app::{App, Ask, Message, thousands};
 use crate::keymap::Action;
 use crate::style;
+use crate::widget::clip_pick_list;
 
 use super::small_button;
 
@@ -106,13 +107,15 @@ impl App {
             people = people.push(
                 row![
                     text("Model").size(12),
-                    pick_list(
-                        PeopleModel::ALL.map(Choice),
-                        Some(Choice(model)),
-                        move |choice| ask(Ask::People(Some(choice.0))),
-                    )
-                    .text_size(12)
-                    .padding([3, 8]),
+                    clip_pick_list(
+                        pick_list(
+                            PeopleModel::ALL.map(Choice),
+                            Some(Choice(model)),
+                            move |choice| ask(Ask::People(Some(choice.0))),
+                        )
+                        .text_size(12)
+                        .padding([3, 8])
+                    ),
                     note(about).width(Fill),
                 ]
                 .spacing(10)
