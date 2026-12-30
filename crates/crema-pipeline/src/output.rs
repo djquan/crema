@@ -122,6 +122,7 @@ fn finish<T: Copy + Default + Send + Sync, const C: usize>(
             .par_chunks_mut(w * C)
             .zip(bits.par_chunks_mut(words_per_row))
             .zip(image.pixels[start..start + h * stride].par_chunks(stride))
+            .with_min_len(crate::min_rows_per_job(w))
             .fold(
                 || Box::new(Histogram::empty()),
                 |mut hist, ((out, mask), row)| {

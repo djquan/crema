@@ -1518,6 +1518,43 @@ fn a_window_without_neighbourhood_ops_is_exact() {
 }
 
 #[test]
+fn straightening_and_clarity_keep_the_same_pixels_and_counts_across_worker_counts() {
+    let src = noise_image(&mut Rng::new(0x5EED), 741, 493);
+    let mut edits = EditParams::default();
+    edits.geometry.enabled = true;
+    edits.geometry.params.straighten_deg = 3.25;
+    edits.detail.enabled = true;
+    edits.detail.params.clarity = 0.8;
+    let draw = |threads| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+            .install(|| {
+                (
+                    render(&src, &edits, OutputSpec::Full),
+                    render16(&src, &edits, OutputSpec::Full),
+                )
+            })
+    };
+    let (preview, export) = draw(1);
+    let (parallel, parallel_export) = draw(6);
+    assert!(preview.rgba8 == parallel.rgba8);
+    assert!(export.rgb16 == parallel_export.rgb16);
+    assert_eq!(preview.histogram, parallel.histogram);
+    assert_eq!(export.histogram, parallel_export.histogram);
+    assert!(preview.clipped == parallel.clipped);
+    assert!(export.clipped == parallel_export.clipped);
+    let pixels = preview.width * preview.height;
+    assert!((1..pixels as usize).contains(&preview.clipped.count()));
+    for histogram in [preview.histogram, export.histogram] {
+        for channel in histogram.channels {
+            assert_eq!(channel.iter().sum::<u32>(), pixels);
+        }
+    }
+}
+
+#[test]
 fn a_native_window_keeps_its_pixels_histogram_and_clip_mask_inside_a_larger_part() {
     let mut rng = Rng::new(0xC0FFEE);
     let mut src = noise_image(&mut rng, 183, 37);

@@ -38,6 +38,12 @@ pub use noise::{CLEAN_REACH, NoiseProfile, clean, clean_bytes, clean_part};
 pub use output::{ClipMask, Histogram};
 pub use pyramid::Pyramid;
 
+/// Keep small panes on one worker. Waiting for a descheduled worker in
+/// either geometry or encoding can stall both sides of a synchronized pan.
+fn min_rows_per_job(width: usize) -> usize {
+    65_536usize.div_ceil(width.max(1))
+}
+
 /// Output size, applied after geometry with area averaging.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OutputSpec {
@@ -289,7 +295,12 @@ fn finish<'a>(
     }
     mask::apply(&mut image, source, edits, frame, (outer.x, outer.y));
     if has_detail(edits) {
-        local::apply_detail(image.to_mut(), &edits.detail.params, frame.0.max(frame.1));
+        local::apply_detail(
+            image.to_mut(),
+            &edits.detail.params,
+            frame.0.max(frame.1),
+            window.relative_to(outer),
+        );
     }
     if outer != window {
         image = Cow::Owned(trim(&image, window.relative_to(outer)));

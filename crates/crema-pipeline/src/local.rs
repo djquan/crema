@@ -5,7 +5,7 @@ use rayon::prelude::*;
 
 use crate::color::{decode, encode, luma, smoothstep};
 use crate::lut::SqrtLut;
-use crate::param;
+use crate::{Window, param};
 
 /// Clarity's reach as a fraction of the long edge, so a proxy and the full image
 /// get the same look.
@@ -26,18 +26,25 @@ fn band_rows(r: usize) -> usize {
 /// One horizontal and one vertical running-sum box pass over `plane` with clamped edges.
 /// `wide` is scratch of the same size.
 pub(crate) fn box_pass(plane: &mut [f32], wide: &mut [f32], w: usize, h: usize, r: usize) {
-    let n = (2 * r + 1) as f32;
     wide.par_chunks_mut(w)
         .zip(plane.par_chunks(w))
-        .for_each(|(out, row)| {
-            let at = |i: isize| row[i.clamp(0, w as isize - 1) as usize];
-            let mut acc: f32 = (-(r as isize)..=r as isize).map(at).sum();
-            for (x, o) in out.iter_mut().enumerate() {
-                *o = acc / n;
-                acc += at(x as isize + r as isize + 1) - at(x as isize - r as isize);
-            }
-        });
-    let wide = &*wide;
+        .for_each(|(out, row)| horizontal(row, out, r));
+    vertical(wide, plane, w, h, r);
+}
+
+fn horizontal(row: &[f32], out: &mut [f32], r: usize) {
+    let n = (2 * r + 1) as f32;
+    let w = row.len();
+    let at = |i: isize| row[i.clamp(0, w as isize - 1) as usize];
+    let mut acc: f32 = (-(r as isize)..=r as isize).map(at).sum();
+    for (x, o) in out.iter_mut().enumerate() {
+        *o = acc / n;
+        acc += at(x as isize + r as isize + 1) - at(x as isize - r as isize);
+    }
+}
+
+fn vertical(wide: &[f32], plane: &mut [f32], w: usize, h: usize, r: usize) {
+    let n = (2 * r + 1) as f32;
     let band = band_rows(r);
     plane
         .par_chunks_mut(w * band)
@@ -102,22 +109,52 @@ fn brightness_plane(image: &LinearImage) -> Vec<f32> {
 /// offset` is `e` with its texture smoothed away and its edges kept, so the difference
 /// holds no edge for a halo to grow from. He, Sun, and Tang, "Guided Image Filtering".
 fn smooth_base(image: &LinearImage, w: usize, h: usize, r: usize) -> (Vec<f32>, Vec<f32>) {
-    let mut mean = brightness_plane(image);
-    let mut square: Vec<f32> = mean.par_iter().map(|e| e * e).collect();
-    let mut wide = vec![0.0f32; w * h];
-    box_pass(&mut mean, &mut wide, w, h, r);
-    box_pass(&mut square, &mut wide, w, h, r);
-    let (mut slope, mut offset) = (square, mean);
-    slope
-        .par_iter_mut()
-        .zip(offset.par_iter_mut())
-        .for_each(|(s, m)| {
-            let variance = (*s - *m * *m).max(0.0);
-            *s = variance / (variance + CLARITY_EDGE_VARIANCE);
-            *m *= 1.0 - *s;
+    // Blur each row as it is produced. Each vertical pass can reuse the
+    // previous pass's input, keeping the peak at three planes.
+    let mut mean_rows = vec![0.0; w * h];
+    let mut square_rows = vec![0.0; w * h];
+    let mut mean = vec![0.0; w * h];
+    (
+        image.pixels.par_chunks(w),
+        mean.par_chunks_mut(w),
+        mean_rows.par_chunks_mut(w),
+        square_rows.par_chunks_mut(w),
+    )
+        .into_par_iter()
+        .for_each(|(pixels, row, mean, square)| {
+            for (e, p) in row.iter_mut().zip(pixels) {
+                *e = brightness(*p);
+            }
+            horizontal(row, mean, r);
+            for e in row.iter_mut() {
+                *e *= *e;
+            }
+            horizontal(row, square, r);
         });
-    box_pass(&mut slope, &mut wide, w, h, r);
-    box_pass(&mut offset, &mut wide, w, h, r);
+    vertical(&mean_rows, &mut mean, w, h, r);
+    let mut square = mean_rows;
+    vertical(&square_rows, &mut square, w, h, r);
+
+    let mut slope_rows = square_rows;
+    (
+        square.par_chunks_mut(w),
+        mean.par_chunks_mut(w),
+        slope_rows.par_chunks_mut(w),
+    )
+        .into_par_iter()
+        .for_each(|(slope, offset, rows)| {
+            for (s, m) in slope.iter_mut().zip(offset.iter_mut()) {
+                let variance = (*s - *m * *m).max(0.0);
+                *s = variance / (variance + CLARITY_EDGE_VARIANCE);
+                *m *= 1.0 - *s;
+            }
+            horizontal(slope, rows, r);
+            horizontal(offset, slope, r);
+        });
+    let (offset_rows, mut slope) = (square, mean);
+    vertical(&slope_rows, &mut slope, w, h, r);
+    let mut offset = slope_rows;
+    vertical(&offset_rows, &mut offset, w, h, r);
     (slope, offset)
 }
 
@@ -145,22 +182,40 @@ pub fn detail_margin(detail: &Detail, frame_long_edge: u32) -> u32 {
     (clarity + sharpen) as u32
 }
 
-/// `frame_long_edge` sizes the clarity radius, so a window of a frame and the frame
-/// itself come out the same.
-pub fn apply_detail(image: &mut LinearImage, detail: &Detail, frame_long_edge: u32) {
+/// Render `window` using the surrounding pixels for detail and the full frame for scale.
+pub fn apply_detail(
+    image: &mut LinearImage,
+    detail: &Detail,
+    frame_long_edge: u32,
+    window: Window,
+) {
     let (w, h) = (image.width as usize, image.height as usize);
     if w == 0 || h == 0 {
         return;
     }
     let clarity = param::signed(detail.clarity) as f32;
+    let sharpen = param::fraction(detail.sharpen) as f32;
     if clarity != 0.0 {
         let (slope, offset) = smooth_base(image, w, h, clarity_radius(frame_long_edge));
         let amount = clarity * CLARITY_STRENGTH;
+        // Sharpening sums across the entire margin. Even a discarded
+        // pixel can affect the rounding of a later sum.
+        let area = if sharpen != 0.0 {
+            Window::whole(image.width, image.height)
+        } else {
+            window
+        };
+        let columns = area.x as usize..(area.x + area.width) as usize;
         image
             .pixels
             .par_chunks_mut(w)
             .zip(slope.par_chunks(w).zip(offset.par_chunks(w)))
+            .skip(area.y as usize)
+            .take(area.height as usize)
             .for_each(|(row, (slope, offset))| {
+                let row = &mut row[columns.clone()];
+                let slope = &slope[columns.clone()];
+                let offset = &offset[columns.clone()];
                 for (p, (slope, offset)) in row.iter_mut().zip(slope.iter().zip(offset)) {
                     let e = brightness(*p);
                     let base = slope * e + offset;
@@ -168,7 +223,6 @@ pub fn apply_detail(image: &mut LinearImage, detail: &Detail, frame_long_edge: u
                 }
             });
     }
-    let sharpen = param::fraction(detail.sharpen) as f32;
     if sharpen != 0.0 {
         let e = brightness_plane(image);
         let soft = blur(&e, w, h, 1, 2);
@@ -229,6 +283,94 @@ pub fn apply_vignette(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn apply_full(image: &mut LinearImage, detail: &Detail, frame_long_edge: u32) {
+        apply_detail(
+            image,
+            detail,
+            frame_long_edge,
+            Window::whole(image.width, image.height),
+        );
+    }
+
+    #[test]
+    fn clarity_matches_separate_box_filters_across_band_and_image_edges() {
+        for (w, h, r) in [(1, 151, 5), (137, 1, 1), (137, 259, 4), (29, 371, 46)] {
+            let pixels = (0..w * h)
+                .map(|i| [101, 73, 53].map(|n| ((i * 7919) % n) as f32 / 50.0))
+                .collect();
+            let mut image = LinearImage::new(w as u32, h as u32, pixels).unwrap();
+            let e = brightness_plane(&image);
+            let squares: Vec<_> = e.iter().map(|v| v * v).collect();
+            let mean = blur(&e, w, h, r, 1);
+            let mean_square = blur(&squares, w, h, r, 1);
+            let (slope, offset): (Vec<_>, Vec<_>) = mean
+                .iter()
+                .zip(mean_square)
+                .map(|(m, q)| {
+                    let variance = (q - m * m).max(0.0);
+                    let a = variance / (variance + CLARITY_EDGE_VARIANCE);
+                    (a, m * (1.0 - a))
+                })
+                .unzip();
+            let slope = blur(&slope, w, h, r, 1);
+            let offset = blur(&offset, w, h, r, 1);
+            let mut expected = image.clone();
+            for (i, p) in expected.pixels.iter_mut().enumerate() {
+                let base = slope[i] * e[i] + offset[i];
+                *p = rebrighten(*p, e[i], e[i] + CLARITY_STRENGTH * (e[i] - base));
+            }
+            apply_full(
+                &mut image,
+                &Detail {
+                    clarity: 1.0,
+                    sharpen: 0.0,
+                },
+                (100 * r) as u32,
+            );
+            for (i, (actual, expected)) in image.pixels.iter().zip(expected.pixels).enumerate() {
+                assert_eq!(*actual, expected, "{w}x{h}, radius {r}, pixel {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn trimming_the_clarity_margin_preserves_every_visible_pixel_with_or_without_sharpening() {
+        let (w, h) = (311, 237);
+        let pixels = (0..w * h)
+            .map(|i| [((i * 7919) % 101) as f32 / 73.0; 3])
+            .collect();
+        let source = LinearImage::new(w, h, pixels).unwrap();
+        for sharpen in [0.0, 0.8] {
+            let detail = Detail {
+                clarity: -0.75,
+                sharpen,
+            };
+            let mut full = source.clone();
+            apply_full(&mut full, &detail, 4752);
+            let margin = detail_margin(&detail, 4752);
+            for (x, y, right, bottom) in [
+                (margin, margin, margin, margin),
+                (0, margin, margin, 0),
+                (margin, 0, 0, margin),
+            ] {
+                let window = Window {
+                    x,
+                    y,
+                    width: w - x - right,
+                    height: h - y - bottom,
+                };
+                let mut part = source.clone();
+                apply_detail(&mut part, &detail, 4752, window);
+                for y in window.y..window.y + window.height {
+                    for x in window.x..window.x + window.width {
+                        let i = (y * w + x) as usize;
+                        assert_eq!(part.pixels[i], full.pixels[i], "{x},{y} sharpen {sharpen}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn box_pass_matches_direct_sum() {
@@ -347,11 +489,11 @@ mod tests {
             },
         ] {
             let mut img = src.clone();
-            apply_detail(&mut img, &detail, 64);
+            apply_full(&mut img, &detail, 64);
             assert!(spread(&img) > spread(&src), "{detail:?}");
         }
         let mut soft = src.clone();
-        apply_detail(
+        apply_full(
             &mut soft,
             &Detail {
                 clarity: -1.0,
@@ -361,7 +503,7 @@ mod tests {
         );
         assert!(spread(&soft) < spread(&src));
         let mut flat = LinearImage::new(9, 9, vec![[0.2; 3]; 81]).unwrap();
-        apply_detail(
+        apply_full(
             &mut flat,
             &Detail {
                 clarity: 1.0,
@@ -383,7 +525,7 @@ mod tests {
             .map(|i| [if i % w < w / 2 { dark } else { bright }; 3])
             .collect();
         let mut img = LinearImage::new(w, h, pixels).unwrap();
-        apply_detail(&mut img, detail, w);
+        apply_full(&mut img, detail, w);
         img.pixels[20 * 1000..21 * 1000]
             .iter()
             .map(|p| brightness(*p))
@@ -422,7 +564,7 @@ mod tests {
                 clarity,
                 sharpen: 0.0,
             };
-            apply_detail(&mut img, &detail, 1000);
+            apply_full(&mut img, &detail, 1000);
             let row: Vec<f32> = img.pixels[8000..8400]
                 .iter()
                 .map(|p| brightness(*p))
@@ -454,7 +596,7 @@ mod tests {
             clarity: 1.0,
             sharpen: 1.0,
         };
-        apply_detail(&mut img, &detail, 64);
+        apply_full(&mut img, &detail, 64);
         for p in &img.pixels {
             assert!((p[0] / p[1] - 1.5).abs() < 1e-3, "{p:?}");
             assert!((p[2] / p[1] - 0.5).abs() < 1e-3, "{p:?}");

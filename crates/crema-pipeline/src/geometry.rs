@@ -118,6 +118,7 @@ pub fn window_of(part: Part, geometry: &Geometry, window: Window) -> LinearImage
     let mut pixels = vec![[0.0f32; 3]; ww * wh];
     pixels
         .par_chunks_mut(ww.max(1))
+        .with_min_len(crate::min_rows_per_job(ww))
         .enumerate()
         .for_each(|(y, row)| draw(window.y as usize + y, row));
     part.image
