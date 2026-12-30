@@ -211,16 +211,18 @@ impl Drop for Staged {
     }
 }
 
-fn check_photo(asset: &Asset, file: Option<FileStamp>) -> Result<FileStamp, XmpError> {
+fn open_photo(asset: &Asset, file: Option<FileStamp>) -> Result<(fs::File, FileStamp), XmpError> {
     let photo = asset.primary().path();
-    let now = FileStamp::opened(photo).map_err(|source| XmpError::Io {
+    let error = |source| XmpError::Io {
         path: photo.to_path_buf(),
         source,
-    })?;
+    };
+    let handle = crate::open_regular(photo).map_err(error)?;
+    let now = FileStamp::of_file(&handle).map_err(error)?;
     if file.is_some_and(|expected| now != expected) {
         return Err(XmpError::Replaced(photo.to_path_buf()));
     }
-    Ok(now)
+    Ok((handle, now))
 }
 
 enum Prepared {
@@ -240,7 +242,7 @@ fn check_current(
     {
         return Err(XmpError::Outdated(path.to_owned()));
     }
-    check_photo(asset, Some(photo))?;
+    open_photo(asset, Some(photo))?;
     Ok(())
 }
 
@@ -249,7 +251,9 @@ fn stage(index: usize, job: &Job, path: &Path, flush: Flush) -> Result<Prepared,
     if follow_links(&asset.sidecar_path())? != path {
         return Err(XmpError::Outdated(path.to_owned()));
     }
-    let photo = check_photo(asset, job.file)?;
+    // Keep one descriptor available for the final photo and sidecar checks. If opening
+    // the temporary runs out of handles, releasing this one lets the batch commit.
+    let (_handle, photo) = open_photo(asset, job.file)?;
     let original = sidecar_for_write(asset, EMPTY_WAIT)?;
     let embedded = if original.is_none() {
         embedded_seed(asset)?

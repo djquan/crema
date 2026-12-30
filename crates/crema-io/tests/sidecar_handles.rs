@@ -36,3 +36,29 @@ fn write_ratings() {
         assert_eq!(xmp::read(photo).unwrap().rating, change.rating.unwrap());
     }
 }
+
+#[test]
+fn a_small_file_limit_still_leaves_room_to_recheck_the_first_photo() {
+    const LIMITED: &str = "CREMA_TEST_SIDECAR_LIMIT";
+    if std::env::var_os(LIMITED).is_some() {
+        write_ratings();
+        return;
+    }
+    // Setting the limit here would also constrain other tests in this process.
+    let result = std::process::Command::new("sh")
+        .args(["-c", "ulimit -n 24 && exec \"$@\"", "sh"])
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "a_small_file_limit_still_leaves_room_to_recheck_the_first_photo",
+        ])
+        .env(LIMITED, "1")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr),
+    );
+}
