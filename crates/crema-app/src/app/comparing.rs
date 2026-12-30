@@ -101,8 +101,10 @@ impl App {
     fn take_compare(&mut self) -> Option<Box<Compare>> {
         match std::mem::replace(&mut self.route, Route::Grid) {
             Route::Compare(mut compare) => {
-                compare.left.panning = None;
-                compare.right.panning = None;
+                for pane in [&mut compare.left, &mut compare.right] {
+                    pane.panning = None;
+                    pane.before = false;
+                }
                 Some(compare)
             }
             other => {
@@ -222,6 +224,7 @@ impl App {
             return Vec::new();
         };
         compare.right = viewer;
+        compare.right.before = compare.left.before;
         compare.right.clipping = compare.left.clipping;
         if compare.sync {
             compare.right.zoom = compare.left.zoom;

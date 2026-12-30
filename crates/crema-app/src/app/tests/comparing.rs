@@ -785,3 +785,107 @@ fn a_replaced_photo_inherits_the_comparison_settings_but_gets_new_pixels() {
     assert_eq!(pixel(&c.right), pixel(&c.left));
     assert!(h.writes.is_empty());
 }
+
+fn edited_comparison() -> Harness {
+    let dir = TempDir::new("compare-before");
+    for (file, grey) in [("a.png", 140), ("b.png", 95), ("c.png", 180)] {
+        image::RgbImage::from_pixel(120, 90, image::Rgb([grey; 3]))
+            .save(dir.path().join(file))
+            .unwrap();
+    }
+    let mut h = Harness::open(dir);
+    for name in ["a.png", "b.png", "c.png"] {
+        h.view(name);
+        h.send(Message::SetKnob(Knob::Exposure, -2.0));
+        h.render_all();
+        h.flush_writes();
+        h.key("Escape");
+    }
+    h.click(1, Mods::NONE);
+    h.click(0, Mods::COMMAND);
+    h.compare_loaded();
+    h
+}
+
+#[test]
+fn holding_backslash_shows_both_originals_through_a_swap_and_navigation() {
+    let mut h = edited_comparison();
+    let (left, right) = (pixel(&h.compare().left), pixel(&h.compare().right));
+    assert!(left[0] < 120 && right[0] < 80);
+    h.key("\\");
+    assert_eq!(h.renders.len(), 2);
+    h.render_all();
+    h.key("\\");
+    assert!(h.renders.is_empty(), "holding the key does not redraw");
+    assert_eq!(pixel(&h.compare().left), [140; 3]);
+    assert_eq!(pixel(&h.compare().right), [95; 3]);
+    h.key("shift+s");
+    h.send(Message::KeyReleased(KeySpec::Char('s')));
+    assert_eq!(pixel(&h.compare().left), [95; 3]);
+    h.send(Message::FilmPressed(h.id("c.png")));
+    h.load();
+    h.render_all();
+    assert_eq!(pixel(&h.compare().right), [180; 3]);
+    h.send(Message::KeyReleased(KeySpec::Char('\\')));
+    h.render_all();
+    assert_eq!(pixel(&h.compare().left), right);
+    assert!(pixel(&h.compare().right)[0] < 150);
+    assert!(h.writes.is_empty());
+}
+
+#[test]
+fn leaving_compare_or_losing_focus_ends_the_original_preview() {
+    let mut h = edited_comparison();
+    let edited = (pixel(&h.compare().left), pixel(&h.compare().right));
+    h.key("\\");
+    h.render_all();
+    assert!(h.compare().left.before && h.compare().right.before);
+    h.send(Message::WindowUnfocused);
+    h.render_all();
+    assert_eq!(
+        (pixel(&h.compare().left), pixel(&h.compare().right)),
+        edited
+    );
+    h.key("\\");
+    h.send(Message::Action(Action::SelectLeft));
+    h.render_all();
+    assert!(!h.viewer().before);
+    assert_eq!(pixel(h.viewer()), edited.0);
+    h.key("Escape");
+    h.click(1, Mods::NONE);
+    h.click(0, Mods::COMMAND);
+    h.send(Message::Action(Action::Open));
+    h.load();
+    h.render_all();
+    h.compare_loaded();
+    h.key("\\");
+    h.render_all();
+    h.key("Escape");
+    h.render_all();
+    assert!(!h.viewer().before);
+    assert_eq!(pixel(h.viewer()), edited.1);
+    assert!(h.writes.is_empty());
+}
+
+#[test]
+fn a_hold_applies_to_both_decodes_and_a_replaced_file_until_the_key_is_released() {
+    let mut h = clipping_pair();
+    h.key("k");
+    h.key("\\");
+    h.load();
+    h.render_all();
+    assert!(h.compare().left.before && h.compare().right.before);
+    let replacement = h.path("fresh.png");
+    image::RgbImage::from_pixel(128, 92, image::Rgb([170; 3]))
+        .save(&replacement)
+        .unwrap();
+    fs::rename(replacement, h.path("b.png")).unwrap();
+    h.send(Message::WindowFocused);
+    h.load();
+    h.render_all();
+    assert!(h.compare().left.before && h.compare().right.before);
+    assert_eq!(pixel(&h.compare().right), [170; 3]);
+    h.send(Message::KeyReleased(KeySpec::Char('\\')));
+    assert!(!h.compare().left.before && !h.compare().right.before);
+    assert!(h.writes.is_empty());
+}

@@ -229,6 +229,7 @@ pub(super) fn background(message: &Message) -> bool {
         | Message::WindowFocused
         | Message::RootsChecked { .. }
         | Message::WindowUnfocused
+        | Message::KeyReleased(..)
         | Message::FolderProbed { .. }
         | Message::NoticeExpired(..)
         | Message::Heard(..)
@@ -312,7 +313,6 @@ pub(super) fn background(message: &Message) -> bool {
         | Message::PickSuggested(..)
         | Message::PickChecked { .. }
         | Message::ScrollHelp(..)
-        | Message::KeyReleased(..)
         | Message::FilmPressed(..)
         | Message::Sampled { .. }
         | Message::Slide(..)

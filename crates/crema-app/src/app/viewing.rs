@@ -389,15 +389,14 @@ impl App {
         }
     }
 
-    /// Shows the picture without its edits, or with them again.
+    /// Shows every visible picture without its edits, or with them again.
     pub(super) fn show_before(&mut self, before: bool) -> Vec<Effect> {
-        let Some(viewer) = self.viewer_mut() else {
-            return Vec::new();
-        };
-        if viewer.before == before {
+        if self.sessions().all(|viewer| viewer.before == before) {
             return Vec::new();
         }
-        viewer.before = before;
+        for viewer in self.sessions_mut() {
+            viewer.before = before;
+        }
         self.render(Quality::Full)
     }
 
@@ -541,6 +540,7 @@ impl App {
             if let Some((mut new, open)) = self.new_viewer(id, side, None)
                 && let Some(viewer) = self.session_mut(session)
             {
+                new.before = viewer.before;
                 new.clipping = viewer.clipping;
                 new.zoom = viewer.zoom;
                 *viewer = new;

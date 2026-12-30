@@ -628,6 +628,7 @@ pub const KEYMAP: &[Binding] = {
         bind(ch('s'), M::NONE, Compare, SyncPan),
         bind(ch('s'), M::SHIFT, Compare, SwapCompare),
         bind(ch('j'), M::NONE, Compare, ToggleClipping),
+        bind(ch('\\'), M::NONE, Compare, ShowOriginal),
         bind(ch('0'), M::COMMAND, Compare, Zoom(ZoomTo::Fit)),
         bind(ch('1'), M::COMMAND, Compare, Zoom(ZoomTo::Scale(1.0))),
         bind(ch('2'), M::COMMAND, Compare, Zoom(ZoomTo::Scale(2.0))),
@@ -1148,6 +1149,7 @@ mod tests {
         assert_eq!(lookup(ch('s'), M::SHIFT, Compare), Some(SwapCompare));
         assert_eq!(lookup(ch('s'), M::NONE, Compare), Some(SyncPan));
         assert_eq!(lookup(ch('j'), M::NONE, Compare), Some(ToggleClipping));
+        assert_eq!(lookup(ch('\\'), M::NONE, Compare), Some(ShowOriginal));
         assert_eq!(lookup(ch('s'), M::SHIFT, Viewer), None);
         assert_eq!(lookup(ch('j'), M::NONE, Grid), None);
         assert_eq!(

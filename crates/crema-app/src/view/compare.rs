@@ -84,6 +84,7 @@ impl App {
         let note: Element<'_, Message> = match &viewer.source {
             Source::Failed(reason) => self.note(reason.clone()),
             Source::Loading => self.note("Decoding…".into()),
+            Source::Ready(_) if viewer.before => self.note("Original".into()),
             Source::Ready(_) => Space::new().into(),
         };
         column![

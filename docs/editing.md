@@ -8,7 +8,7 @@ Use `Cmd` on macOS and `Ctrl` on Linux. See [Keyboard shortcuts](shortcuts.md) f
 
 ## Check an adjustment
 
-- Hold `\` to see the photo before your edits, with the current lens correction. Release it to see the edited version.
+- Hold `\` to see the photo before your edits, with the current lens correction. In Compare, both photos show their originals, even if you swap sides or move to another photo. Release the key to see the edits again.
 - Press `J` to see clipping. Red marks a channel reaching white. Blue marks pixels where all three channels reach black. In Compare, both photos show the warnings. Press `J` again to hide them. The warnings never appear in an export.
 - Use `Cmd+1` to inspect detail at 100% and `Cmd+0` to fit the photo.
 - Press `Cmd+Z` to undo an edit on the current photo. Press `Shift+Cmd+Z` to redo it.

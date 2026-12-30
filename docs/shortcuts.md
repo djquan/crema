@@ -61,7 +61,7 @@ To review one photo at a time, select a photo in the grid or viewer and hold `Sh
 | Masks | `O` | Show where the mask applies |
 | Masks | `Delete`, `Backspace` | Delete the selected mask |
 | Masks | `Esc`, `Enter`, or `M` | Close the masks |
-| Viewer, Masks, Spots | `\` | Show the original while held |
+| Viewer, Compare, Masks, Spots | `\` | Show originals while held, on both sides in Compare |
 | Viewer, Compare | `J` | Toggle clipping warnings on all visible photos |
 | Viewer | `I` | Switch between the Info and Edit panels |
 | Viewer | `Cmd+K` | Focus the keyword field |

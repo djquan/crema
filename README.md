@@ -65,7 +65,7 @@ Choose **+ Add** beside **My Folders** to include another folder. **All Photos**
 
 ## Compare and edit
 
-Select two photos and press `K`. The left photo stays pinned while you browse on the right. Press `Shift+S` to swap them, `S` to synchronize zoom and pan, or `J` to check clipping on both photos.
+Select two photos and press `K`. The left photo stays pinned while you browse on the right. Press `Shift+S` to swap them, `S` to synchronize zoom and pan, or `J` to check clipping on both photos. Hold `\` to see both originals.
 
 Press `Tab` to switch focus. Ratings, flags, keywords, and Trash apply to the focused side.
 

@@ -1468,3 +1468,24 @@ fn late_failures_from_a_closed_folder_leave_the_current_checks_alone() {
     h.flush_writes();
     assert_eq!(rating_on_disk(&h, "a.jpg"), 4);
 }
+
+#[test]
+fn a_key_released_while_saving_for_trash_does_not_leave_the_original_on_screen() {
+    let mut h = trash_harness();
+    h.view(A);
+    h.send(Message::SetKnob(Knob::Exposure, -1.0));
+    h.key("\\");
+    h.render_all();
+    assert!(h.viewer().before);
+    h.key("Delete");
+    h.key("Enter");
+    assert!(h.app.can_cancel_trash());
+    h.send(Message::KeyReleased(KeySpec::Char('\\')));
+    h.key("Escape");
+    h.flush_writes();
+    h.render_all();
+    assert!(h.app.trash_progress().is_none());
+    assert!(!h.viewer().before);
+    assert_eq!(h.meta(A).edits.tone.params.exposure_ev, -1.0);
+    assert!(h.trash.is_empty());
+}
