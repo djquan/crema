@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::thread;
 
-use crema_core::{Asset, CaptureTime, EditParams, LinearImage, Orientation, Rating};
+use crema_core::{Asset, EditParams, LinearImage, Orientation};
 use crema_io::{
     Copyright, DecodeError, Dpi, ExifSummary, ExportError, ExportFormat, ExportTemp, FileStamp,
     Gps, KeptMetadata, LensCorrection, Rgb16Image, Tags, decode_for_export, encode_to, xmp,
@@ -21,8 +21,10 @@ use crema_pipeline::{OutputSpec, clean_bytes, export_pixels16, export_size, orie
 use crate::border::{Border, add_border};
 
 mod destination;
+mod pattern;
 use crate::config::MetadataPolicy;
 use destination::Destination;
+pub use pattern::{NameFields, NamePattern, PatternError};
 
 /// Decodes `file`, turns it upright, renders it with `edits` at full size or shrunk to
 /// `long_edge`, then frames it with `border`, whose width is a share of the rendered size.
@@ -162,175 +164,6 @@ pub fn extension(format: ExportFormat) -> &'static str {
         ExportFormat::Jpeg(_) => "jpg",
         ExportFormat::Png => "png",
         ExportFormat::Tiff16 => "tif",
-    }
-}
-
-/// An output file name without its extension, with tokens: `{name}` the source's file stem,
-/// `{n}` the position in the batch, `{date}` the capture date,
-/// `{time}` the camera clock, and `{rating}` the stars.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct NamePattern {
-    text: String,
-    pieces: Vec<Piece>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Piece {
-    Text(String),
-    Name,
-    Index,
-    Date,
-    Time,
-    Rating,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum PatternError {
-    #[error("the file name is empty")]
-    Empty,
-    #[error("unknown token {{{0}}}; use {{name}}, {{n}}, {{date}}, {{time}}, or {{rating}}")]
-    UnknownToken(String),
-    #[error("a {{ is not closed")]
-    Unclosed,
-    #[error("a file name cannot contain {0:?}")]
-    Forbidden(char),
-    #[error("a file name starting with a dot is hidden")]
-    Hidden,
-}
-
-/// What a name pattern fills its tokens from.
-#[derive(Clone, Copy, Debug)]
-pub struct NameFields<'a> {
-    pub stem: &'a str,
-    /// One-based.
-    pub index: usize,
-    /// How many files the batch writes; `{n}` is padded to its width.
-    pub count: usize,
-    pub captured: Option<CaptureTime>,
-    pub rating: Rating,
-}
-
-impl NamePattern {
-    pub fn parse(text: &str) -> Result<NamePattern, PatternError> {
-        if text.trim().is_empty() {
-            return Err(PatternError::Empty);
-        }
-        if let Some(c) = text.chars().find(|c| matches!(c, '/' | '\\' | '\0' | ':')) {
-            return Err(PatternError::Forbidden(c));
-        }
-        if text.starts_with('.') {
-            return Err(PatternError::Hidden);
-        }
-        let mut pieces = Vec::new();
-        let mut rest = text;
-        while let Some(open) = rest.find('{') {
-            if open > 0 {
-                pieces.push(Piece::Text(rest[..open].to_owned()));
-            }
-            let close = rest[open..].find('}').ok_or(PatternError::Unclosed)? + open;
-            pieces.push(match &rest[open + 1..close] {
-                "name" => Piece::Name,
-                "n" => Piece::Index,
-                "date" => Piece::Date,
-                "time" => Piece::Time,
-                "rating" => Piece::Rating,
-                other => return Err(PatternError::UnknownToken(other.to_owned())),
-            });
-            rest = &rest[close + 1..];
-        }
-        if !rest.is_empty() {
-            pieces.push(Piece::Text(rest.to_owned()));
-        }
-        Ok(NamePattern {
-            text: text.to_owned(),
-            pieces,
-        })
-    }
-
-    /// The visible stem that fits on disk. Every export format uses a three-byte extension.
-    pub fn expand(&self, fields: &NameFields<'_>) -> String {
-        use std::fmt::Write as _;
-
-        const ROOM: usize = NAME_MAX - ".jpg".len();
-        let mut out = String::with_capacity(self.text.len().max(fields.stem.len()).min(ROOM));
-        'pieces: for piece in &self.pieces {
-            if out.len() >= ROOM {
-                break;
-            }
-            let text: &str = match piece {
-                Piece::Text(text) => text,
-                Piece::Name => fields.stem,
-                Piece::Index => {
-                    let width = fields.count.max(1).ilog10() as usize + 1;
-                    write!(out, "{:0width$}", fields.index).unwrap();
-                    continue;
-                }
-                Piece::Date => match fields.captured {
-                    Some(time) => {
-                        let (y, m, d, ..) = time.civil();
-                        write!(out, "{y:04}-{m:02}-{d:02}").unwrap();
-                        continue;
-                    }
-                    None => "undated",
-                },
-                Piece::Time => match fields.captured {
-                    Some(time) => {
-                        let (_, _, _, h, m, s) = time.civil();
-                        write!(out, "{h:02}-{m:02}-{s:02}").unwrap();
-                        continue;
-                    }
-                    None => "unknown-time",
-                },
-                Piece::Rating => {
-                    write!(out, "{}", fields.rating.stars()).unwrap();
-                    continue;
-                }
-            };
-            let text = if out.is_empty() {
-                visible_start(text)
-            } else {
-                text
-            };
-            for c in text.chars() {
-                let c = if forbidden(c) { '_' } else { c };
-                if out.len() + c.len_utf8() > ROOM {
-                    break 'pieces;
-                }
-                out.push(c);
-            }
-        }
-        out.truncate(out.floor_char_boundary(ROOM));
-        if out.is_empty() {
-            out.push_str("export");
-        }
-        out
-    }
-}
-
-impl Default for NamePattern {
-    fn default() -> NamePattern {
-        NamePattern::parse("{name}").expect("a valid pattern")
-    }
-}
-
-impl fmt::Display for NamePattern {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.text)
-    }
-}
-
-impl TryFrom<String> for NamePattern {
-    type Error = PatternError;
-
-    fn try_from(text: String) -> Result<NamePattern, PatternError> {
-        NamePattern::parse(&text)
-    }
-}
-
-impl From<NamePattern> for String {
-    fn from(pattern: NamePattern) -> String {
-        pattern.text
     }
 }
 
@@ -683,16 +516,6 @@ mod tests {
         assert!(export_cost((9504, 6336), border, jpeg).is_some());
     }
 
-    fn fields(stem: &str, index: usize, count: usize) -> NameFields<'_> {
-        NameFields {
-            stem,
-            index,
-            count,
-            captured: CaptureTime::from_civil(2026, 9, 2, 10, 15, 30),
-            rating: Rating::new(3).unwrap(),
-        }
-    }
-
     /// An upright image passes through without a copy, which is a 61 MP export's 722 MB; a
     /// turned one comes out as `orient` turns it.
     #[test]
@@ -716,140 +539,6 @@ mod tests {
             contained::<()>(source, || Err("no".into())),
             Err("no".into())
         );
-    }
-
-    #[test]
-    fn every_token_expands() {
-        let pattern = NamePattern::parse("{date}_{time}_{name}-{n} ({rating}★)").unwrap();
-        assert_eq!(
-            pattern.expand(&fields("DSC00294", 7, 120)),
-            "2026-09-02_10-15-30_DSC00294-007 (3★)"
-        );
-        assert_eq!(pattern.to_string(), "{date}_{time}_{name}-{n} ({rating}★)");
-    }
-
-    #[test]
-    fn the_export_clock_follows_the_camera_across_midnight() {
-        let pattern = NamePattern::parse("{date}_{time}_{n}").unwrap();
-        let mut item = fields("photo", 3, 10);
-        item.captured = CaptureTime::from_civil(2026, 1, 1, 0, 5, 7)
-            .unwrap()
-            .at_offset(540);
-        assert_eq!(pattern.expand(&item), "2026-01-01_00-05-07_03");
-        item.captured = None;
-        assert_eq!(pattern.expand(&item), "undated_unknown-time_03");
-    }
-
-    #[test]
-    fn a_source_cannot_hide_the_export_extension_or_split_the_file_name_across_lines() {
-        let pattern = NamePattern::default();
-        for (name, expected) in [
-            ("safe\u{202e}gnp.jpg", "safe_gnp.jpg"),
-            (" . .\u{2066}旅行\u{2069}", "_旅行_"),
-            ("رحلة", "رحلة"),
-            ("a\rb\nc\u{2028}d", "a_b_c_d"),
-            ("a:b\\c/d", "a_b_c_d"),
-            ("   ", "export"),
-        ] {
-            assert_eq!(pattern.expand(&fields(name, 1, 1)), expected);
-        }
-        let pattern = NamePattern::parse("Trip\u{202e}{name}").unwrap();
-        assert_eq!(pattern.expand(&fields("秋", 1, 1)), "Trip_秋");
-    }
-
-    #[test]
-    fn the_index_pads_to_the_batch_width() {
-        let pattern = NamePattern::parse("{n}").unwrap();
-        assert_eq!(pattern.expand(&fields("a", 1, 1)), "1");
-        assert_eq!(pattern.expand(&fields("a", 3, 9)), "3");
-        assert_eq!(pattern.expand(&fields("a", 3, 10)), "03");
-        assert_eq!(pattern.expand(&fields("a", 1000, 1000)), "1000");
-    }
-
-    #[test]
-    fn the_stem_shown_before_export_is_visible_and_leaves_room_for_the_extension() {
-        let plain = NamePattern::default();
-        assert_eq!(plain.expand(&fields("..", 1, 1)), "export");
-        assert_eq!(plain.expand(&fields(".trip", 1, 1)), "trip");
-        let prefix = "秋".repeat(83);
-        for (token, end) in [("{n}", "00"), ("{date}", "20"), ("{name}", "")] {
-            let pattern = NamePattern::parse(&format!("{prefix}{token}-tail")).unwrap();
-            let result = pattern.expand(&fields("旅", 1, 1234));
-            assert_eq!(result, format!("{prefix}{end}"));
-            for format in [
-                ExportFormat::Png,
-                ExportFormat::Jpeg(crema_io::JpegQuality::new(90).unwrap()),
-                ExportFormat::Tiff16,
-            ] {
-                assert!(result.len() + 1 + extension(format).len() <= NAME_MAX);
-            }
-        }
-    }
-
-    #[test]
-    fn an_undated_asset_says_so() {
-        let pattern = NamePattern::parse("{date}").unwrap();
-        let undated = NameFields {
-            captured: None,
-            ..fields("a", 1, 1)
-        };
-        assert_eq!(pattern.expand(&undated), "undated");
-    }
-
-    #[test]
-    fn plain_text_and_the_default_pattern() {
-        assert_eq!(
-            NamePattern::parse("holiday")
-                .unwrap()
-                .expand(&fields("x", 1, 2)),
-            "holiday"
-        );
-        assert_eq!(
-            NamePattern::default().expand(&fields("IMG_4002", 1, 1)),
-            "IMG_4002"
-        );
-    }
-
-    #[test]
-    fn bad_patterns_are_rejected_with_a_reason() {
-        assert_eq!(NamePattern::parse(""), Err(PatternError::Empty));
-        assert_eq!(NamePattern::parse("  "), Err(PatternError::Empty));
-        assert_eq!(
-            NamePattern::parse("{size}"),
-            Err(PatternError::UnknownToken("size".into()))
-        );
-        assert_eq!(NamePattern::parse("{name"), Err(PatternError::Unclosed));
-        assert_eq!(
-            NamePattern::parse("a/{name}"),
-            Err(PatternError::Forbidden('/'))
-        );
-        assert_eq!(NamePattern::parse("a:b"), Err(PatternError::Forbidden(':')));
-        for hidden in [".", "..", ".{name}", "..x"] {
-            assert_eq!(
-                NamePattern::parse(hidden),
-                Err(PatternError::Hidden),
-                "{hidden}"
-            );
-        }
-        assert!(NamePattern::parse("{name}.").is_ok());
-        assert!(
-            PatternError::UnknownToken("x".into())
-                .to_string()
-                .contains("{name}")
-        );
-    }
-
-    #[test]
-    fn patterns_round_trip_through_toml_and_reject_bad_text() {
-        #[derive(Debug, serde::Deserialize, serde::Serialize)]
-        struct Doc {
-            pattern: NamePattern,
-        }
-        let doc: Doc = toml::from_str("pattern = \"{name}-{n}\"").unwrap();
-        assert_eq!(doc.pattern, NamePattern::parse("{name}-{n}").unwrap());
-        assert_eq!(toml::to_string(&doc).unwrap(), "pattern = \"{name}-{n}\"\n");
-        let err = toml::from_str::<Doc>("pattern = \"{nope}\"").unwrap_err();
-        assert!(err.to_string().contains("unknown token"), "{err}");
     }
 
     #[test]

@@ -151,7 +151,8 @@ XAUTHORITY="${XAUTHORITY:-${HOME:-}/.Xauthority}" HOME="$work" \
     CREMA_SCREENSHOT="shots/omit-gps-finished.png" CREMA_SCRIPT="
         wait-scan key:Home key:5 wait-writes
         export:open export:folder=~/out export:format=jpeg export:size=640
-        export:metadata=keep export:name=located-{date}_{time} export:start wait-export key:Escape
+        export:metadata=keep export:name={folder}-{n:04}-{date}_{time} shot:shots/export-pattern.png
+        export:start wait-export key:Escape
         export:open export:metadata=no-gps export:name=unlocated shot:shots/omit-gps.png
         export:start wait-export key:Escape
         export:open export:format=png export:start wait-export key:Escape
@@ -159,8 +160,8 @@ XAUTHORITY="${XAUTHORITY:-${HOME:-}/.Xauthority}" HOME="$work" \
     "$app" "$work/location" 2>&1 | tee "$work/locations.log"
 [ "$(grep -c '^crema: export: 1 written, 0 failed$' "$work/locations.log")" -eq 4 ] ||
     fail "expected four location checks"
-control="$out/located-2026-01-01_00-05-07.jpg"
-[ -f "$control" ] || fail "the name lost the camera date or local time"
+control="$out/location-0001-2026-01-01_00-05-07.jpg"
+[ -f "$control" ] || fail "the name lost the folder, number, camera date, or local time"
 [ -n "$(exiftool -s3 -GPSLatitude "$control")" ] || fail "the control lost its GPS"
 "$cli" render "$located" --out "$work/located.jpg" --long-edge 640 --metadata keep >/dev/null
 cmp "$control" "$work/located.jpg" || fail "the kept JPEG exports differ"

@@ -74,7 +74,16 @@ Press `Esc` to return to the grid. Select a photo and press `Enter` to edit it. 
 
 Choose **Export…** to write JPEG, PNG, or 16-bit TIFF in sRGB. Use **Choose…** beside **Folder** or type a destination. Check the full path under **First file** before exporting. You can resize the result, add a border, set copyright and DPI, choose which metadata to keep, and apply a preset to the export alone.
 
-In **File name**, combine `{name}` (original stem), `{n}` (batch number), `{date}`, `{time}`, and `{rating}`. For example, `{date}_{time}_{name}` gives `2026-01-01_00-05-07_IMG_4002.jpg` using the camera’s local time. Missing capture times give `undated` and `unknown-time`. Crema replaces path separators, colons, line breaks, and direction controls with underscores in output names.
+In **File name**, combine tokens to name the finished copies. Crema adds the extension.
+
+| Pattern | Example | How it works |
+| --- | --- | --- |
+| `{name}` | `IMG_4002.jpg` | Use the original file stem. |
+| `{folder}-{n:04}` | `Coast-0007.jpg` | Use the immediate source folder and at least four digits. Choose a minimum from `{n:01}` to `{n:09}`. |
+| `{n}-{rating}stars` | `07-5stars.jpg` | Pad the number to fit the batch and include the star rating. |
+| `{date}_{time}_{name}` | `2026-01-01_00-05-07_IMG_4002.jpg` | Use the camera’s local date and time. Missing values give `undated` and `unknown-time`. |
+
+Crema replaces path separators, colons, line breaks, and direction controls with underscores in output names. For photos directly under the filesystem root, `{folder}` gives `root`.
 
 After a batch, choose **Show in Finder** on macOS or **Show in Files** on Linux to find the exported copies. Use **Previous** and **Next** to page through long lists of export failures or scan warnings.
 

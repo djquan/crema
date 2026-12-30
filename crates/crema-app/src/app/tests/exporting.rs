@@ -1063,6 +1063,48 @@ fn a_page_of_scan_warnings_stays_in_range_as_files_are_repaired() {
 }
 
 #[test]
+fn a_numbered_export_uses_each_photos_own_folder_and_keeps_the_number_on_retry() {
+    use super::screen::Screen;
+    let mut h = Harness::generated(&["North/a.jpg", "South/b.jpg"]);
+    let bad = h.path("South/b.jpg.xmp");
+    fs::write(&bad, b"broken <").unwrap();
+    h = Harness::open(h.dir);
+    let out = TempDir::new("numbered-prints");
+    open_over(&mut h, &[0, 1], out.path());
+    let pattern = "{folder}-{n:04}-{name}";
+    edit(&mut h, FormEdit::Pattern(pattern.into()));
+    let mut screen = Screen::new(h.app);
+    assert!(
+        screen
+            .texts()
+            .iter()
+            .any(|s| s.ends_with("/North-0001-a.jpg"))
+    );
+    h.app = screen.into_app();
+    h.key("Enter");
+    h.run_exports();
+    assert_eq!(names_in(out.path()), ["North-0001-a.jpg"]);
+    assert_eq!(h.app.config.export.name_pattern.to_string(), pattern);
+    fs::remove_file(bad).unwrap();
+    h.send(Message::WindowFocused);
+    let mut screen = Screen::new(h.app);
+    screen.click("Review Failed");
+    assert!(
+        screen
+            .texts()
+            .iter()
+            .any(|s| s.ends_with("/South-0002-b.jpg"))
+    );
+    h.app = screen.into_app();
+    h.key("Enter");
+    h.run_exports();
+    assert_eq!(
+        names_in(out.path()),
+        ["North-0001-a.jpg", "South-0002-b.jpg"]
+    );
+}
+
+#[test]
 fn reviewing_failures_keeps_their_numbers_and_never_repeats_successful_exports() {
     use super::screen::Screen;
     let mut h = Harness::generated(&[

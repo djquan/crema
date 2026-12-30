@@ -403,9 +403,11 @@ fn stem(
     count: usize,
     defaults: &ExportDefaults,
 ) -> String {
-    let stem = asset.primary().path().file_stem().unwrap_or_default();
+    let path = asset.primary().path();
+    let folder = path.parent().and_then(Path::file_name);
     defaults.name_pattern.expand(&NameFields {
-        stem: &stem.to_string_lossy(),
+        folder: &folder.unwrap_or_else(|| "root".as_ref()).to_string_lossy(),
+        stem: &path.file_stem().unwrap_or_default().to_string_lossy(),
         index,
         count,
         captured: meta.captured,
