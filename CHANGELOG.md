@@ -30,6 +30,7 @@ Crema opens folders directly on Linux and macOS. It keeps edits in XMP sidecars 
 - Keep the first filename, validation messages, and export buttons in view while scrolling through settings in a small window.
 - Keep dropdown labels inside the visible part of a scrolling dialog.
 - Include the source folder in export names with `{folder}` and pad batch numbers with `{n:04}`. Retried files keep their original numbers.
+- Shorten long folder and photo names to keep sequence numbers, dates, and ratings in export filenames.
 - Include the camera’s local time in filenames with `{time}`. Line breaks and text direction controls in source names become underscores in exported copies.
 - Stop publishing photos if the export folder changes during a batch. Check the destination before decoding the first photo.
 - Review and retry only failed photos, keeping their original file numbers.

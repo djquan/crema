@@ -1228,3 +1228,46 @@ fn reviewing_a_cancelled_batch_omits_successes_and_photos_it_never_reached() {
     assert!(h.exports.is_empty());
     assert_eq!(names_in(out.path()), ["a.jpg"]);
 }
+
+#[test]
+fn a_long_export_name_keeps_the_previewed_number_even_when_the_name_is_taken() {
+    use super::screen::Screen;
+    let folder = "海".repeat(84);
+    let mut h = Harness::generated(&[&format!("{folder}/one.jpg"), &format!("{folder}/two.jpg")]);
+    let out = TempDir::new("long-numbered-exports");
+    open_over(&mut h, &[0, 1], out.path());
+    edit(&mut h, FormEdit::Pattern("{folder}-{n:04}".into()));
+    let mut screen = Screen::new(h.app);
+    let preview = screen
+        .texts()
+        .into_iter()
+        .find(|s| s.starts_with("First file: "))
+        .unwrap();
+    assert!(preview.ends_with("-0001.jpg"), "{preview}");
+    let first = PathBuf::from(preview.strip_prefix("First file: ").unwrap());
+    assert_eq!(first.parent(), Some(out.path()));
+    fs::write(&first, b"earlier file").unwrap();
+    h.app = screen.into_app();
+    h.key("Enter");
+    h.run_exports();
+    let prefix = first
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .strip_suffix("-0001.jpg")
+        .unwrap();
+    let names = names_in(out.path());
+    assert_eq!(
+        names,
+        [
+            format!("{prefix}-0001-1.jpg"),
+            format!("{prefix}-0001.jpg"),
+            format!("{prefix}-0002.jpg")
+        ]
+    );
+    assert_eq!(fs::read(&first).unwrap(), b"earlier file");
+    for name in [&names[0], &names[2]] {
+        assert!(image::open(out.path().join(name)).is_ok());
+    }
+}

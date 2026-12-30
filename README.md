@@ -86,6 +86,8 @@ In **File name**, combine tokens to name the finished copies. Crema adds the ext
 
 Crema replaces path separators, colons, line breaks, and direction controls with underscores in output names. For photos directly under the filesystem root, `{folder}` gives `root`.
 
+When a name is too long, Crema shortens the folder and photo names to make room for other tokens, such as the batch number. Keep the fixed text short and check **First file**. If a file already exists, Crema adds `-1`, `-2`, and so on.
+
 After a batch, choose **Show in Finder** on macOS or **Show in Files** on Linux to find the exported copies. Use **Previous** and **Next** to page through long lists of export failures or scan warnings.
 
 If some files failed, choose **Review Failed**. Crema reopens the export settings for just those photos, with their original `{n}` numbers. Check the destination and select **Export** to try again. Crema uses current edits and skips photos that changed on disk. If an earlier write left a partial file, the next copy gets a new name.

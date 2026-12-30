@@ -3,6 +3,10 @@ use std::fmt;
 use super::{NAME_MAX, forbidden, visible_start};
 use crema_core::{CaptureTime, Rating};
 
+// All export formats use three-byte extensions. Duplicate names can gain a u32 suffix.
+const ROOM: usize = NAME_MAX - ".jpg".len();
+const WITH_SUFFIX: usize = ROOM - "-4294967295".len();
+
 /// An output file name without its extension. Expansion always produces one visible stem.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -103,12 +107,61 @@ impl NamePattern {
         })
     }
 
-    /// The visible stem that fits on disk. Every export format uses a three-byte extension.
+    /// The visible stem that fits on disk.
     pub fn expand(&self, fields: &NameFields<'_>) -> String {
+        let mut out = String::with_capacity(self.text.len().max(fields.stem.len()).min(ROOM));
+        self.fill(fields, ROOM, &mut out);
+        if out.len() > WITH_SUFFIX
+            && (2..=WITH_SUFFIX).contains(&self.pieces.len())
+            && let Some(limit) = self.name_limit(fields)
+        {
+            out.clear();
+            self.fill(fields, limit, &mut out);
+        }
+        out
+    }
+
+    /// One byte per source token lets the usual formatter measure the fixed parts,
+    /// including punctuation immediately after a name.
+    fn name_limit(&self, fields: &NameFields<'_>) -> Option<usize> {
+        let (mut names, mut folders) = (0, 0);
+        for piece in &self.pieces {
+            match piece {
+                Piece::Name => names += 1,
+                Piece::Folder => folders += 1,
+                _ => {}
+            }
+        }
+        let count = names + folders;
+        if count == 0 {
+            return None;
+        }
+        let mut sample = String::with_capacity(ROOM);
+        self.fill(
+            &NameFields {
+                stem: "x",
+                folder: "x",
+                ..*fields
+            },
+            ROOM,
+            &mut sample,
+        );
+        let spare = WITH_SUFFIX.checked_sub(sample.len())? + count;
+        let share = spare / count;
+        // If one field is short, keep it whole and give the rest to the other.
+        let limit = if fields.stem.len() < share && folders > 0 {
+            (spare - fields.stem.len() * names) / folders
+        } else if fields.folder.len() < share && names > 0 {
+            (spare - fields.folder.len() * folders) / names
+        } else {
+            share
+        };
+        (limit >= char::MAX.len_utf8()).then_some(limit)
+    }
+
+    fn fill(&self, fields: &NameFields<'_>, limit: usize, out: &mut String) {
         use std::fmt::Write as _;
 
-        const ROOM: usize = NAME_MAX - ".jpg".len();
-        let mut out = String::with_capacity(self.text.len().max(fields.stem.len()).min(ROOM));
         'pieces: for piece in &self.pieces {
             if out.len() >= ROOM {
                 break;
@@ -149,6 +202,15 @@ impl NamePattern {
             } else {
                 text
             };
+            let text = if limit < ROOM && matches!(piece, Piece::Name | Piece::Folder) {
+                &text[..text.floor_char_boundary(limit)]
+            } else {
+                text
+            };
+            if text.len() <= ROOM - out.len() && !text.contains(forbidden) {
+                out.push_str(text);
+                continue;
+            }
             for c in text.chars() {
                 let c = if forbidden(c) { '_' } else { c };
                 if out.len() + c.len_utf8() > ROOM {
@@ -161,7 +223,6 @@ impl NamePattern {
         if out.is_empty() {
             out.push_str("export");
         }
-        out
     }
 }
 
@@ -319,6 +380,69 @@ mod tests {
                 assert!(result.len() + 1 + extension(format).len() <= NAME_MAX);
             }
         }
+    }
+
+    #[test]
+    fn long_folders_and_photo_names_leave_space_for_numbers_dates_and_ratings() {
+        let folder = "海辺".repeat(42);
+        let name = "sunset".repeat(41);
+        let f = NameFields {
+            folder: &folder,
+            ..fields(&name, 43, 1234)
+        };
+        for pattern in [
+            "{name}-{n:06}-{date}-{time}-{rating}",
+            "{folder}-{n:06}-{date}-{time}-{rating}",
+            "{folder}_{name}-{n:06}-{date}-{time}-{rating}",
+        ] {
+            let result = NamePattern::parse(pattern).unwrap().expand(&f);
+            assert!(
+                result.ends_with("-000043-2026-09-02-10-15-30-3"),
+                "{result}"
+            );
+            if pattern.contains("{name}") {
+                assert!(result.contains("sunset"));
+            }
+            if pattern.contains("{folder}") {
+                assert!(result.contains("海辺"));
+            }
+            assert!(result.len() + "-4294967295.jpg".len() <= NAME_MAX);
+        }
+        let result = NamePattern::parse("{folder}-{n:04}-{name}")
+            .unwrap()
+            .expand(&f);
+        assert!(result.contains("-0043-sunset"), "{result}");
+        assert!(result.starts_with("海辺"));
+    }
+
+    #[test]
+    fn a_long_name_leaves_short_folder_and_number_tokens_intact_in_either_order() {
+        let name = "🌊".repeat(61);
+        for pattern in ["{name}-{folder}-{n:04}", "{name}-{n:04}-{folder}"] {
+            let result = NamePattern::parse(pattern)
+                .unwrap()
+                .expand(&fields(&name, 8, 9));
+            assert!(
+                result.ends_with("-Trips-0008") || result.ends_with("-0008-Trips"),
+                "{result}"
+            );
+            assert!(result.starts_with(&"🌊".repeat(55)));
+        }
+        assert_eq!(NamePattern::default().expand(&fields(&name, 8, 9)), name);
+    }
+
+    #[test]
+    fn repeated_source_tokens_share_the_space_left_after_the_fixed_parts() {
+        let name = " ...".to_owned() + &"🌊".repeat(60);
+        let pattern = NamePattern::parse("{name}_{folder}_{name}_{n:04}").unwrap();
+        let result = pattern.expand(&fields(&name, 2, 3));
+        let parts = result.split('_').collect::<Vec<_>>();
+        assert_eq!(parts.len(), 4);
+        assert!(parts[0].starts_with("🌊"));
+        assert_eq!(parts[1], "Trips");
+        assert!(parts[2].starts_with(" ...🌊"));
+        assert_eq!(parts[3], "0002");
+        assert!(result.len() <= WITH_SUFFIX);
     }
 
     #[test]
