@@ -998,10 +998,11 @@ fn a_burst_found_above_leaves_the_one_being_read_where_it_was() {
     let mut h = Harness::generated(&NAMES);
     h.send(Message::Scrolled {
         offset_y: 0.0,
-        viewport: Size::new(1000.0, 200.0),
+        viewport: Size::new(700.0, 200.0),
     });
     h.key("g");
     tell(&mut h, vec![burst(&[3, 4, 5], Verdict::Suggest(1))]);
+    assert!(h.app.shelf().rows(0) > 1, "scroll within a multi-row burst");
     let on_screen = |h: &Harness| {
         let (group, _) = h.app.culling.place(h.id("d.jpg")).unwrap();
         h.app.shelf().top(group) - h.app.scroll_y

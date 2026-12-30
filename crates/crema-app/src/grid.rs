@@ -10,7 +10,7 @@ pub const MAX_THUMB: u32 = 448;
 pub const THUMB_STEP: u32 = 32;
 
 /// Where every cell of the grid sits, given the grid's width and the thumbnail size. Columns
-/// stretch to fill the width, as Nitro's do, and tiles are 4:3.
+/// stretch to fill the width. Tiles are 4:3 when a full row fits the window.
 ///
 /// ```text
 ///   PADDING
@@ -30,7 +30,7 @@ pub struct Layout {
 impl Layout {
     pub fn new(width: f32, thumb: u32) -> Layout {
         let thumb = thumb as f32;
-        let inner = (width - 2.0 * PADDING).max(thumb);
+        let inner = (width - 2.0 * PADDING).max(1.0);
         let columns = (((inner + GAP) / (thumb + GAP)).floor() as usize).max(1);
         let cell_w = (inner - GAP * (columns - 1) as f32) / columns as f32;
         let tile_h = (cell_w * 0.75).round();
@@ -40,6 +40,13 @@ impl Layout {
             tile_h,
             row_h: tile_h + LABEL + GAP,
         }
+    }
+
+    /// Keep the whole photo and its name in view when the user selects a row.
+    pub fn within_height(mut self, height: f32) -> Self {
+        self.tile_h = self.tile_h.min((height - LABEL - 2.0 * PADDING).max(1.0));
+        self.row_h = self.tile_h + LABEL + GAP;
+        self
     }
 
     pub fn rows(&self, count: usize) -> usize {
@@ -112,6 +119,19 @@ mod tests {
     fn a_narrow_grid_still_has_one_column() {
         assert_eq!(Layout::new(50.0, 192).columns, 1);
         assert_eq!(Layout::new(0.0, 192).columns, 1);
+    }
+
+    #[test]
+    fn the_largest_thumbnails_fit_the_shortest_window_with_the_sidebar_open() {
+        let (width, height) = (439.0, 268.0);
+        let layout = Layout::new(width, MAX_THUMB).within_height(height);
+        assert!(layout.cell_w + 2.0 * PADDING <= width);
+        assert!(layout.content_height(1) <= height);
+        assert_eq!(layout.reveal(0, 0.0, height), None);
+        for cell in 1..10 {
+            let scroll = layout.reveal(cell, 0.0, height).unwrap();
+            assert_eq!(layout.reveal(cell, scroll, height), None);
+        }
     }
 
     #[test]

@@ -47,18 +47,18 @@ impl App {
     fn burst_card<'a>(&'a self, index: usize, shelf: &Shelf) -> Element<'a, Message> {
         let group = &self.culling.groups[index];
         let layout = &shelf.layout;
-        let mut header = row![
-            text(format!(
-                "Burst {} · {}",
-                index + 1,
-                photos(group.frames.len())
-            ))
-            .size(13),
-            text(verdict_words(&group.ranking))
-                .size(12)
-                .color(style::MUTED),
-            Space::new().width(Fill),
-        ]
+        let title = text(format!(
+            "Burst {} · {}",
+            index + 1,
+            photos(group.frames.len())
+        ))
+        .size(13);
+        let verdict = text(verdict_words(&group.ranking)).color(style::MUTED);
+        let mut header = if self.main_width() < 620.0 {
+            row![column![title, verdict.size(11)].width(Fill)]
+        } else {
+            row![title, verdict.size(12), Space::new().width(Fill)]
+        }
         .spacing(12)
         .align_y(Alignment::Center);
         if let Verdict::Suggest(best) = group.ranking.verdict {

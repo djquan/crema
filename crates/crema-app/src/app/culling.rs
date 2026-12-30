@@ -136,6 +136,7 @@ impl App {
     pub(crate) fn shelf(&self) -> Shelf {
         Shelf::new(
             self.grid_size.width,
+            self.grid_size.height,
             self.config.thumbnail_size,
             self.culling.groups.iter().map(|group| group.frames.len()),
         )
@@ -163,6 +164,7 @@ impl App {
             ..Culling::default()
         };
         self.route = Route::Cull;
+        self.grid_size.height += self.filter_bar_height();
         self.scroll_y = 0.0;
         if all > MOST_PHOTOS {
             self.tell_of_most(all);
@@ -270,6 +272,7 @@ impl App {
         let Some((scroll, selection)) = self.culling.grid.take() else {
             return Vec::new();
         };
+        self.grid_size.height = (self.grid_size.height - self.filter_bar_height()).max(0.0);
         self.scroll_y = scroll;
         self.selection = selection;
         self.culling.scope.clear();

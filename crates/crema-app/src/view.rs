@@ -825,8 +825,28 @@ impl App {
             .into()
     }
 
-    fn status_bar(&self) -> Element<'_, Message> {
-        let activity = if let Some(words) = self.album_drag_words() {
+    fn short_status(&self) -> String {
+        let selected = self.selection.len();
+        if selected > 1 {
+            return format!("{} selected", crate::app::thousands(selected));
+        }
+        let count = self.library.shown().len();
+        match self
+            .selection
+            .focus()
+            .and_then(|id| self.library.position(id))
+        {
+            Some(i) => format!(
+                "{} of {}",
+                crate::app::thousands(i + 1),
+                crate::app::thousands(count)
+            ),
+            None => photos(count),
+        }
+    }
+
+    fn status_activity(&self) -> String {
+        if let Some(words) = self.album_drag_words() {
             words
         } else if self.recognition.deleting {
             settings::DELETING.to_owned()
@@ -845,62 +865,96 @@ impl App {
             self.recognition_words().unwrap_or_default()
         } else {
             String::new()
-        };
-        let warned = activity.is_empty() && !self.scan_warnings.is_empty();
-        let status = self.status();
-        let room = status_side_width(self.main_width(), &status);
-        let notice =
-            |words: String, color: Color, press: Option<Message>| -> Element<'_, Message> {
-                tooltip(
-                    button(
-                        text(clipped(&words, room))
-                            .size(11)
-                            .color(color)
-                            .wrapping(Wrapping::None),
-                    )
-                    .on_press_maybe(press)
-                    .padding([2, 6])
-                    .style(style::flat),
-                    container(text(words).size(11))
-                        .padding(6)
-                        .max_width(520)
-                        .style(style::tooltip),
-                    tooltip::Position::Top,
-                )
-                .into()
-            };
-        let right: Element<'_, Message> = match (self.unsaved_notice(), &self.notice) {
-            (Some(unsaved), _) => notice(unsaved, style::REJECT, Some(Message::ShowUnsaved)),
-            (None, Some(said)) => notice(
+        }
+    }
+
+    fn status_notice(&self) -> Option<(String, Color, Option<Message>)> {
+        match (self.unsaved_notice(), &self.notice) {
+            (Some(unsaved), _) => Some((unsaved, style::REJECT, Some(Message::ShowUnsaved))),
+            (None, Some(said)) => Some((
                 said.words.clone(),
                 style::severity(said.severity),
                 Some(Message::DismissNotice),
-            ),
+            )),
             (None, None) => match (self.recovered_notice(), self.unavailable_notice()) {
                 (Some(words), _) => {
                     let color = style::severity(crate::app::Severity::Warning);
-                    notice(words, color, Some(Message::ShowRecovered))
+                    Some((words, color, Some(Message::ShowRecovered)))
                 }
-                (None, Some(words)) => notice(words, style::REJECT, None),
-                (None, None) => Space::new().into(),
+                (None, Some(words)) => Some((words, style::REJECT, None)),
+                (None, None) => None,
             },
+        }
+    }
+
+    fn status_bar(&self) -> Element<'_, Message> {
+        let activity = self.status_activity();
+        let warned = activity.is_empty() && !self.scan_warnings.is_empty();
+        let left = warned || !activity.is_empty();
+        let notice = self.status_notice();
+        let compact = self.main_width() < 740.0 && (left || notice.is_some());
+        let share = !compact || left;
+        let status = if compact {
+            self.short_status()
+        } else {
+            self.status()
+        };
+        let room = status_side_width(self.main_width(), &status, share);
+        let status: Element<'_, Message> = if compact {
+            tooltip(
+                text(status).size(11),
+                tip(self.status()),
+                tooltip::Position::Top,
+            )
+            .into()
+        } else {
+            text(status).size(11).color(style::TEXT).into()
+        };
+        let right_width = if compact && notice.is_none() {
+            iced::Shrink
+        } else {
+            Fill
+        };
+        let right: Element<'_, Message> = match notice {
+            Some((words, color, press)) => tooltip(
+                button(
+                    text(clipped(&words, room))
+                        .size(11)
+                        .color(color)
+                        .wrapping(Wrapping::None),
+                )
+                .on_press_maybe(press)
+                .padding([2, 6])
+                .style(style::flat),
+                container(text(words).size(11))
+                    .padding(6)
+                    .max_width(520)
+                    .style(style::tooltip),
+                tooltip::Position::Top,
+            )
+            .into(),
+            None => Space::new().width(0).into(),
         };
         container(
             row![
                 container(if warned {
                     scan_warnings_button(self.scan_warnings.len())
                 } else {
-                    text(activity).size(11).color(style::MUTED).into()
+                    text(activity)
+                        .size(11)
+                        .wrapping(Wrapping::None)
+                        .color(style::MUTED)
+                        .into()
                 })
-                .width(Fill)
+                .width(if share { Fill } else { iced::Shrink })
                 .clip(true),
-                text(status).size(11).color(style::TEXT),
+                status,
                 container(
                     row![right, tool("🗑", Action::Trash, tooltip::Position::Top)]
                         .spacing(6)
                         .align_y(Alignment::Center)
                 )
-                .width(Fill)
+                .width(right_width)
                 .align_x(Alignment::End)
                 .clip(true),
             ]
@@ -1517,11 +1571,11 @@ const STATUS_CHAR_W: f32 = 6.2;
 /// The trash button, the bar's padding and gaps, and the notice's own padding.
 const STATUS_CHROME_W: f32 = 62.0;
 
-/// What the notice on the status bar's right has to itself, in a bar `width` wide around
-/// the centered `status`.
-fn status_side_width(width: f32, status: &str) -> f32 {
+/// A narrow bar can give the notice all the space beside the count when the left is idle.
+fn status_side_width(width: f32, status: &str, share: bool) -> f32 {
     let center = status.chars().count() as f32 * STATUS_CHAR_W;
-    ((width - center) / 2.0 - STATUS_CHROME_W).max(0.0)
+    let sides = if share { 2.0 } else { 1.0 };
+    ((width - center) / sides - STATUS_CHROME_W).max(0.0)
 }
 
 /// `words` cut with an ellipsis to fit `room` logical pixels of status bar text. The whole
@@ -1566,9 +1620,9 @@ mod tests {
     #[test]
     fn a_640_pixel_window_leaves_the_notice_room_beside_the_status() {
         let status = "Item 3 of 1,507; 1 Selected; Sort: Name ↑";
-        let room = status_side_width(640.0, status);
+        let room = status_side_width(640.0, status, true);
         assert!(room > 60.0 && room < 200.0, "{room}");
-        assert!(status_side_width(100.0, status) == 0.0);
+        assert!(status_side_width(100.0, status, true) == 0.0);
     }
     #[test]
     fn the_photo_context_menu_fits_at_window_edges_and_in_tiny_windows() {

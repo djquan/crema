@@ -1158,3 +1158,62 @@ fn filters_stay_within_the_window_and_clear_at_the_smallest_grid_size() {
         assert_eq!(screen.app.library.shown().len(), 20);
     }
 }
+
+#[test]
+fn a_short_window_keeps_the_grid_confirmation_and_the_trash_button_readable() {
+    let h = Harness::generated(&["a.jpg", "b.jpg"]);
+    let mut screen = Screen::new(h.app);
+    screen.send(Message::WindowResized(Size::new(640.0, 400.0)));
+    if !screen.app.sidebar {
+        screen.act(Action::ToggleSidebar);
+    }
+    screen.act(Action::SelectAll);
+    screen.act(Action::Rate(4));
+    screen.act(Action::UndoChange);
+    screen.act(Action::RedoChange);
+    let message = "Rating redone on 2 pictures";
+    let notice = screen.find(message);
+    let trash = screen.find("🗑");
+    assert!(
+        notice.width > 120.0 && notice.x + notice.width < trash.x,
+        "{notice:?} {trash:?}"
+    );
+    assert!(trash.width > 0.0 && trash.x + trash.width <= 640.0);
+    assert!(matches!(
+        screen.click(message).as_slice(),
+        [Message::DismissNotice]
+    ));
+}
+
+#[test]
+fn a_short_window_fits_a_full_burst_row_with_its_header_and_caption() {
+    let mut screen = bursts_page(12, many_bursts(2));
+    screen.send(Message::WindowResized(Size::new(640.0, 400.0)));
+    if !screen.app.sidebar {
+        screen.act(Action::ToggleSidebar);
+    }
+    screen.draw();
+    let shelf = screen.app.shelf();
+    let frame = screen.app.culling.groups[0].frames[0];
+    let name = screen
+        .app
+        .library
+        .asset(frame)
+        .unwrap()
+        .primary()
+        .name()
+        .to_string_lossy()
+        .into_owned();
+    let label = screen.find(&name);
+    assert!(
+        label.y + label.height + crate::shelf::CAPTION_H <= 400.0 - STATUS_H,
+        "{label:?}"
+    );
+    assert_eq!(shelf.reveal(0, 0, 0.0, screen.app.grid_size.height), None);
+    let action = screen.find("Pick Suggested, Reject Unmarked");
+    assert!(
+        action.width > 150.0 && action.x + action.width <= 640.0,
+        "{action:?}"
+    );
+    assert!(action.height <= crate::shelf::HEADER_H - 8.0, "{action:?}");
+}

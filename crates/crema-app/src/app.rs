@@ -707,7 +707,9 @@ impl App {
             }
             Message::Scrolled { offset_y, viewport } => {
                 let mut effects = Vec::new();
-                if Layout::new(viewport.width, self.config.thumbnail_size) == self.layout() {
+                if self.layout_at(viewport) == self.layout()
+                    && (!self.bursts_page() || viewport.height == self.grid_size.height)
+                {
                     self.scroll_y = offset_y;
                     self.grid_size = viewport;
                 } else {
@@ -970,7 +972,11 @@ impl App {
     }
 
     pub fn layout(&self) -> Layout {
-        Layout::new(self.grid_size.width, self.config.thumbnail_size)
+        self.layout_at(self.grid_size)
+    }
+
+    fn layout_at(&self, size: Size) -> Layout {
+        Layout::new(size.width, self.config.thumbnail_size).within_height(size.height)
     }
 
     /// Why the grid is empty, once there is nothing more on the way.
@@ -1037,9 +1043,14 @@ impl App {
 
     /// The grid's size in this window, until its scrollable reports the one it has.
     fn expected_grid_size(&self) -> Size {
+        let filters = if self.bursts_page() || self.culling.from_bursts {
+            0.0
+        } else {
+            self.filter_bar_height()
+        };
         Size::new(
             self.main_width(),
-            (self.window.height - TOOLBAR_H - self.filter_bar_height() - STATUS_H).max(0.0),
+            (self.window.height - TOOLBAR_H - filters - STATUS_H).max(0.0),
         )
     }
 

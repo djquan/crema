@@ -38,8 +38,14 @@ pub struct Shelf {
 impl Shelf {
     /// The shelf for bursts of `counts` frames, on a page `width` wide, drawn `LARGER_BY`
     /// larger than a grid of tiles of `thumb`.
-    pub fn new(width: f32, thumb: u32, counts: impl IntoIterator<Item = usize>) -> Shelf {
-        let tile = Layout::new(width, thumb.saturating_add(LARGER_BY));
+    pub fn new(
+        width: f32,
+        height: f32,
+        thumb: u32,
+        counts: impl IntoIterator<Item = usize>,
+    ) -> Shelf {
+        let tile = Layout::new(width, thumb.saturating_add(LARGER_BY))
+            .within_height(height - HEADER_H - CAPTION_H);
         let layout = Layout {
             row_h: tile.tile_h + LABEL + CAPTION_H + GAP,
             ..tile
@@ -128,7 +134,7 @@ mod tests {
     use super::*;
 
     fn shelf(counts: &[usize]) -> Shelf {
-        Shelf::new(1000.0, 192, counts.iter().copied())
+        Shelf::new(1000.0, 700.0, 192, counts.iter().copied())
     }
 
     #[test]
