@@ -34,7 +34,7 @@ To review one photo at a time, select a photo in the grid or viewer and hold `Sh
 | Grid | `Cmd+I` | Invert the selection among visible photos |
 | Grid | `Cmd+F` | Search file names |
 | Grid | `Cmd+L` | Clear the filter |
-| Grid | `Cmd+Z` | Undo the latest paste, grid rating, flag, keyword edit, or Bursts change |
+| Grid | `Cmd+Z` | Undo the latest paste, rotation, grid rating, flag, keyword edit, or Bursts change |
 | Grid, Bursts | `Shift+Cmd+Z` or `Cmd+Y` | Redo what Undo just changed. In Bursts, only steps from those bursts are available |
 | Grid | `Cmd+=`, `Cmd+-` | Larger, smaller thumbnails |
 | Grid | `Cmd+Option+A` | Add the selection to an album |
@@ -49,7 +49,7 @@ To review one photo at a time, select a photo in the grid or viewer and hold `Sh
 | Bursts | `Cmd+Z` | Undo the last flag or rating given here. Continue undoing these changes in the grid |
 | Viewer | `Enter`, `Esc` | Back to the grid |
 | Viewer | `C` | Crop tool. `Enter` or `C` finishes, `Esc` cancels, `X` swaps orientation |
-| Viewer, Crop | `[`, `]` | Rotate a quarter turn |
+| Grid, Viewer, Crop | `[`, `]` | Rotate left or right by a quarter turn. In the grid this turns every selected photo |
 | Viewer | `S` | Spot removal |
 | Spot removal | `[`, `]` | Smaller, larger spot |
 | Spot removal | `O` | Show the circles |

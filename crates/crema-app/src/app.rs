@@ -939,7 +939,7 @@ impl App {
     }
 
     /// What a key does now. The photo menu shows the grid's shortcuts, so they work in it.
-    fn bound(&self, key: KeySpec, mods: Mods) -> Option<Action> {
+    pub(crate) fn bound(&self, key: KeySpec, mods: Mods) -> Option<Action> {
         keymap::lookup(key, mods, self.scope()).or_else(|| {
             matches!(self.dialog, Some(Dialog::PhotoContext { .. }))
                 .then(|| keymap::lookup(key, mods, Scope::Grid))

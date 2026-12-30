@@ -2,12 +2,12 @@
 
 use std::collections::HashSet;
 
-use crema_core::{AssetId, Flag, Rating};
+use crema_core::{AssetId, EditParams, Flag, Geometry, Module, Rating};
 use crema_io::xmp::SidecarChange;
 
 use super::culling::Asked;
 use super::keywording::KeywordUndo;
-use super::pasting::{Pasted, pictures};
+use super::pasting::pictures;
 use super::{App, Effect, Severity, thousands};
 
 #[derive(Clone, Copy)]
@@ -16,10 +16,19 @@ pub(super) enum Replay {
     Redo,
 }
 
+/// Record only the part of each picture that this operation owns.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Applied<T> {
+    pub(super) id: AssetId,
+    pub(super) before: T,
+    pub(super) after: T,
+}
+
 /// One step to apply. Only the changes that take effect go on the opposite stack.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Change {
-    Paste(Vec<Pasted>),
+    Paste(Vec<Applied<EditParams>>),
+    Rotate(Vec<Applied<Module<Geometry>>>),
     Keywords(KeywordUndo),
     Tags {
         tagged: Vec<Tagged>,
@@ -66,6 +75,7 @@ impl Change {
         match self {
             Change::Keywords(words) => words.len(),
             Change::Paste(pasted) => pasted.len(),
+            Change::Rotate(turns) => turns.len(),
             Change::Tags { tagged, .. } => tagged.len(),
             Change::Asked(_) => 0,
         }
@@ -75,6 +85,7 @@ impl Change {
         match self {
             Change::Keywords(words) => words.keys().copied().any(matches),
             Change::Paste(pasted) => pasted.iter().any(|paste| matches(paste.id)),
+            Change::Rotate(turns) => turns.iter().any(|turn| matches(turn.id)),
             Change::Tags { tagged, .. } => tagged.iter().any(|tag| matches(tag.id)),
             Change::Asked(asked) => matches(asked.id),
         }
@@ -93,6 +104,10 @@ impl Change {
                     .collect::<Vec<_>>();
                 (!rest.is_empty()).then_some(Change::Paste(rest))
             }
+            Change::Rotate(turns) => {
+                let rest: Vec<_> = turns.extract_if(.., |turn| away(turn.id)).collect();
+                (!rest.is_empty()).then_some(Change::Rotate(rest))
+            }
             Change::Tags { tagged, bursts } => {
                 let rest = tagged
                     .extract_if(.., |tag| away(tag.id))
@@ -107,28 +122,21 @@ impl Change {
     }
 
     /// What of it is about the photos `keep` picks, if anything.
-    fn only(self, keep: impl Fn(AssetId) -> bool) -> Option<Change> {
-        match self {
-            Change::Keywords(mut words) => {
-                words.retain(|&id, _| keep(id));
-                (!words.is_empty()).then_some(Change::Keywords(words))
-            }
-            Change::Paste(mut pasted) => {
-                pasted.retain(|paste| keep(paste.id));
-                (!pasted.is_empty()).then_some(Change::Paste(pasted))
-            }
-            Change::Tags { mut tagged, bursts } => {
-                tagged.retain(|tag| keep(tag.id));
-                (!tagged.is_empty()).then_some(Change::Tags { tagged, bursts })
-            }
-            Change::Asked(asked) => keep(asked.id).then_some(Change::Asked(asked)),
+    fn only(mut self, keep: impl Fn(AssetId) -> bool) -> Option<Change> {
+        match &mut self {
+            Change::Keywords(words) => words.retain(|&id, _| keep(id)),
+            Change::Paste(pasted) => pasted.retain(|paste| keep(paste.id)),
+            Change::Rotate(turns) => turns.retain(|turn| keep(turn.id)),
+            Change::Tags { tagged, .. } => tagged.retain(|tag| keep(tag.id)),
+            Change::Asked(asked) => return keep(asked.id).then_some(self),
         }
+        (self.len() > 0).then_some(self)
     }
 }
 
 impl App {
     /// Keeps a paste for Undo in the grid, in place of the paste before it.
-    pub(super) fn keep_paste(&mut self, pasted: Vec<Pasted>) {
+    pub(super) fn keep_paste(&mut self, pasted: Vec<Applied<EditParams>>) {
         self.undone.clear();
         self.changes
             .retain(|change| !matches!(change, Change::Paste(_)));
@@ -136,11 +144,11 @@ impl App {
     }
 
     pub(super) fn keep_tags(&mut self, tagged: Vec<Tagged>, bursts: bool) {
-        if !tagged.is_empty() {
-            self.undone.clear();
-            self.changes.push(Change::Tags { tagged, bursts });
-            self.trim_marks();
-        }
+        self.keep_step(Change::Tags { tagged, bursts });
+    }
+
+    pub(super) fn keep_rotations(&mut self, turns: Vec<Applied<Module<Geometry>>>) {
+        self.keep_step(Change::Rotate(turns));
     }
 
     pub(super) fn keep_suggestion(&mut self, at: usize, tagged: Vec<Tagged>) {
@@ -152,29 +160,32 @@ impl App {
                     bursts: true,
                 },
             );
-            self.trim_marks();
+            self.trim_steps();
         }
     }
 
     pub(super) fn keep_keywords(&mut self, words: KeywordUndo) {
-        if !words.is_empty() {
+        self.keep_step(Change::Keywords(words));
+    }
+
+    fn keep_step(&mut self, step: Change) {
+        if step.len() > 0 {
             self.undone.clear();
-            self.changes.push(Change::Keywords(words));
-            self.trim_marks();
+            self.changes.push(step);
+            self.trim_steps();
         }
     }
 
-    fn trim_marks(&mut self) {
+    fn trim_steps(&mut self) {
         // Keep whole steps, including the latest even if it covered a very large folder.
         // Pending disk checks and the last paste have their own lifetimes.
         let (mut steps, mut photos) = (0, 0);
         let mut cutoff = None;
         for (i, change) in self.changes.iter().enumerate().rev() {
-            photos += match change {
-                Change::Tags { tagged, .. } => tagged.len(),
-                Change::Keywords(words) => words.len(),
-                Change::Asked(_) | Change::Paste(_) => continue,
-            };
+            if matches!(change, Change::Asked(_) | Change::Paste(_)) {
+                continue;
+            }
+            photos += change.len();
             steps += 1;
             if steps > 1 && (steps > 1_000 || photos > 100_000) {
                 cutoff = Some(i);
@@ -184,7 +195,7 @@ impl App {
         if let Some(last) = cutoff {
             self.changes
                 .extract_if(..=last, |step| {
-                    matches!(step, Change::Tags { .. } | Change::Keywords(_))
+                    !matches!(step, Change::Asked(_) | Change::Paste(_))
                 })
                 .for_each(drop);
         }
@@ -267,8 +278,20 @@ impl App {
                 (effects, "Keyword edits", Change::Keywords(inverse), changed)
             }
             Change::Paste(pasted) => {
-                let (effects, inverse, changed) = self.undo_paste(pasted);
+                let (effects, inverse, changed) =
+                    self.undo_edits(pasted, |edits| edits, |_, before| before.clone());
                 (effects, "Paste", Change::Paste(inverse), changed)
+            }
+            Change::Rotate(turns) => {
+                let (effects, inverse, changed) = self.undo_edits(
+                    turns,
+                    |edits| &edits.geometry,
+                    |edits, before| EditParams {
+                        geometry: before.clone(),
+                        ..edits.clone()
+                    },
+                );
+                (effects, "Rotation", Change::Rotate(inverse), changed)
             }
             Change::Tags { tagged, bursts } => {
                 let what = match tagged.first().map(|tag| tag.set) {
@@ -299,29 +322,35 @@ impl App {
         effects
     }
 
-    fn undo_paste(&mut self, mut pasted: Vec<Pasted>) -> (Vec<Effect>, Vec<Pasted>, usize) {
+    fn undo_edits<T: PartialEq>(
+        &mut self,
+        mut step: Vec<Applied<T>>,
+        current: fn(&EditParams) -> &T,
+        restore: fn(&EditParams, &T) -> EditParams,
+    ) -> (Vec<Effect>, Vec<Applied<T>>, usize) {
         let mut effects = Vec::new();
         let mut changed = 0;
-        pasted.retain_mut(|paste| {
-            let Some(meta) = self.library.meta(paste.id) else {
+        step.retain_mut(|item| {
+            let Some(meta) = self.library.meta(item.id) else {
                 return false;
             };
-            if meta.edits == paste.before {
+            let now = current(&meta.edits);
+            if *now == item.before {
                 return false;
             }
-            if meta.edits != paste.after || self.saves.edits_locked(paste.id).is_some() {
+            if *now != item.after || self.unreadable_edits(item.id).is_some() {
                 changed += 1;
                 return false;
             }
-            effects.extend(self.save_edits(paste.id, paste.before.clone()));
-            std::mem::swap(&mut paste.before, &mut paste.after);
+            effects.extend(self.save_edits(item.id, restore(&meta.edits, &item.before)));
+            std::mem::swap(&mut item.before, &mut item.after);
             true
         });
-        // A folder may hold only a few of the photos in a large paste.
-        if pasted.len() < pasted.capacity() / 2 {
-            pasted.shrink_to_fit();
+        // A folder may hold only a few of the photos in a large step.
+        if step.len() < step.capacity() / 2 {
+            step.shrink_to_fit();
         }
-        (effects, pasted, changed)
+        (effects, step, changed)
     }
 
     /// Puts back the ratings and flags that are still as they were set, and nothing else

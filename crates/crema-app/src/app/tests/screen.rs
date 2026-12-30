@@ -572,7 +572,13 @@ fn the_photo_menu_shows_every_item_inside_the_window_and_runs_the_one_clicked() 
     let corner = Point::new(smallest.width, smallest.height);
     screen.send(Message::PhotoContext { asset, at: corner });
     screen.draw();
-    for words in ["Open", "Paste Special…", "Move to Trash…"] {
+    for words in [
+        "Open",
+        "Paste Special…",
+        "Rotate Left",
+        "Rotate Right",
+        "Move to Trash…",
+    ] {
         let at = screen.find(words);
         assert!(
             at.y >= 0.0 && at.y + at.height <= smallest.height,
@@ -582,6 +588,22 @@ fn the_photo_menu_shows_every_item_inside_the_window_and_runs_the_one_clicked() 
     screen.click("Paste Edits");
     let menu = Dialog::PhotoContext { at: corner };
     assert_eq!(screen.app.dialog, Some(menu), "nothing was copied");
+    screen.click("Rotate Left");
+    assert!(screen.app.dialog.is_none());
+    assert_eq!(
+        screen
+            .app
+            .library
+            .meta(asset)
+            .unwrap()
+            .edits
+            .geometry
+            .params
+            .rotation,
+        crema_core::Rotation::Deg270
+    );
+    screen.send(Message::PhotoContext { asset, at: corner });
+    screen.draw();
     screen.click("Export…");
     assert!(matches!(screen.app.dialog, Some(Dialog::Export(_))));
 }

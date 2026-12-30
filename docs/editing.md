@@ -23,7 +23,9 @@ Use **Auto WB** separately to correct a color cast. It estimates the light using
 
 ## Crop and rotate
 
-Press `C`. Drag an edge or corner to resize the crop, or drag inside it to move it. Press `X` to swap the aspect ratio's orientation. Use `[` and `]` for quarter turns.
+In the grid, select one or more photos and press `[` to rotate left or `]` to rotate right. You can also right-click the selection and choose **Rotate Left** or **Rotate Right**. Each crop turns with its photo. Press `Cmd+Z` to undo the batch. Crema skips photos whose saved edits it cannot read.
+
+In the viewer, press `C`. Drag an edge or corner to resize the crop, or drag inside it to move it. Press `X` to swap the aspect ratio's orientation. Use `[` and `]` for quarter turns.
 
 Press `Enter` or `C` to finish. Press `Esc` to cancel. Finish the crop before quitting so Crema can save it.
 
@@ -75,7 +77,7 @@ Each photo can have up to 16 masks. Each mask has its own exposure, highlights, 
 
 Press `Shift+Cmd+C` to copy edits, then select the destination photos and press `Shift+Cmd+V`. Ordinary paste leaves masks, spots, and lens correction alone. Use **Paste Special** to include them. Check their positions on each destination photo.
 
-In the grid, `Cmd+Z` takes back a batch paste, a rating, a flag, or a keyword change. Press `Shift+Cmd+Z` or `Cmd+Y` to redo it. Both commands leave later edits to the same setting alone. Redo affects only the photos and keywords that Undo actually changed, even if a filter hid them. The grid shares this history with [Bursts](culling.md#use-it).
+In the grid, `Cmd+Z` takes back a batch paste, a rotation, a rating, a flag, or a keyword change. Press `Shift+Cmd+Z` or `Cmd+Y` to redo it. Both commands leave later edits to the same setting alone. Redo affects only the photos and keywords that Undo actually changed, even if a filter hid them. The grid shares this history with [Bursts](culling.md#use-it).
 
 ## Presets
 

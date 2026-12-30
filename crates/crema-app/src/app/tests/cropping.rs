@@ -468,3 +468,156 @@ fn a_pairs_jpeg_side_cannot_be_cropped() {
     h.key("c");
     assert!(h.viewer().crop.is_none());
 }
+
+#[test]
+fn turning_a_grid_selection_preserves_each_crop_and_undo_restores_disabled_settings() {
+    use crema_core::CropRect;
+
+    let h = Harness::generated(&["a.jpg", "b.jpg", "other.jpg"]);
+    let mut before = EditParams::default();
+    before.geometry.enabled = true;
+    before.geometry.params.rotation = Rotation::Deg90;
+    before.geometry.params.straighten_deg = 2.5;
+    before.geometry.params.crop = Some(CropRect {
+        x: 0.125,
+        y: 0.25,
+        width: 0.5,
+        height: 0.375,
+    });
+    let mut disabled = before.clone();
+    disabled.geometry.enabled = false;
+    for (name, edits) in [("a.jpg", &before), ("b.jpg", &disabled)] {
+        xmp::write(
+            h.app.library.asset(h.id(name)).unwrap(),
+            &SidecarChange {
+                edits: Some(edits.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    let mut h = Harness::open(h.dir);
+    h.click(0, Mods::NONE);
+    h.click(1, Mods::COMMAND);
+    h.key("]");
+    h.flush_writes();
+    let saved = |h: &Harness, name| {
+        xmp::read(h.app.library.asset(h.id(name)).unwrap())
+            .unwrap()
+            .edits
+            .unwrap()
+    };
+    let mut turned = before.clone();
+    turned.geometry.params.rotation = Rotation::Deg180;
+    turned.geometry.params.crop = Some(CropRect {
+        x: 0.375,
+        y: 0.125,
+        width: 0.375,
+        height: 0.5,
+    });
+    assert_eq!(saved(&h, "a.jpg"), turned);
+    assert_eq!(
+        saved(&h, "b.jpg").geometry.params,
+        Geometry {
+            rotation: Rotation::Deg90,
+            ..Default::default()
+        }
+    );
+    h.click(2, Mods::NONE);
+    h.key("cmd+z");
+    assert_eq!(h.app.notice_words(), Some("Rotation undone on 2 pictures"));
+    h.flush_writes();
+    assert_eq!(saved(&h, "a.jpg"), before);
+    assert_eq!(saved(&h, "b.jpg"), disabled);
+    h.key("shift+cmd+z");
+    h.flush_writes();
+    assert_eq!(saved(&h, "a.jpg"), turned);
+    assert_eq!(saved(&h, "b.jpg").geometry.params.rotation, Rotation::Deg90);
+    assert!(
+        !h.app
+            .library
+            .asset(h.id("other.jpg"))
+            .unwrap()
+            .sidecar_path()
+            .exists()
+    );
+}
+
+#[test]
+fn undoing_a_batch_rotation_keeps_later_exposure_and_skips_a_newer_crop() {
+    let mut h = Harness::generated(&["a.jpg", "b.jpg"]);
+    h.key("cmd+a");
+    h.key("[");
+    h.view("a.jpg");
+    h.send(Message::SetKnob(Knob::Exposure, 1.0));
+    h.key("Escape");
+    h.view("b.jpg");
+    h.key("[");
+    h.key("Escape");
+    h.key("cmd+z");
+    assert_eq!(h.meta("a.jpg").edits.geometry, Default::default());
+    assert_eq!(h.meta("a.jpg").edits.tone.params.exposure_ev, 1.0);
+    assert_eq!(
+        h.meta("b.jpg").edits.geometry.params.rotation,
+        Rotation::Deg180
+    );
+    assert!(h.app.notice_words().unwrap().contains("1 edited since"));
+    h.key("cmd+y");
+    h.flush_writes();
+    for (name, rotation) in [("a.jpg", Rotation::Deg270), ("b.jpg", Rotation::Deg180)] {
+        let saved = xmp::read(h.app.library.asset(h.id(name)).unwrap())
+            .unwrap()
+            .edits
+            .unwrap();
+        assert_eq!(saved.geometry.params.rotation, rotation);
+        assert_eq!(saved, h.meta(name).edits);
+    }
+}
+
+#[test]
+fn rotation_leaves_protected_and_unreadable_sidecars_alone_even_after_redo() {
+    let h = Harness::generated(&["a.jpg", "b.jpg", "c.jpg"]);
+    let sidecars = [("a.jpg", saving::NEWER_EDITS), ("b.jpg", "<broken>")].map(|(name, text)| {
+        let path = h.app.library.asset(h.id(name)).unwrap().sidecar_path();
+        fs::write(&path, text).unwrap();
+        (path, text)
+    });
+    let mut h = Harness::open(h.dir);
+    h.key("cmd+a");
+    h.key("[");
+    let note = h.app.notice_words().unwrap();
+    assert!(
+        note.contains("Could not rotate 2 pictures: a.jpg") && note.contains("Rotated 1 picture"),
+        "{note}"
+    );
+    assert_eq!(h.writes.len(), 1);
+    h.flush_writes();
+    h.key("cmd+z");
+    h.flush_writes();
+    h.click(0, Mods::NONE);
+    h.key("]");
+    assert!(h.writes.is_empty());
+    h.key("cmd+y");
+    h.flush_writes();
+    assert_eq!(
+        h.meta("c.jpg").edits.geometry.params.rotation,
+        Rotation::Deg270
+    );
+    for (path, text) in sidecars {
+        assert_eq!(fs::read_to_string(path).unwrap(), text);
+    }
+}
+
+#[test]
+fn a_rotation_can_be_undone_and_redone_after_it_clears_the_unedited_grid() {
+    let mut h = Harness::generated(&["a.jpg", "b.jpg"]);
+    h.send(Message::FilterEdits(EditChoice(Some(false))));
+    h.key("cmd+a");
+    h.key("]");
+    assert!(h.names().is_empty());
+    h.key("cmd+z");
+    assert_eq!(h.names(), ["a.jpg", "b.jpg"]);
+    h.key("cmd+y");
+    h.flush_writes();
+    assert!(h.names().is_empty());
+}

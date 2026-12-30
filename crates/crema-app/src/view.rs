@@ -1011,6 +1011,8 @@ impl App {
                 ("Paste Edits", Action::PasteEdits, copied),
                 ("Paste Special…", Action::PasteSpecial, copied),
                 ("Presets…", Action::Presets, true),
+                ("Rotate Left", Action::Rotate { clockwise: false }, true),
+                ("Rotate Right", Action::Rotate { clockwise: true }, true),
             ],
             vec![
                 ("Add to Album…", Action::ChooseAlbum, albums),

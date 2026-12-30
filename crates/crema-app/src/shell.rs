@@ -144,6 +144,7 @@ pub struct Shell {
 #[derive(Clone, Debug)]
 pub enum Event {
     App(Message),
+    RepeatedKey(KeySpec, Mods),
     Opened(window::Id, Option<Point>, Size),
     Frame(Instant),
     Shot(PathBuf, Screenshot),
@@ -312,6 +313,17 @@ impl Shell {
             Event::ExitReady(_, Ok(())) if self.app.quit() == Some(Quit::Settings) => self.close(),
             Event::ExitReady(_, Ok(())) => Task::none(),
             Event::ExitReady(_, Err(reason)) => self.dispatch(Message::ExitFailed(reason)),
+            Event::RepeatedKey(key, mods) => {
+                if self
+                    .app
+                    .bound(key, mods)
+                    .is_some_and(keymap::Action::repeats)
+                {
+                    self.dispatch(Message::Key(key, mods))
+                } else {
+                    Task::none()
+                }
+            }
             Event::App(message) => {
                 if let Message::ExportDone { batch, .. } = message {
                     self.exports.remove(&batch);
@@ -946,9 +958,13 @@ fn heard(event: iced::Event, status: event::Status, id: window::Id) -> Option<Ev
                 return (escape && mods == Mods::NONE)
                     .then_some(Event::App(Message::Action(keymap::Action::Cancel)));
             }
-            KeySpec::pressed(&key, &modified_key, mods)
-                .filter(|&key| !repeat || !keymap::once_per_press(key, mods))
-                .map(|key| Event::App(Message::Key(key, mods)))
+            KeySpec::pressed(&key, &modified_key, mods).map(|key| {
+                if repeat {
+                    Event::RepeatedKey(key, mods)
+                } else {
+                    Event::App(Message::Key(key, mods))
+                }
+            })
         }
         iced::Event::Keyboard(keyboard::Event::KeyReleased { key, .. }) => KeySpec::from_iced(&key)
             .filter(|&key| keymap::held(key))
@@ -1103,49 +1119,27 @@ mod tests {
     }
 
     #[test]
-    fn arrows_repeat_but_photo_marks_and_compare_switches_do_not() {
-        use keyboard::key::{Code, Named, Physical};
+    fn a_repeated_bracket_reaches_the_active_tool_before_becoming_a_command() {
+        use keyboard::key::{Code, Physical};
         use keyboard::{Key, Modifiers};
-        let repeat = |key: Key, code, modifiers| {
-            let press = keyboard::Event::KeyPressed {
-                modified_key: key.clone(),
-                key,
-                physical_key: Physical::Code(code),
-                location: keyboard::Location::Standard,
-                modifiers,
-                text: None,
-                repeat: true,
-            };
+        let key = Key::Character("]".into());
+        let press = keyboard::Event::KeyPressed {
+            modified_key: key.clone(),
+            key,
+            physical_key: Physical::Code(Code::BracketRight),
+            location: keyboard::Location::Standard,
+            modifiers: Modifiers::empty(),
+            text: None,
+            repeat: true,
+        };
+        assert!(matches!(
             heard(
                 iced::Event::Keyboard(press),
                 event::Status::Ignored,
-                window::Id::unique(),
-            )
-        };
-        for (text, code) in [("j", Code::KeyJ), ("k", Code::KeyK)] {
-            assert!(repeat(Key::Character(text.into()), code, Modifiers::empty()).is_none());
-        }
-        for (text, code) in [
-            ("x", Code::KeyX),
-            ("p", Code::KeyP),
-            ("u", Code::KeyU),
-            ("s", Code::KeyS),
-        ] {
-            for mods in [Modifiers::empty(), Modifiers::SHIFT] {
-                assert!(repeat(Key::Character(text.into()), code, mods).is_none());
-            }
-        }
-        for mods in [Modifiers::empty(), Modifiers::SHIFT] {
-            assert!(repeat(Key::Character("4".into()), Code::Digit4, mods).is_none());
-        }
-        assert!(
-            repeat(
-                Key::Named(Named::ArrowRight),
-                Code::ArrowRight,
-                Modifiers::empty()
-            )
-            .is_some()
-        );
+                window::Id::unique()
+            ),
+            Some(Event::RepeatedKey(KeySpec::Char(']'), Mods::NONE))
+        ));
     }
 
     #[test]

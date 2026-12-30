@@ -302,3 +302,52 @@ fn an_edit_filter_follows_a_paste_undo_and_redo_even_before_sidecars_land() {
         assert!(xmp::read(asset).unwrap().edits.unwrap().any_enabled());
     }
 }
+
+#[test]
+fn repeated_turns_leave_a_batch_paste_in_its_place_in_history() {
+    let mut h = exposure_copied();
+    select(&mut h, &["b.jpg", "c.jpg"]);
+    h.key("shift+cmd+v");
+    h.key("]");
+    h.key("]");
+    for _ in 0..2 {
+        h.key("cmd+z");
+        assert_eq!(exposure(&h, "b.jpg"), 1.0);
+    }
+    h.key("cmd+z");
+    assert_eq!(exposure(&h, "b.jpg"), 0.0);
+    for _ in 0..3 {
+        h.key("cmd+y");
+    }
+    h.flush_writes();
+    for name in ["b.jpg", "c.jpg"] {
+        let saved = xmp::read(h.app.library.asset(h.id(name)).unwrap())
+            .unwrap()
+            .edits
+            .unwrap();
+        assert_eq!(saved.tone.params.exposure_ev, 1.0);
+        assert_eq!(saved.geometry.params.rotation, crema_core::Rotation::Deg180);
+    }
+}
+
+#[test]
+fn a_batch_paste_names_the_unreadable_sidecar_and_saves_only_the_other_photo() {
+    let mut h = exposure_copied();
+    h.flush_writes();
+    let path = h.app.library.asset(h.id("b.jpg")).unwrap().sidecar_path();
+    fs::write(&path, "<broken>").unwrap();
+    h.send(Message::WindowFocused);
+    select(&mut h, &["b.jpg", "c.jpg"]);
+    h.key("shift+cmd+v");
+    let words = h.app.notice_words().unwrap();
+    assert!(
+        words.contains("Edits not pasted onto 1 picture: b.jpg")
+            && words.contains("Edits pasted onto 1 picture"),
+        "{words}"
+    );
+    h.flush_writes();
+    assert_eq!(exposure(&h, "b.jpg"), 0.0);
+    assert_eq!(exposure(&h, "c.jpg"), 1.0);
+    assert_eq!(fs::read_to_string(path).unwrap(), "<broken>");
+    assert!(h.app.saves().is_empty());
+}

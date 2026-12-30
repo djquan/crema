@@ -1,11 +1,14 @@
 //! The crop tool's half of `App::update`: opening it, its panel and pointer, and closing
 //! it as one history entry or none.
 
-use crema_core::{EditParams, Geometry};
+use crema_core::{EditParams, Geometry, Module};
 use crema_pipeline::crop::{self, Canvas};
 
-use super::{App, CropEdit, Effect};
+use super::pasting::pictures;
+use super::undoing::Applied;
+use super::{App, CropEdit, Effect, Route};
 use crate::crop::{CropSession, grip_at, turned};
+use crate::keymap::{self, KeySpec, Mods};
 use crate::panel::Knob;
 use crate::viewer::{Pointer, Quality, Zoom};
 
@@ -98,9 +101,11 @@ impl App {
         Vec::new()
     }
 
-    /// A quarter turn: of the crop tool's picture while it is open, else of the edits, as
-    /// one entry. Either way the crop turns with the picture.
+    /// Turn each picture with its own crop, as one undo step.
     pub(super) fn rotate(&mut self, clockwise: bool) -> Vec<Effect> {
+        if matches!(self.route, Route::Grid) {
+            return self.rotate_selection(clockwise);
+        }
         let Some(viewer) = self.editor() else {
             return Vec::new();
         };
@@ -109,10 +114,33 @@ impl App {
             viewer.crop_press = None;
             return self.render(Quality::Full);
         }
-        self.change(|e| {
-            e.geometry.params = turned(&shown_geometry(e), clockwise);
-            e.geometry.enabled = true;
-        })
+        self.change(|edits| edits.geometry = rotated(edits, clockwise))
+    }
+
+    fn rotate_selection(&mut self, clockwise: bool) -> Vec<Effect> {
+        let (selected, refused) = self.editable_selection(None, "Could not rotate");
+        let mut turns = Vec::with_capacity(selected.len());
+        let mut effects = Vec::new();
+        for id in selected {
+            let Some(meta) = self.library.meta(id) else {
+                continue;
+            };
+            let mut edits = meta.edits.clone();
+            let after = rotated(&edits, clockwise);
+            let before = std::mem::replace(&mut edits.geometry, after.clone());
+            turns.push(Applied { id, before, after });
+            effects.extend(self.save_edits(id, edits));
+        }
+        let done = (!turns.is_empty()).then(|| {
+            format!(
+                "Rotated {}. Press {} to undo",
+                pictures(turns.len()),
+                keymap::chord(KeySpec::Char('z'), Mods::COMMAND),
+            )
+        });
+        self.keep_rotations(turns);
+        self.report_edits(refused, None, done);
+        effects
     }
 
     /// A press, move, or release on the stage while the crop tool is open.
@@ -194,5 +222,12 @@ pub(super) fn shown_geometry(edits: &EditParams) -> Geometry {
         edits.geometry.params.clone()
     } else {
         Geometry::default()
+    }
+}
+
+fn rotated(edits: &EditParams, clockwise: bool) -> Module<Geometry> {
+    Module {
+        enabled: true,
+        params: turned(&shown_geometry(edits), clockwise),
     }
 }

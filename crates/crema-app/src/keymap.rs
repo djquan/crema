@@ -316,6 +316,26 @@ pub enum Action {
 }
 
 impl Action {
+    /// The same key can turn a photo once or resize a brush continuously.
+    pub fn repeats(self) -> bool {
+        matches!(
+            self,
+            Action::Move(_)
+                | Action::Extend(_)
+                | Action::PreviousBurst
+                | Action::NextBurst
+                | Action::Larger
+                | Action::Smaller
+                | Action::ResizeBrush { .. }
+                | Action::ResizeSpot { .. }
+                | Action::Zoom(ZoomTo::In | ZoomTo::Out)
+                | Action::Undo
+                | Action::Redo
+                | Action::UndoChange
+                | Action::RedoChange
+        )
+    }
+
     /// What the help overlay says the action does.
     pub fn describe(self) -> String {
         match self {
@@ -550,8 +570,8 @@ pub const KEYMAP: &[Binding] = {
         bind(ch('j'), M::NONE, Viewer, ToggleClipping),
         bind(ch('i'), M::NONE, Viewer, ToggleInfo),
         bind(ch('c'), M::NONE, Viewer, OpenCrop),
-        bind(ch('['), M::NONE, Viewer, Rotate { clockwise: false }),
-        bind(ch(']'), M::NONE, Viewer, Rotate { clockwise: true }),
+        bind(ch('['), M::NONE, Review, Rotate { clockwise: false }),
+        bind(ch(']'), M::NONE, Review, Rotate { clockwise: true }),
         bind(named(Named::Enter), M::NONE, Crop, FinishCrop),
         bind(ch('c'), M::NONE, Crop, FinishCrop),
         bind(named(Named::Escape), M::NONE, Crop, CancelCrop),
@@ -755,26 +775,6 @@ pub fn held(key: KeySpec) -> bool {
         .any(|b| b.key == key && b.action == Action::ShowOriginal)
 }
 
-/// Holding a key must not mark the next photo or cycle between views.
-pub fn once_per_press(key: KeySpec, mods: Mods) -> bool {
-    KEYMAP.iter().any(|b| {
-        b.key == key
-            && b.mods == mods
-            && matches!(
-                b.action,
-                Action::Rate(_)
-                    | Action::RateAndAdvance(_)
-                    | Action::SetFlag(_)
-                    | Action::FlagAndAdvance(_)
-                    | Action::AcceptSuggestion
-                    | Action::SwapCompare
-                    | Action::SyncPan
-                    | Action::ToggleCompare
-                    | Action::ToggleClipping
-            )
-    })
-}
-
 pub fn lookup(key: KeySpec, mods: Mods, scope: Scope) -> Option<Action> {
     KEYMAP
         .iter()
@@ -831,7 +831,7 @@ mod tests {
         for (stars, symbol) in [")", "!", "@", "#", "$", "%"].into_iter().enumerate() {
             let digit = Key::Character(stars.to_string().into());
             let key = KeySpec::pressed(&digit, &Key::Character(symbol.into()), M::SHIFT).unwrap();
-            assert!(once_per_press(key, M::SHIFT));
+            assert!(!lookup(key, M::SHIFT, Grid).unwrap().repeats());
             for scope in [Grid, Viewer] {
                 assert_eq!(
                     lookup(key, M::SHIFT, scope),
@@ -1049,6 +1049,34 @@ mod tests {
     }
 
     #[test]
+    fn arrows_and_brush_sizes_repeat_but_marks_rotations_and_compare_switches_do_not() {
+        let held = |key, scope| lookup(key, M::NONE, scope).unwrap().repeats();
+        for key in [ch('['), ch(']')] {
+            for scope in [Grid, Viewer, Crop] {
+                assert!(!held(key, scope));
+            }
+            for scope in [Mask, Spots] {
+                assert!(held(key, scope));
+            }
+        }
+        for scope in [Grid, Viewer, Compare] {
+            assert!(held(named(Named::ArrowRight), scope));
+            for key in ['x', 'u', 'p', '4', 'k'] {
+                assert!(!held(ch(key), scope));
+            }
+        }
+        for key in ['s', 'j'] {
+            assert!(!held(ch(key), Compare));
+        }
+        for scope in [Viewer, Spots] {
+            assert!(!held(ch('s'), scope));
+        }
+        for scope in [Grid, Dialog] {
+            assert!(!held(named(Named::Enter), scope));
+        }
+    }
+
+    #[test]
     fn the_crop_tool_keeps_the_keyboard_to_itself() {
         assert_eq!(lookup(ch('c'), M::NONE, Viewer), Some(OpenCrop));
         assert_eq!(lookup(ch('c'), M::NONE, Crop), Some(FinishCrop));
@@ -1057,7 +1085,7 @@ mod tests {
             lookup(named(Named::Escape), M::NONE, Crop),
             Some(CancelCrop)
         );
-        for scope in [Viewer, Crop] {
+        for scope in [Grid, Viewer, Crop] {
             assert_eq!(
                 lookup(ch(']'), M::NONE, scope),
                 Some(Rotate { clockwise: true })

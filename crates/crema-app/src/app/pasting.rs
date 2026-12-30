@@ -2,6 +2,7 @@
 
 use crema_core::{AssetId, EditParams};
 
+use super::undoing::Applied;
 use super::{App, Dialog, Effect, Route, Severity, thousands};
 use crate::keymap::{self, KeySpec, Mods};
 use crate::panel::Section;
@@ -20,14 +21,6 @@ pub struct PasteSheet {
     pub sections: [bool; Section::ALL.len()],
     /// Why White Balance starts unchecked, when it does.
     pub note: Option<&'static str>,
-}
-
-/// One picture a paste changed, and its edits on both sides of it.
-#[derive(Clone, Debug, PartialEq)]
-pub(super) struct Pasted {
-    pub(super) id: AssetId,
-    pub(super) before: EditParams,
-    pub(super) after: EditParams,
 }
 
 /// What plain Paste carries: everything but crop, rotation, spots, and masks, which belong
@@ -170,6 +163,66 @@ impl App {
         self.put(onto, source, words)
     }
 
+    /// Batch operations need a known starting point, including when replaying a step.
+    pub(super) fn unreadable_edits(&self, id: AssetId) -> Option<&str> {
+        self.saves.edits_locked(id).or_else(|| {
+            self.unknown_metadata
+                .contains(&id)
+                .then_some("the saved edits could not be read")
+        })
+    }
+
+    pub(super) fn editable_selection(
+        &self,
+        source: Option<AssetId>,
+        refused: &str,
+    ) -> (Vec<AssetId>, Option<String>) {
+        let mut selected = self.selection.in_order(self.library.shown());
+        let mut skipped = 0;
+        let mut first = None;
+        selected.retain(|&id| {
+            if Some(id) == source {
+                return false;
+            }
+            if let Some(reason) = self.unreadable_edits(id) {
+                skipped += 1;
+                first.get_or_insert((id, reason));
+                return false;
+            }
+            true
+        });
+        let warning = first.map(|(id, reason)| {
+            let file = self
+                .library
+                .asset(id)
+                .map(|asset| asset.primary().name())
+                .unwrap_or_default();
+            format!(
+                "{refused} {}: {}: {reason}",
+                pictures(skipped),
+                file.to_string_lossy()
+            )
+        });
+        (selected, warning)
+    }
+
+    pub(super) fn report_edits(
+        &mut self,
+        refused: Option<String>,
+        note: Option<String>,
+        done: Option<String>,
+    ) {
+        let severity = if refused.is_some() {
+            Severity::Warning
+        } else {
+            Severity::Info
+        };
+        let words: Vec<_> = refused.into_iter().chain(note).chain(done).collect();
+        if !words.is_empty() {
+            self.tell(severity, words.join(". "));
+        }
+    }
+
     /// Gives every selected asset except `source` the edits that `change` makes of its own
     /// and of whether it is a RAW, skipping what is locked and saying so.
     pub(super) fn put(
@@ -179,23 +232,16 @@ impl App {
         words: Words,
     ) -> Vec<Effect> {
         let mut effects = Vec::new();
-        let mut locked: Vec<String> = Vec::new();
-        let mut pasted: Vec<Pasted> = Vec::new();
-        for id in self.selection.in_order(self.library.shown()) {
-            if Some(id) == source {
-                continue;
-            }
-            if let Some(reason) = self.saves.edits_locked(id) {
-                locked.push(reason.to_owned());
-                continue;
-            }
+        let (selected, refused) = self.editable_selection(source, &words.refused);
+        let mut pasted = Vec::new();
+        for id in selected {
             let Some((asset, meta)) = self.library.asset(id).zip(self.library.meta(id)) else {
                 continue;
             };
             let before = meta.edits.clone();
             let edits = change(&before, asset.primary().format().is_raw());
             if edits != before {
-                pasted.push(Pasted {
+                pasted.push(Applied {
                     id,
                     before,
                     after: edits.clone(),
@@ -212,25 +258,14 @@ impl App {
                 }
             }
         }
-        let refused = locked.first().map(|reason| {
-            let count = pictures(locked.len());
-            format!("{} {count}: {reason}", words.refused)
-        });
         let done = self.remember_paste(pasted, &words.done);
-        let severity = match refused {
-            Some(_) => Severity::Warning,
-            None => Severity::Info,
-        };
-        let words: Vec<String> = refused.into_iter().chain(words.note).chain(done).collect();
-        if !words.is_empty() {
-            self.tell(severity, words.join(". "));
-        }
+        self.report_edits(refused, words.note, done);
         effects
     }
 
     /// Keeps `pasted` for Undo in the grid and says so. The viewer's own Undo covers a
     /// paste that changed only the picture it shows.
-    fn remember_paste(&mut self, pasted: Vec<Pasted>, done: &str) -> Option<String> {
+    fn remember_paste(&mut self, pasted: Vec<Applied<EditParams>>, done: &str) -> Option<String> {
         let viewing = self.viewer().map(|v| v.asset);
         if pasted.iter().all(|p| Some(p.id) == viewing) {
             return None;

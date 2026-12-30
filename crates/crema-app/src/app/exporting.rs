@@ -70,12 +70,7 @@ impl App {
                 let mut failed = Vec::new();
                 for target in &sheet.targets {
                     let id = target.id;
-                    let reason = self.saves.edits_locked(id).or_else(|| {
-                        self.unknown_metadata
-                            .contains(&id)
-                            .then_some("the saved edits could not be read")
-                    });
-                    if let Some(reason) = reason {
+                    if let Some(reason) = self.unreadable_edits(id) {
                         failed.push(target.failure(reason));
                         continue;
                     }
