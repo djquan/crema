@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crema_core::{Asset, AssetId, Direction, Flag, KeywordPath, SortKey};
+use crema_core::{Asset, AssetId, Direction, KeywordPath, SortKey};
 use crema_io::xmp::{EditsLock, SidecarStamp};
 use crema_library::{ActiveSource, AlbumId, AlbumKind, Config, Root, Scanned, WindowPlacement};
 use iced::{Point, Size};
@@ -1212,9 +1212,12 @@ impl App {
     /// Applies a rating or flag to every selected asset, or in compare to the focused
     /// side, in memory at once and to its sidecar through the writer.
     fn tag(&mut self, tag: Tag) -> Vec<Effect> {
+        self.mark(self.targets(), tag)
+    }
+
+    fn mark(&mut self, ids: impl IntoIterator<Item = AssetId>, tag: Tag) -> Vec<Effect> {
         let grid = matches!(self.route, Route::Grid);
         let bursts = self.bursts_page();
-        let ids = self.targets();
         let (effects, before) = self.tag_ids(ids.into_iter().map(|id| (id, tag)));
         if grid || bursts {
             self.keep_tags(self.changes.len(), before, bursts);
@@ -1222,21 +1225,31 @@ impl App {
         effects
     }
 
-    fn flag_and_advance(&mut self, flag: Flag) -> Vec<Effect> {
+    fn tag_and_advance(&mut self, tag: Tag) -> Vec<Effect> {
         let Some(id) = self.current_asset() else {
             return Vec::new();
         };
         if self.selection.len() != 1 || self.selection.focus() != Some(id) {
-            self.tell(Severity::Info, "Select one photo to flag and advance.");
+            self.tell(Severity::Info, "Select one photo to mark and advance.");
             return Vec::new();
         }
-        let mut effects = self.tag(Tag::Flag(flag));
-        // The filter or a smart album may have already selected the next photo.
-        if self.current_asset() == Some(id) {
-            effects.extend(self.step(Step::Right, false));
-        } else {
-            effects.extend(self.reveal_focus());
+        // A rating can move the photo to another row or out of the results entirely.
+        let next = self
+            .library
+            .position(id)
+            .and_then(|i| self.library.shown().get(i + 1))
+            .copied();
+        if let Some(next) = next {
+            self.selection.select_only(next);
         }
+        let mut effects = self.mark([id], tag);
+        if let Some(next) = next
+            && self.viewer().is_some_and(|v| v.asset != next)
+        {
+            effects.extend(self.open_viewer(next));
+        }
+        effects.extend(self.reveal_focus());
+        effects.extend(self.refresh_thumbs());
         effects
     }
 

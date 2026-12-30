@@ -27,13 +27,10 @@ impl KeySpec {
         }
     }
 
-    /// The key of a press. iced names a key as it is without Shift, so a symbol that Shift
-    /// types, such as `?`, is only in `modified`.
+    /// Help uses the typed `?`. Ratings need the unshifted digit even when Shift types a symbol.
     pub fn pressed(key: &Key, modified: &Key, mods: Mods) -> Option<KeySpec> {
         match KeySpec::from_iced(modified) {
-            Some(symbol @ KeySpec::Char(c)) if mods.shift && c.is_ascii_punctuation() => {
-                Some(symbol)
-            }
+            Some(symbol @ KeySpec::Char('?')) if mods.shift => Some(symbol),
             _ => KeySpec::from_iced(key),
         }
     }
@@ -160,6 +157,8 @@ pub enum Scope {
     Viewer,
     Compare,
     Browse,
+    /// A single selection can advance in the grid or viewer.
+    Review,
     Crop,
     Mask,
     Spots,
@@ -173,7 +172,11 @@ impl Scope {
     fn covers(self, active: Scope) -> bool {
         self == active
             || (self == Scope::Browse
-                && matches!(active, Scope::Grid | Scope::Viewer | Scope::Compare))
+                && matches!(
+                    active,
+                    Scope::Grid | Scope::Viewer | Scope::Compare | Scope::Review
+                ))
+            || (self == Scope::Review && matches!(active, Scope::Grid | Scope::Viewer))
     }
 }
 
@@ -195,6 +198,7 @@ pub enum Step {
 pub enum Action {
     /// Stars, 0 to 5.
     Rate(u8),
+    RateAndAdvance(u8),
     SetFlag(Flag),
     FlagAndAdvance(Flag),
     /// Moves the focus and selects only it.
@@ -314,6 +318,8 @@ impl Action {
     /// What the help overlay says the action does.
     pub fn describe(self) -> String {
         match self {
+            Action::RateAndAdvance(0) => "Clear rating and advance".into(),
+            Action::RateAndAdvance(n) => format!("Rate {} and advance", "★".repeat(n as usize)),
             Action::Rate(0) => "Clear rating".into(),
             Action::Rate(n) => format!("Rate {}", "★".repeat(n as usize)),
             Action::SetFlag(Flag::Picked) => "Flag".into(),
@@ -452,12 +458,15 @@ pub const KEYMAP: &[Binding] = {
         bind(ch('p'), M::NONE, Browse, SetFlag(Flag::Picked)),
         bind(ch('x'), M::NONE, Browse, SetFlag(Flag::Rejected)),
         bind(ch('u'), M::NONE, Browse, SetFlag(Flag::None)),
-        bind(ch('p'), M::SHIFT, Grid, FlagAndAdvance(Flag::Picked)),
-        bind(ch('x'), M::SHIFT, Grid, FlagAndAdvance(Flag::Rejected)),
-        bind(ch('u'), M::SHIFT, Grid, FlagAndAdvance(Flag::None)),
-        bind(ch('p'), M::SHIFT, Viewer, FlagAndAdvance(Flag::Picked)),
-        bind(ch('x'), M::SHIFT, Viewer, FlagAndAdvance(Flag::Rejected)),
-        bind(ch('u'), M::SHIFT, Viewer, FlagAndAdvance(Flag::None)),
+        bind(ch('0'), M::SHIFT, Review, RateAndAdvance(0)),
+        bind(ch('1'), M::SHIFT, Review, RateAndAdvance(1)),
+        bind(ch('2'), M::SHIFT, Review, RateAndAdvance(2)),
+        bind(ch('3'), M::SHIFT, Review, RateAndAdvance(3)),
+        bind(ch('4'), M::SHIFT, Review, RateAndAdvance(4)),
+        bind(ch('5'), M::SHIFT, Review, RateAndAdvance(5)),
+        bind(ch('p'), M::SHIFT, Review, FlagAndAdvance(Flag::Picked)),
+        bind(ch('x'), M::SHIFT, Review, FlagAndAdvance(Flag::Rejected)),
+        bind(ch('u'), M::SHIFT, Review, FlagAndAdvance(Flag::None)),
         bind(named(Named::ArrowLeft), M::NONE, Browse, Move(Step::Left)),
         bind(named(Named::ArrowRight), M::NONE, Browse, Move(Step::Right)),
         bind(named(Named::ArrowUp), M::NONE, Grid, Move(Step::Up)),
@@ -633,8 +642,9 @@ pub struct HelpSection {
 }
 
 impl Scope {
-    pub const ALL: [Scope; 10] = [
+    pub const ALL: [Scope; 11] = [
         Scope::Browse,
+        Scope::Review,
         Scope::Grid,
         Scope::Viewer,
         Scope::Crop,
@@ -649,6 +659,7 @@ impl Scope {
     pub fn title(self) -> &'static str {
         match self {
             Scope::Browse => "Grid, Viewer, and Compare",
+            Scope::Review => "Grid and Viewer",
             Scope::Grid => "Grid",
             Scope::Viewer => "Viewer",
             Scope::Crop => "Crop",
@@ -744,6 +755,7 @@ pub fn marks_photos(key: KeySpec, mods: Mods) -> bool {
             && matches!(
                 b.action,
                 Action::Rate(_)
+                    | Action::RateAndAdvance(_)
                     | Action::SetFlag(_)
                     | Action::FlagAndAdvance(_)
                     | Action::AcceptSuggestion
@@ -787,18 +799,36 @@ mod tests {
 
     #[test]
     fn every_rating_binding_is_a_valid_rating() {
-        for scope in [Browse, Cull] {
+        for scope in [Browse, Cull, Review] {
             let mut stars: Vec<u8> = KEYMAP
                 .iter()
                 .filter(|b| b.scope == scope)
                 .filter_map(|b| match b.action {
-                    Rate(n) => Some(n),
+                    Rate(n) | RateAndAdvance(n) => Some(n),
                     _ => None,
                 })
                 .collect();
             stars.sort_unstable();
             assert_eq!(stars, [0, 1, 2, 3, 4, 5]);
             assert!(stars.iter().all(|&n| crema_core::Rating::new(n).is_some()));
+        }
+    }
+
+    #[test]
+    fn shifted_digits_advance_only_in_the_grid_and_viewer() {
+        for (stars, symbol) in [")", "!", "@", "#", "$", "%"].into_iter().enumerate() {
+            let digit = Key::Character(stars.to_string().into());
+            let key = KeySpec::pressed(&digit, &Key::Character(symbol.into()), M::SHIFT).unwrap();
+            assert!(marks_photos(key, M::SHIFT));
+            for scope in [Grid, Viewer] {
+                assert_eq!(
+                    lookup(key, M::SHIFT, scope),
+                    Some(RateAndAdvance(stars as u8))
+                );
+            }
+            for scope in [Compare, Cull, Crop, Mask, Spots, Dialog, People] {
+                assert_eq!(lookup(key, M::SHIFT, scope), None);
+            }
         }
     }
 
@@ -951,6 +981,7 @@ mod tests {
             titles,
             [
                 "Grid, Viewer, and Compare",
+                "Grid and Viewer",
                 "Grid",
                 "Viewer",
                 "Crop",

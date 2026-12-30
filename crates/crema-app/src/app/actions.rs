@@ -24,12 +24,15 @@ impl App {
             self.dismiss_photo_context();
         }
         match action {
-            Action::Rate(stars) => match Rating::new(stars) {
+            Action::Rate(stars) | Action::RateAndAdvance(stars) => match Rating::new(stars) {
+                Some(rating) if matches!(action, Action::RateAndAdvance(_)) => {
+                    self.tag_and_advance(Tag::Rating(rating))
+                }
                 Some(rating) => self.tag(Tag::Rating(rating)),
                 None => Vec::new(),
             },
             Action::SetFlag(flag) => self.tag(Tag::Flag(flag)),
-            Action::FlagAndAdvance(flag) => self.flag_and_advance(flag),
+            Action::FlagAndAdvance(flag) => self.tag_and_advance(Tag::Flag(flag)),
             Action::Move(step) => self.step(step, false),
             Action::Extend(step) => self.step(step, true),
             Action::SelectAll => {

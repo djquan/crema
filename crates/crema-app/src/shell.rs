@@ -1127,7 +1127,9 @@ mod tests {
                 assert!(repeat(Key::Character(text.into()), code, mods).is_none());
             }
         }
-        assert!(repeat(Key::Character("4".into()), Code::Digit4, Modifiers::empty()).is_none());
+        for mods in [Modifiers::empty(), Modifiers::SHIFT] {
+            assert!(repeat(Key::Character("4".into()), Code::Digit4, mods).is_none());
+        }
         assert!(
             repeat(
                 Key::Named(Named::ArrowRight),

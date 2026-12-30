@@ -4,10 +4,13 @@ Press `?` or `Cmd+/` for help. On Linux, use `Ctrl` for `Cmd` and `Alt` for `Opt
 
 In the grid, rating and flag changes apply to the selection. In Compare they apply to the focused side. On the [Bursts page](culling.md), they apply to the focused frame.
 
+To review one photo at a time, select a photo in the grid or viewer and hold `Shift` while rating or flagging. Crema moves to the next photo in the order you saw before the change, even when sorting by rating. If the current photo drops out of a filter, Crema advances only once. Press the key again for each photo.
+
 | Where | Key | Action |
 | --- | --- | --- |
 | Browse | `0` to `5` | Rate, or clear the rating with `0` |
 | Browse | `P`, `X`, `U` | Flag, reject, unflag |
+| Grid, Viewer | `Shift+0` to `Shift+5` | Clear or set the rating of one selected photo and advance once |
 | Grid, Viewer | `Shift+P`, `Shift+X`, `Shift+U` | Pick, reject, or unflag one selected photo and advance once |
 | Browse | Left, Right | Previous or next photo |
 | Browse | `Home`, `End` | First or last photo |

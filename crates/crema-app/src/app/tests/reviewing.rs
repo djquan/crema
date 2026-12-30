@@ -168,3 +168,60 @@ fn flag_and_advance_spares_a_batch_and_leaves_text_and_tools_alone() {
     assert!(h.writes.is_empty());
     assert_eq!(h.meta("a.jpg").flag, Flag::None);
 }
+
+#[test]
+fn rating_and_advancing_follows_the_old_order_even_when_the_photo_moves() {
+    let mut h = Harness::generated(&["a.jpg", "b.jpg", "c.jpg"]);
+    h.send(Message::Sort(SortChoice(SortKey::Rating)));
+    h.key("Home");
+    h.key("shift+4");
+    assert_eq!(h.names(), ["b.jpg", "c.jpg", "a.jpg"]);
+    assert_eq!(h.selected(), ["b.jpg"]);
+    h.key("cmd+z");
+    assert_eq!(h.meta("a.jpg").rating.stars(), 0);
+    h.view("b.jpg");
+    h.key("shift+5");
+    assert_eq!(h.names(), ["a.jpg", "c.jpg", "b.jpg"]);
+    assert_eq!(h.viewing().as_deref(), Some("c.jpg"));
+    h.key("Right");
+    h.key("shift+0");
+    assert_eq!(h.names(), ["a.jpg", "b.jpg", "c.jpg"]);
+    assert_eq!(h.viewing().as_deref(), Some("b.jpg"), "no wrap at the end");
+    h.key("shift+3");
+    assert_eq!(h.viewing().as_deref(), Some("c.jpg"));
+    h.flush_writes();
+    let b = h.app.library.asset(h.id("b.jpg")).unwrap();
+    assert_eq!(xmp::read(b).unwrap().rating.stars(), 3);
+}
+
+#[test]
+fn a_rating_that_removes_the_photo_from_the_results_advances_once() {
+    let mut h = Harness::generated(&["a.jpg", "b.jpg", "c.jpg"]);
+    h.send(Message::FilterRating(RuleRating::Unrated));
+    h.key("Home");
+    h.key("shift+1");
+    assert_eq!(h.focused().as_deref(), Some("b.jpg"));
+    h.view("b.jpg");
+    h.key("shift+2");
+    assert_eq!(h.viewing().as_deref(), Some("c.jpg"));
+    h.key("shift+3");
+    assert!(h.names().is_empty());
+    assert!(matches!(h.app.route, Route::Grid));
+    h.flush_writes();
+    for (name, stars) in [("a.jpg", 1), ("b.jpg", 2), ("c.jpg", 3)] {
+        let asset = h.app.library.asset(h.id(name)).unwrap();
+        assert_eq!(xmp::read(asset).unwrap().rating.stars(), stars);
+    }
+}
+
+#[test]
+fn shifted_ratings_spare_a_batch_and_move_past_an_unchanged_rating_without_a_write() {
+    let mut h = Harness::generated(&["a.jpg", "b.jpg"]);
+    h.key("cmd+a");
+    h.key("shift+2");
+    assert_eq!(h.selected(), ["a.jpg", "b.jpg"]);
+    h.key("Home");
+    h.key("shift+0");
+    assert_eq!(h.focused().as_deref(), Some("b.jpg"));
+    assert!(h.writes.is_empty());
+}

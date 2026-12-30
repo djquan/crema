@@ -11,7 +11,7 @@ Crema opens folders directly on Linux and macOS. It keeps edits in XMP sidecars 
 - Combine ratings and flags in the grid. Match an exact star count or a minimum in the grid and smart albums.
 - Sort by file size and see the primary file’s size on each thumbnail.
 - Sort photos by rating, filter for unflagged photos, and invert a selection within the current results.
-- Hold `Shift` when picking, rejecting, or clearing a flag to advance one photo. Holding down a marking key never marks subsequent photos.
+- Hold `Shift` when rating or flagging in the grid or viewer to advance one photo. Holding down a marking key never marks subsequent photos.
 - Keep photos with unreadable sidecars out of rating, flag, and keyword results until their metadata can be verified.
 - Filter the grid and smart albums by file type, including RAW + JPEG pairs.
 - Search long keyword lists and apply several keyword filters together.
