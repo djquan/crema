@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+use std::path::Path;
 use std::time::Duration;
 
 use crema_core::{Asset, AssetId, Direction, Flag, SortKey};
@@ -1302,32 +1304,30 @@ impl App {
     fn unsaved_card(&self) -> Element<'_, Message> {
         const LISTED: usize = 8;
         let quitting = self.quit().is_some();
-        let mut failed: Vec<_> = self
-            .saves()
-            .iter()
-            .filter(|u| quitting || u.failure.is_some())
-            .map(|u| {
-                (
-                    u.asset.primary().name().to_string_lossy().into_owned(),
-                    u.failure.clone().unwrap_or("still being saved".to_owned()),
-                )
-            })
-            .collect();
+        let mut failed: Vec<_> = self.saves().failed().map(unsaved_label).collect();
         if quitting {
-            failed.extend(self.recovering().at_risk().map(|(photo, why)| {
-                let name = photo.file_name().unwrap_or(photo.as_os_str());
-                (name.to_string_lossy().into_owned(), why.to_owned())
-            }));
+            if self.saves().pending() > 0 {
+                failed.extend(
+                    self.saves()
+                        .pending_photos()
+                        .map(|path| unsaved_label((path, "still being saved"))),
+                );
+            }
+            failed.extend(self.recovering().at_risk().map(unsaved_label));
         }
-        failed.sort();
-        let headline = format!("{} not saved", changes(failed.len()));
+        let count = failed.len();
+        if count > LISTED {
+            failed.select_nth_unstable(LISTED);
+            failed.truncate(LISTED);
+        }
+        failed.sort_unstable();
+        let headline = format!("{} not saved", changes(count));
         let mut rows: Vec<Element<'_, Message>> = failed
-            .iter()
-            .take(LISTED)
+            .into_iter()
             .map(|(name, reason)| {
                 column![
-                    text(name.clone()).size(12).wrapping(Wrapping::WordOrGlyph),
-                    text(reason.clone())
+                    text(name).size(12).wrapping(Wrapping::WordOrGlyph),
+                    text(reason)
                         .size(11)
                         .wrapping(Wrapping::WordOrGlyph)
                         .color(style::MUTED),
@@ -1335,11 +1335,11 @@ impl App {
                 .into()
             })
             .collect();
-        if failed.len() > LISTED {
+        if count > LISTED {
             rows.push(
                 text(format!(
                     "and {} more",
-                    crate::app::thousands(failed.len() - LISTED)
+                    crate::app::thousands(count - LISTED)
                 ))
                 .size(11)
                 .color(style::MUTED)
@@ -1380,6 +1380,11 @@ impl App {
             Row::with_children(buttons),
         )
     }
+}
+
+fn unsaved_label<'a>((photo, reason): (&'a Path, &'a str)) -> (Cow<'a, str>, &'a str) {
+    let name = photo.file_name().unwrap_or(photo.as_os_str());
+    (name.to_string_lossy(), reason)
 }
 
 /// `1 change`, `3 changes`.

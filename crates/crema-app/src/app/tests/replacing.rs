@@ -1058,7 +1058,7 @@ fn a_rating_that_waited_does_not_hide_a_newer_one_in_the_old_sidecar() {
     assert_eq!(h.meta("a.jpg").rating.stars(), 1);
     four_waits(&mut h);
     fs::write(h.path("a.xmp"), old(2)).unwrap();
-    let kept = h.app.saves().iter().count();
+    let kept = h.app.saves().len();
     assert_eq!(kept, 1);
     let &(round, _) = h.retries.last().unwrap();
     h.send(Message::RetryWrites(round));

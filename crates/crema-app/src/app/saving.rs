@@ -19,8 +19,8 @@ const MAX_RETRY: Duration = Duration::from_secs(60);
 
 /// What the app changed in one asset's sidecar and has not yet seen saved.
 #[derive(Clone, Debug)]
-pub struct Unsaved {
-    pub asset: Asset,
+struct Unsaved {
+    asset: Asset,
     /// Every property changed since the sidecar last saved, newest value of each, as the
     /// journal has it.
     kept: Kept,
@@ -33,8 +33,6 @@ pub struct Unsaved {
     /// comes from the journal or from another place. The sidecar may have been changed since,
     /// so the write compares it with that first.
     waited: Option<Box<Kept>>,
-    /// Why the last write failed. `None` while a write is on its way.
-    pub failure: Option<String>,
 }
 
 impl Unsaved {
@@ -47,7 +45,6 @@ impl Unsaved {
             file,
             seq: 0,
             waited: None,
-            failure: None,
         }
     }
 
@@ -70,11 +67,6 @@ impl Unsaved {
         for kept in std::iter::once(&mut self.kept).chain(waited) {
             kept.saw(now.rating, now.flag, now.edits.as_ref().ok());
         }
-    }
-
-    fn fail(&mut self, reason: String) {
-        self.failure = Some(reason);
-        self.wait();
     }
 
     fn write(&self, id: AssetId) -> Effect {
@@ -137,7 +129,9 @@ pub enum Quit {
 /// The unsaved changes, and when to try the failed ones again.
 #[derive(Debug, Default)]
 pub struct Saves {
-    unsaved: HashMap<AssetId, Unsaved>,
+    unsaved: HashMap<AssetId, Box<Unsaved>>,
+    /// Only failed writes need retries. A successful batch never scans the pending writes.
+    failures: HashMap<AssetId, String>,
     /// How many changes there were in this session, which numbers them for the journal.
     made: u64,
     next_seq: u64,
@@ -195,25 +189,32 @@ impl Saves {
 
     /// Why this asset's last write failed, while it stays unsaved.
     pub fn failure(&self, id: AssetId) -> Option<&str> {
-        self.unsaved.get(&id)?.failure.as_deref()
+        self.failures.get(&id).map(String::as_str)
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &Unsaved> {
-        self.unsaved.values()
+    /// Failed photos and their reasons, without walking the writes still on their way.
+    pub fn failed(&self) -> impl ExactSizeIterator<Item = (&Path, &str)> {
+        self.failures
+            .iter()
+            .map(|(id, reason)| (self.unsaved[id].asset.primary().path(), reason.as_str()))
     }
 
-    /// Unsaved assets whose last write failed.
-    pub fn failed(&self) -> impl Iterator<Item = &Unsaved> {
-        self.unsaved.values().filter(|u| u.failure.is_some())
+    pub fn pending_photos(&self) -> impl Iterator<Item = &Path> {
+        self.unsaved
+            .iter()
+            .filter(|(id, _)| !self.failures.contains_key(id))
+            .map(|(_, unsaved)| unsaved.asset.primary().path())
+    }
+
+    pub fn pending(&self) -> usize {
+        self.len() - self.failures.len()
     }
 
     /// Each failure reason with how many assets it holds back, most common first.
     pub fn reasons(&self) -> Vec<(String, usize)> {
         let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-        for unsaved in self.failed() {
-            *counts
-                .entry(unsaved.failure.as_deref().unwrap_or_default())
-                .or_default() += 1;
+        for reason in self.failures.values() {
+            *counts.entry(reason).or_default() += 1;
         }
         let mut reasons: Vec<(String, usize)> =
             counts.into_iter().map(|(r, n)| (r.to_owned(), n)).collect();
@@ -240,7 +241,7 @@ impl Saves {
         was: &SidecarChange,
         change: SidecarChange,
     ) -> Option<Effect> {
-        let (kept, waited) = match self.unsaved.remove(&id) {
+        let (kept, waited) = match self.take(id) {
             Some(unsaved) => {
                 debug_assert_eq!(unsaved.file, file);
                 (unsaved.kept, unsaved.waited)
@@ -251,7 +252,7 @@ impl Saves {
         unsaved.kept.key = key;
         unsaved.waited = waited;
         unsaved.add(was, change);
-        self.unsaved.insert(id, unsaved);
+        self.unsaved.insert(id, Box::new(unsaved));
         self.send(id)
     }
 
@@ -268,7 +269,7 @@ impl Saves {
         let mut unsaved = Unsaved::new(asset, file, kept);
         unsaved.add(was, SidecarChange::default());
         unsaved.wait();
-        self.unsaved.insert(id, unsaved);
+        self.unsaved.insert(id, Box::new(unsaved));
         self.send(id)
     }
 
@@ -280,10 +281,11 @@ impl Saves {
         self.notes.push(Note::Keep(Box::new(unsaved.kept.clone())));
         let away = |folder: &PathBuf| unsaved.kept.photo.starts_with(folder);
         if self.missing_folders.iter().any(away) {
-            unsaved.fail(folder_missing_reason());
+            unsaved.wait();
+            self.failures.insert(id, folder_missing_reason());
             return None;
         }
-        unsaved.failure = None;
+        self.failures.remove(&id);
         Some(unsaved.write(id))
     }
 
@@ -318,7 +320,7 @@ impl Saves {
     #[must_use]
     pub(super) fn strand(&mut self, id: AssetId) -> Option<Kept> {
         self.saved.remove(&id);
-        self.unsaved.remove(&id).map(|unsaved| unsaved.kept)
+        self.take(id).map(|unsaved| unsaved.kept)
     }
 
     /// Writes every failed change again, with everything it holds.
@@ -328,17 +330,19 @@ impl Saves {
 
     fn retry_matching(&mut self, folder: Option<&Path>) -> Vec<Effect> {
         let mut effects = Vec::new();
-        for (&id, unsaved) in &mut self.unsaved {
+        self.failures.retain(|&id, _| {
+            let unsaved = self
+                .unsaved
+                .get_mut(&id)
+                .expect("failed writes are unsaved");
             if folder.is_some_and(|folder| !unsaved.asset.primary().path().starts_with(folder)) {
-                continue;
-            }
-            if unsaved.failure.take().is_none() {
-                continue;
+                return true;
             }
             self.next_seq += 1;
             unsaved.seq = self.next_seq;
             effects.push(unsaved.write(id));
-        }
+            false
+        });
         effects
     }
 
@@ -349,8 +353,7 @@ impl Saves {
 
     /// Whether a change waits for `folder` to come back.
     fn waits_for(&self, folder: &Path) -> bool {
-        self.failed()
-            .any(|unsaved| unsaved.asset.primary().path().starts_with(folder))
+        self.failed().any(|(path, _)| path.starts_with(folder))
     }
 
     /// Forgets what belongs to the open source alone. A missing folder stays known only
@@ -487,7 +490,8 @@ impl Saves {
             Cause::Failed | Cause::Replaced | Cause::Outdated => {}
         }
         if newest {
-            unsaved.fail(failure.reason.clone());
+            unsaved.wait();
+            self.failures.insert(id, failure.reason.clone());
         }
         Landed::default()
     }
@@ -512,9 +516,9 @@ impl Saves {
         }
         if old != there
             && self.is_outdated(old, there, arrival)
-            && let Some(Unsaved { kept, .. }) = self.unsaved.remove(&old)
+            && let Some(outdated) = self.take(old)
         {
-            let kept = Unsaved::new(asset.clone(), file, kept).kept;
+            let kept = Unsaved::new(asset.clone(), file, outdated.kept).kept;
             self.notes.push(Note::Keep(Box::new(kept.clone())));
             stranded.push(kept);
         }
@@ -522,11 +526,9 @@ impl Saves {
         if let Some(saved) = self.saved.remove(&there) {
             self.saved.insert(id, saved);
         }
-        let mut both = [old, there]
-            .into_iter()
-            .filter_map(|id| self.unsaved.remove(&id));
+        let mut both = [old, there].into_iter().filter_map(|id| self.take(id));
         let (first, second) = (both.next(), both.next());
-        let Some(Unsaved { mut kept, .. }) = first else {
+        let Some(mut kept) = first.map(|unsaved| unsaved.kept) else {
             return (stranded, None);
         };
         let settled = second.map(|other| {
@@ -590,8 +592,13 @@ impl Saves {
         }
     }
 
+    fn take(&mut self, id: AssetId) -> Option<Box<Unsaved>> {
+        self.failures.remove(&id);
+        self.unsaved.remove(&id)
+    }
+
     fn remove(&mut self, id: AssetId) {
-        if let Some(unsaved) = self.unsaved.remove(&id) {
+        if let Some(unsaved) = self.take(id) {
             self.notes.push(Note::Settled(unsaved.kept.id));
         }
     }
@@ -606,7 +613,7 @@ impl Saves {
         was: &SidecarChange,
         kept: Kept,
     ) -> Option<Effect> {
-        let Some(unsaved) = self.unsaved.remove(&id) else {
+        let Some(unsaved) = self.take(id) else {
             return self.go_on(id, asset, file, was, kept);
         };
         let settled = Note::Settled(kept.id);
@@ -640,7 +647,7 @@ impl Saves {
 
     /// The timer for the next retry round, unless one is already set.
     fn arm(&mut self) -> Option<Effect> {
-        if self.armed.is_some() || self.failed().next().is_none() {
+        if self.armed.is_some() || self.failures.is_empty() {
             return None;
         }
         self.armed = Some(self.round);
@@ -838,7 +845,7 @@ impl App {
         if waits && self.ready_to_quit() {
             return self.exit();
         }
-        let tried = self.saves.unsaved.values().all(|u| u.failure.is_some());
+        let tried = self.saves.pending() == 0;
         let unrecorded = matches!(self.recovering.recorded(), Recorded::No(_))
             && self.recovering.at_risk().next().is_some();
         if self.quit == Some(Quit::Saving) && tried && (!self.saves.is_empty() || unrecorded) {
@@ -960,7 +967,7 @@ impl App {
     /// `3 changes not saved: Read-only file system (os error 30)`, or the missing folder
     /// they wait for.
     pub fn unsaved_notice(&self) -> Option<String> {
-        let failed = self.saves.failed().count();
+        let failed = self.saves.failures.len();
         if failed == 0 {
             return None;
         }

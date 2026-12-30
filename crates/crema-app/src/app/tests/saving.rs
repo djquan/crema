@@ -208,7 +208,7 @@ fn dont_quit_stays_reachable_above_a_long_list_of_failed_saves() {
     );
     let app = screen.into_app();
     assert_eq!(app.quit(), None);
-    assert_eq!(app.saves().iter().count(), names.len());
+    assert_eq!(app.saves().len(), names.len());
 }
 
 #[test]
@@ -239,6 +239,52 @@ fn quitting_with_a_failed_write_asks_instead_of_exiting() {
     h.flush_writes();
     h.key("cmd+d");
     assert_eq!(h.exits, 1, "Quit Anyway");
+}
+
+#[test]
+fn quitting_retries_only_the_failed_photo_and_waits_for_the_newer_rating_too() {
+    let mut h = Harness::fixtures();
+    block(&h, A);
+    block(&h, B);
+    rate(&mut h, &[A, B], "2");
+    h.flush_writes();
+    assert_eq!(h.app.writes_pending(), 0);
+
+    unblock(&h, A);
+    rate(&mut h, &[A], "5");
+    let replies = h.write_replies();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(h.app.writes_pending(), 1);
+    assert!(h.app.saves().failure(h.id(A)).is_none());
+    assert!(h.app.saves().failure(h.id(B)).is_some());
+
+    h.send(Message::Closing);
+    assert_eq!(h.writes.len(), 1);
+    assert!(matches!(h.writes[0], Effect::Write { id, .. } if id == h.id(B)));
+    assert_eq!(h.app.writes_pending(), 2);
+    assert_eq!(h.app.unsaved_notice(), None);
+    h.flush_writes();
+    assert_eq!(h.app.writes_pending(), 1);
+    assert_eq!(h.app.quit(), Some(Quit::Saving));
+    for reply in replies {
+        h.send(reply);
+    }
+    assert_eq!(h.app.quit(), Some(Quit::Asking));
+    assert_eq!(h.app.writes_pending(), 0);
+    assert!(
+        h.app
+            .unsaved_notice()
+            .unwrap()
+            .starts_with("1 change not saved")
+    );
+
+    unblock(&h, B);
+    h.send(Message::Retry);
+    h.flush_writes();
+    assert_eq!(h.exits, 1);
+    assert_eq!(h.app.unsaved_notice(), None);
+    assert_eq!(rating_on_disk(&h, A), 5);
+    assert_eq!(rating_on_disk(&h, B), 2);
 }
 
 #[test]

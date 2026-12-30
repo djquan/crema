@@ -624,7 +624,7 @@ impl App {
                 Vec::new()
             }
             Message::ShowUnsaved => {
-                if self.dialog.is_none() && self.saves.failed().next().is_some() {
+                if self.dialog.is_none() && self.saves.failed().len() != 0 {
                     self.dialog = Some(Dialog::Unsaved);
                 }
                 Vec::new()
@@ -1017,7 +1017,7 @@ impl App {
 
     /// Writes on their way or about to be, not counting failed ones waiting for a retry.
     pub fn writes_pending(&self) -> usize {
-        self.saves.len() - self.saves.failed().count() + self.picks_asked()
+        self.saves.pending() + self.picks_asked()
     }
 
     pub fn config(&self) -> &Config {
