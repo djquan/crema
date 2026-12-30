@@ -1,7 +1,6 @@
 //! Compare: a control bar, two sides each with a caption and a stage, and the filmstrip.
 
 use crema_core::Flag;
-use iced::widget::text::Wrapping;
 use iced::widget::{Space, button, canvas, column, container, row, stack, text, toggler, tooltip};
 use iced::{Alignment, Element, Fill, Rectangle};
 
@@ -98,28 +97,15 @@ impl App {
     /// The side's file name, its pinned mark, rating, and flag. The focused side's caption
     /// is lit: ratings and flags go to it.
     fn caption(&self, viewer: &Viewer, pinned: bool, focused: bool) -> Element<'_, Message> {
-        let name = self
-            .library
-            .asset(viewer.asset)
-            .map(|a| a.primary().name().to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let name = self.photo_name(viewer.asset);
         let meta = self.library.meta(viewer.asset);
         let stars = meta.map_or(0, |m| m.rating.stars());
         let mut parts: Vec<Element<'_, Message>> = Vec::new();
         let flag = meta.map_or(Flag::None, |m| m.flag);
-        // The rating, padding and gaps use about 80 pixels even without badges.
-        let mut room = self.pane_viewport_logical().0 - 80.0;
         if pinned {
             parts.push(super::pin_badge());
-            room -= 70.0;
         }
-        if flag != Flag::None {
-            room -= 18.0;
-        }
-        let short = super::fit(&name, (room / 7.0).max(4.0) as usize);
-        let label = container(text(short).size(12).wrapping(Wrapping::None))
-            .width(Fill)
-            .clip(true);
+        let label = super::title::label(name.clone().into(), super::title::Place::Caption);
         parts.push(super::hinted(label, name, tooltip::Position::Bottom));
         parts.push(
             text(format!(

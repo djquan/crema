@@ -8,7 +8,7 @@ use crate::app::{App, Message, Pass, Tone, caption, not_measured, thousands, ver
 use crate::grid::{GAP, PADDING};
 use crate::shelf::{BLOCK_GAP, CAPTION_H, HEADER_H, Shelf};
 use crate::style;
-use crate::widget::scrolled_to;
+use crate::widget::{scrolled_to, virtual_rows};
 
 use super::{GRID, photos, tile_row};
 
@@ -26,12 +26,8 @@ impl App {
             0.0
         };
         let below = (shelf.height() - shelf.top(built.end.min(shelf.groups()))).max(0.0);
-        let mut children: Vec<Element<'_, Message>> = vec![Space::new().height(above).into()];
-        for group in built.clone() {
-            children.push(self.burst_card(group, &shelf));
-        }
-        children.push(Space::new().height(below).into());
-        let page = scrollable(Column::with_children(children).width(Fill))
+        let cards = built.clone().map(|group| self.burst_card(group, &shelf));
+        let page = scrollable(virtual_rows(built, cards, above, below))
             .id(GRID)
             .on_scroll(|viewport| Message::Scrolled {
                 offset_y: viewport.absolute_offset().y,

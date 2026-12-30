@@ -229,7 +229,7 @@ The Bursts page is a route of its own over the same selection, flags, and Undo s
 
 Iced 0.14 can deliver several pointer events with the final cursor position attached to every event. Hit-testing that final position can send a photo's initial press to the destination album instead.
 
-The `AlbumPointer` wrapper in `widget.rs` keeps chronological mouse positions in widget tree state and supplies the event-time cursor before dispatching to children. In `App::view`, it wraps `ContextPress`, which wraps `TextFocus`. This ordering keeps both photo selection and right-click targeting consistent within a batch.
+The `AlbumPointer` wrapper in `widget.rs` keeps chronological mouse positions in widget tree state and supplies the event-time cursor before dispatching to children. In `App::view`, it wraps `PhotoPress`, which wraps `TextFocus`. This ordering keeps both photo selection and right-click targeting consistent within a batch. `PhotoPress` checks consecutive clicks against the photo ID so scrolling cannot turn two different selections into a double click.
 
 The wrapper preserves unavailable and levitating cursor masks and scroll viewport clipping. Touch events clear mouse history and use their own positions. Window focus and pointer entry or exit reset history. Drawing and mouse interaction still use the current cursor. The wrapper reports movement to the app only while the left button is held. Reducer tests alone cannot verify this boundary, so widget event tests and native group-drag checks cover it separately.
 

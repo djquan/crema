@@ -1,6 +1,8 @@
 //! A wrapper that tells `App` what iced's own widgets keep to themselves, and sets what they
 //! only take from outside.
 
+use std::ops::Range;
+
 use crema_core::AssetId;
 use crema_library::AlbumId;
 use iced::advanced::layout::{self, Layout};
@@ -98,8 +100,41 @@ impl From<grid::Layout> for ScrollLayout {
 #[derive(Default)]
 struct PlacedFor(Option<ScrollLayout>);
 
+/// Double clicks belong to the photo, even when scrolling reuses a tile.
+#[derive(Default)]
+struct PhotoClicks(Option<(AssetId, mouse::Click)>);
+
+impl PhotoClicks {
+    fn double(&mut self, asset: AssetId, at: Point) -> bool {
+        let previous = self
+            .0
+            .filter(|(id, _)| *id == asset)
+            .map(|(_, click)| click);
+        let click = mouse::Click::new(at, mouse::Button::Left, previous);
+        self.0 = Some((asset, click));
+        click.kind() == mouse::click::Kind::Double
+    }
+}
+
+struct FirstRow(usize);
+
+impl FirstRow {
+    /// Keep the measured labels and pointer state with their row as the window moves.
+    fn align(&mut self, rows: &mut Vec<Tree>, next: &Range<usize>) {
+        if next.start > self.0 {
+            rows.drain(..(next.start - self.0).min(rows.len()));
+        } else if self.0 >= next.end {
+            rows.clear();
+        } else if self.0 > next.start {
+            rows.splice(0..0, (next.start..self.0).map(|_| Tree::empty()));
+        }
+        self.0 = next.start;
+    }
+}
+
 /// What a `Watched` widget reports, or keeps in place.
 enum Watch<Message> {
+    Rows(Range<usize>),
     /// iced's slider reports a change from the arrow keys or the wheel with `on_change`
     /// alone, never `on_release`, so such a change is followed by this message at once.
     ReleaseAfterKeys(Message),
@@ -109,9 +144,10 @@ enum Watch<Message> {
     TextFocus(fn(bool) -> Message),
     /// Reports a pointer over it while the left button is held, and its release there.
     AlbumTarget(Message),
-    ContextPress {
+    PhotoPress {
         candidate: fn(&Message) -> Option<AssetId>,
-        resolve: fn(AssetId, Point) -> Message,
+        menu: fn(AssetId, Point) -> Message,
+        open: fn(AssetId) -> Message,
     },
     /// Reports the left button's drags. Moves with the button up stay in the widget: every
     /// message has iced build the whole view again.
@@ -186,15 +222,37 @@ pub fn album_pointer<'a, Message, Theme, Renderer>(
     }
 }
 
-pub fn context_press<'a, Message, Theme, Renderer>(
+pub fn photo_press<'a, Message, Theme, Renderer>(
     content: impl Into<Element<'a, Message, Theme, Renderer>>,
     candidate: fn(&Message) -> Option<AssetId>,
-    resolve: fn(AssetId, Point) -> Message,
+    menu: fn(AssetId, Point) -> Message,
+    open: fn(AssetId) -> Message,
 ) -> Watched<'a, Message, Theme, Renderer> {
     Watched {
         content: content.into(),
-        watch: Watch::ContextPress { candidate, resolve },
+        watch: Watch::PhotoPress {
+            candidate,
+            menu,
+            open,
+        },
     }
+}
+
+/// Only the rows near the viewport are built. Vertical padding stands in for the rest.
+pub fn virtual_rows<'a, Message: Clone + 'a>(
+    built: Range<usize>,
+    rows: impl IntoIterator<Item = Element<'a, Message>>,
+    above: f32,
+    below: f32,
+) -> Element<'a, Message> {
+    let column = iced::widget::Column::with_children(rows)
+        .width(iced::Fill)
+        .padding(iced::Padding::default().top(above).bottom(below.max(0.0)));
+    Watched {
+        content: column.into(),
+        watch: Watch::Rows(built),
+    }
+    .into()
 }
 
 /// The scrollable `id` in `content`, moved to `y` when it appears and whenever `layout` changes.
@@ -236,6 +294,8 @@ where
 {
     fn tag(&self) -> tree::Tag {
         match self.watch {
+            Watch::PhotoPress { .. } => tree::Tag::of::<PhotoClicks>(),
+            Watch::Rows(_) => tree::Tag::of::<FirstRow>(),
             Watch::AlbumPointer { .. } => tree::Tag::of::<PointerState>(),
             Watch::AlbumTarget(_) => tree::Tag::of::<Held>(),
             Watch::ScrolledTo { .. } => tree::Tag::of::<PlacedFor>(),
@@ -245,6 +305,8 @@ where
 
     fn state(&self) -> tree::State {
         match self.watch {
+            Watch::PhotoPress { .. } => tree::State::new(PhotoClicks::default()),
+            Watch::Rows(ref built) => tree::State::new(FirstRow(built.start)),
             Watch::AlbumPointer { .. } => tree::State::new(PointerState::default()),
             Watch::AlbumTarget(_) => tree::State::new(Held::default()),
             Watch::ScrolledTo { .. } => tree::State::new(PlacedFor::default()),
@@ -257,6 +319,11 @@ where
     }
 
     fn diff(&self, tree: &mut Tree) {
+        if let Watch::Rows(built) = &self.watch {
+            tree.state
+                .downcast_mut::<FirstRow>()
+                .align(&mut tree.children[0].children, built);
+        }
         tree.diff_children(std::slice::from_ref(&self.content));
     }
 
@@ -364,11 +431,26 @@ where
                     shell.publish(release.clone());
                 }
             }
-            Watch::ContextPress { candidate, resolve } => {
-                if matches!(
-                    event,
-                    Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right))
-                ) {
+            Watch::PhotoPress {
+                candidate,
+                menu,
+                open,
+            } => {
+                let clicks = tree.state.downcast_mut::<PhotoClicks>();
+                let press = match event {
+                    Event::Mouse(mouse::Event::ButtonPressed(button)) => Some(*button),
+                    Event::Touch(iced::touch::Event::FingerPressed { .. }) => {
+                        Some(mouse::Button::Left)
+                    }
+                    Event::Mouse(mouse::Event::CursorLeft | mouse::Event::WheelScrolled { .. })
+                    | Event::Window(iced::window::Event::Unfocused)
+                    | Event::Keyboard(iced::keyboard::Event::KeyPressed { .. }) => {
+                        clicks.0 = None;
+                        None
+                    }
+                    _ => None,
+                };
+                if let Some(button) = press {
                     let mut messages = Vec::new();
                     let mut inner = Shell::new(&mut messages);
                     content.update(
@@ -388,8 +470,17 @@ where
                         }
                         message
                     });
-                    if let (Some(asset), Some(at)) = (asset.get(), cursor.position()) {
-                        shell.publish(resolve(asset, at));
+                    match (button, asset.get(), cursor.position()) {
+                        (mouse::Button::Left, Some(asset), Some(at)) => {
+                            if clicks.double(asset, at) {
+                                shell.publish(open(asset));
+                            }
+                        }
+                        (mouse::Button::Right, Some(asset), Some(at)) => {
+                            clicks.0 = None;
+                            shell.publish(menu(asset, at));
+                        }
+                        _ => clicks.0 = None,
                     }
                 } else {
                     content.update(
@@ -404,7 +495,7 @@ where
                     );
                 }
             }
-            Watch::ScrolledTo { .. } => content.update(
+            Watch::Rows(_) | Watch::ScrolledTo { .. } => content.update(
                 &mut tree.children[0],
                 event,
                 layout,
@@ -606,6 +697,7 @@ mod tests {
         Opened,
         Source,
         Submitted,
+        Photo(AssetId),
         ContextCandidate(AssetId),
         Context(AssetId, Point),
         Dismissed,
@@ -1141,23 +1233,39 @@ mod tests {
 
     #[test]
     fn the_pointer_position_precedes_cell_press_and_double_click() {
-        let cell = iced::widget::mouse_area(iced::widget::Space::new().height(40).width(200))
-            .on_press(Msg::Pressed)
-            .on_double_click(Msg::Opened);
-        let mut h = Harness::new(drag_root(cell.into()));
+        let (id, cell) = context_cell("source.jpg", 40.);
+        let root = context_root(cell);
+        let mut h = Harness::new(drag_root(root));
         assert_eq!(
             press(FIELD, &mut h),
-            [Msg::Pointer(AlbumPointer::Press(Some(FIELD))), Msg::Pressed]
+            [
+                Msg::Pointer(AlbumPointer::Press(Some(FIELD))),
+                Msg::Photo(id)
+            ]
         );
         release(FIELD, &mut h);
         assert_eq!(
             press(FIELD, &mut h),
             [
                 Msg::Pointer(AlbumPointer::Press(Some(FIELD))),
-                Msg::Pressed,
+                Msg::Photo(id),
                 Msg::Opened
             ]
         );
+    }
+
+    #[test]
+    fn clicking_another_photo_interrupts_a_double_click() {
+        let (_, a) = context_cell("a.jpg", 40.);
+        let (_, b) = context_cell("b.jpg", 40.);
+        let mut h = Harness::new(drag_root(context_root(iced::widget::row![a, b].into())));
+        for at in [FIELD, Point::new(150., 5.), FIELD] {
+            let messages = press(at, &mut h);
+            assert!(messages.iter().any(|m| matches!(m, Msg::Photo(_))));
+            assert!(!messages.contains(&Msg::Opened));
+            release(at, &mut h);
+        }
+        assert!(press(FIELD, &mut h).contains(&Msg::Opened));
     }
 
     #[test]
@@ -1275,13 +1383,14 @@ mod tests {
         assert_eq!(messages, [Msg::Submitted]);
     }
     fn context_root(content: Root) -> Root {
-        context_press(
+        photo_press(
             content,
             |message| match message {
-                Msg::ContextCandidate(id) => Some(*id),
+                Msg::ContextCandidate(id) | Msg::Photo(id) => Some(*id),
                 _ => None,
             },
             Msg::Context,
+            |_| Msg::Opened,
         )
         .into()
     }
@@ -1291,7 +1400,7 @@ mod tests {
         (
             id,
             iced::widget::mouse_area(iced::widget::Space::new().width(100).height(height))
-                .on_press(Msg::Pressed)
+                .on_press(Msg::Photo(id))
                 .on_right_press(Msg::ContextCandidate(id))
                 .into(),
         )

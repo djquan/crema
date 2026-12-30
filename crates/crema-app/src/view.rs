@@ -19,7 +19,9 @@ use crate::keymap::{self, Action};
 use crate::panel::Section;
 use crate::style;
 use crate::viewer::Side;
-use crate::widget::{album_pointer, album_target, context_press, scrolled_to, watch_text_focus};
+use crate::widget::{
+    album_pointer, album_target, photo_press, scrolled_to, virtual_rows, watch_text_focus,
+};
 
 mod compare;
 mod cull;
@@ -31,6 +33,7 @@ mod presets;
 mod recovered;
 mod settings;
 mod sheet;
+mod title;
 
 /// The grid's scrollable, which `Effect::ScrollTo` moves.
 pub const GRID: &str = "grid";
@@ -39,9 +42,6 @@ pub const SEARCH: &str = "search";
 pub const ALBUM_SEARCH: &str = "album-search";
 pub const ALBUM_NAME: &str = "album-name";
 pub const PRESET_NAME: &str = "preset-name";
-
-/// Average advance of an 11 px label character, for shortening names that would not fit.
-const LABEL_CHAR_W: f32 = 6.3;
 
 fn tile_row(row: Row<'_, Message>, height: f32) -> Element<'_, Message> {
     // Iced draws a stack's overlays in separate layers. One clip per row lets the
@@ -92,13 +92,14 @@ impl App {
             None => stack![body].into(),
         };
         album_pointer(
-            context_press(
+            photo_press(
                 watch_text_focus(page, Message::TextFocus),
                 |message| match message {
-                    Message::CellContextCandidate(id) => Some(*id),
+                    Message::CellPressed(id) | Message::CellContextCandidate(id) => Some(*id),
                     _ => None,
                 },
                 |asset, at| Message::PhotoContext { asset, at },
+                Message::CellOpened,
             ),
             Message::AlbumPointer,
             |message| match message {
@@ -362,19 +363,39 @@ impl App {
                 (Some(asset), _) => asset.primary().name().to_string_lossy().into_owned(),
                 (None, _) => String::new(),
             },
-            Route::Compare(compare) => {
-                let name = |id| {
-                    self.library
-                        .asset(id)
-                        .map(|a| a.primary().name().to_string_lossy().into_owned())
-                        .unwrap_or_default()
-                };
-                format!(
-                    "{}  |  {}",
-                    name(compare.left.asset),
-                    name(compare.right.asset)
-                )
-            }
+            Route::Compare(compare) => format!(
+                "{}  |  {}",
+                self.photo_name(compare.left.asset),
+                self.photo_name(compare.right.asset)
+            ),
+        }
+    }
+
+    fn photo_name(&self, id: AssetId) -> String {
+        self.library
+            .asset(id)
+            .map(|a| a.primary().name().to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
+    fn toolbar_title(&self) -> Element<'static, Message> {
+        use title::{Place::Toolbar, label};
+        let below = tooltip::Position::Bottom;
+        if let Some(compare) = self.compare() {
+            let left = self.photo_name(compare.left.asset);
+            let right = self.photo_name(compare.right.asset);
+            let full = format!("{left}  |  {right}");
+            let names = row![
+                label(left.into(), Toolbar),
+                text("|").size(12).color(style::MUTED),
+                label(right.into(), Toolbar)
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center);
+            tooltip(names, tip(full), below).into()
+        } else {
+            let title = self.title();
+            tooltip(label(title.clone().into(), Toolbar), tip(title), below).into()
         }
     }
 
@@ -416,13 +437,7 @@ impl App {
         let mut bar = row![
             tool("◧", Action::ToggleSidebar, below),
             back,
-            tooltip(
-                container(text(self.title()).size(13).wrapping(Wrapping::None))
-                    .width(Fill)
-                    .clip(true),
-                tip(self.title()),
-                below,
-            ),
+            self.toolbar_title(),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
@@ -576,8 +591,7 @@ impl App {
             .into()
     }
 
-    /// Only the visible rows and one screen around them are built; `Space`s above and below
-    /// stand in for the rest, so the scrollable still spans the whole folder.
+    /// Build the visible rows and one screen on either side.
     fn grid(&self) -> Element<'_, Message> {
         if let Some(empty) = self.empty_grid() {
             return self.nothing_shown(empty);
@@ -592,19 +606,15 @@ impl App {
 
         let above = layout.row_top(built.start);
         let below = (rows - built.end) as f32 * layout.row_h + PADDING - GAP;
-        let mut children: Vec<Element<'_, Message>> = Vec::with_capacity(built.len() + 2);
-        children.push(Space::new().height(above).into());
-        for r in built.clone() {
+        let tiles = built.clone().map(|r| {
             let start = r * layout.columns;
             let cells = shown[start..(start + layout.columns).min(count)]
                 .iter()
                 .map(|&id| self.cell(id, &layout));
             let row = Row::with_children(cells).padding([0.0, PADDING]);
-            children.push(tile_row(row, layout.row_h));
-        }
-        children.push(Space::new().height(below.max(0.0)).into());
-
-        let cells = scrollable(Column::with_children(children).width(Fill))
+            tile_row(row, layout.row_h)
+        });
+        let cells = scrollable(virtual_rows(built, tiles, above, below))
             .id(GRID)
             .on_scroll(|viewport| Message::Scrolled {
                 offset_y: viewport.absolute_offset().y,
@@ -825,21 +835,20 @@ impl App {
             );
         }
 
-        let fits = ((layout.cell_w - 12.0) / LABEL_CHAR_W).max(4.0) as usize;
-        let name = text(fit(&asset.primary().name().to_string_lossy(), fits))
-            .size(11)
-            .color(style::LABEL)
-            .wrapping(Wrapping::None);
+        let name = title::label(asset.primary().name().to_string_lossy(), title::Place::Tile);
         let tile = container(column![
             preview,
-            container(name).center_x(Fill).height(LABEL).clip(true),
+            container(name)
+                .center_x(Fill)
+                .padding([0, 6])
+                .height(LABEL)
+                .clip(true),
         ])
         .width(layout.cell_w)
         .height(layout.tile_h + LABEL)
         .style(style::tile(selected));
         mouse_area(tile)
             .on_press(Message::CellPressed(id))
-            .on_double_click(Message::CellOpened(id))
             .on_right_press(Message::CellContextCandidate(id))
             .into()
     }
@@ -1554,6 +1563,9 @@ pub(crate) fn format_label(asset: &Asset) -> String {
 /// `name` shortened to `max` characters with an ellipsis in the middle, so both the start
 /// (what the search matches) and the extension stay visible.
 fn fit(name: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
     if name.len() <= max || name.chars().nth(max).is_none() {
         return name.to_owned();
     }
@@ -1622,6 +1634,7 @@ mod tests {
         );
         assert_eq!(fit("abcdefgh", 5).chars().count(), 5);
         assert_eq!(fit("abcdefgh", 1), "…");
+        assert!(fit("abcdefgh", 0).is_empty());
         assert_eq!(fit("小鳥🌲.jpg", 7), "小鳥🌲.jpg");
         assert_eq!(fit("小鳥🌲森春.jpg", 7), "小鳥🌲…jpg");
         assert_eq!(fit("小鳥🌲.jpg", 2), "小…");

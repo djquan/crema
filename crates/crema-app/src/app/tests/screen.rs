@@ -1236,3 +1236,117 @@ fn the_grid_explains_an_edit_filter_that_conflicts_with_the_smart_album() {
     screen.click("Clear Filter");
     assert_eq!(screen.app.library.shown().len(), 1);
 }
+
+#[test]
+fn resizing_the_toolbar_keeps_a_readable_name_and_restores_the_full_title() {
+    const NAME: &str = "WWWWWWW-Été-海-2026.jpg";
+    let mut h = Harness::generated(&[NAME, "narrow.jpg"]);
+    h.view(NAME);
+    h.app.sidebar = true;
+    let mut screen = Screen::new(h.app);
+    for width in [640., 1800., 640., 1800.] {
+        screen.send(Message::WindowResized(Size::new(width, 440.)));
+        screen.draw();
+        let (words, bounds) = screen
+            .labels()
+            .into_iter()
+            .find(|(s, at)| at.y < TOOLBAR_H && s.starts_with('W'))
+            .expect("the toolbar shows the start of the photo name");
+        assert_eq!(screen.app.title(), NAME);
+        assert!(bounds.x + bounds.width <= screen.find("Export…").x);
+        if width == 640. {
+            assert!(words.contains('…') && words.ends_with('g'), "{words:?}");
+        } else {
+            assert_eq!(words, NAME);
+        }
+    }
+}
+
+#[test]
+fn compare_labels_fit_the_letters_after_the_rating_and_flag_take_their_space() {
+    const WIDE: &str = "WWWWWWWWWWWWWWWWWWWW.jpg";
+    const NARROW: &str = "iiiiiiiiiiiiiiiiiiii.jpg";
+    let h = Harness::generated(&[WIDE, NARROW]);
+    let mut screen = Screen::new(h.app);
+    screen.app.sidebar = true;
+    screen.send(Message::WindowResized(Size::new(826., 500.)));
+    screen.act(Action::SelectAll);
+    screen.act(Action::ToggleCompare);
+    screen.act(Action::SetFlag(Flag::Picked));
+    for _ in 0..2 {
+        screen.draw();
+        let captions = screen
+            .labels()
+            .into_iter()
+            .filter(|(_, at)| {
+                (TOOLBAR_H + COMPARE_BAR_H..TOOLBAR_H + COMPARE_BAR_H + CAPTION_H).contains(&at.y)
+            })
+            .map(|(line, _)| line)
+            .collect::<Vec<_>>();
+        assert!(captions.iter().any(|s| s == NARROW), "{captions:?}");
+        assert!(
+            captions
+                .iter()
+                .any(|s| s.starts_with("WW") && s.contains('…') && s.ends_with(".jpg")),
+            "{captions:?}"
+        );
+        screen.act(Action::SwapCompare);
+    }
+}
+
+#[test]
+fn scrolling_both_ways_keeps_each_name_and_click_with_its_picture() {
+    let mut screen = scrolled_to(300);
+    let layout = screen.app.layout();
+    for row in [301, 302, 301, 100, 0, 1, 300, 299] {
+        screen.send(Message::ScrollTo(layout.row_top(row)));
+        screen.draw();
+        screen.assert_in_step();
+        let index = row * layout.columns;
+        let label = screen.find(&format!("IMG_{index:05}.jpg"));
+        let at = label.center() - Vector::new(0., screen.grid_offset());
+        screen.drag_with(mouse::Button::Left, at, at);
+        assert_eq!(
+            screen.app.selection.focus(),
+            Some(screen.app.library.shown()[index])
+        );
+        assert!(screen.app.viewer().is_none());
+    }
+}
+
+#[test]
+fn narrow_tiles_keep_the_extension_and_compare_keeps_both_names() {
+    const A: &str = "AWWWWWWWWWWWWWWWWWWWWWWWWWWWWW-2026.jpg";
+    const B: &str = "BWWWWWWWWWWWWWWWWWWWWWWWWWWWWW-2026.jpg";
+    let mut h = Harness::generated(&[A, B]);
+    h.app.sidebar = true;
+    let mut screen = Screen::new(h.app);
+    screen.send(Message::WindowResized(Size::new(640., 400.)));
+    screen.draw();
+    let labels = screen.labels();
+    for start in ['A', 'B'] {
+        let (name, bounds) = labels
+            .iter()
+            .find(|(s, _)| s.starts_with(start) && s.ends_with(".jpg"))
+            .unwrap();
+        assert!(name.contains('…'), "{name}");
+        assert!(bounds.width <= screen.app.layout().cell_w - 12.);
+    }
+    screen.act(Action::SelectAll);
+    screen.act(Action::ToggleCompare);
+    let titles = screen
+        .labels()
+        .into_iter()
+        .filter(|(_, at)| at.y < TOOLBAR_H)
+        .map(|(s, _)| s)
+        .collect::<Vec<_>>();
+    for start in ['A', 'B'] {
+        assert!(
+            titles
+                .iter()
+                .any(|s| s.starts_with(start) && s.contains('…')),
+            "{titles:?}"
+        );
+    }
+    assert!(titles.iter().any(|s| s == "|"));
+}

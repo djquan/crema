@@ -17,6 +17,7 @@ Crema opens folders directly on Linux and macOS. It keeps edits in XMP sidecars 
 - Find edited or unedited photos in the grid and smart albums. Keep the current photo open as you edit it, even when it leaves the results.
 - Search long keyword lists and apply several keyword filters together.
 - Undo and redo a batch of ratings, flags, keywords, or pasted edits in the grid, even after a filter hides the photos. Use the same shortcuts for ratings and flags in Bursts.
+- Keep long photo names readable in the grid and Compare. Rapid clicks on different photos no longer count as a double-click.
 - Review bursts and compare two photos. Crema suggests a sharp frame and waits for you to accept it.
 - Optionally download models for local people and pet recognition.
 - Page through scan warnings without loading the full list into the window.
