@@ -72,7 +72,7 @@ Press `Tab` to switch focus. Ratings, flags, keywords, and Trash apply to the fo
 
 Press `Esc` to return to the grid. Select a photo and press `Enter` to edit it. Try **Auto**, press `C` to crop, or use `M` to adjust part of the photo. Hold `\` to see the original. Use **White Balance**, **Tone**, **Enhance**, **Detail**, **Levels**, **Curves**, **HSL**, **Black & White**, **Split Toning**, and **Vignette** to refine the result. The [editing guide](docs/editing.md) covers noise reduction, spots, masks, presets, and copying edits.
 
-Choose **Export…** to write JPEG, PNG, or 16-bit TIFF in sRGB. Use **Choose…** beside **Folder** or type a destination. Check the full path under **First file** before exporting. You can resize the result, add a border, set copyright and DPI, choose which metadata to keep, and apply a preset to the export alone.
+Choose **Export…** to write JPEG, PNG, or 16-bit TIFF in sRGB. Use **Choose…** beside **Folder** or type a destination. Check the full path under **First file** before exporting. The preview and buttons stay at the top while you scroll through the settings. You can resize the result, add a border, set copyright and DPI, choose which metadata to keep, and apply a preset to the export alone.
 
 In **File name**, combine tokens to name the finished copies. Crema adds the extension.
 

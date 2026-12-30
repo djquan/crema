@@ -178,7 +178,7 @@ impl App {
                 .text_size(12)
                 .padding([3, 8])
             ),
-            muted("Recorded in the file for printing; pixels are unchanged"),
+            muted("Sets print size without changing the pixels."),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
@@ -189,7 +189,7 @@ impl App {
                 .size(12)
                 .padding([4, 6])
                 .style(style::search),
-            muted("Written to EXIF and XMP, even with Strip All. Empty adds none."),
+            muted("Written to EXIF and XMP even with Strip All."),
         ]
         .spacing(4);
         let after = segments(
@@ -233,7 +233,11 @@ impl App {
                 .wrapping(Wrapping::WordOrGlyph)
                 .color(style::REJECT)
                 .into(),
-            (_, Err(e)) => text(e.to_string()).size(12).color(style::REJECT).into(),
+            (_, Err(e)) => text(e.to_string())
+                .size(12)
+                .wrapping(Wrapping::WordOrGlyph)
+                .color(style::REJECT)
+                .into(),
             (_, Ok(_)) => muted(&preview.map_or_else(String::new, |p| format!("First file: {p}"))),
         };
         let start = button(text(format!("Export {count} {noun}")).size(13))
@@ -257,11 +261,21 @@ impl App {
                 .text_size(12)
                 .padding([3, 8])
             ),
-            muted("Put over each photo's edits in the exported files only"),
+            muted("Applies on top of your edits in exported copies only."),
         ]
         .spacing(4);
-        column![
-            text(format!("Export {count} {noun}")).size(15),
+        let actions = row![
+            text("Export Settings").size(15),
+            Space::new().width(Fill),
+            button(text("Cancel").size(13))
+                .on_press(Message::Action(Action::Cancel))
+                .padding([5, 14])
+                .style(style::secondary),
+            start,
+        ]
+        .align_y(Alignment::Center)
+        .spacing(8);
+        let settings = column![
             field("Preset", preset.into()),
             field("Format", format),
             field("Quality", quality),
@@ -294,19 +308,14 @@ impl App {
             ),
             field("File name", name.into()),
             field("After export", after),
-            status,
-            row![
-                Space::new().width(Fill),
-                button(text("Cancel").size(13))
-                    .on_press(Message::Action(Action::Cancel))
-                    .padding([5, 14])
-                    .style(style::secondary),
-                start,
-            ]
-            .spacing(8),
         ]
         .spacing(12)
-        .into()
+        .padding(iced::Padding::default().right(14));
+        // A long path or error must leave room to reach the field that needs changing.
+        let preview = container(scrollable(status).height(iced::Shrink).spacing(4)).max_height(64);
+        container(column![actions, preview, scrollable(settings).height(iced::Shrink)].spacing(12))
+            .max_height((self.window.height - 72.0).max(180.0))
+            .into()
     }
 
     pub(super) fn scan_warnings_card(&self, page: usize) -> Element<'_, Message> {

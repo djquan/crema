@@ -432,6 +432,58 @@ fn shortcut_descriptions_stay_clear_of_the_scrollbar() {
 }
 
 #[test]
+fn the_export_preview_and_actions_stay_in_reach_on_short_windows() {
+    use crate::export::FormEdit;
+
+    let h = Harness::generated(&["travel.jpg"]);
+    let mut screen = Screen::new(h.app);
+    let first = screen.app.library.shown()[0];
+    screen.send(Message::CellPressed(first));
+    screen.click("Export…");
+    for height in [400.0, 480.0, 640.0, 860.0] {
+        let window = Size::new(640.0, height);
+        screen.send(Message::WindowResized(window));
+        screen.send(Message::ExportForm(FormEdit::Folder("/prints".into())));
+        screen.draw();
+        let visible = Rectangle::with_size(window);
+        for words in ["Cancel", "Export 1 Photo"] {
+            let bounds = screen.find(words);
+            assert!(
+                bounds.is_within(&visible),
+                "{words} at {bounds:?} outside {window:?}"
+            );
+        }
+        let preview = screen
+            .labels()
+            .into_iter()
+            .find(|(s, _)| s.starts_with("First file: /prints/"))
+            .unwrap()
+            .1;
+        assert!(
+            preview.height > 0.0 && preview.is_within(&visible),
+            "{preview:?}"
+        );
+        screen.send(Message::ExportForm(FormEdit::Folder(String::new())));
+        screen.draw();
+        assert!(
+            screen
+                .find("Choose a destination folder")
+                .is_within(&visible)
+        );
+        assert!(screen.click("Export 1 Photo").is_empty());
+        assert!(matches!(screen.app.dialog, Some(Dialog::Export(_))));
+    }
+    screen.send(Message::WindowResized(Size::new(640.0, 400.0)));
+    screen.send(Message::ExportForm(FormEdit::Folder(format!(
+        "/{}",
+        "long/".repeat(250)
+    ))));
+    screen.draw();
+    screen.click("Cancel");
+    assert!(screen.app.dialog.is_none());
+}
+
+#[test]
 fn the_toolbar_fits_the_smallest_window_and_keeps_its_way_into_export_and_help() {
     let mut screen = Screen::new(big_library(20));
     for width in (640..=1280).step_by(40) {
