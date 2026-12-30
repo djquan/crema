@@ -75,7 +75,7 @@ Each photo can have up to 16 masks. Each mask has its own exposure, highlights, 
 
 ## Copy edits
 
-Press `Shift+Cmd+C` to copy edits, then select the destination photos and press `Shift+Cmd+V`. Ordinary paste leaves masks, spots, and lens correction alone. Use **Paste Special** to include them. Check their positions on each destination photo.
+Press `Shift+Cmd+C` to copy edits, then select the destination photos and press `Shift+Cmd+V`. Ordinary paste leaves crops, rotation, masks, spots, and lens correction alone. Use **Paste Special** to include them. Check their positions on each destination photo. Crema skips photos that already have the chosen settings.
 
 In the grid, `Cmd+Z` takes back a batch paste, a rotation, a rating, a flag, or a keyword change. Press `Shift+Cmd+Z` or `Cmd+Y` to redo it. Both commands leave later edits to the same setting alone. Redo affects only the photos and keywords that Undo actually changed, even if a filter hid them. The grid shares this history with [Bursts](culling.md#use-it).
 

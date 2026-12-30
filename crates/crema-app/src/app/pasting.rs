@@ -69,7 +69,7 @@ impl App {
 
     pub(super) fn paste_edits(&mut self) -> Vec<Effect> {
         match self.clipboard.clone() {
-            Some(copied) => self.paste(&copied.edits, &PASTE, None),
+            Some(copied) => self.paste(copied.edits, &PASTE, None),
             None => Vec::new(),
         }
     }
@@ -119,7 +119,7 @@ impl App {
 
     pub(super) fn confirm_paste_special(&mut self, sheet: PasteSheet) -> Vec<Effect> {
         match self.clipboard.clone() {
-            Some(copied) => self.paste(&copied.edits, &sheet.sections, None),
+            Some(copied) => self.paste(copied.edits, &sheet.sections, None),
             None => Vec::new(),
         }
     }
@@ -132,29 +132,21 @@ impl App {
         let Some(edits) = self.library.meta(source).map(|m| m.edits.clone()) else {
             return Vec::new();
         };
-        self.paste(&edits, &PASTE, Some(source))
+        self.paste(edits, &PASTE, Some(source))
     }
 
     /// Puts the chosen sections of `copied` onto every selected asset except `source`.
     fn paste(
         &mut self,
-        copied: &EditParams,
+        mut copied: EditParams,
         sections: &[bool; Section::ALL.len()],
         source: Option<AssetId>,
     ) -> Vec<Effect> {
-        let onto = |before: &EditParams, _raw| {
-            let mut edits = before.clone();
-            for section in Section::ALL {
-                if sections[section as usize] {
-                    section.copy(copied, &mut edits);
-                }
-            }
-            // Dust sits at the same place in every photo, but what covers it does not.
-            if sections[Section::Spots as usize] {
-                edits.spots.params = copied.spots.params.unsourced();
-            }
-            edits
-        };
+        // Dust sits at the same place in every photo, but what covers it does not.
+        if sections[Section::Spots as usize] {
+            copied.spots.params = copied.spots.params.unsourced();
+        }
+        let onto = |before: &EditParams, _raw| Section::merge(before, &copied, sections);
         let words = Words {
             done: "Edits pasted onto".into(),
             refused: "Edits not pasted onto".into(),
@@ -227,7 +219,7 @@ impl App {
     /// and of whether it is a RAW, skipping what is locked and saying so.
     pub(super) fn put(
         &mut self,
-        change: impl Fn(&EditParams, bool) -> EditParams,
+        change: impl Fn(&EditParams, bool) -> Option<EditParams>,
         source: Option<AssetId>,
         words: Words,
     ) -> Vec<Effect> {
@@ -238,12 +230,21 @@ impl App {
             let Some((asset, meta)) = self.library.asset(id).zip(self.library.meta(id)) else {
                 continue;
             };
-            let before = meta.edits.clone();
-            let edits = change(&before, asset.primary().format().is_raw());
-            if edits != before {
+            // A drag may show settings different from the last recorded step.
+            let preview = self
+                .viewer()
+                .filter(|v| v.asset == id && v.drag().is_some())
+                .map(|v| v.history().current());
+            let Some(edits) = change(
+                preview.unwrap_or(&meta.edits),
+                asset.primary().format().is_raw(),
+            ) else {
+                continue;
+            };
+            if preview.is_none() || edits != meta.edits {
                 pasted.push(Applied {
                     id,
-                    before,
+                    before: meta.edits.clone(),
                     after: edits.clone(),
                 });
             }

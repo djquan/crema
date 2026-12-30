@@ -39,15 +39,13 @@ pub enum PresetEdit {
 /// `edits` with `preset` over them, in a picture whose file is a RAW or not. White Balance
 /// stays the picture's own when the preset took it from the other kind.
 pub fn with_preset(preset: &Preset, edits: &EditParams, raw: bool) -> EditParams {
-    let mut edits = edits.clone();
-    for section in Section::ALL {
-        if preset.sections[section as usize]
-            && (section != Section::WhiteBalance || preset.raw == raw)
-        {
-            section.copy(&preset.edits, &mut edits);
-        }
-    }
-    edits
+    preset_change(preset, edits, raw).unwrap_or_else(|| edits.clone())
+}
+
+fn preset_change(preset: &Preset, edits: &EditParams, raw: bool) -> Option<EditParams> {
+    let mut sections = preset.sections;
+    sections[Section::WhiteBalance.index()] &= preset.raw == raw;
+    Section::merge(edits, &preset.edits, &sections)
 }
 
 impl App {
@@ -194,6 +192,6 @@ impl App {
             refused: format!("“{name}” not applied to"),
             note,
         };
-        self.put(|edits, raw| with_preset(&preset, edits, raw), None, words)
+        self.put(|edits, raw| preset_change(&preset, edits, raw), None, words)
     }
 }

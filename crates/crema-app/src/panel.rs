@@ -4,113 +4,79 @@
 use crema_core::{EditParams, Mask, MaskShape, Masks};
 use crema_pipeline::BAND_CENTERS;
 
-/// The module `$section` edits, borrowed as `$borrow` and bound to `$m` for `$body`.
-macro_rules! section_module {
-    ($section:expr, $e:expr, $m:ident => $body:expr, $($borrow:tt)+) => {
-        match $section {
-            Section::Crop => {
-                let $m = $($borrow)+ $e.geometry;
-                $body
+/// Keep the panel order, checkboxes and batch edits on the same field mapping.
+macro_rules! sections {
+    ($($section:ident => $field:ident),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum Section {
+            $($section),+
+        }
+
+        impl Section {
+            pub const ALL: [Section; EditParams::MODULE_KEYS.len()] = [$(Self::$section),+];
+
+            pub fn enabled(self, edits: &EditParams) -> bool {
+                match self {
+                    $(Self::$section => edits.$field.enabled),+
+                }
             }
-            Section::Lens => {
-                let $m = $($borrow)+ $e.lens;
-                $body
+
+            pub fn set_enabled(self, edits: &mut EditParams, on: bool) {
+                match self {
+                    $(Self::$section => edits.$field.enabled = on),+
+                }
             }
-            Section::WhiteBalance => {
-                let $m = $($borrow)+ $e.white_balance;
-                $body
+
+            /// Reset the settings and checkbox. Only the lens starts enabled.
+            pub fn reset(self, edits: &mut EditParams) {
+                match self {
+                    $(Self::$section => edits.$field = Default::default()),+
+                }
             }
-            Section::Tone => {
-                let $m = $($borrow)+ $e.tone;
-                $body
-            }
-            Section::Enhance => {
-                let $m = $($borrow)+ $e.enhance;
-                $body
-            }
-            Section::Noise => {
-                let $m = $($borrow)+ $e.noise;
-                $body
-            }
-            Section::Detail => {
-                let $m = $($borrow)+ $e.detail;
-                $body
-            }
-            Section::Levels => {
-                let $m = $($borrow)+ $e.levels;
-                $body
-            }
-            Section::Curves => {
-                let $m = $($borrow)+ $e.curves;
-                $body
-            }
-            Section::Hsl => {
-                let $m = $($borrow)+ $e.hsl;
-                $body
-            }
-            Section::BlackWhite => {
-                let $m = $($borrow)+ $e.black_white;
-                $body
-            }
-            Section::SplitToning => {
-                let $m = $($borrow)+ $e.split_toning;
-                $body
-            }
-            Section::Vignette => {
-                let $m = $($borrow)+ $e.vignette;
-                $body
-            }
-            Section::Spots => {
-                let $m = $($borrow)+ $e.spots;
-                $body
-            }
-            Section::Masks => {
-                let $m = $($borrow)+ $e.masks;
-                $body
+
+            /// Return nothing if the chosen modules already match. Only clone fields
+            /// that make it into the new edit, including any masks and spot lists.
+            pub fn merge(
+                before: &EditParams,
+                from: &EditParams,
+                selected: &[bool; Self::ALL.len()],
+            ) -> Option<EditParams> {
+                let take = |section: Self| selected[section.index()];
+                let changed = $( (take(Self::$section) && before.$field != from.$field) )||+;
+                if !changed {
+                    return None;
+                }
+                fn choose<T: Clone>(take: bool, before: &T, from: &T) -> T {
+                    let value = if take { from } else { before };
+                    value.clone()
+                }
+                Some(EditParams {
+                    $($field: choose(take(Self::$section), &before.$field, &from.$field)),+
+                })
             }
         }
     };
 }
 
-/// One accordion section, in the order `EditParams::enabled` lists the modules.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Section {
-    Crop,
-    Lens,
-    WhiteBalance,
-    Tone,
-    Enhance,
-    Noise,
-    Spots,
-    Detail,
-    Levels,
-    Curves,
-    Hsl,
-    BlackWhite,
-    SplitToning,
-    Vignette,
-    Masks,
+sections! {
+    Crop => geometry,
+    Lens => lens,
+    WhiteBalance => white_balance,
+    Tone => tone,
+    Enhance => enhance,
+    Noise => noise,
+    Spots => spots,
+    Detail => detail,
+    Levels => levels,
+    Curves => curves,
+    Hsl => hsl,
+    BlackWhite => black_white,
+    SplitToning => split_toning,
+    Vignette => vignette,
+    Masks => masks,
 }
 
 impl Section {
-    pub const ALL: [Section; 15] = [
-        Section::Crop,
-        Section::Lens,
-        Section::WhiteBalance,
-        Section::Tone,
-        Section::Enhance,
-        Section::Noise,
-        Section::Spots,
-        Section::Detail,
-        Section::Levels,
-        Section::Curves,
-        Section::Hsl,
-        Section::BlackWhite,
-        Section::SplitToning,
-        Section::Vignette,
-        Section::Masks,
-    ];
-
     pub fn index(self) -> usize {
         self as usize
     }
@@ -158,40 +124,6 @@ impl Section {
 
     pub fn parse(name: &str) -> Option<Section> {
         Section::ALL.into_iter().find(|s| s.name() == name)
-    }
-
-    pub fn enabled(self, e: &EditParams) -> bool {
-        section_module!(self, e, m => m.enabled, &)
-    }
-
-    /// Puts `from`'s module for this section, settings and checkbox, into `to`.
-    pub fn copy(self, from: &EditParams, to: &mut EditParams) {
-        match self {
-            Section::Crop => to.geometry = from.geometry.clone(),
-            Section::Lens => to.lens = from.lens,
-            Section::WhiteBalance => to.white_balance = from.white_balance.clone(),
-            Section::Tone => to.tone = from.tone.clone(),
-            Section::Enhance => to.enhance = from.enhance.clone(),
-            Section::Noise => to.noise = from.noise.clone(),
-            Section::Spots => to.spots = from.spots.clone(),
-            Section::Detail => to.detail = from.detail.clone(),
-            Section::Levels => to.levels = from.levels.clone(),
-            Section::Curves => to.curves = from.curves.clone(),
-            Section::Hsl => to.hsl = from.hsl.clone(),
-            Section::BlackWhite => to.black_white = from.black_white.clone(),
-            Section::SplitToning => to.split_toning = from.split_toning.clone(),
-            Section::Vignette => to.vignette = from.vignette.clone(),
-            Section::Masks => to.masks = from.masks.clone(),
-        }
-    }
-
-    pub fn set_enabled(self, e: &mut EditParams, on: bool) {
-        section_module!(self, e, m => m.enabled = on, &mut);
-    }
-
-    /// Back to the module's defaults: unchecked, but the lens, which is checked.
-    pub fn reset(self, e: &mut EditParams) {
-        section_module!(self, e, m => *m = Default::default(), &mut);
     }
 
     /// The sliders the section shows. HSL shows the selected band's four.
@@ -700,6 +632,35 @@ mod tests {
             assert_eq!(section.enabled(&e), expected[i]);
             assert_eq!(Section::parse(section.name()), Some(section));
         }
+    }
+
+    #[test]
+    fn merging_one_section_keeps_every_other_setting_and_detects_a_repeat() {
+        let mut from = EditParams::default();
+        for section in Section::ALL {
+            section.set_enabled(&mut from, !section.enabled(&EditParams::default()));
+        }
+        for knob in Knob::all() {
+            let spec = knob.spec();
+            knob.set(&mut from, spec.min + 0.3 * (spec.max - spec.min));
+        }
+        let before = EditParams::default();
+        assert_eq!(
+            Section::merge(&before, &from, &[false; Section::ALL.len()]),
+            None
+        );
+        let mut assembled = before.clone();
+        for section in Section::ALL {
+            let mut selected = [false; Section::ALL.len()];
+            selected[section.index()] = true;
+            let merged = Section::merge(&before, &from, &selected).unwrap();
+            assert!(Section::merge(&merged, &from, &selected).is_none());
+            let mut restored = merged.clone();
+            section.reset(&mut restored);
+            assert_eq!(restored, before, "{section:?}");
+            assembled = Section::merge(&assembled, &from, &selected).unwrap();
+        }
+        assert_eq!(assembled, from);
     }
 
     #[test]

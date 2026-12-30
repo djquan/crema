@@ -50,6 +50,7 @@ Crema opens folders directly on Linux and macOS. It keeps edits in XMP sidecars 
 - Adjust grain and color speckle separately. Remove spots with an automatic or manually selected source.
 - Apply linear, radial, brush, sky, or subject masks. Subject selection requires a model download.
 - Undo edits, paste settings across a selection, or save presets for editing and export.
+- Skip matching photos when applying edits or presets. Pasting settings that match the visible preview leaves slider drags and Compare previews alone.
 
 ### Refresh and recover
 

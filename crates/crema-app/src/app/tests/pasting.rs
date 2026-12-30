@@ -351,3 +351,89 @@ fn a_batch_paste_names_the_unreadable_sidecar_and_saves_only_the_other_photo() {
     assert_eq!(fs::read_to_string(path).unwrap(), "<broken>");
     assert!(h.app.saves().is_empty());
 }
+
+#[test]
+fn pasting_identical_settings_keeps_the_current_preview_and_redo_step() {
+    let mut h = exposure_copied();
+    h.flush_writes();
+    h.view("a.jpg");
+    h.send(Message::SetKnob(Knob::Exposure, 0.5));
+    h.key("cmd+z");
+    h.render_all();
+    h.flush_writes();
+    let current = h.viewer().history().current().clone();
+    h.key("shift+cmd+v");
+    assert!(h.renders.is_empty(), "the visible pixels are still current");
+    assert!(h.writes.is_empty());
+    assert_eq!(h.viewer().history().current(), &current);
+    h.key("cmd+y");
+    h.flush_writes();
+    assert_eq!(exposure(&h, "a.jpg"), 0.5);
+}
+
+#[test]
+fn pasting_the_visible_slider_value_leaves_the_drag_in_progress() {
+    let mut h = exposure_copied();
+    h.flush_writes();
+    h.view("a.jpg");
+    h.send(Message::Slide(Knob::Exposure, 1.75));
+    assert!(h.viewer().drag().is_some());
+    h.key("shift+cmd+c");
+    h.key("shift+cmd+v");
+    assert!(h.viewer().drag().is_some());
+    h.send(Message::SlideReleased);
+    h.flush_writes();
+    let saved = xmp::read(h.app.library.asset(h.id("a.jpg")).unwrap()).unwrap();
+    assert_eq!(saved.edits.unwrap().tone.params.exposure_ev, 1.75);
+    h.key("cmd+z");
+    assert_eq!(exposure(&h, "a.jpg"), 1.0);
+}
+
+#[test]
+fn pasting_the_saved_value_replaces_a_different_slider_preview_without_a_write() {
+    let mut h = exposure_copied();
+    h.flush_writes();
+    h.view("a.jpg");
+    h.send(Message::Slide(Knob::Exposure, 1.75));
+    h.key("shift+cmd+v");
+    assert!(h.viewer().drag().is_none());
+    assert_eq!(h.viewer().history().current().tone.params.exposure_ev, 1.0);
+    h.send(Message::SlideReleased);
+    assert!(h.writes.is_empty());
+    h.key("Escape");
+    h.key("cmd+z");
+    assert_eq!(h.app.notice_words(), Some("Nothing to undo"));
+}
+
+#[test]
+fn an_unchanged_pane_and_its_tiles_need_no_new_work_after_a_paste() {
+    let mut h = exposure_copied();
+    h.flush_writes();
+    select(&mut h, &["a.jpg", "b.jpg"]);
+    h.key("k");
+    h.load();
+    h.render_all();
+    let (a, b) = (h.id("a.jpg"), h.id("b.jpg"));
+    let effects = h.app.update(Message::Action(Action::PasteEdits));
+    let mut writes = Vec::new();
+    let mut renders = Vec::new();
+    for effect in &effects {
+        match effect {
+            Effect::Write { id, .. } => writes.push(*id),
+            Effect::Render(job) => renders.push(job.session),
+            Effect::Thumbs { requests, .. } => assert!(requests.iter().all(|r| r.id != a)),
+            _ => {}
+        }
+    }
+    assert_eq!(writes, [b]);
+    let expected = h.app.sessions_mut().find(|v| v.asset == b).unwrap().session;
+    assert_eq!(renders, [expected]);
+    h.perform(effects);
+    h.render_all();
+    h.flush_writes();
+    h.key("shift+cmd+v");
+    assert!(h.renders.is_empty() && h.writes.is_empty());
+    h.key("k");
+    h.key("cmd+z");
+    assert_eq!((exposure(&h, "a.jpg"), exposure(&h, "b.jpg")), (1.0, 0.0));
+}
