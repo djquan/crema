@@ -122,10 +122,11 @@ pub struct Query {
 impl Query {
     /// Whether sidecar data can change which files the filter accepts.
     pub fn filters_metadata(&self) -> bool {
-        self.rating != RatingFilter::default()
-            || self.flag.is_some()
-            || self.edited.is_some()
-            || !self.keywords.is_empty()
+        self.filters_marks() || self.edited.is_some()
+    }
+
+    fn filters_marks(&self) -> bool {
+        self.rating != RatingFilter::default() || self.flag.is_some() || !self.keywords.is_empty()
     }
 
     /// A test of whether an asset passes the filters. One with no metadata counts as
@@ -133,10 +134,11 @@ impl Query {
     pub fn filter(&self) -> impl Fn(&Asset, Option<&AssetMeta>) -> bool {
         let filter = self.prepare();
         move |asset, meta| {
+            let marks = meta.map(Marks::new).unwrap_or_default();
             let edited = self
                 .edited
                 .and_then(|_| meta.map(|m| m.edits.any_enabled()));
-            filter.accepts(asset, meta, edited)
+            filter.accepts(asset, meta, marks, edited)
                 && (!filter.uses_names()
                     || asset
                         .files()
@@ -149,6 +151,24 @@ impl Query {
             query: self,
             part: self.name_contains.to_lowercase(),
             prefix: self.name_prefix.to_lowercase(),
+        }
+    }
+}
+
+/// A compact copy of the metadata used on each pass over the grid.
+#[derive(Debug, Default, Clone, Copy)]
+struct Marks {
+    rating: Rating,
+    flag: Flag,
+    has_keywords: bool,
+}
+
+impl Marks {
+    fn new(meta: &AssetMeta) -> Self {
+        Self {
+            rating: meta.rating,
+            flag: meta.flag,
+            has_keywords: !meta.keywords.is_empty(),
         }
     }
 }
@@ -168,7 +188,13 @@ impl Filter<'_> {
         name.contains(&self.part) && name.starts_with(&self.prefix)
     }
 
-    fn accepts(&self, asset: &Asset, meta: Option<&AssetMeta>, edited: Option<bool>) -> bool {
+    fn accepts(
+        &self,
+        asset: &Asset,
+        meta: Option<&AssetMeta>,
+        marks: Marks,
+        edited: Option<bool>,
+    ) -> bool {
         self.query
             .file_type
             .is_none_or(|kind| PhotoType::of(asset) == kind)
@@ -176,20 +202,12 @@ impl Filter<'_> {
                 .query
                 .edited
                 .is_none_or(|wanted| edited == Some(wanted))
-            && (self.query.rating == RatingFilter::default()
-                || self
-                    .query
-                    .rating
-                    .matches(meta.map_or(Rating::UNRATED, |m| m.rating)))
-            && self
-                .query
-                .flag
-                .is_none_or(|wanted| wanted == meta.map_or(Flag::None, |m| m.flag))
-            && self
-                .query
-                .keywords
-                .iter()
-                .all(|wanted| meta.is_some_and(|m| m.keywords.iter().any(|k| k.is_within(wanted))))
+            && self.query.rating.matches(marks.rating)
+            && self.query.flag.is_none_or(|wanted| wanted == marks.flag)
+            && self.query.keywords.iter().all(|wanted| {
+                marks.has_keywords
+                    && meta.is_some_and(|m| m.keywords.iter().any(|k| k.is_within(wanted)))
+            })
     }
 }
 
@@ -258,9 +276,10 @@ impl Row {
         names: &str,
         filter: &Filter<'_>,
         meta: Option<&AssetMeta>,
+        marks: Marks,
         edited: Option<bool>,
     ) -> bool {
-        filter.accepts(asset, meta, edited)
+        filter.accepts(asset, meta, marks, edited)
             && (!filter.uses_names()
                 || filter.name(&names[self.name.clone()])
                 || self.companion_end > self.name.end
@@ -561,6 +580,48 @@ mod tests {
         assert_eq!(library.names(&query), ["disabled.jpg", "plain.jpg"]);
         query.rating = at_least(4);
         assert_eq!(library.names(&query), ["disabled.jpg"]);
+    }
+
+    #[test]
+    fn smart_albums_track_marks_across_edits_replacements_and_removals() {
+        let mut index = QueryIndex::default();
+        let (a, b) = (single("a.jpg"), single("b.jpg"));
+        let (one, two) = (a.id(), b.id());
+        index.insert(a, meta(0, Flag::None));
+        index.insert(b.clone(), meta(4, Flag::Picked));
+        let rules = Query {
+            flag: Some(Flag::Picked),
+            rating: at_least(4),
+            ..Query::default()
+        };
+        let query = Query {
+            keywords: [path("Travel")].into(),
+            ..Query::default()
+        };
+        let results = |index: &mut QueryIndex| {
+            index.matching(
+                &query,
+                Some(&rules),
+                |_| true,
+                &BTreeSet::new(),
+                &HashSet::new(),
+            )
+        };
+        assert_eq!(results(&mut index), (vec![], 1));
+        index
+            .meta_mut(two)
+            .unwrap()
+            .keywords
+            .insert(path("Travel > Rome"));
+        assert_eq!(results(&mut index), (vec![two], 1));
+        index.set_tags(one, (Rating::MAX, Flag::Picked));
+        assert_eq!(results(&mut index), (vec![two], 2));
+        index.remove(&[one]);
+        assert_eq!(results(&mut index), (vec![two], 1));
+        index.set_tags(two, (Rating::MAX, Flag::None));
+        assert_eq!(results(&mut index), (vec![], 0));
+        index.insert(b, meta(5, Flag::Picked));
+        assert_eq!(results(&mut index), (vec![], 1));
     }
 
     #[test]
