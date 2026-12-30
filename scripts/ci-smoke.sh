@@ -50,6 +50,7 @@ if CREMA_TEST_PHOTOS="$work/alias" check_artifact_paths "$work/rotated photos/sh
 fi
 grep -qF "outside fixtures and test photos: $work/rotated photos/shots" "$work/path-check" ||
     fail "the staged HEIC folder was not refused by name"
+CREMA_TEST_PHOTOS="$work/empty photos" TMPDIR="$work" check_artifact_paths
 
 cargo build --quiet --release --locked -p crema-cli --manifest-path "$root/Cargo.toml"
 crema="$root/target/release/crema"
@@ -87,6 +88,12 @@ done
 
 if [[ ${1:-} == --workspace ]]; then
     raw="$work/fixtures/raw"
+    if CREMA_TEST_PHOTOS="$raw" TMPDIR="$work/fixtures" check_artifact_paths \
+        >"$work/path-check" 2>&1; then
+        fail "temporary files could land beside the staged Sony preview"
+    fi
+    grep -qF "outside fixtures and test photos: $work/fixtures" "$work/path-check" ||
+        fail "the preview folder was not refused by name"
     (cd "$root" && CREMA_TEST_PHOTOS="$raw" scripts/ci-test.sh)
     if [[ ${CREMA_TEST_DESKTOP:-0} == 1 ]]; then
         (

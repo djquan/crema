@@ -9,6 +9,10 @@ FIXTURES = Path(__file__).resolve().parent.parent / "fixtures"
 RAW = Path(os.environ.get("CREMA_TEST_PHOTOS") or FIXTURES / "raw").resolve()
 # The HEIC orientation tests read ../heic relative to the staged RAW folder.
 PHOTO_FOLDERS = (FIXTURES, FIXTURES / "raw", FIXTURES / "heic", RAW, RAW.parent / "heic")
+# Only a staged library keeps a Sony preview outside the grid. A standalone grid
+# can be a direct child of the system temporary directory.
+if (RAW.parent / "preview.ARW").is_file():
+    PHOTO_FOLDERS += (RAW.parent,)
 
 
 def checked(path):
