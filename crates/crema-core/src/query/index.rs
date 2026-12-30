@@ -140,6 +140,7 @@ impl QueryIndex {
         let needs_meta = query_needs_meta || rules_need_meta;
         let rules = rules.map(Query::prepare);
         let keep = query.prepare();
+        let filtered = query_needs_meta || query.file_type.is_some() || keep.uses_names();
         let mut total = 0;
         let mut shown = Vec::new();
         self.positions.resize(self.assets.len(), None);
@@ -157,7 +158,8 @@ impl QueryIndex {
                 && (readable || !rules_need_meta)
                 && rules.as_ref().is_none_or(matches);
             total += usize::from(in_source);
-            let visible = in_source && (readable || !query_needs_meta) && matches(&keep);
+            let visible =
+                in_source && (!filtered || (readable || !query_needs_meta) && matches(&keep));
             self.positions[row.slot] = if visible || held.contains(&id) {
                 shown.push(id);
                 NonZeroUsize::new(shown.len())

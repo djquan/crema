@@ -258,7 +258,7 @@ enum ChangedKeys {
     #[default]
     None,
     One(usize),
-    Many,
+    Many(Vec<bool>),
 }
 
 #[derive(Debug, Default)]
@@ -272,13 +272,53 @@ struct Order {
 
 impl Order {
     fn mark_changed(&mut self, slot: usize) {
-        if slot < self.rows.len() {
-            self.changed = match self.changed {
-                ChangedKeys::None => ChangedKeys::One(slot),
-                ChangedKeys::One(old) if old == slot => ChangedKeys::One(slot),
-                _ => ChangedKeys::Many,
-            };
+        if slot >= self.rows.len() {
+            return;
         }
+        match &mut self.changed {
+            ChangedKeys::None => self.changed = ChangedKeys::One(slot),
+            ChangedKeys::One(old) if *old != slot => {
+                let mut dirty = vec![false; self.rows.len()];
+                dirty[*old] = true;
+                dirty[slot] = true;
+                self.changed = ChangedKeys::Many(dirty);
+            }
+            ChangedKeys::One(_) => {}
+            ChangedKeys::Many(dirty) => dirty[slot] = true,
+        }
+    }
+
+    /// Keep the unchanged rows in their sorted run. A large batch is cheaper to
+    /// refresh in place than to copy into a second list.
+    fn refresh_batch<'a>(
+        &mut self,
+        dirty: &[bool],
+        meta: impl Fn(usize) -> Option<&'a AssetMeta>,
+    ) -> bool {
+        let refresh = |row: &mut Row| {
+            if !dirty[row.slot] {
+                return false;
+            }
+            let value = self.sort.value(meta(row.slot));
+            let moved = row.value != value;
+            row.value = value;
+            moved
+        };
+        let count = dirty.iter().filter(|&&changed| changed).count();
+        if count > dirty.len() / 2 {
+            let mut changed = false;
+            for row in &mut self.rows {
+                changed |= refresh(row);
+            }
+            return changed;
+        }
+        let mut moved = Vec::with_capacity(count);
+        moved.extend(self.rows.extract_if(.., refresh));
+        if moved.is_empty() {
+            return false;
+        }
+        self.rows.extend(moved);
+        true
     }
 
     /// Reuse file names across sort changes. New arrivals always follow existing slots.
@@ -290,7 +330,7 @@ impl Order {
         query: &Query,
     ) {
         let changed = std::mem::take(&mut self.changed);
-        let refresh_all = self.sort != query.sort || matches!(changed, ChangedKeys::Many);
+        let refresh_all = self.sort != query.sort;
         let reorder = refresh_all || self.dir != query.dir || self.rows.len() != count;
         if !reorder && matches!(changed, ChangedKeys::None) {
             return;
@@ -300,6 +340,11 @@ impl Order {
         if refresh_all {
             for row in &mut self.rows {
                 row.value = self.sort.value(meta(row.slot));
+            }
+        } else if let ChangedKeys::Many(dirty) = &changed {
+            let moved = self.refresh_batch(dirty, &meta);
+            if !moved && !reorder {
+                return;
             }
         }
         self.rows.extend((self.rows.len()..count).map(|slot| {
@@ -828,6 +873,57 @@ mod tests {
                 index.matching(&query, None, |_| true, &BTreeSet::new(), &HashSet::new());
             assert_eq!(total, ids.len());
             assert_eq!(shown, expected, "step {step}, {query:?}");
+        }
+    }
+
+    #[test]
+    fn sorted_batches_keep_each_photo_in_place_when_only_other_fields_change() {
+        let mut index = QueryIndex::default();
+        let mut ids = Vec::new();
+        for i in 0..60 {
+            let photo = single(&format!("roll-{:02}/frame-{:02}.jpg", i / 10, i % 10));
+            ids.push(photo.id());
+            index.insert(photo, meta((i % 6) as u8, Flag::None));
+        }
+        let mut query = Query {
+            sort: SortKey::Rating,
+            ..Query::default()
+        };
+        let check = |index: &mut QueryIndex, query: &Query| {
+            let data = index
+                .assets()
+                .iter()
+                .map(|photo| (photo.id(), index.meta(photo.id()).unwrap().clone()))
+                .collect();
+            let expected = select(index.assets(), &data, query);
+            let (shown, total) =
+                index.matching(query, None, |_| true, &BTreeSet::new(), &HashSet::new());
+            assert_eq!(total, ids.len());
+            assert_eq!(shown, expected);
+            for id in &ids {
+                assert_eq!(index.position(*id), expected.iter().position(|p| p == id));
+            }
+        };
+        check(&mut index, &query);
+        for (step, count) in [2, 29, 30, 31, 60, 2].into_iter().enumerate() {
+            for i in 0..count {
+                let id = ids[(i * 13 + step) % ids.len()];
+                let rating = Rating::new(((step + i) % 6) as u8).unwrap();
+                index.set_tags(id, (rating, Flag::Picked));
+                index.meta_mut(id).unwrap().size = i as u64;
+            }
+            check(&mut index, &query);
+            for id in &ids[..count] {
+                index.meta_mut(*id).unwrap().flag = Flag::Rejected;
+            }
+            query.flag = Some(Flag::Rejected);
+            check(&mut index, &query);
+            query.flag = None;
+            query.dir = Direction::Descending;
+            if step == 2 {
+                query.sort = SortKey::FileSize;
+            }
+            check(&mut index, &query);
         }
     }
 
