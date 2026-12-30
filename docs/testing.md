@@ -166,7 +166,7 @@ scripts/readiness-check.sh
 
 This runs the workspace tests, formatting, Clippy, dependency checks, a release build and five window checks. It prints a directory for logs and screenshots. When `fixtures/raw/` is absent, it stages the same verified public and generated photos as CI and reports any skipped camera tests. An existing private fixture folder still requires the full set. To check frame rates, run the viewer script separately.
 
-The individual window scripts use copies from `fixtures/raw/` or the staged folder in `CREMA_TEST_PHOTOS`. They check `TMPDIR` (default `/tmp`) and any output directory before creating files. Both must be outside the fixtures and test photo folders, including when a symlink points into one of them.
+The individual window scripts use copies from `fixtures/raw/` or the staged folder in `CREMA_TEST_PHOTOS`. They check `TMPDIR` (default `/tmp`) and any output directory before creating files. Both must stay outside `fixtures/`, the staged RAW folder and its sibling `heic/` folder, including when a symlink points into one of them.
 
 The sidecar, viewer, export and Auto checks build the release app. The organization and window checks use an existing app binary. The window check also needs the release CLI.
 

@@ -42,6 +42,15 @@ fi
 grep -qF "outside fixtures and test photos: $work/empty photos/new" "$work/path-check" ||
     fail "the intermediate folder was not refused by name"
 
+mkdir "$work/rotated photos"
+ln -s "$work/rotated photos" "$work/heic"
+if CREMA_TEST_PHOTOS="$work/alias" check_artifact_paths "$work/rotated photos/shots" \
+    >"$work/path-check" 2>&1; then
+    fail "a screenshot path could write beside the staged HEIC samples"
+fi
+grep -qF "outside fixtures and test photos: $work/rotated photos/shots" "$work/path-check" ||
+    fail "the staged HEIC folder was not refused by name"
+
 cargo build --quiet --release --locked -p crema-cli --manifest-path "$root/Cargo.toml"
 crema="$root/target/release/crema"
 

@@ -7,11 +7,13 @@ import sys
 
 FIXTURES = Path(__file__).resolve().parent.parent / "fixtures"
 RAW = Path(os.environ.get("CREMA_TEST_PHOTOS") or FIXTURES / "raw").resolve()
+# The HEIC orientation tests read ../heic relative to the staged RAW folder.
+PHOTO_FOLDERS = (FIXTURES, FIXTURES / "raw", FIXTURES / "heic", RAW, RAW.parent / "heic")
 
 
 def checked(path):
     dest = Path(path).resolve()
-    for source in (FIXTURES, FIXTURES / "raw", FIXTURES / "heic", RAW):
+    for source in PHOTO_FOLDERS:
         if dest.is_relative_to(source.resolve()) or (
             source.exists()
             and any(p.exists() and p.samefile(source) for p in (dest, *dest.parents))
