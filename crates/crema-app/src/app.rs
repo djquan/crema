@@ -1376,7 +1376,10 @@ impl App {
             (Some(i), Step::PageUp) => i.saturating_sub(page),
             (Some(i), Step::PageDown) => (i + page).min(last),
         };
-        let id = self.library.shown()[self.past_pinned(current, target)];
+        let Some(target) = self.past_pinned(current, target) else {
+            return Vec::new();
+        };
+        let id = self.library.shown()[target];
         if extend {
             self.selection.extend_to(id, self.library.shown());
         } else {
@@ -1387,6 +1390,24 @@ impl App {
             effects.extend(self.open_viewer(id));
         }
         effects.extend(self.reveal_focus());
+        effects.extend(self.refresh_thumbs());
+        effects
+    }
+
+    /// A pinned photo can leave the filter and then become the selection after a swap.
+    fn reveal_after_close(&mut self) -> Vec<Effect> {
+        if matches!(self.route, Route::Grid)
+            && self
+                .selection
+                .focus()
+                .is_some_and(|id| self.library.position(id).is_none())
+        {
+            self.selection.retain(
+                |id| self.library.position(id),
+                self.library.shown().first().copied(),
+            );
+        }
+        let mut effects = self.reveal_focus();
         effects.extend(self.refresh_thumbs());
         effects
     }

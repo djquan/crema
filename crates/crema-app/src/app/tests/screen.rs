@@ -466,7 +466,7 @@ fn compare_keeps_done_and_both_ratings_visible_beside_long_names() {
     screen.act(Action::ToggleCompare);
     screen.act(Action::Rate(3));
     screen.act(Action::SetFlag(Flag::Picked));
-    for width in [640.0, 700.0, 760.0, 761.0, 800.0, 1024.0, 1280.0] {
+    for width in [640.0, 700.0, 760.0, 800.0, 860.0, 861.0, 1024.0, 1280.0] {
         screen.send(Message::WindowResized(Size::new(width, 400.0)));
         screen.draw();
         let done = screen.find("Done");
@@ -493,6 +493,9 @@ fn compare_keeps_done_and_both_ratings_visible_beside_long_names() {
     }
     screen.send(Message::WindowResized(Size::new(640.0, 400.0)));
     screen.draw();
+    let right = screen.app.compare().unwrap().right.asset;
+    screen.click("⇄ Swap");
+    assert_eq!(screen.app.compare().unwrap().left.asset, right);
     screen.click("Done");
     assert!(screen.app.compare().is_none());
 }

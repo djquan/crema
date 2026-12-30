@@ -947,7 +947,7 @@ fn heard(event: iced::Event, status: event::Status, id: window::Id) -> Option<Ev
                     .then_some(Event::App(Message::Action(keymap::Action::Cancel)));
             }
             KeySpec::pressed(&key, &modified_key, mods)
-                .filter(|&key| !repeat || !keymap::marks_photos(key, mods))
+                .filter(|&key| !repeat || !keymap::once_per_press(key, mods))
                 .map(|key| Event::App(Message::Key(key, mods)))
         }
         iced::Event::Keyboard(keyboard::Event::KeyReleased { key, .. }) => KeySpec::from_iced(&key)
@@ -1103,7 +1103,7 @@ mod tests {
     }
 
     #[test]
-    fn holding_a_marking_key_cannot_mark_the_next_picture_but_arrows_repeat() {
+    fn arrows_repeat_but_photo_marks_and_compare_switches_do_not() {
         use keyboard::key::{Code, Named, Physical};
         use keyboard::{Key, Modifiers};
         let repeat = |key: Key, code, modifiers| {
@@ -1122,7 +1122,15 @@ mod tests {
                 window::Id::unique(),
             )
         };
-        for (text, code) in [("x", Code::KeyX), ("p", Code::KeyP), ("u", Code::KeyU)] {
+        for (text, code) in [("j", Code::KeyJ), ("k", Code::KeyK)] {
+            assert!(repeat(Key::Character(text.into()), code, Modifiers::empty()).is_none());
+        }
+        for (text, code) in [
+            ("x", Code::KeyX),
+            ("p", Code::KeyP),
+            ("u", Code::KeyU),
+            ("s", Code::KeyS),
+        ] {
             for mods in [Modifiers::empty(), Modifiers::SHIFT] {
                 assert!(repeat(Key::Character(text.into()), code, mods).is_none());
             }

@@ -71,8 +71,7 @@ impl App {
                     return effects;
                 }
                 let mut effects = self.close_viewer();
-                effects.extend(self.reveal_focus());
-                effects.extend(self.refresh_thumbs());
+                effects.extend(self.reveal_after_close());
                 effects
             }
             Action::ShowBursts => self.show_bursts(),

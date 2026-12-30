@@ -62,7 +62,7 @@ To review one photo at a time, select a photo in the grid or viewer and hold `Sh
 | Masks | `Delete`, `Backspace` | Delete the selected mask |
 | Masks | `Esc`, `Enter`, or `M` | Close the masks |
 | Viewer, Masks, Spots | `\` | Show the original while held |
-| Viewer | `J` | Show clipping |
+| Viewer, Compare | `J` | Toggle clipping warnings on all visible photos |
 | Viewer | `I` | Switch between the Info and Edit panels |
 | Viewer | `Cmd+K` | Focus the keyword field |
 | Viewer | `R` | Switch between the RAW and JPEG of a pair |
@@ -70,7 +70,9 @@ To review one photo at a time, select a photo in the grid or viewer and hold `Sh
 | Viewer, Masks, Spots | `Cmd+Z`, `Shift+Cmd+Z` or `Cmd+Y` | Undo, redo |
 | Viewer, Compare, Masks, Spots | `Cmd+=`, `Cmd+-` | Zoom in or out |
 | Viewer, Compare, Masks, Spots | `Cmd+0`, `Cmd+1`, `Cmd+2` | Fit, 100%, 200% |
-| Compare | `Tab`, `S` | Switch side, toggle synchronized pan |
+| Compare | `Tab` | Focus the other side |
+| Compare | `S` | Toggle synchronized zoom and pan |
+| Compare | `Shift+S` | Swap left and right |
 | Compare | `Esc` | Leave compare |
 
 See the [editing guide](editing.md) for tool behavior and [the keymap](../crates/crema-app/src/keymap.rs) for the bindings that generate in-app help.

@@ -362,7 +362,7 @@ impl App {
                 Vec::new()
             }
             Message::ToggleClipping => {
-                if let Some(viewer) = self.viewer_mut() {
+                for viewer in self.sessions_mut() {
                     viewer.clipping = !viewer.clipping;
                 }
                 self.render(Quality::Full)
@@ -538,9 +538,11 @@ impl App {
             if let Some(viewer) = self.session_mut(session) {
                 self.panel_layout = viewer.layout();
             }
-            if let Some((new, open)) = self.new_viewer(id, side, None)
+            if let Some((mut new, open)) = self.new_viewer(id, side, None)
                 && let Some(viewer) = self.session_mut(session)
             {
+                new.clipping = viewer.clipping;
+                new.zoom = viewer.zoom;
                 *viewer = new;
                 effects.push(open);
             }

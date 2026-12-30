@@ -1,25 +1,32 @@
 //! Compare: a control bar, two sides each with a caption and a stage, and the filmstrip.
 
 use crema_core::Flag;
-use iced::widget::{Space, button, canvas, column, container, row, stack, text, toggler, tooltip};
+use iced::widget::{Space, canvas, column, container, row, stack, text, toggler, tooltip};
 use iced::{Alignment, Element, Fill, Rectangle};
 
 use crate::app::{App, CAPTION_H, COMPARE_BAR_H, Message, PANE_GAP};
 use crate::canvas::{Stage, Tool};
 use crate::compare::{Compare, Pane};
-use crate::keymap::Action;
+use crate::keymap::{self, Action};
 use crate::style;
 use crate::viewer::{Source, Viewer, Zoom};
 
 impl App {
     pub(super) fn compare_page<'a>(&'a self, compare: &'a Compare) -> Element<'a, Message> {
-        let action = |label: &'static str, action: Action| {
-            button(text(label).size(12))
-                .on_press(Message::Action(action))
-                .padding([3, 10])
-                .style(style::secondary)
+        let toggle = |label: &'static str, active: bool, action: Action| {
+            super::hinted(
+                toggler(active)
+                    .label(label)
+                    .on_toggle(move |_| Message::Action(action))
+                    .size(16)
+                    .spacing(6)
+                    .text_size(12),
+                keymap::tip(action),
+                tooltip::Position::Bottom,
+            )
         };
-        let (select, swap, sync) = if self.main_width() < 560.0 {
+        let compact = self.main_width() < 660.0;
+        let (select, swap, sync) = if compact {
             ("Select Left", "⇄ Swap", "Sync Pan")
         } else {
             (
@@ -30,17 +37,14 @@ impl App {
         };
         let bar = container(
             row![
-                action(select, Action::SelectLeft),
-                action(swap, Action::SwapCompare),
+                super::action_button(select, Action::SelectLeft, true),
+                super::action_button(swap, Action::SwapCompare, true),
                 Space::new().width(Fill),
-                toggler(compare.sync)
-                    .label(sync)
-                    .on_toggle(|_| Message::Action(Action::SyncPan))
-                    .size(16)
-                    .text_size(12),
-                action("Done", Action::LeaveCompare),
+                toggle("Clipping", compare.left.clipping, Action::ToggleClipping),
+                toggle(sync, compare.sync, Action::SyncPan),
+                super::action_button("Done", Action::LeaveCompare, true),
             ]
-            .spacing(10)
+            .spacing(if compact { 6 } else { 12 })
             .align_y(Alignment::Center),
         )
         .height(COMPARE_BAR_H)

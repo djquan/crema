@@ -80,10 +80,11 @@ impl App {
                 None => return effects,
             },
         };
-        let Some((right, open)) = self.new_viewer(right, Side::Raw, None) else {
+        let Some((mut right, open)) = self.new_viewer(right, Side::Raw, None) else {
             return effects;
         };
         effects.push(open);
+        right.clipping = left.clipping;
         self.selection.refocus(right.asset);
         self.route = Route::Compare(Box::new(Compare {
             left,
@@ -122,8 +123,7 @@ impl App {
             self.route = Route::Viewer(Box::new(compare.right));
             effects.extend(self.render(Quality::Full));
         }
-        effects.extend(self.reveal_focus());
-        effects.extend(self.refresh_thumbs());
+        effects.extend(self.reveal_after_close());
         effects
     }
 
@@ -151,7 +151,7 @@ impl App {
         if self.selection.contains(right) {
             self.selection.refocus(right);
         } else {
-            self.selection.select_only(right);
+            self.select_right(right);
         }
         let mut effects = self.finish_compare_pan();
         effects.extend(self.refresh_thumbs());
@@ -184,25 +184,25 @@ impl App {
     /// Where a step from position `from` to `to` lands. In compare the right side never
     /// shows the pinned picture, so a step onto it goes one further the same way, or
     /// stays where it was when there is none.
-    pub(super) fn past_pinned(&self, from: Option<usize>, to: usize) -> usize {
+    pub(super) fn past_pinned(&self, from: Option<usize>, to: usize) -> Option<usize> {
         let pinned = self
             .compare()
             .and_then(|c| self.library.position(c.left.asset));
         if pinned != Some(to) {
-            return to;
+            return Some(to);
         }
         let further = match from {
             Some(from) if from > to => to.checked_sub(1),
             _ => Some(to + 1).filter(|&i| i < self.library.shown().len()),
         };
-        further.or(from).unwrap_or(to)
+        further.or(from)
     }
 
     /// Puts the right side on `id`: in compare the selection is the two sides, the right
     /// focused. Elsewhere `id` alone.
     pub(super) fn select_right(&mut self, id: AssetId) {
         match self.compare().map(|c| c.left.asset) {
-            Some(left) if left != id => {
+            Some(left) if left != id && self.library.position(left).is_some() => {
                 self.selection.select_only(left);
                 self.selection.toggle(id);
             }
@@ -221,10 +221,10 @@ impl App {
         let Some(compare) = self.compare_mut() else {
             return Vec::new();
         };
-        let zoom = compare.sync.then_some(compare.left.zoom);
         compare.right = viewer;
-        if let Some(zoom) = zoom {
-            compare.right.zoom = zoom;
+        compare.right.clipping = compare.left.clipping;
+        if compare.sync {
+            compare.right.zoom = compare.left.zoom;
         }
         let mut effects = self.finish_compare_pan();
         effects.push(open);

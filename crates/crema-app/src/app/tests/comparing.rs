@@ -655,3 +655,133 @@ fn changing_the_other_picture_mid_pan_still_finishes_the_pinned_frame() {
     assert!(h.app.settled());
     assert_eq!(h.compare().left.zoom, h.compare().right.zoom);
 }
+
+fn clipping_pair() -> Harness {
+    let dir = TempDir::new("compare-clipping");
+    for (name, value) in [("a.png", 255), ("b.png", 0), ("c.png", 255)] {
+        image::RgbImage::from_pixel(120, 90, image::Rgb([value; 3]))
+            .save(dir.path().join(name))
+            .unwrap();
+    }
+    let mut h = Harness::open(dir);
+    h.click(1, Mods::NONE);
+    h.click(0, Mods::COMMAND);
+    h
+}
+
+fn pixel(viewer: &Viewer) -> [u8; 3] {
+    let Handle::Rgba { pixels, .. } = &viewer.frame.as_ref().unwrap().image else {
+        panic!("an RGBA picture");
+    };
+    pixels[..3].try_into().unwrap()
+}
+
+#[test]
+fn clipping_warnings_follow_both_photos_without_changing_them() {
+    let mut h = clipping_pair();
+    h.compare_loaded();
+    let plain = (pixel(&h.compare().left), pixel(&h.compare().right));
+    assert_eq!(plain, ([255; 3], [0; 3]));
+    h.key("j");
+    assert_eq!(h.renders.len(), 2);
+    assert!(h.renders.iter().all(|job| job.clipping));
+    h.render_all();
+    let red = pixel(&h.compare().left);
+    let blue = pixel(&h.compare().right);
+    assert!(red[0] > 200 && red[1] < 100 && red[2] < 100, "{red:?}");
+    assert!(blue[0] < 100 && blue[1] < 100 && blue[2] >= 200, "{blue:?}");
+    h.key("shift+s");
+    assert_eq!(h.sides(), ("b.png".into(), "a.png".into()));
+    assert!(h.renders.is_empty());
+    assert_eq!(
+        (pixel(&h.compare().left), pixel(&h.compare().right)),
+        (blue, red)
+    );
+    h.send(Message::FilmPressed(h.id("c.png")));
+    h.load();
+    h.render_all();
+    assert_eq!(pixel(&h.compare().right), red);
+    h.key("Tab");
+    h.key("j");
+    h.render_all();
+    assert_eq!(
+        (pixel(&h.compare().left), pixel(&h.compare().right)),
+        (plain.1, plain.0)
+    );
+    h.key("Escape");
+    assert!(h.writes.is_empty());
+    assert!(!h.path("a.png.xmp").exists());
+}
+
+#[test]
+fn both_sides_inherit_the_viewers_clipping_warning_even_while_loading() {
+    let mut h = clipping_pair();
+    h.send(Message::Action(Action::Open));
+    h.key("j");
+    h.key("k");
+    h.load();
+    h.render_all();
+    let c = h.compare();
+    assert!(c.left.clipping && c.right.clipping);
+    assert!(h.app.settled());
+    h.key("Escape");
+    h.render_all();
+    assert!(h.viewer().clipping);
+    assert!(pixel(h.viewer())[2] >= 200);
+    h.key("k");
+    h.key("j");
+    h.load();
+    h.render_all();
+    assert!(!h.compare().left.clipping && !h.compare().right.clipping);
+    h.send(Message::Action(Action::SelectLeft));
+    assert!(!h.viewer().clipping);
+    assert!(h.writes.is_empty());
+}
+
+#[test]
+fn returning_after_a_swap_keeps_the_grid_selection_in_the_filter() {
+    for action in [Action::LeaveCompare, Action::Close] {
+        let mut h = clipping_pair();
+        h.key("p");
+        h.send(Message::FilterFlag(RuleFlag::Picked));
+        h.compare_loaded();
+        h.key("Tab");
+        h.key("x");
+        assert_eq!(h.app.library.shown(), &[h.id("b.png")]);
+        h.send(Message::Action(Action::SwapCompare));
+        assert_eq!(h.sides(), ("b.png".into(), "a.png".into()));
+        h.key("Right");
+        assert_eq!(h.sides(), ("b.png".into(), "a.png".into()));
+        h.send(Message::Action(action));
+        assert!(h.app.compare().is_none());
+        assert_eq!(h.app.selection.len(), 1);
+        assert_eq!(h.focused().as_deref(), Some("b.png"));
+    }
+}
+
+#[test]
+fn a_replaced_photo_inherits_the_comparison_settings_but_gets_new_pixels() {
+    let mut h = clipping_pair();
+    h.compare_loaded();
+    h.key("j");
+    h.key("s");
+    h.key("cmd+2");
+    h.render_all();
+    let old = h.compare().right.session;
+    let blue = pixel(&h.compare().right);
+    let replacement = h.path("replacement.png");
+    image::RgbImage::from_pixel(128, 92, image::Rgb([255; 3]))
+        .save(&replacement)
+        .unwrap();
+    fs::rename(replacement, h.path("b.png")).unwrap();
+    h.send(Message::WindowFocused);
+    assert_ne!(h.compare().right.session, old);
+    h.load();
+    h.render_all();
+    let c = h.compare();
+    assert!(c.left.clipping && c.right.clipping && c.sync);
+    assert_eq!(c.left.zoom, c.right.zoom);
+    assert_ne!(pixel(&c.right), blue);
+    assert_eq!(pixel(&c.right), pixel(&c.left));
+    assert!(h.writes.is_empty());
+}

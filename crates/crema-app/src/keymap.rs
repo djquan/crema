@@ -606,6 +606,8 @@ pub const KEYMAP: &[Binding] = {
         bind(ch('o'), M::SHIFT, Grid, ReverseSort),
         bind(named(Named::Tab), M::NONE, Compare, SwitchPane),
         bind(ch('s'), M::NONE, Compare, SyncPan),
+        bind(ch('s'), M::SHIFT, Compare, SwapCompare),
+        bind(ch('j'), M::NONE, Compare, ToggleClipping),
         bind(ch('0'), M::COMMAND, Compare, Zoom(ZoomTo::Fit)),
         bind(ch('1'), M::COMMAND, Compare, Zoom(ZoomTo::Scale(1.0))),
         bind(ch('2'), M::COMMAND, Compare, Zoom(ZoomTo::Scale(2.0))),
@@ -753,8 +755,8 @@ pub fn held(key: KeySpec) -> bool {
         .any(|b| b.key == key && b.action == Action::ShowOriginal)
 }
 
-/// A filter can advance after a single mark. Never mark the next photo by holding a key.
-pub fn marks_photos(key: KeySpec, mods: Mods) -> bool {
+/// Holding a key must not mark the next photo or cycle between views.
+pub fn once_per_press(key: KeySpec, mods: Mods) -> bool {
     KEYMAP.iter().any(|b| {
         b.key == key
             && b.mods == mods
@@ -765,6 +767,10 @@ pub fn marks_photos(key: KeySpec, mods: Mods) -> bool {
                     | Action::SetFlag(_)
                     | Action::FlagAndAdvance(_)
                     | Action::AcceptSuggestion
+                    | Action::SwapCompare
+                    | Action::SyncPan
+                    | Action::ToggleCompare
+                    | Action::ToggleClipping
             )
     })
 }
@@ -825,7 +831,7 @@ mod tests {
         for (stars, symbol) in [")", "!", "@", "#", "$", "%"].into_iter().enumerate() {
             let digit = Key::Character(stars.to_string().into());
             let key = KeySpec::pressed(&digit, &Key::Character(symbol.into()), M::SHIFT).unwrap();
-            assert!(marks_photos(key, M::SHIFT));
+            assert!(once_per_press(key, M::SHIFT));
             for scope in [Grid, Viewer] {
                 assert_eq!(
                     lookup(key, M::SHIFT, scope),
@@ -1111,6 +1117,11 @@ mod tests {
             Some(LeaveCompare)
         );
         assert_eq!(lookup(ch('3'), M::NONE, Compare), Some(Rate(3)));
+        assert_eq!(lookup(ch('s'), M::SHIFT, Compare), Some(SwapCompare));
+        assert_eq!(lookup(ch('s'), M::NONE, Compare), Some(SyncPan));
+        assert_eq!(lookup(ch('j'), M::NONE, Compare), Some(ToggleClipping));
+        assert_eq!(lookup(ch('s'), M::SHIFT, Viewer), None);
+        assert_eq!(lookup(ch('j'), M::NONE, Grid), None);
         assert_eq!(
             lookup(named(Named::ArrowRight), M::NONE, Compare),
             Some(Move(Step::Right))
@@ -1234,8 +1245,10 @@ mod tests {
         assert_eq!(tip(ToggleInfo), "Info or Edit panel (I)");
         assert_eq!(tip(Trash), "Move to Trash (Backspace)");
         assert_eq!(tip(Rate(3)), "Rate ★★★ (3)");
-        assert_eq!(shortcut(SwapCompare), None);
-        assert_eq!(tip(SwapCompare), "Swap left and right");
+        let keys = chord(ch('s'), M::SHIFT);
+        assert_eq!(tip(SwapCompare), format!("Swap left and right ({keys})"));
+        assert_eq!(shortcut(SelectLeft), None);
+        assert_eq!(tip(SelectLeft), "Select left item");
     }
 
     #[test]

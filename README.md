@@ -64,7 +64,9 @@ Choose **+ Add** beside **My Folders** to include another folder. **All Photos**
 
 ## Compare and edit
 
-Select two photos and press `K`. Press `Tab` to switch focus and `S` to toggle synchronized panning. Ratings, flags, keywords, and Trash apply to the focused side.
+Select two photos and press `K`. The left photo stays pinned while you browse on the right. Press `Shift+S` to swap them, `S` to synchronize zoom and pan, or `J` to check clipping on both photos.
+
+Press `Tab` to switch focus. Ratings, flags, keywords, and Trash apply to the focused side.
 
 ![Compare view with Grand Teton and Many Glacier side by side, synchronized panning enabled, and the right photo in focus](docs/screenshots/compare.png)
 
