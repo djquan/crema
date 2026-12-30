@@ -73,6 +73,8 @@ type WriteBatch = fn(&[xmp::Job]) -> Vec<Result<Sidecar, XmpError>>;
 #[derive(Default)]
 struct State {
     pending: HashMap<AssetId, Job>,
+    /// A worker will check the queue by this deadline. Later jobs can wait for it.
+    wake_by: Option<Instant>,
     /// Folders a thread is writing now.
     busy: HashSet<PathBuf>,
     /// Every job is due at once, as while quitting.
@@ -160,8 +162,15 @@ impl SidecarWriter {
             due,
             waited,
         };
-        lock(&self.shared).pending.insert(id, job);
-        self.shared.wake.notify_all();
+        let mut state = lock(&self.shared);
+        // A busy folder wakes the other workers when it releases its lock.
+        let wake = !state.busy.contains(&job.folder)
+            && (state.urgent || state.wake_by.is_none_or(|alarm| due < alarm));
+        state.pending.insert(id, job);
+        drop(state);
+        if wake {
+            self.shared.wake.notify_all();
+        }
     }
 
     /// Writes everything pending, and everything submitted from now on, without waiting
@@ -243,11 +252,13 @@ fn run(shared: &Shared, done: &(impl Fn(Written) + ?Sized)) {
                         break (folder, jobs);
                     }
                     Some((_, due)) => {
+                        state.wake_by = Some(due);
                         state = shared
                             .wake
                             .wait_timeout(state, due - now)
                             .expect("sidecar writer lock")
                             .0;
+                        state.wake_by = None;
                     }
                     None if state.closing && state.pending.is_empty() => return,
                     None => state = shared.wake.wait(state).expect("sidecar writer lock"),
@@ -543,6 +554,35 @@ mod tests {
     }
 
     #[test]
+    fn a_burst_of_ratings_reaches_every_folder_without_a_flush() {
+        let dir = TempDir::new("writer-burst");
+        let (tx, rx) = mpsc::channel();
+        let writer = SidecarWriter::new(Duration::from_millis(90), move |w| tx.send(w).unwrap());
+        let mut assets = Vec::new();
+        for i in 0..12 {
+            let folder = dir.path().join(i.to_string());
+            fs::create_dir(&folder).unwrap();
+            assets.push(asset_at(&copy_into(&folder, "IMG_4002.JPG")));
+        }
+        for (seq, asset) in assets.iter().enumerate() {
+            writer.submit(
+                asset.id(),
+                asset.clone(),
+                rate(3),
+                file_of(asset),
+                seq as u64,
+            );
+        }
+        for _ in &assets {
+            let written = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(written.result.is_ok(), "{written:?}");
+        }
+        for asset in &assets {
+            assert_eq!(xmp::read(asset).unwrap().rating, Rating::new(3).unwrap());
+        }
+    }
+
+    #[test]
     fn a_folder_locked_by_another_process_holds_up_only_its_own_writes() {
         let dir = TempDir::new("writer-locked");
         let (x, y) = (dir.path().join("x"), dir.path().join("y"));
@@ -550,6 +590,9 @@ mod tests {
         fs::create_dir(&y).unwrap();
         let a = asset_at(&copy_into(&x, "IMG_4002.JPG"));
         let b = asset_at(&copy_into(&y, "IMG_4002.JPG"));
+        let next = x.join("next.JPG");
+        fs::copy(a.primary().path(), &next).unwrap();
+        let c = asset_at(&next);
         let (tx, rx) = mpsc::channel();
         let writer = SidecarWriter::new(Duration::ZERO, move |w| tx.send(w).unwrap());
         // Declared after the writer, so a failing assertion drops it first and the
@@ -567,11 +610,19 @@ mod tests {
         );
         assert!(!a.sidecar_path().exists());
 
+        writer.submit(c.id(), c.clone(), rate(5), file_of(&c), 3);
         holder.unlock().unwrap();
         let second = rx.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!(second.id, a.id());
         assert!(second.result.is_ok(), "{second:?}");
         assert_eq!(xmp::read(&a).unwrap().rating, Rating::new(1).unwrap());
+        let third = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(
+            third.id,
+            c.id(),
+            "the waiting write runs once the folder is free"
+        );
+        assert_eq!(xmp::read(&c).unwrap().rating, Rating::MAX);
         assert_eq!(xmp::read(&b).unwrap().rating, Rating::new(2).unwrap());
     }
 
