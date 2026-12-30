@@ -29,6 +29,10 @@ from=$work/unpacked/$name
 for file in README.txt CHANGELOG.md LICENSE THIRD-PARTY-LICENSES.txt; do
     [ -s "$from/$file" ] || fail "$file is missing"
 done
+glibc=$("$root/scripts/linux-glibc.sh" "$from/crema-app" "$from/crema")
+grep -qF "It needs glibc $glibc or newer" "$from/README.txt" ||
+    fail "the archived programs need glibc $glibc but README.txt says otherwise"
+
 # The titles as the texts themselves have them, not as others mention them.
 for title in 'GNU LESSER GENERAL PUBLIC LICENSE' 'SIL OPEN FONT LICENSE' 'Mozilla Public License Version 2.0'; do
     grep -q "^ *$title" "$from/THIRD-PARTY-LICENSES.txt" || fail "the $title is missing"

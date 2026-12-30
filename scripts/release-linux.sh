@@ -23,9 +23,7 @@ grep -q "^## $version" CHANGELOG.md || fail "CHANGELOG.md has no section for $ve
 cargo build --release --locked -p crema-app -p crema-cli
 built=$(cargo metadata --offline --format-version 1 --no-deps |
     python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')/release
-glibc=$(for program in crema-app crema; do objdump -T "$built/$program"; done |
-    grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1)
-[ -n "$glibc" ] || fail 'cannot tell which glibc the programs need'
+glibc=$(scripts/linux-glibc.sh "$built/crema-app" "$built/crema")
 
 name=crema-$version-linux-$(uname -m)
 work=$(mktemp -d "$out/.release.XXXXXX")
@@ -38,7 +36,7 @@ scripts/third-party-licenses.py "$(uname -m)-unknown-linux-gnu" > "$work/$name/T
 cat > "$work/$name/README.txt" <<EOF
 Crema $version for Linux on $(uname -m), built from commit $(git rev-parse HEAD).
 
-It needs glibc ${glibc#GLIBC_} or newer; "ldd --version" shows yours.
+It needs glibc $glibc or newer. Run "ldd --version" to check your system.
 
 Install it for yourself:         ./install.sh
 Install it somewhere else:       ./install.sh FOLDER

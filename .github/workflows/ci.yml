@@ -78,6 +78,28 @@ jobs:
           scripts/bundle-macos.sh target/debug/crema-app "$bundle"
           "$bundle/Contents/MacOS/crema-app" --version
 
+  linux-archive:
+    # Link against an older runtime even when ubuntu-latest moves forward.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build and test the Linux archive
+        run: |
+          archive=$(scripts/release-linux.sh)
+          scripts/release-check.sh "$archive"
+          required=$(scripts/linux-glibc.sh target/release/crema-app target/release/crema)
+          if [ "$(printf '%s\n' 2.35 "$required" | sort -V | tail -n 1)" != 2.35 ]; then
+            echo "The Linux archive now requires glibc $required, above 2.35" >&2
+            exit 1
+          fi
+
   msrv:
     runs-on: ubuntu-latest
     timeout-minutes: 30

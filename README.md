@@ -24,7 +24,7 @@ You can pass several folders. Run `crema-app` without arguments to reopen the la
 
 ### Linux
 
-The archive script requires a clean checkout. It builds both programs and includes the minimum glibc version in `README.txt`.
+The archive script requires a clean checkout. It builds both programs and includes the minimum glibc version in `README.txt`. To share an archive with people on older Linux distributions, follow the [portable build checks](docs/testing.md#check-the-linux-archive).
 
 ```bash
 scripts/release-linux.sh

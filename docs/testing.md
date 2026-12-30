@@ -127,6 +127,7 @@ GitHub Actions runs `.github/workflows/ci.yml` on pushes to main, on pull reques
 | `lint` | `cargo fmt --all --check` and workspace Clippy with all targets and warnings as errors |
 | `test` | `scripts/ci-smoke.sh --workspace` on Linux and macOS, plus Linux window checks and a macOS bundle and executable version check |
 | `msrv` | `cargo check --workspace --all-targets --locked` on Rust 1.94 |
+| `linux-archive` | Build both release executables on Ubuntu 24.04, test installation, updates and removal, and check that required glibc versions stay at or below 2.35 |
 | `dependencies` | `cargo deny` for licenses, advisories, banned crates, and sources |
 
 [`deny.toml`](../deny.toml) documents each exception for transitive dependencies, including the reason for the `lru` exception in the text renderer. Recheck the dependency paths and remove exceptions when upgrades make them unnecessary.
@@ -226,14 +227,18 @@ Do not substitute reducer messages for this native check. Iced batches can suppl
 
 ## Check the Linux archive
 
-On Linux, start from a clean checkout with Python 3, `objdump`, and a display available. The archive script uses the workspace version and machine architecture. For version 0.1.0, run the following commands.
+On Linux, start from a clean checkout with Python 3 and GNU `readelf` from binutils. The archive script uses the workspace version and machine architecture. For version 0.1.0, run the following commands.
 
 ```bash
 scripts/release-linux.sh
 scripts/release-check.sh "target/dist/crema-0.1.0-linux-$(uname -m).tar.gz"
 ```
 
-Keep the `.sha256` file beside the archive. The checker stages its own installation, tests updates and removal, and checks that unrelated files survive. The archived `README.txt` lists the minimum glibc version found in the binaries.
+Keep the `.sha256` file beside the archive. The checker stages its own installation, tests updates and removal, and checks that unrelated files survive. The checker also compares the minimum glibc version in `README.txt` with both archived executables.
+
+For a portable x86-64 build, use a clean Ubuntu 22.04 or 24.04 environment. CI builds on Ubuntu 24.04 and checks the highest required glibc symbol version against 2.35. A newer build machine can raise that requirement. To check a local build, run `scripts/linux-glibc.sh target/release/crema-app target/release/crema`.
+
+The check excludes optional symbols. For example, an executable linked on Ubuntu 24.04 can use optional process functions from glibc 2.39. On 2.35 the loader may warn about a missing weak version and continue with the fallback. Build on 22.04 to avoid that warning. Test the actual archive on the oldest desktop you intend to support. Graphics libraries loaded at runtime can have their own requirements.
 
 ## Check the macOS bundle
 
