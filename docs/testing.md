@@ -211,6 +211,8 @@ Build `crema-app` before running `scripts/organization-check.sh`. The script def
 
 To check the native picker, use a temporary library and a second folder named `a folder + #5 % west` containing a photo copy. Click **+ Add** and press Escape. Repeat with **Cancel**. Each time, confirm that no error appears, the sidebar stays unchanged and **+ Add** works again. Choose the second folder, restart Crema and verify its exact name and photo. On Linux, repeat on a desktop with Zenity and no portal. Neither check should change the photo or create a sidecar.
 
+On X11 with the GTK desktop portal, check both **+ Add** and **Choose…** on the export sheet. Run `xprop WM_TRANSIENT_FOR` and click the picker. Its parent should match the Crema window ID from `xwininfo`. Cancel and reopen each dialog to check the second request as well. Zenity and Wayland can open the picker independently.
+
 The organization tests are in `crates/crema-library/tests/organization.rs`, `crates/crema-library/tests/config.rs`, `crates/crema-app/src/app/tests/organization.rs`, and `crates/crema-app/src/latest_writer.rs`. They cover saved definitions, protected unknown formats, missing members, source changes, picker behavior, and write failures. `crates/crema-app/src/widget.rs` also tests real Iced widget dispatch, including batched pointer events, scroll clipping, cursor masks, and touch after mouse motion.
 
 When changing drag handling or upgrading Iced, also check the native app on disposable photo copies with isolated config and cache directories:

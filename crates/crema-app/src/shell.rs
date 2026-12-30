@@ -504,15 +504,12 @@ impl Shell {
                 )
             }
             Effect::ExitNow => self.close(),
-            Effect::PickExportFolder(ticket) => Task::perform(
-                picker::pick_folder("Choose an export folder"),
-                move |result| Event::App(Message::ExportFolderPicked { ticket, result }),
-            ),
-            Effect::PickFolder => {
-                Task::perform(picker::pick_folder("Add a photo folder"), |result| {
-                    Event::App(Message::FolderPicked(result))
-                })
+            Effect::PickExportFolder(ticket) => {
+                picker::pick_folder(self.window, "Choose an export folder")
+                    .map(move |result| Event::App(Message::ExportFolderPicked { ticket, result }))
             }
+            Effect::PickFolder => picker::pick_folder(self.window, "Add a photo folder")
+                .map(|result| Event::App(Message::FolderPicked(result))),
             Effect::ProbeFolder(path) => Task::perform(
                 background("checking the folder", move || {
                     let path = disk::canonical_folder(&path)?;

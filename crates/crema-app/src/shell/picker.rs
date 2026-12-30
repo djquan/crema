@@ -2,21 +2,37 @@
 
 use std::path::PathBuf;
 
+use iced::{Task, window};
+
+type Choice = Result<Option<PathBuf>, String>;
+
 #[cfg(any(not(unix), target_os = "macos"))]
-pub(super) async fn pick_folder(title: &'static str) -> Result<Option<PathBuf>, String> {
-    Ok(rfd::AsyncFileDialog::new()
-        .set_title(title)
-        .pick_folder()
-        .await
-        .map(|folder| folder.path().to_path_buf()))
+pub(super) fn pick_folder(_: Option<window::Id>, title: &'static str) -> Task<Choice> {
+    Task::future(async move {
+        Ok(rfd::AsyncFileDialog::new()
+            .set_title(title)
+            .pick_folder()
+            .await
+            .map(|folder| folder.path().to_path_buf()))
+    })
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-pub(super) async fn pick_folder(title: &'static str) -> Result<Option<PathBuf>, String> {
+pub(super) fn pick_folder(window: Option<window::Id>, title: &'static str) -> Task<Choice> {
+    let parent = match window {
+        Some(id) => window::run(id, unix::parent),
+        None => Task::done(None),
+    };
+    parent.then(move |parent| Task::future(choose(title, parent)))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+async fn choose(title: &'static str, parent: Option<ashpd::WindowIdentifier>) -> Choice {
     use ashpd::desktop::file_chooser::SelectedFiles;
     use ashpd::{Error, PortalError};
 
     let selection = SelectedFiles::open_file()
+        .identifier(parent)
         .title(title)
         .directory(true)
         .multiple(false)
@@ -48,6 +64,17 @@ mod unix {
     use std::os::unix::ffi::OsStringExt;
     use std::path::PathBuf;
     use std::process::Command;
+
+    pub(super) fn parent(window: &dyn iced::Window) -> Option<ashpd::WindowIdentifier> {
+        use iced::window::raw_window_handle::RawWindowHandle;
+
+        let xid = match window.window_handle().ok()?.as_raw() {
+            RawWindowHandle::Xlib(handle) => handle.window,
+            RawWindowHandle::Xcb(handle) => handle.window.get().into(),
+            _ => return None,
+        };
+        Some(ashpd::WindowIdentifier::from_xid(xid))
+    }
 
     // A file URI can contain percent-escaped bytes that are not UTF-8.
     pub(super) fn local_folder(uri: &str) -> Option<PathBuf> {
