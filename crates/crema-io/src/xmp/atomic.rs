@@ -48,7 +48,7 @@ fn write_checked(
 ) -> io::Result<()> {
     let dir = parent_dir(path);
     sweep_stale_temps(dir);
-    let mut temp = Temporary::write(path, bytes, 0o600)?;
+    let mut temp = Temporary::write(path, bytes, 0o600, Flush::OnWrite)?;
     flush_drive(dir)?;
     if !temp.matches(bytes)? {
         return Err(io::Error::other("the temporary contents changed"));
@@ -71,9 +71,10 @@ const NAME_MAX: usize = 255;
 /// tell Crema's leftovers from other hidden files.
 const TEMP_MARKER: &str = ".crema-";
 
-/// Opening a file with this flag makes each write reach the drive before it returns, as
-/// fsync(2) would, without the drive-cache flush that [`flush_drive`] does once for a batch.
-/// std's `sync_all` is that flush on Apple systems, and calling fsync(2) itself needs unsafe.
+/// With this flag each write waits for storage. On Linux a large batch instead calls
+/// sync_all on each staged file in parallel before flushing the directory.
+/// On Apple systems `sync_all` also flushes the drive cache. O_SYNC lets a batch share
+/// that cost while each individual write still reaches the drive.
 /// Apple's open(2) does not document O_SYNC, but XNU passes it to the filesystem as IO_SYNC, and
 /// on APFS a write with it costs a write plus fsync (48 against 31 microseconds for 4 KiB,
 /// against 5.6 for a cached write), so it does what it says.
@@ -82,15 +83,22 @@ const O_SYNC: i32 = 0o4010000;
 #[cfg(not(target_os = "linux"))]
 const O_SYNC: i32 = 0x80;
 
+#[derive(Clone, Copy)]
+pub(super) enum Flush {
+    OnWrite,
+    BeforeRename,
+}
+
 /// Keep the lock until publication or cleanup, including on early returns and panics.
 pub(super) struct Temporary {
     path: PathBuf,
     lock: fs::File,
     pending: bool,
+    needs_sync: bool,
 }
 
 impl Temporary {
-    pub(super) fn write(path: &Path, bytes: &[u8], mode: u32) -> io::Result<Self> {
+    pub(super) fn write(path: &Path, bytes: &[u8], mode: u32, flush: Flush) -> io::Result<Self> {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let dir = parent_dir(path);
         let existing = match open_regular_with(path, fs::File::options().write(true)) {
@@ -116,7 +124,10 @@ impl Temporary {
                 .read(true)
                 .create_new(true)
                 .mode(mode)
-                .custom_flags(O_SYNC)
+                .custom_flags(match flush {
+                    Flush::OnWrite => O_SYNC,
+                    Flush::BeforeRename => 0,
+                })
                 .open(&tmp)
             {
                 Ok(file) => break (tmp, file),
@@ -128,6 +139,7 @@ impl Temporary {
             path: tmp,
             lock: file,
             pending: true,
+            needs_sync: matches!(flush, Flush::BeforeRename),
         };
         temp.lock.try_lock().map_err(io::Error::from)?;
         if let Some(meta) = existing {
@@ -137,11 +149,22 @@ impl Temporary {
         Ok(temp)
     }
 
+    pub(super) fn sync(&mut self) -> io::Result<()> {
+        if self.needs_sync {
+            self.lock.sync_all()?;
+            self.needs_sync = false;
+        }
+        Ok(())
+    }
+
     pub(super) fn matches(&self, bytes: &[u8]) -> io::Result<bool> {
         contents_match(&self.lock, bytes)
     }
 
     pub(super) fn publish(&mut self, path: &Path) -> io::Result<()> {
+        if self.needs_sync {
+            return Err(io::Error::other("the temporary file is not synced"));
+        }
         verify_temp(&self.path, &self.lock)?;
         fs::rename(&self.path, path)?;
         self.pending = false;
@@ -259,5 +282,24 @@ pub(super) fn sweep_stale_temps(dir: &Path) {
         {
             let _ = remove_temp(&entry.path(), &file);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::TempDir;
+
+    #[test]
+    fn a_temporary_cannot_replace_a_file_until_its_contents_are_synced() {
+        let dir = TempDir::new("staged-sync");
+        let path = dir.path().join("config");
+        fs::write(&path, b"previous").unwrap();
+        let mut temp = Temporary::write(&path, b"updated", 0o600, Flush::BeforeRename).unwrap();
+        assert!(temp.publish(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"previous");
+        temp.sync().unwrap();
+        temp.publish(&path).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"updated");
     }
 }

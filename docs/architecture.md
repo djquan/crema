@@ -126,11 +126,13 @@ Sidecars move with the photos and other tools can read them. Crema [checks owner
 
 The [writer](../crates/crema-io/src/xmp/write.rs) groups resolved destinations by folder and takes one folder lock at a time. It rechecks the destination, photo and source document before publishing or acknowledging an unchanged sidecar. Each [temporary file](../crates/crema-io/src/xmp/atomic.rs) stays locked through verification and rename. If the batch stops early, cleanup removes only temporary files it still owns.
 
+On Linux, batches of at least 16 jobs in one folder can sync up to four temporary files at a time. If the worker threads cannot start, the writer syncs each file as it writes, as it does for smaller batches and on macOS. It publishes only files that synced successfully, in job order, and syncs the directory after the renames.
+
 Other editors may ignore the lock, so simultaneous saves to the same sidecar are unsupported. [Sidecars](sidecars.md) has the ownership and migration rules.
 
 ## Why unsaved changes are kept twice
 
-`Saves` in `app/saving.rs` holds every change until its sidecar has it. The recovery journal mirrors it in the data folder, so that a crash, or a quit while a drive is away, loses nothing. The reducer never waits for the journal. Each `update` hands over what became unsaved and what was saved as one `Effect::Journal`, and a thread writes it down. The thread answers with how many of these it has written, which is how **Quit Anyway** knows when the window may close. A second thread syncs the file, because a sync can take seconds on a busy disk and notes must not wait for it. While nothing is unsaved the journal is empty.
+`Saves` in `app/saving.rs` holds every change until its sidecar has it. It tracks failed saves separately so a successful reply can update the pending count without scanning the batch. The recovery journal in the data folder can restore changes it recorded before a crash or a quit while a drive was away. A power loss can still lose records that have yet to reach storage. The reducer never waits for the journal. Each `update` hands over what became unsaved and what was saved as one `Effect::Journal`, and a thread writes it down. The thread answers with how many of these it has written, which is how **Quit Anyway** knows when the window may close. A second thread syncs the file, because a sync can take seconds on a busy disk and notes must not wait for it. While nothing is unsaved the journal is empty.
 
 The photo or its sidecar may have changed while Crema was closed. `App` keeps recovered changes separate in `app/recovering.rs` until `check_kept` verifies them. It lists each folder once and matches the requested paths against both files of each pair. It returns one answer per change in the original order, even for repeated paths.
 

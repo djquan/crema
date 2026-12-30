@@ -1,6 +1,8 @@
 //! Lock each destination folder, stage patches and recheck ownership before publication.
 
 use crema_core::Asset;
+use rayon::prelude::*;
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -9,7 +11,7 @@ use std::{fs, io, thread};
 
 use super::{
     MINIMAL_DOCUMENT, MOST_XMP_BYTES, Sidecar, SidecarChange, XmpError,
-    atomic::{Temporary, parent_dir, sweep_stale_temps},
+    atomic::{Flush, Temporary, parent_dir, sweep_stale_temps},
     ownership::{embedded_seed, follow_links, sidecar_for_write, source_file, written_at},
     parse, patch,
     patch::patch_with_source,
@@ -32,7 +34,7 @@ pub fn check_write(asset: &Asset, change: &SidecarChange) -> Result<(), XmpError
     let dir = parent_dir(&path).to_path_buf();
     let _turn = lock_dir(&dir).map_err(|source| XmpError::Io { path: dir, source })?;
     let job = Job::unbound(asset, change);
-    if let Prepared::Pending(mut saved) = stage(0, &job, &path)? {
+    if let Prepared::Pending(mut saved) = stage(0, &job, &path, Flush::OnWrite)? {
         saved
             .temp
             .discard()
@@ -74,6 +76,7 @@ pub fn write_batch(jobs: &[Job]) -> Vec<Result<Sidecar, XmpError>> {
             Err(error) => results[index] = Some(Err(error)),
         }
     }
+    let workers = OnceCell::new();
     for (dir, indices) in by_dir {
         let turn = match lock_dir(&dir) {
             Ok(turn) => turn,
@@ -88,6 +91,20 @@ pub fn write_batch(jobs: &[Job]) -> Vec<Result<Sidecar, XmpError>> {
             }
         };
         sweep_stale_temps(&dir);
+        // Keep disk waits off the image workers. A stalled volume must not occupy
+        // the threads that other folders use to save.
+        let pool = if cfg!(target_os = "linux") && indices.len() >= 16 {
+            workers
+                .get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(4).build().ok())
+                .as_ref()
+        } else {
+            None
+        };
+        let flush = if pool.is_some() {
+            Flush::BeforeRename
+        } else {
+            Flush::OnWrite
+        };
         let mut staged: Vec<Staged> = Vec::new();
         let mut destinations = HashSet::new();
         let mut bytes = 0;
@@ -103,20 +120,20 @@ pub fn write_batch(jobs: &[Job]) -> Vec<Result<Sidecar, XmpError>> {
                 || destinations.contains(path)
                 || old.is_some_and(|old| destinations.contains(&old))
             {
-                written |= commit(&turn, &mut staged, jobs, &mut results);
+                written |= commit(&turn, &mut staged, jobs, &mut results, pool);
                 destinations.clear();
                 bytes = 0;
             }
             // ENFILE and EMFILE are 23 and 24 on Linux and macOS.
-            let mut result = stage(index, job, path);
+            let mut result = stage(index, job, path, flush);
             if !staged.is_empty()
                 && let Err(XmpError::Io { source, .. }) = &result
                 && matches!(source.raw_os_error(), Some(23 | 24))
             {
-                written |= commit(&turn, &mut staged, jobs, &mut results);
+                written |= commit(&turn, &mut staged, jobs, &mut results, pool);
                 destinations.clear();
                 bytes = 0;
-                result = stage(index, job, path);
+                result = stage(index, job, path, flush);
             }
             match result {
                 Ok(Prepared::Pending(saved)) => {
@@ -129,7 +146,7 @@ pub fn write_batch(jobs: &[Job]) -> Vec<Result<Sidecar, XmpError>> {
                 Err(error) => results[index] = Some(Err(error)),
             }
         }
-        written |= commit(&turn, &mut staged, jobs, &mut results);
+        written |= commit(&turn, &mut staged, jobs, &mut results, pool);
         if written && let Err(error) = turn.sync_all() {
             for (index, _) in indices {
                 if results[index].as_ref().is_some_and(Result::is_ok) {
@@ -227,7 +244,7 @@ fn check_current(
     Ok(())
 }
 
-fn stage(index: usize, job: &Job, path: &Path) -> Result<Prepared, XmpError> {
+fn stage(index: usize, job: &Job, path: &Path, flush: Flush) -> Result<Prepared, XmpError> {
     let asset = job.asset;
     if follow_links(&asset.sidecar_path())? != path {
         return Err(XmpError::Outdated(path.to_owned()));
@@ -263,7 +280,7 @@ fn stage(index: usize, job: &Job, path: &Path) -> Result<Prepared, XmpError> {
     if doc.len() as u64 > MOST_XMP_BYTES {
         return Err(error(crate::untrusted::too_large(MOST_XMP_BYTES)));
     }
-    let temp = Temporary::write(path, doc.as_bytes(), 0o666).map_err(error)?;
+    let temp = Temporary::write(path, doc.as_bytes(), 0o666, flush).map_err(error)?;
     STAGED_FILES.fetch_add(1, Ordering::Relaxed);
     Ok(Prepared::Pending(Staged {
         photo,
@@ -279,21 +296,36 @@ fn stage(index: usize, job: &Job, path: &Path) -> Result<Prepared, XmpError> {
 /// each sidecar old or new, and records each job's result. Returns whether any sidecar was
 /// replaced, which leaves the directory needing an fsync.
 ///
-/// One drive flush covers every temporary: each was written through to the drive as it was
-/// made, and the flush empties the drive's cache. Flushing each one on its own costs about
-/// 5 ms a file on Apple storage.
+/// Each temporary must reach storage before the directory flush. On Apple storage
+/// O_SYNC writes let the whole batch share one expensive drive-cache flush.
 fn commit(
     dir: &fs::File,
     staged: &mut Vec<Staged>,
     jobs: &[Job],
     results: &mut [Option<Result<Sidecar, XmpError>>],
+    pool: Option<&rayon::ThreadPool>,
 ) -> bool {
     if staged.is_empty() {
         return false;
     }
+    if let Some(pool) = pool {
+        let synced: Vec<_> =
+            pool.install(|| staged.par_iter_mut().map(|s| s.temp.sync()).collect());
+        for (s, result) in staged.iter().zip(synced) {
+            if let Err(source) = result {
+                results[s.index] = Some(Err(XmpError::Io {
+                    path: s.path.clone(),
+                    source,
+                }));
+            }
+        }
+    }
     let flushed = dir.sync_all();
     let mut written = false;
     for mut s in staged.drain(..) {
+        if results[s.index].is_some() {
+            continue;
+        }
         let job = &jobs[s.index];
         let error = |source| XmpError::Io {
             path: s.path.clone(),

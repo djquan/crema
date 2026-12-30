@@ -3551,6 +3551,53 @@ fn a_batch_refuses_a_sidecar_redirected_after_it_chose_the_folder() {
 }
 
 #[test]
+fn a_large_batch_preserves_unrelated_fields_and_reports_each_refusal_in_order() {
+    let dir = TempDir::new("many-sidecars");
+    let photos: Vec<_> = (0..71)
+        .map(|i| photo_with_sidecar(&dir, &format!("shot-{i:02}.jpg")))
+        .collect();
+    let change = SidecarChange {
+        rating: Some(rating(5)),
+        ..Default::default()
+    };
+    let refuse = |_: &xmp::Sidecar, _: Option<SystemTime>| false;
+    let jobs: Vec<_> = photos
+        .iter()
+        .enumerate()
+        .map(|(i, asset)| {
+            let mut job = Job::unbound(asset, &change);
+            if i % 13 == 0 {
+                job.expects = Some(&refuse);
+            }
+            job
+        })
+        .collect();
+    let names = dir.entries();
+    let before: Vec<_> = photos
+        .iter()
+        .map(|asset| fs::read(asset.sidecar_path()).unwrap())
+        .collect();
+    let results = xmp::write_batch(&jobs);
+    assert_eq!(results.len(), jobs.len());
+    for (i, (asset, result)) in photos.iter().zip(results).enumerate() {
+        let path = asset.sidecar_path();
+        if i % 13 == 0 {
+            assert!(matches!(result, Err(XmpError::Outdated(ref p)) if *p == path));
+            assert_eq!(fs::read(&path).unwrap(), before[i]);
+        } else {
+            assert_eq!(result.unwrap().rating, rating(5));
+            assert_eq!(xmp::read(asset).unwrap().rating, rating(5));
+            assert!(
+                fs::read_to_string(&path)
+                    .unwrap()
+                    .contains("<crs:Exposure2012>+0.30</crs:Exposure2012>")
+            );
+        }
+    }
+    assert_eq!(dir.entries(), names);
+}
+
+#[test]
 fn an_interrupted_batch_leaves_no_temporary_and_can_be_retried() {
     let dir = TempDir::new("unwind-staging");
     let a = photo_with_sidecar(&dir, "a.jpg");
