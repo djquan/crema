@@ -11,6 +11,9 @@ mod photos;
 mod temp_dir;
 use temp_dir::TempDir;
 
+#[path = "cli/metadata.rs"]
+mod metadata;
+
 impl TempDir {
     /// Copies a `fixtures/raw/` file in, keeping its name.
     fn copy(&self, name: &str) -> PathBuf {

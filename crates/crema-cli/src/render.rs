@@ -5,17 +5,18 @@ use std::time::Instant;
 
 use crema_core::{Asset, EditParams};
 use crema_io::{Copyright, Dpi, ExportFormat, JpegQuality, Tags, export, xmp};
-use crema_library::{Border, BorderWidth, Srgb8, contained, develop_for_export};
+use crema_library::{Border, BorderWidth, MetadataPolicy, Srgb8, contained, develop_for_export};
 
 /// How `crema render` writes its file, matching the export sheet's fields.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Options {
+    pub metadata: Option<MetadataPolicy>,
     pub quality: Option<JpegQuality>,
     pub long_edge: Option<NonZeroU32>,
     pub border: Option<Border>,
     pub dpi: Dpi,
     pub copyright: Option<Copyright>,
-    /// Develops as if the photo had no sidecar.
+    /// Skip the edit recipe, even when retaining metadata.
     pub ignore_edits: bool,
 }
 
@@ -38,6 +39,21 @@ pub fn parse(rest: &[OsString]) -> Result<(PathBuf, Options), String> {
                     text.parse::<NonZeroU32>()
                         .map_err(|_| format!("--long-edge wants a positive number, not {text}"))?,
                 )
+            }
+            Some("--metadata") => {
+                if options.metadata.is_some() {
+                    return Err("give --metadata only once".into());
+                }
+                options.metadata = Some(match text.as_ref() {
+                    "strip" => MetadataPolicy::Strip,
+                    "keep" => MetadataPolicy::Keep,
+                    "no-gps" => MetadataPolicy::WithoutGps,
+                    _ => {
+                        return Err(format!(
+                            "--metadata wants strip, no-gps, or keep, not {text}"
+                        ));
+                    }
+                });
             }
             Some("--quality") => {
                 if options.quality.is_some() {
@@ -86,40 +102,49 @@ pub fn parse(rest: &[OsString]) -> Result<(PathBuf, Options), String> {
     Ok((out.ok_or("render needs --out")?, options))
 }
 
-/// Develops `file` with the edits in its asset's sidecar, the way the app's export does, and
-/// exports to `out` in the format its extension names, with no source metadata. The given
-/// file is rendered even when it is the JPEG half of a pair, with the pair's shared edits.
-/// Edits that cannot be read or applied whole stop it, unless `options` ignores them.
+/// Render the named file, even for the JPEG half of a pair. Both halves share edits and XMP.
 pub fn run(file: &Path, out: &Path, options: &Options) -> Result<(), String> {
     let format = format_for(out, options.quality)?;
     crema_io::ensure_destination_free(out).map_err(|e| e.to_string())?;
     let started = Instant::now();
     let asset = crate::tag::asset(file)?;
+    let policy = options.metadata.unwrap_or(MetadataPolicy::Strip);
+    let (sidecar, descriptive) = read_source(&asset, policy, options.ignore_edits)
+        .map_err(|e| format!("{}: {e}", file.display()))?;
     let edits = if options.ignore_edits {
         EditParams::default()
     } else {
-        saved_edits(&asset).map_err(|e| {
-            format!(
-                "{}: its edits cannot be applied: {e}; --ignore-edits renders it without them",
+        if let Some(lock) = sidecar.edits_lock() {
+            return Err(format!(
+                "{}: its edits cannot be applied: {lock}; --ignore-edits renders it without them",
                 file.display()
-            )
-        })?
+            ));
+        }
+        sidecar
+            .edits
+            .map_err(|e| format!("{}: {e}", file.display()))?
     };
     let read = started.elapsed();
 
     let t = Instant::now();
-    let developed = contained(file, || {
+    let mut developed = contained(file, || {
         develop_for_export(file, &edits, options.long_edge, options.border, format)
             .map_err(|e| e.to_string())
     })?;
     let develop_time = t.elapsed();
-    let image = &developed.image;
 
     let t = Instant::now();
+    let mut kept = developed.take_exif_metadata(policy);
+    if let Some(metadata) = &mut kept {
+        metadata.rating = sidecar.rating;
+        metadata.keywords = sidecar.keywords;
+        metadata.descriptive = descriptive;
+    }
+    let image = &developed.image;
     let tags = Tags {
         dpi: options.dpi,
         copyright: options.copyright.as_ref(),
-        kept: None,
+        kept: kept.as_ref(),
     };
     contained(file, || {
         export(image, format, &tags, out).map_err(|e| e.to_string())
@@ -150,13 +175,21 @@ pub fn run(file: &Path, out: &Path, options: &Options) -> Result<(), String> {
     Ok(())
 }
 
-/// The edits in the asset's sidecar. Edits this version cannot apply whole are an error, since
-/// a script would take the wrong picture for the right one.
-fn saved_edits(asset: &Asset) -> Result<EditParams, String> {
-    let sidecar = xmp::read(asset).map_err(|e| e.to_string())?;
-    match sidecar.edits_lock() {
-        Some(lock) => Err(lock.to_string()),
-        None => sidecar.edits.map_err(|e| e.to_string()),
+fn read_source(
+    asset: &Asset,
+    policy: MetadataPolicy,
+    ignore_edits: bool,
+) -> Result<(xmp::Sidecar, xmp::Descriptive), String> {
+    match policy {
+        MetadataPolicy::Strip if ignore_edits => Ok(Default::default()),
+        MetadataPolicy::Strip => xmp::read(asset)
+            .map(|sidecar| (sidecar, Default::default()))
+            .map_err(|e| {
+                format!("its edits cannot be applied: {e}; --ignore-edits renders it without them")
+            }),
+        MetadataPolicy::Keep | MetadataPolicy::WithoutGps => {
+            xmp::read_with_description(asset).map_err(|e| format!("cannot keep metadata: {e}"))
+        }
     }
 }
 

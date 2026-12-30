@@ -110,6 +110,9 @@ framed png 1600 2.5 '#336699' 150 1680 '-PixelsPerUnitX -PixelsPerUnitY -PixelUn
 framed tif 1200 10 '#ffffff' 240 1440 '-IFD0:XResolution -IFD0:ResolutionUnit' '240 2 '
 framed jpg 2048 0.5 '#000000' 72 2068 '-JFIF:XResolution -JFIF:YResolution -JFIF:ResolutionUnit' '72 72 1 ' --quality 78
 
+"$cli" render "$photos/DSC00294.ARW" --out "$work/cli-kept.jpg" --long-edge 1024 \
+    --quality 78 --metadata keep --dpi 72 --copyright "$copyright" >/dev/null
+cmp "$out/DSC00294-kept.jpg" "$work/cli-kept.jpg" || fail "the kept RAW exports differ"
 kept=$(exiftool -s3 -n -f -Make -Rating -EXIF:Copyright -Rights -XResolution "$out/DSC00294-kept.jpg" |
     tr '\n' '|')
 echo "export: kept with a copyright: $kept"
@@ -159,8 +162,12 @@ XAUTHORITY="${XAUTHORITY:-${HOME:-}/.Xauthority}" HOME="$work" \
 control="$out/located-2026-01-01_00-05-07.jpg"
 [ -f "$control" ] || fail "the name lost the camera date or local time"
 [ -n "$(exiftool -s3 -GPSLatitude "$control")" ] || fail "the control lost its GPS"
+"$cli" render "$located" --out "$work/located.jpg" --long-edge 640 --metadata keep >/dev/null
+cmp "$control" "$work/located.jpg" || fail "the kept JPEG exports differ"
 for ext in jpg png tif; do
     file="$out/unlocated.$ext"
+    "$cli" render "$located" --out "$work/unlocated.$ext" --long-edge 640 --metadata no-gps >/dev/null
+    cmp "$file" "$work/unlocated.$ext" || fail "the $ext exports without GPS differ"
     [ "$(exiftool -s3 -a -GPS:all '-XMP:GPS*' -XMP-xmp:Rating "$file")" = 5 ] ||
         fail "Omit GPS left coordinates or lost the rating in $ext"
 done

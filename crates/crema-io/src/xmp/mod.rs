@@ -20,7 +20,8 @@ pub use atomic::{write_atomically, write_if_unchanged};
 pub use descriptive::{Descriptive, descriptive};
 pub use edits::{EditsError, decode_edits, encode_edits};
 pub use ownership::{
-    SidecarStamp, owned_sidecars, read, read_descriptive, read_tracked, sidecar_stamp,
+    SidecarStamp, owned_sidecars, read, read_descriptive, read_tracked, read_with_description,
+    sidecar_stamp,
 };
 pub(crate) use parse::keyword_bags;
 pub use parse::parse;

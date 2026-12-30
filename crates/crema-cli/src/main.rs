@@ -14,7 +14,7 @@ const USAGE: &str = "usage:
   crema scan <dir>
   crema render <file> --out <x.jpg|x.png|x.tif> [--long-edge N] [--quality N] [--dpi N]
                [--copyright TEXT] [--border PERCENT [--border-color #rrggbb]]
-               [--ignore-edits]
+               [--metadata strip|no-gps|keep] [--ignore-edits]
   crema rate <file> <0-5>
   crema flag <file> <picked|rejected|none>
   crema thumbs <dir> [--cache <dir>]

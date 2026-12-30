@@ -13,8 +13,8 @@ use std::thread;
 
 use crema_core::{Asset, CaptureTime, EditParams, LinearImage, Orientation, Rating};
 use crema_io::{
-    Copyright, DecodeError, Dpi, ExportError, ExportFormat, ExportTemp, FileStamp, Gps,
-    KeptMetadata, LensCorrection, Rgb16Image, Tags, decode_for_export, encode_to, xmp,
+    Copyright, DecodeError, Dpi, ExifSummary, ExportError, ExportFormat, ExportTemp, FileStamp,
+    Gps, KeptMetadata, LensCorrection, Rgb16Image, Tags, decode_for_export, encode_to, xmp,
 };
 use crema_pipeline::{OutputSpec, clean_bytes, export_pixels16, export_size, orient, wanted_noise};
 
@@ -38,8 +38,28 @@ pub fn develop(
 /// The render and encoder share one reservation, released when encoding finishes.
 pub struct Developed {
     pub image: Rgb16Image,
-    gps: Option<Gps>,
+    exif: ExifSummary,
     _permit: crema_io::ExportPermit,
+}
+
+impl Developed {
+    /// Use the EXIF from the file we decoded. XMP may come from a shared sidecar.
+    pub fn take_exif_metadata(&mut self, policy: MetadataPolicy) -> Option<KeptMetadata> {
+        (policy != MetadataPolicy::Strip).then(|| KeptMetadata {
+            camera: self.exif.camera.take(),
+            exposure: self.exif.exposure.take(),
+            captured: self.exif.captured.take(),
+            gps: self.take_gps(policy),
+            ..Default::default()
+        })
+    }
+
+    fn take_gps(&mut self, policy: MetadataPolicy) -> Option<Gps> {
+        match policy {
+            MetadataPolicy::Keep => self.exif.gps.take().map(|gps| *gps),
+            MetadataPolicy::WithoutGps | MetadataPolicy::Strip => None,
+        }
+    }
 }
 
 pub(crate) const MAX_OUTPUT_BYTES: usize = 2 << 30;
@@ -123,7 +143,7 @@ pub fn develop_for_export(
     permit.shrink_to(encoded);
     Ok(Developed {
         image,
-        gps: decoded.exif.gps.map(|gps| *gps),
+        exif: decoded.exif,
         _permit: permit,
     })
 }
@@ -578,10 +598,7 @@ fn render(
         .map_err(|e| e.to_string())?;
         item.check_source()?;
         if let Some(metadata) = &mut kept {
-            metadata.gps = match settings.metadata {
-                MetadataPolicy::Keep => developed.gps.take(),
-                MetadataPolicy::WithoutGps | MetadataPolicy::Strip => None,
-            };
+            metadata.gps = developed.take_gps(settings.metadata);
         }
         Ok((developed, kept))
     })

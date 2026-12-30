@@ -58,13 +58,19 @@ pub fn owned_sidecars(asset: &Asset) -> Result<Vec<PathBuf>, XmpError> {
 /// Recheck the same packet that supplies an export's credits. The sidecar
 /// may have changed while the photo waited in the queue.
 pub fn read_descriptive(asset: &Asset) -> Result<Descriptive, XmpError> {
-    let Some(doc) = current_document(asset, &mut None)? else {
-        return Ok(Descriptive::default());
-    };
-    if let Some(lock) = parse(&doc)?.edits_lock() {
+    let (sidecar, fields) = read_with_description(asset)?;
+    if let Some(lock) = sidecar.edits_lock() {
         return Err(XmpError::EditsLocked(lock));
     }
-    Ok(descriptive(&doc))
+    Ok(fields)
+}
+
+/// Read edits, keywords, ratings and credits from the same packet.
+pub fn read_with_description(asset: &Asset) -> Result<(Sidecar, Descriptive), XmpError> {
+    let Some(doc) = current_document(asset, &mut None)? else {
+        return Ok(Default::default());
+    };
+    Ok((parse(&doc)?, descriptive(&doc)))
 }
 
 /// Follow links in the final component, including a dangling link to a new file.
