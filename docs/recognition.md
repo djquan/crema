@@ -31,7 +31,7 @@ Select a name to review the matches.
 
 A person's matches count as theirs at once. A pet's count only after you confirm them.
 
-Click a name in the sidebar to see only their photos. The rating, flag, keyword, and file name filters narrow them further.
+Click a name in the sidebar to see only their photos. The rating, flag, edit status, keyword, file type, and file name filters narrow them further.
 
 ## How sure it is
 

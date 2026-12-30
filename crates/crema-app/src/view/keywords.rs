@@ -201,7 +201,7 @@ impl App {
             format!("Keywords ({})", active.len())
         };
         let mut bar = Row::new().spacing(6).align_y(Alignment::Center);
-        if self.main_width() >= 940.0
+        if self.main_width() >= 1040.0
             && self.recognition.who.is_none()
             && active.len() == 1
             && let Some(path) = active.first()

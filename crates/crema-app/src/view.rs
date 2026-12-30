@@ -11,8 +11,8 @@ use iced::{Alignment, Color, ContentFit, Element, Fill, Point, Rectangle, Size, 
 
 use crate::app::recovering::Recorded;
 use crate::app::{
-    AlbumUndo, App, Ask, Dialog, EmptyGrid, Message, PasteSheet, Quit, Route, RuleFlag, RuleRating,
-    SIDEBAR_W, STATUS_H, SortChoice, TOOLBAR_H, Thumb, TypeChoice,
+    AlbumUndo, App, Ask, Dialog, EditChoice, EmptyGrid, Message, PasteSheet, Quit, Route, RuleFlag,
+    RuleRating, SIDEBAR_W, STATUS_H, SortChoice, TOOLBAR_H, Thumb, TypeChoice,
 };
 use crate::grid::{self, GAP, LABEL, Layout, PADDING};
 use crate::keymap::{self, Action};
@@ -499,9 +499,9 @@ impl App {
             self.recognition.who.map(|who| {
                 let name = self.who_name(who);
                 let room = if self.split_filters() {
-                    self.main_width() - 350.0
+                    self.main_width() - 450.0
                 } else {
-                    self.main_width() - 755.0
+                    self.main_width() - 855.0
                 };
                 let words = format!("{}  ✕", clipped(&name, room));
                 hinted(
@@ -513,6 +513,14 @@ impl App {
             Space::new().width(Fill),
             clear,
             self.keyword_filter(),
+            pick_list(
+                EditChoice::ALL,
+                query.edited.map(|value| EditChoice(Some(value))),
+                Message::FilterEdits,
+            )
+            .placeholder("Edits")
+            .text_size(12)
+            .padding([3, 8]),
             pick_list(
                 &TypeChoice::ALL[..],
                 Some(TypeChoice(query.file_type)),
@@ -622,7 +630,7 @@ impl App {
             ),
             EmptyGrid::EmptySmartAlbum => (
                 "No photos match these rules",
-                "Edit the smart album rules or check the grid filters.",
+                "Edit the rules, or refresh after adding photos.",
             ),
             EmptyGrid::Unavailable => (
                 "Some photos are unavailable",
@@ -632,10 +640,21 @@ impl App {
                 "No pictures in this folder",
                 "Crema shows RAW, JPEG, PNG, TIFF, and HEIC files.",
             ),
-            EmptyGrid::Filtered => (
-                "No pictures match",
-                "Nothing here passes the filter and the file name search.",
-            ),
+            EmptyGrid::Filtered => {
+                let hint = match self.config.organization.kind_for(self.source.as_ref()) {
+                    Some(AlbumKind::Smart { rules }) => {
+                        match (rules.edited, self.config.last_query.edited) {
+                            (Some(true), Some(false)) => "This album only includes edited photos.",
+                            (Some(false), Some(true)) => {
+                                "This album only includes unedited photos."
+                            }
+                            _ => "Clear the grid filters to see every photo in this album.",
+                        }
+                    }
+                    _ => "Try a different search or clear the filters.",
+                };
+                ("No pictures match", hint)
+            }
         };
         let add = (!self.picking_folder).then_some(Message::PickFolder);
         let all = Message::SelectSource(ActiveSource::AllPhotos);

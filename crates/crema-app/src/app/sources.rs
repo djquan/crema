@@ -114,6 +114,7 @@ impl App {
         self.scan_warnings.clear();
         self.warned.clear();
         self.unknown_metadata.clear();
+        self.edit_filter = Default::default();
         self.saves.close_source();
         self.library = Library::default();
         self.relocation.close_source();

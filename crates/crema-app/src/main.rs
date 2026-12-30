@@ -42,6 +42,7 @@ environment:
                      type-search:TEXT type-folder:PATH add-folder
                      filter-rating:RULE smart-rating:RULE (any|unrated|0..5|exact-1..exact-5)
                      filter-flag:FLAG smart-flag:FLAG (any|picked|rejected|none)
+                     filter-edits:STATE smart-edits:STATE (any|edited|unedited)
                      filter-type:TYPE smart-type:TYPE (any|raw|raw-jpeg|jpeg|heic|png|tiff)
                      export:keep|stop-and-quit
                      settings recognize:people=small|large|off recognize:pets=on|off

@@ -749,6 +749,10 @@ impl App {
             return Vec::new();
         };
         let was = std::mem::replace(&mut meta.edits, edits.clone());
+        let before = was.any_enabled();
+        if before != edits.any_enabled() {
+            self.edit_membership_changed(id, before);
+        }
         let mut effects = self.write(
             id,
             asset,

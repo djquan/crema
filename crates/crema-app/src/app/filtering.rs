@@ -1,6 +1,9 @@
 use std::fmt;
 
-use crema_core::{Flag, PhotoType, Query, Rating, RatingFilter, SortKey};
+use crema_core::{AssetId, Flag, PhotoType, Query, Rating, RatingFilter, SortKey};
+use crema_library::AlbumKind;
+
+use super::{App, Effect};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RuleRating {
@@ -180,5 +183,70 @@ impl fmt::Display for TypeChoice {
             Some(PhotoType::Png) => "PNG",
             Some(PhotoType::Tiff) => "TIFF",
         })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EditChoice(pub Option<bool>);
+
+impl EditChoice {
+    pub const ALL: [Self; 3] = [Self(None), Self(Some(true)), Self(Some(false))];
+}
+
+impl fmt::Display for EditChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self.0 {
+            None => "Any",
+            Some(true) => "Edited",
+            Some(false) => "Unedited",
+        })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct EditRefresh {
+    /// Keep the photo in the viewer even if an adjustment removes it from the results.
+    pub(super) held: Option<(AssetId, bool)>,
+    /// A paste or redo needs only one refresh for the whole selection.
+    pub(super) pending: bool,
+}
+
+impl App {
+    pub(super) fn filters_edits(&self) -> bool {
+        self.config.last_query.edited.is_some()
+            || matches!(
+                self.config.organization.kind_for(self.source.as_ref()),
+                Some(AlbumKind::Smart { rules }) if rules.edited.is_some()
+            )
+    }
+
+    pub(super) fn edit_membership_changed(&mut self, id: AssetId, before: bool) {
+        if !self.filters_edits() {
+            return;
+        }
+        if self.viewer().is_some_and(|viewer| viewer.asset == id) {
+            self.edit_filter.held.get_or_insert((id, before));
+        } else {
+            self.edit_filter.pending = true;
+        }
+    }
+
+    pub(super) fn refresh_edit_filter(&mut self) -> Vec<Effect> {
+        if let Some((id, before)) = self.edit_filter.held
+            && self.viewer().is_none_or(|viewer| viewer.asset != id)
+        {
+            self.edit_filter.held = None;
+            self.edit_filter.pending |= self
+                .library
+                .meta(id)
+                .is_some_and(|meta| meta.edits.any_enabled() != before);
+        }
+        if std::mem::take(&mut self.edit_filter.pending) && self.filters_edits() {
+            let mut effects = self.requery();
+            effects.extend(self.reveal_focus());
+            effects
+        } else {
+            Vec::new()
+        }
     }
 }

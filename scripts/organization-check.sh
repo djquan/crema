@@ -70,6 +70,17 @@ run("restart", "wait-scan dump:restart.txt album-edit:Travel album-name:Renamed 
 assert len((work / "restart.txt").read_text().splitlines()) == 1
 assert "Renamed" in (work / "renamed.txt").read_text()
 assert {p: p.read_bytes() for p in photos.rglob("*.xmp")} == sidecars, "Album changes rewrote a sidecar"
+run("edits", "wait-scan filter-edits:unedited dump:ready.txt open:0 wait-render edit:tone.exposure=0.5 wait-render wait-writes key:Escape dump:finished.txt filter-edits:edited dump:worked.txt smart-new:Developed smart-edits:edited album-save wait-scan key:cmd+l dump:developed.txt")
+assert (work / "ready.txt").read_text() == (work / "removed.txt").read_text()
+assert (work / "finished.txt").read_text() == ""
+assert (work / "worked.txt").read_text() == (work / "ready.txt").read_text()
+assert (work / "developed.txt").read_text() == (work / "worked.txt").read_text()
+after_edit = {p: p.read_bytes() for p in photos.rglob("*.xmp")}
+assert len(after_edit) == 2
+run("edited-restart", "wait-scan dump:reopened.txt filter-edits:unedited dump:opposite.txt")
+assert (work / "reopened.txt").read_text() == (work / "worked.txt").read_text()
+assert (work / "opposite.txt").read_text() == ""
+assert {p: p.read_bytes() for p in photos.rglob("*.xmp")} == after_edit, "Filtering changed a sidecar"
 for path, digest in originals.items():
     assert hashlib.sha256(Path(path).read_bytes()).hexdigest() == digest, f"Photo changed {path}"
 print(f"Organization check passed. Screenshots, logs, and config are in {work}")

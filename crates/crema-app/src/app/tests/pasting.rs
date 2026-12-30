@@ -281,3 +281,24 @@ fn redoing_a_paste_keeps_later_viewer_edits_and_restores_the_others_on_disk() {
     h.key("cmd+z");
     assert_eq!((exposure(&h, "b.jpg"), exposure(&h, "c.jpg")), (0.0, -0.5));
 }
+
+#[test]
+fn an_edit_filter_follows_a_paste_undo_and_redo_even_before_sidecars_land() {
+    let mut h = exposure_copied();
+    h.send(Message::FilterEdits(EditChoice(Some(false))));
+    assert_eq!(h.names(), ["b.jpg", "c.jpg"]);
+    h.key("cmd+a");
+    h.key("shift+cmd+v");
+    assert!(h.names().is_empty());
+    h.key("cmd+z");
+    assert_eq!(h.names(), ["b.jpg", "c.jpg"]);
+    h.key("cmd+y");
+    assert!(h.names().is_empty());
+    h.flush_writes();
+    h.send(Message::FilterEdits(EditChoice(Some(true))));
+    assert_eq!(h.names(), ["a.jpg", "b.jpg", "c.jpg"]);
+    for name in ["b.jpg", "c.jpg"] {
+        let asset = h.app.library.asset(h.id(name)).unwrap();
+        assert!(xmp::read(asset).unwrap().edits.unwrap().any_enabled());
+    }
+}

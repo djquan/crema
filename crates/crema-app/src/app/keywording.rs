@@ -348,6 +348,7 @@ impl App {
         query.rating = Default::default();
         query.flag = None;
         query.file_type = None;
+        query.edited = None;
         query.keywords.clear();
         query.name_contains.clear();
         self.recognition.who = None;

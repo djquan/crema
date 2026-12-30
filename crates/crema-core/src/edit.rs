@@ -1,3 +1,5 @@
+use std::sync::LazyLock;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{Masks, Spots};
@@ -89,7 +91,8 @@ impl EditParams {
     /// picture is the one the camera's own preview stands for and rendering leaves it as
     /// decoded.
     pub fn any_enabled(&self) -> bool {
-        self.enabled() != Self::default().enabled()
+        static DEFAULTS: LazyLock<[bool; 15]> = LazyLock::new(|| EditParams::default().enabled());
+        self.enabled() != *DEFAULTS
     }
 }
 

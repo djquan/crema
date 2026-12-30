@@ -44,6 +44,7 @@ fn customized() -> Config {
             rating: RatingFilter::AtLeast(Rating::new(2).unwrap()),
             flag: Some(Flag::Rejected),
             file_type: Some(PhotoType::Raw),
+            edited: Some(false),
             name_contains: "P9".into(),
             name_prefix: String::new(),
             keywords: [KeywordPath::parse("Animals > Dog").unwrap()].into(),

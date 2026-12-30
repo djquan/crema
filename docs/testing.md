@@ -289,6 +289,7 @@ Run `crema-app --help` for the general steps. See [the parser](../crates/crema-a
 | `album-remove`, `album-undo-remove` | Remove selected members or restore the last removal |
 | `filter-rating:RULE`, `smart-rating:RULE` | Use `any`, `unrated`, a minimum from `0` to `5`, or a specific rating such as `exact-4`. |
 | `filter-flag:FLAG`, `smart-flag:FLAG` | Set the grid filter or smart album rule to `any`, `picked`, `rejected`, or `none`. |
+| `filter-edits:STATE`, `smart-edits:STATE` | Set edit status in the grid or a smart album. Use `any`, `edited`, or `unedited`. |
 | `filter-type:TYPE`, `smart-type:TYPE` | Filter the grid or set a smart album rule. Use `any`, `raw`, `raw-jpeg`, `jpeg`, `heic`, `png`, or `tiff`. |
 | `smart-prefix:TEXT`, `smart-keyword:PATH` | Set the filename prefix or add a keyword rule |
 | `organization-dump:PATH` | Write the active source, roots, album definitions, and scan warnings |

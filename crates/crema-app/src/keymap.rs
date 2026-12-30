@@ -278,7 +278,7 @@ pub enum Action {
     ToggleSidebar,
     /// Switches the viewer between a pair's RAW and its JPEG.
     ToggleSide,
-    /// Resets the rating, flag, and keyword filters.
+    /// Clears all grid filters without changing the source or sort order.
     ClearFilter,
     /// Cycles through the sort menu in order.
     NextSort,

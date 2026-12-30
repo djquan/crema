@@ -2096,3 +2096,134 @@ fn an_exact_rating_and_flag_narrow_the_grid_and_form_a_saved_smart_album() {
     assert_eq!(h.names(), ["d.jpg"]);
     assert!(h.writes.is_empty());
 }
+
+#[test]
+fn an_unedited_view_keeps_the_open_photo_until_navigation_then_updates_the_grid() {
+    let mut h = Harness::generated(&["a.jpg", "b.jpg", "c.jpg"]);
+    h.send(Message::FilterEdits(EditChoice(Some(false))));
+    h.view("a.jpg");
+    h.send(Message::SetKnob(Knob::Exposure, 0.5));
+    h.flush_writes();
+    h.key("3");
+    h.flush_writes();
+    h.send(Message::Sort(SortChoice(SortKey::Rating)));
+    assert_eq!(h.viewing().as_deref(), Some("a.jpg"));
+    assert_eq!(h.names(), ["b.jpg", "c.jpg", "a.jpg"]);
+    h.key("Left");
+    assert_eq!(h.viewing().as_deref(), Some("c.jpg"));
+    assert_eq!(h.names(), ["b.jpg", "c.jpg"]);
+    h.key("Escape");
+    assert_eq!(h.selected(), ["c.jpg"]);
+    h.send(Message::FilterEdits(EditChoice(Some(true))));
+    assert_eq!(h.names(), ["a.jpg"]);
+    h.view("a.jpg");
+    h.send(Message::ResetAll);
+    h.flush_writes();
+    assert_eq!(h.viewing().as_deref(), Some("a.jpg"));
+    h.key("Escape");
+    assert!(h.names().is_empty());
+    h.send(Message::ClearFilter);
+    assert_eq!(h.meta("a.jpg").rating.stars(), 3);
+    assert!(!h.meta("a.jpg").edits.any_enabled());
+}
+
+#[test]
+fn a_smart_album_inherits_edit_status_and_keeps_it_independently_after_restart() {
+    let mut h = Harness::generated(&["a.jpg", "b.jpg"]);
+    h.view("b.jpg");
+    h.send(Message::SetKnob(Knob::Exposure, 0.75));
+    h.key("Escape");
+    h.flush_writes();
+    h.send(Message::FilterEdits(EditChoice(Some(true))));
+    let id = create(&mut h, "Developed", true, false);
+    h.send(Message::ClearFilter);
+    assert_eq!(h.names(), ["b.jpg"]);
+    h.send(Message::FilterEdits(EditChoice(Some(false))));
+    restart(&mut h);
+    assert!(h.names().is_empty());
+    assert_eq!(h.app.library.total(), 1);
+    h.send(Message::ClearFilter);
+    assert_eq!(h.names(), ["b.jpg"]);
+    h.send(Message::EditAlbum(id));
+    h.send(Message::AlbumEdit(AlbumEdit::Edits(EditChoice(Some(
+        false,
+    )))));
+    h.send(Message::Action(Action::Confirm));
+    assert_eq!(h.names(), ["a.jpg"]);
+    h.view("a.jpg");
+    h.send(Message::SetKnob(Knob::Exposure, -0.5));
+    h.flush_writes();
+    assert_eq!(h.viewing().as_deref(), Some("a.jpg"));
+    h.key("Escape");
+    assert!(h.names().is_empty());
+    assert_eq!(h.app.library.total(), 0);
+    restart(&mut h);
+    assert!(h.names().is_empty());
+}
+
+#[test]
+fn edit_filters_leave_out_unreadable_and_protected_edits_until_repaired() {
+    let mut h = Harness::generated(&["a.jpg", "b.jpg", "c.jpg"]);
+    fs::write(h.path("a.jpg.xmp"), saving::NEWER_EDITS).unwrap();
+    fs::write(h.path("b.jpg.xmp"), b"<x").unwrap();
+    h.rescan();
+    h.send(Message::FilterEdits(EditChoice(Some(true))));
+    assert!(h.names().is_empty());
+    h.send(Message::FilterEdits(EditChoice(Some(false))));
+    assert_eq!(h.names(), ["c.jpg"]);
+    h.send(Message::ClearFilter);
+    h.send(Message::FilterRating(RuleRating::AtLeast(
+        Rating::new(1).unwrap(),
+    )));
+    assert_eq!(h.names(), ["a.jpg"]);
+    create(&mut h, "Rated", true, false);
+    h.send(Message::ClearFilter);
+    h.send(Message::FilterEdits(EditChoice(Some(false))));
+    assert_eq!(h.app.library.total(), 1);
+    assert!(h.names().is_empty());
+    assert_eq!(
+        fs::read_to_string(h.path("a.jpg.xmp")).unwrap(),
+        saving::NEWER_EDITS
+    );
+    let compatible = saving::NEWER_EDITS
+        .replace(r#"crema:Version="4""#, r#"crema:Version="3""#)
+        .replace(r#"crema:Edits="{}""#, r#"crema:Edits="""#);
+    fs::write(h.path("a.jpg.xmp"), compatible).unwrap();
+    h.send(Message::WindowFocused);
+    assert_eq!(h.names(), ["a.jpg"]);
+    fs::write(h.path("a.jpg.xmp"), saving::NEWER_EDITS).unwrap();
+    h.send(Message::WindowFocused);
+    assert!(h.names().is_empty());
+    assert!(h.writes.is_empty());
+}
+
+#[test]
+fn externally_applied_edits_refresh_the_results_without_a_rating_change() {
+    let mut h = Harness::generated(&["a.jpg", "b.jpg"]);
+    h.send(Message::FilterEdits(EditChoice(Some(true))));
+    assert!(h.names().is_empty());
+    let a = h.app.library.asset(h.id("a.jpg")).unwrap().clone();
+    let mut edits = EditParams::default();
+    edits.black_white.enabled = true;
+    xmp::write(
+        &a,
+        &SidecarChange {
+            edits: Some(edits),
+            ..SidecarChange::default()
+        },
+    )
+    .unwrap();
+    h.send(Message::WindowFocused);
+    assert_eq!(h.names(), ["a.jpg"]);
+    xmp::write(
+        &a,
+        &SidecarChange {
+            edits: Some(EditParams::default()),
+            ..SidecarChange::default()
+        },
+    )
+    .unwrap();
+    h.send(Message::WindowFocused);
+    assert!(h.names().is_empty());
+    assert!(h.writes.is_empty());
+}

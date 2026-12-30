@@ -101,6 +101,9 @@ pub struct Query {
     /// `None` keeps every flag state.
     pub flag: Option<Flag>,
     pub file_type: Option<PhotoType>,
+    /// Whether the photo has active edits, as shown by the pencil on its thumbnail.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edited: Option<bool>,
     /// Matches anywhere in a file name, ignoring case. Empty keeps everything.
     #[serde(alias = "name_prefix")]
     pub name_contains: String,
@@ -117,17 +120,23 @@ pub struct Query {
 }
 
 impl Query {
-    /// Whether rating, flag or keyword data can change which files the filter accepts.
+    /// Whether sidecar data can change which files the filter accepts.
     pub fn filters_metadata(&self) -> bool {
-        self.rating != RatingFilter::default() || self.flag.is_some() || !self.keywords.is_empty()
+        self.rating != RatingFilter::default()
+            || self.flag.is_some()
+            || self.edited.is_some()
+            || !self.keywords.is_empty()
     }
 
     /// A test of whether an asset passes the filters. One with no metadata counts as
-    /// unrated, unflagged and without keywords.
+    /// unrated, unflagged and without keywords. Its edit status is unknown.
     pub fn filter(&self) -> impl Fn(&Asset, Option<&AssetMeta>) -> bool {
         let filter = self.prepare();
         move |asset, meta| {
-            filter.accepts(asset, meta)
+            let edited = self
+                .edited
+                .and_then(|_| meta.map(|m| m.edits.any_enabled()));
+            filter.accepts(asset, meta, edited)
                 && (!filter.uses_names()
                     || asset
                         .files()
@@ -159,14 +168,19 @@ impl Filter<'_> {
         name.contains(&self.part) && name.starts_with(&self.prefix)
     }
 
-    fn accepts(&self, asset: &Asset, meta: Option<&AssetMeta>) -> bool {
+    fn accepts(&self, asset: &Asset, meta: Option<&AssetMeta>, edited: Option<bool>) -> bool {
         self.query
             .file_type
             .is_none_or(|kind| PhotoType::of(asset) == kind)
             && self
                 .query
-                .rating
-                .matches(meta.map_or(Rating::UNRATED, |m| m.rating))
+                .edited
+                .is_none_or(|wanted| edited == Some(wanted))
+            && (self.query.rating == RatingFilter::default()
+                || self
+                    .query
+                    .rating
+                    .matches(meta.map_or(Rating::UNRATED, |m| m.rating)))
             && self
                 .query
                 .flag
@@ -244,8 +258,9 @@ impl Row {
         names: &str,
         filter: &Filter<'_>,
         meta: Option<&AssetMeta>,
+        edited: Option<bool>,
     ) -> bool {
-        filter.accepts(asset, meta)
+        filter.accepts(asset, meta, edited)
             && (!filter.uses_names()
                 || filter.name(&names[self.name.clone()])
                 || self.companion_end > self.name.end
@@ -522,6 +537,90 @@ mod tests {
 
     fn at_least(stars: u8) -> RatingFilter {
         RatingFilter::AtLeast(Rating::new(stars).unwrap())
+    }
+
+    #[test]
+    fn the_edit_filter_follows_the_thumbnail_badge_and_skips_unknown_edits() {
+        let mut library = Library::new();
+        let mut pending = meta(4, Flag::Picked);
+        pending.edits.tone.params.exposure_ev = 0.5;
+        library.add(single("disabled.jpg"), Some(pending.clone()));
+        pending.edits.tone.enabled = true;
+        library.add(single("exposed.jpg"), Some(pending));
+        let mut manual = meta(0, Flag::None);
+        manual.edits.lens.enabled = false;
+        library.add(single("lens-off.jpg"), Some(manual));
+        library.add(single("plain.jpg"), Some(meta(0, Flag::None)));
+        library.add(single("unknown.jpg"), None);
+        let mut query = Query {
+            edited: Some(true),
+            ..Query::default()
+        };
+        assert_eq!(library.names(&query), ["exposed.jpg", "lens-off.jpg"]);
+        query.edited = Some(false);
+        assert_eq!(library.names(&query), ["disabled.jpg", "plain.jpg"]);
+        query.rating = at_least(4);
+        assert_eq!(library.names(&query), ["disabled.jpg"]);
+    }
+
+    #[test]
+    fn edit_status_follows_changes_replacements_and_compacted_slots() {
+        let mut index = QueryIndex::default();
+        let (a, b) = (single("a.jpg"), single("b.jpg"));
+        let (one, two) = (a.id(), b.id());
+        let mut edited = meta(0, Flag::None);
+        edited.edits.black_white.enabled = true;
+        index.insert(a, meta(0, Flag::None));
+        let query = Query {
+            edited: Some(true),
+            ..Query::default()
+        };
+        let matches = |index: &mut QueryIndex| {
+            index
+                .matching(&query, None, |_| true, &BTreeSet::new(), &HashSet::new())
+                .0
+        };
+        assert!(matches(&mut index).is_empty());
+        index.insert(b.clone(), edited.clone());
+        assert_eq!(matches(&mut index), [two]);
+        index.meta_mut(one).unwrap().edits.lens.enabled = false;
+        assert_eq!(matches(&mut index), [one, two]);
+        index.insert(b.clone(), meta(0, Flag::None));
+        assert_eq!(matches(&mut index), [one]);
+        index.remove(&[one]);
+        assert!(matches(&mut index).is_empty());
+        index.insert(b, edited);
+        assert_eq!(matches(&mut index), [two]);
+    }
+
+    #[test]
+    fn a_protected_edit_does_not_hide_a_readable_rating_from_a_smart_album() {
+        let mut index = QueryIndex::default();
+        let (a, b) = (single("a.jpg"), single("b.jpg"));
+        let (one, two) = (a.id(), b.id());
+        index.insert(a, meta(3, Flag::None));
+        index.insert(b, meta(3, Flag::None));
+        let rated = Query {
+            rating: at_least(3),
+            ..Query::default()
+        };
+        let unedited = Query {
+            edited: Some(false),
+            ..Query::default()
+        };
+        let mut matches = |query: &Query, rules: &Query| {
+            index.matching_with_edits(
+                query,
+                Some(rules),
+                |_| true,
+                &BTreeSet::new(),
+                &HashSet::new(),
+                |id, edited| (id != one).then_some(edited),
+            )
+        };
+        assert_eq!(matches(&unedited, &rated), (vec![two], 2));
+        assert_eq!(matches(&rated, &unedited), (vec![two], 1));
+        assert_eq!(matches(&rated, &rated), (vec![one, two], 2));
     }
 
     #[test]
@@ -1169,6 +1268,7 @@ mod tests {
             rating: RatingFilter::AtLeast(Rating::new(3).unwrap()),
             flag: Some(Flag::Picked),
             file_type: Some(PhotoType::RawJpeg),
+            edited: Some(true),
             name_contains: "P90".into(),
             name_prefix: String::new(),
             keywords: [path("Animals > Dog"), path("Sunset")].into(),
@@ -1184,6 +1284,7 @@ mod tests {
         };
         let text = toml::to_string(&unflagged).unwrap();
         assert!(!text.contains("flag"), "{text}");
+        assert!(!text.contains("edited"), "{text}");
         assert!(!text.contains("keywords"), "{text}");
         assert_eq!(toml::from_str::<Query>(&text).unwrap(), unflagged);
     }

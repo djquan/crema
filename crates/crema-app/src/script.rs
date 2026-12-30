@@ -269,6 +269,8 @@ fn parse_step(word: &str) -> Result<Step, String> {
         | "smart-flag"
         | "smart-type"
         | "filter-type"
+        | "filter-edits"
+        | "smart-edits"
         | "smart-prefix"
         | "smart-keyword"
         | "folder-open" => Step::Organization(name.into(), arg.replace('_', " ")),
@@ -1592,6 +1594,19 @@ fn organization_step(app: &App, command: &str, arg: &str) -> Vec<Op> {
                 Message::AlbumEdit(AlbumEdit::Rating(rating))
             } else {
                 Message::FilterRating(rating)
+            }]
+        }
+        "smart-edits" | "filter-edits" => {
+            let choice = crate::app::EditChoice(match arg {
+                "any" => None,
+                "edited" => Some(true),
+                "unedited" => Some(false),
+                _ => return vec![Op::Fail(format!("Unknown edit status {arg}"))],
+            });
+            vec![if command == "smart-edits" {
+                Message::AlbumEdit(AlbumEdit::Edits(choice))
+            } else {
+                Message::FilterEdits(choice)
             }]
         }
         "smart-type" | "filter-type" => {

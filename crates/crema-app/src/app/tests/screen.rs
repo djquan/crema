@@ -1133,15 +1133,16 @@ fn a_look_is_saved_and_applied_with_the_mouse() {
 fn filters_stay_within_the_window_and_clear_at_the_smallest_grid_size() {
     let mut screen = Screen::new(big_library(20));
     screen.app.sidebar = true;
-    for width in [640.0, 920.0, 921.0, 1010.0, 1011.0, 1280.0] {
+    for width in [640.0, 920.0, 921.0, 1010.0, 1011.0, 1110.0, 1111.0, 1280.0] {
         screen.send(Message::WindowResized(Size::new(width, 400.0)));
         screen.send(Message::FileType(TypeChoice(Some(
             crema_core::PhotoType::Jpeg,
         ))));
         screen.send(Message::FilterFlag(RuleFlag::Unflagged));
+        screen.send(Message::FilterEdits(EditChoice(Some(false))));
         screen.send(Message::Search("0001".into()));
         screen.draw();
-        let clear = if width < 1011.0 {
+        let clear = if width < 1111.0 {
             "Clear"
         } else {
             "Clear Filter"
@@ -1154,6 +1155,7 @@ fn filters_stay_within_the_window_and_clear_at_the_smallest_grid_size() {
         );
         screen.click(clear);
         assert_eq!(screen.app.config.last_query.file_type, None);
+        assert_eq!(screen.app.config.last_query.edited, None);
         assert_eq!(screen.app.config.last_query.flag, None);
         assert_eq!(screen.app.library.shown().len(), 20);
     }
@@ -1216,4 +1218,21 @@ fn a_short_window_fits_a_full_burst_row_with_its_header_and_caption() {
         "{action:?}"
     );
     assert!(action.height <= crate::shelf::HEADER_H - 8.0, "{action:?}");
+}
+
+#[test]
+fn the_grid_explains_an_edit_filter_that_conflicts_with_the_smart_album() {
+    let mut h = Harness::generated(&["one.jpg"]);
+    h.send(Message::FilterEdits(EditChoice(Some(false))));
+    h.send(Message::NewAlbum {
+        smart: true,
+        from_selection: false,
+    });
+    h.send(Message::AlbumEdit(AlbumEdit::Name("To edit".into())));
+    h.send(Message::Action(Action::Confirm));
+    h.send(Message::FilterEdits(EditChoice(Some(true))));
+    let mut screen = Screen::new(h.app);
+    screen.find("This album only includes unedited photos.");
+    screen.click("Clear Filter");
+    assert_eq!(screen.app.library.shown().len(), 1);
 }

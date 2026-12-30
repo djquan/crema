@@ -433,8 +433,10 @@ impl App {
         let mut effects = Vec::new();
         self.note_rereads(&rereads);
         for reread in rereads {
+            let locked = self.saves.edits_locked(reread.id).is_some();
             self.saves
                 .set_edits_lock(reread.id, reread.edits_lock.as_ref());
+            changed |= locked != reread.edits_lock.is_some() && self.filters_edits();
             changed |= self.unknown_metadata.remove(&reread.id);
             if let Some(meta) = self.library.meta_mut(reread.id) {
                 changed |= meta.rating != reread.rating
@@ -446,7 +448,11 @@ impl App {
                 if let Some(edits) = reread.edits
                     && meta.edits != edits
                 {
+                    let before = meta.edits.any_enabled();
                     meta.edits = edits.clone();
+                    if before != edits.any_enabled() {
+                        self.edit_membership_changed(reread.id, before);
+                    }
                     redo.push(reread.id);
                     effects.extend(self.adopt_edits(reread.id, &edits));
                 }

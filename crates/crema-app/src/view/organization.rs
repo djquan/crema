@@ -8,7 +8,9 @@ use iced::widget::{
 };
 use iced::{Alignment, Element, Fill};
 
-use crate::app::{AlbumEdit, AlbumSheet, App, Message, RuleFlag, RuleRating, TypeChoice};
+use crate::app::{
+    AlbumEdit, AlbumSheet, App, EditChoice, Message, RuleFlag, RuleRating, TypeChoice,
+};
 use crate::keymap::Action;
 use crate::style;
 
@@ -124,6 +126,15 @@ impl App {
                         text("Flag").size(13).width(90),
                         pick_list(RuleFlag::ALL, Some(RuleFlag::from_flag(rules.flag)), |f| {
                             Message::AlbumEdit(AlbumEdit::Flag(f))
+                        })
+                        .text_size(13)
+                        .padding(6),
+                    ]
+                    .align_y(Alignment::Center),
+                    row![
+                        text("Edits").size(13).width(90),
+                        pick_list(EditChoice::ALL, Some(EditChoice(rules.edited)), |choice| {
+                            Message::AlbumEdit(AlbumEdit::Edits(choice))
                         })
                         .text_size(13)
                         .padding(6),

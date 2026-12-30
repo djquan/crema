@@ -14,6 +14,7 @@ Crema opens folders directly on Linux and macOS. It keeps edits in XMP sidecars 
 - Hold `Shift` when rating or flagging in the grid or viewer to advance one photo. Holding down a marking key never marks subsequent photos.
 - Keep photos with unreadable sidecars out of rating, flag, and keyword results until their metadata can be verified.
 - Filter the grid and smart albums by file type, including RAW + JPEG pairs.
+- Find edited or unedited photos in the grid and smart albums. Keep the current photo open as you edit it, even when it leaves the results.
 - Search long keyword lists and apply several keyword filters together.
 - Undo and redo a batch of ratings, flags, keywords, or pasted edits in the grid, even after a filter hides the photos. Use the same shortcuts for ratings and flags in Bursts.
 - Review bursts and compare two photos. Crema suggests a sharp frame and waits for you to accept it.

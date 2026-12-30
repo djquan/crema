@@ -357,6 +357,16 @@ fn a_name_is_on_disk_and_shows_their_photos() {
 }
 
 #[test]
+fn a_subject_with_no_remaining_matches_offers_to_clear_the_filter() {
+    let mut r = family();
+    r.turn_on();
+    r.ask(Ask::Show(Some(Who::Species(Species::Cat))));
+    assert_eq!(r.h.app.empty_grid(), Some(EmptyGrid::Filtered));
+    r.h.send(Message::ClearFilter);
+    assert_eq!(r.h.app.library.shown().len(), 5);
+}
+
+#[test]
 fn an_animal_shows_its_photos_and_clearing_the_filter_shows_all() {
     let mut r = family();
     r.turn_on();

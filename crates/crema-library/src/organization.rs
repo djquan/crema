@@ -27,6 +27,8 @@ pub struct SmartRules {
     pub rating: RatingFilter,
     pub flag: Option<Flag>,
     pub file_type: Option<PhotoType>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edited: Option<bool>,
     pub name_prefix: String,
     pub keywords: BTreeSet<KeywordPath>,
 }
@@ -37,6 +39,7 @@ impl SmartRules {
             rating: self.rating,
             flag: self.flag,
             file_type: self.file_type,
+            edited: self.edited,
             name_prefix: self.name_prefix.clone(),
             keywords: self.keywords.clone(),
             ..Query::default()

@@ -24,7 +24,7 @@ On Linux, Crema asks the desktop portal to open the picker. If the portal is una
 | A drive disconnected | Leave the folder configured. Reconnect the drive and check the status bar. Crema retries waiting saves when the folder returns. Refresh to find new files. |
 | A different photo took the same filename | Check the [recovery message](sidecars.md#recover-changes-after-a-crash) before applying pending changes. The replacement has its own edit history. |
 
-If Crema cannot read a sidecar, the photo stays in filename and file type searches. It cannot match a rating, flag, or keyword filter until Crema can read the sidecar again. Choose **Clear Filter** to see it in its folder and check the warning.
+If Crema cannot read a sidecar, the photo stays in filename and file type searches. It cannot match a rating, flag, edit status, or keyword filter until Crema can read the sidecar again. Choose **Clear Filter** to see it in its folder and check the warning.
 
 Avoid writing to the same sidecar from two applications at once. If Crema is still saving a rating, a refreshed flag can appear alongside it. A keyword list you are editing stays in place until the writer returns the merged list.
 
@@ -51,12 +51,12 @@ Use **…** beside an album to rename it or delete its definition. Deleting an a
 ## Create a smart album
 
 1. Click **+ Smart**.
-2. Enter a name and set rules for file type, rating, flag, filename prefix, or keywords.
+2. Enter a name and set rules for file type, rating, flag, edit status, filename prefix, or keywords.
 3. Save the album.
 
 A photo must match every rule. The grid and smart albums both offer a minimum rating or an exact one. **Only 4 stars** excludes five-star photos, while **4 stars or more** includes them. For example, combine a rating of at least four stars with a picked flag to collect your rated picks. Filename prefixes ignore case. A keyword rule includes that keyword and its descendants, and every keyword rule must match.
 
-Smart albums search the currently configured folders and respect each folder's **Show Subfolders** setting. They cannot accept dragged photos. Changes to ratings, flags, or keywords in Crema update membership. When you return to Crema, refreshed metadata can also change membership. Click **Refresh** to include new files.
+Smart albums search the currently configured folders and respect each folder's **Show Subfolders** setting. They cannot accept dragged photos. Changes to edits, ratings, flags, or keywords in Crema update membership. When you return to Crema, refreshed metadata can also change membership. Click **Refresh** to include new files.
 
 Use **…** beside the smart album to edit its rules. Saving rules for the active album updates its visible photos. Grid filters further narrow the displayed photos without changing saved rules.
 
@@ -64,7 +64,13 @@ Use **…** beside the smart album to edit its rules. Saving rules for the activ
 
 Choose **All Types** in the grid to open the file type menu. **RAW only** and **JPEG only** show standalone files. Choose **RAW + JPEG** to see pairs. A search for either filename finds the pair. You can also select **HEIC**, **PNG**, or **TIFF**.
 
-A new smart album starts with your current file type, rating, flag, and keyword filters. **Clear Filter** resets the grid without changing the album.
+A new smart album starts with your current file type, rating, flag, edit status, and keyword filters. **Clear Filter** resets the grid without changing the album.
+
+## Find photos that still need editing
+
+Choose **Edits** and then **Unedited** to see photos with the default set of adjustments. Combine this with **Flagged** and click **+ Smart** to keep a list of picks that still need work. When you edit a photo, it stays open until you move to another photo or return to the grid.
+
+**Edited** matches the pencil badge on a thumbnail. Switching off lens correction counts as an edit. A rating, flag, keyword, or slider value in a disabled section does not. If Crema cannot read the edits or a newer version wrote them, neither list includes the photo. Choose **Any** to remove just this filter.
 
 ## Find and edit keywords
 

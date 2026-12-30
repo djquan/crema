@@ -46,7 +46,7 @@ pub use messages::{CropEdit, Effect, Message};
 pub use comparing::{CAPTION_H, COMPARE_BAR_H, PANE_GAP};
 pub(crate) use culling::not_measured;
 pub use culling::{Culling, Pass, Tone, caption, verdict_words};
-pub use filtering::{RuleFlag, RuleRating, SortChoice, TypeChoice};
+pub use filtering::{EditChoice, RuleFlag, RuleRating, SortChoice, TypeChoice};
 pub use masking::MaskEdit;
 pub(crate) use organization::AlbumUndo;
 pub use organization::{AlbumEdit, AlbumSheet};
@@ -178,6 +178,7 @@ pub struct App {
     pub(crate) picking_folder: bool,
     pub(crate) settings_error: Option<String>,
     pub(crate) unknown_metadata: BTreeSet<AssetId>,
+    edit_filter: filtering::EditRefresh,
     pub(crate) library: Library,
     pub(crate) scan: Scan,
     pub(crate) identities: Identities,
@@ -271,6 +272,7 @@ impl App {
             picking_folder: false,
             settings_error: None,
             unknown_metadata: BTreeSet::new(),
+            edit_filter: filtering::EditRefresh::default(),
             library: Library::default(),
             scan: Scan::default(),
             identities: Identities::default(),
@@ -350,6 +352,7 @@ impl App {
 
     pub fn update(&mut self, message: Message) -> Vec<Effect> {
         let mut effects = self.handle(message);
+        effects.extend(self.refresh_edit_filter());
         effects.extend(self.sync_lens());
         effects.extend(self.sync_cleaning());
         effects.extend(self.continue_trash());
@@ -766,6 +769,10 @@ impl App {
                 };
                 self.query_changed()
             }
+            Message::FilterEdits(EditChoice(choice)) => {
+                self.config.last_query.edited = choice;
+                self.query_changed()
+            }
             Message::FileType(TypeChoice(choice)) => {
                 self.config.last_query.file_type = choice;
                 self.query_changed()
@@ -985,6 +992,8 @@ impl App {
             Some(EmptyGrid::FirstRun)
         } else if !self.scan_done() || !self.library.shown().is_empty() {
             None
+        } else if self.recognition.who.is_some() && !self.library.assets().is_empty() {
+            Some(EmptyGrid::Filtered)
         } else if self.library.total() == 0 {
             if !self.scan_warnings.is_empty() {
                 Some(EmptyGrid::Unavailable)
@@ -1055,7 +1064,7 @@ impl App {
     }
 
     pub(crate) fn split_filters(&self) -> bool {
-        self.main_width() < 810.0
+        self.main_width() < 910.0
     }
 
     pub(crate) fn filter_bar_height(&self) -> f32 {
@@ -1110,12 +1119,24 @@ impl App {
                 && self.recognition.shows(asset.primary().path())
         };
         let held = self.held_for_bursts();
+        let open = self.viewer().map(|v| v.asset);
+        let editing = self.edit_filter.held.filter(|(id, _)| Some(*id) == open);
+        self.edit_filter.pending = false;
         self.library.requery(
             &self.config.last_query,
             rules.as_ref(),
             belongs,
             &self.unknown_metadata,
             &held,
+            |id, edited| {
+                if self.saves.edits_locked(id).is_some() {
+                    return None;
+                }
+                Some(match editing {
+                    Some((current, before)) if current == id => before,
+                    _ => edited,
+                })
+            },
         );
         let shown = self.library.shown();
         let fallback = old
@@ -1418,6 +1439,7 @@ fn acts_behind_a_dialog(message: &Message) -> bool {
             | Message::ToggleDirection
             | Message::FilterRating(_)
             | Message::FilterFlag(_)
+            | Message::FilterEdits(_)
             | Message::FileType(_)
             | Message::ClearFilter
             | Message::Search(_)

@@ -159,9 +159,12 @@ impl Library {
         belongs: impl Fn(&Asset) -> bool,
         unknown: &BTreeSet<AssetId>,
         held: &HashSet<AssetId>,
+        edit_state: impl Fn(AssetId, bool) -> Option<bool>,
     ) {
         self.recount_touched();
-        let (shown, total) = self.index.matching(query, rules, belongs, unknown, held);
+        let (shown, total) = self
+            .index
+            .matching_with_edits(query, rules, belongs, unknown, held, edit_state);
         self.source_total = total;
         self.shown = shown;
         self.before_removal = None;
@@ -368,6 +371,7 @@ mod tests {
                 |_| true,
                 &BTreeSet::new(),
                 &HashSet::new(),
+                |_, edited| Some(edited),
             );
             assert_eq!(library.shown(), &[a]);
             assert_eq!(library.source_total, 2);
@@ -386,6 +390,7 @@ mod tests {
             |_| true,
             &BTreeSet::new(),
             &HashSet::new(),
+            |_, edited| Some(edited),
         );
         assert_eq!(library.shown().len(), 1);
         assert_eq!(library.keywords().next().unwrap().to_string(), "Dog");
@@ -401,6 +406,7 @@ mod tests {
                 |_| true,
                 &BTreeSet::new(),
                 &HashSet::new(),
+                |_, edited| Some(edited),
             );
             library.keywords().map(ToString::to_string).collect()
         };
@@ -436,6 +442,7 @@ mod tests {
                 |_| true,
                 &BTreeSet::new(),
                 &HashSet::new(),
+                |_, edited| Some(edited),
             )
         };
         query(&mut library);

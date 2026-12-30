@@ -790,6 +790,7 @@ impl App {
             self.tell(Severity::Error, words);
         }
         let known = self.saves.contains(written.id);
+        let locked = self.saves.edits_locked(written.id).is_some();
         let Landed {
             saved,
             resend,
@@ -815,6 +816,10 @@ impl App {
                 // A partial save can reveal protected edits, but its other fields may be stale.
                 self.saves.set_edits_lock(written.id, Some(&lock));
             }
+        }
+        if shown && !locked && self.saves.edits_locked(written.id).is_some() && self.filters_edits()
+        {
+            self.edit_filter.pending = true;
         }
         effects.extend(self.check_roots(RootCheck::Timer));
         if self.quit.is_none() {
