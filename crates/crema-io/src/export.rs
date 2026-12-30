@@ -13,11 +13,11 @@ use exif::{Context, Field, In, Rational, SRational, Tag, Value};
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 
-use crate::ExportTemp;
 use crate::embedded::{JPEG_XMP_SIGNATURE, PNG_XMP_KEYWORD};
 use crate::exif::{Coordinate, Fraction, Gps};
 use crate::icc::SRGB;
 use crate::xmp::{Descriptive, escape_text, keyword_bags};
+use crate::{ExportDirectory, ExportTemp};
 
 /// TIFF tag 700, which holds an XMP packet as bytes.
 const TIFF_XMP: Tag = Tag(Context::Tiff, 700);
@@ -391,15 +391,69 @@ pub fn export(
     tags: &Tags,
     dest: &Path,
 ) -> Result<(), ExportError> {
-    ensure_destination_free(dest)?;
-    let error = |source| ExportError::Io {
-        path: dest.to_path_buf(),
-        source,
-    };
-    let dir = dest.parent().unwrap_or(Path::new("."));
-    let mut temp = ExportTemp::new(dir).map_err(error)?;
-    encode_to(&mut temp, img, format, tags)?;
-    temp.publish(dest).map_err(error)
+    ExportTarget::new(dest)?.write(img, format, tags, || Ok(()))
+}
+
+/// A single output whose parent folder must stay the same through publication.
+pub struct ExportTarget<'a> {
+    dest: &'a Path,
+    parent: &'a Path,
+    name: &'a std::ffi::OsStr,
+    folder: ExportDirectory,
+}
+
+impl<'a> ExportTarget<'a> {
+    pub fn new(dest: &'a Path) -> Result<Self, ExportError> {
+        ensure_destination_free(dest)?;
+        let name = dest
+            .file_name()
+            .filter(|name| {
+                dest.as_os_str()
+                    .as_encoded_bytes()
+                    .ends_with(name.as_encoded_bytes())
+            })
+            .ok_or_else(|| ExportError::Io {
+                path: dest.to_owned(),
+                source: io::Error::new(io::ErrorKind::InvalidInput, "the output must name a file"),
+            })?;
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let folder = ExportDirectory::open(parent).map_err(|source| ExportError::Io {
+            path: dest.to_owned(),
+            source,
+        })?;
+        Ok(Self {
+            dest,
+            parent,
+            name,
+            folder,
+        })
+    }
+
+    /// Check the inputs after the encoded bytes have been synced and verified.
+    pub fn write(
+        self,
+        img: &Rgb16Image,
+        format: ExportFormat,
+        tags: &Tags,
+        check_inputs: impl FnOnce() -> io::Result<()>,
+    ) -> Result<(), ExportError> {
+        let error = |source| ExportError::Io {
+            path: self.dest.to_owned(),
+            source,
+        };
+        let dir = self.folder.work_path(self.parent).map_err(error)?;
+        let mut temp = ExportTemp::new(dir).map_err(error)?;
+        encode_to(&mut temp, img, format, tags)?;
+        temp.publish_checked([dir.join(self.name)], || {
+            check_inputs()?;
+            self.folder.work_path(self.parent).map(drop)
+        })
+        .map_err(error)?;
+        Ok(())
+    }
 }
 
 fn field(tag: Tag, value: Value) -> Field {

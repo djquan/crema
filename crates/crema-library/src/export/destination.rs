@@ -1,51 +1,14 @@
 //! Keep the first destination for the whole batch, including photos still being rendered.
 
-use std::fs::{self, File};
+use std::fs;
 use std::io;
-use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::OnceLock;
 
-use crema_io::{ExportTemp, open_directory};
+use crema_io::{ExportDirectory as Directory, ExportTemp};
 
 fn changed() -> io::Error {
     io::Error::other("the destination folder changed during export")
-}
-
-struct Directory {
-    held: File,
-    work: PathBuf,
-}
-
-impl Directory {
-    fn open(path: &Path) -> io::Result<Self> {
-        let held = open_directory(path)?;
-        let real = fs::canonicalize(path)?;
-        // A descriptor path lets Drop remove a staged file even after a rename.
-        #[cfg(target_os = "linux")]
-        let work = {
-            use std::os::fd::AsRawFd;
-            let fd = PathBuf::from(format!("/proc/self/fd/{}", held.as_raw_fd()));
-            if fd.is_dir() { fd } else { real }
-        };
-        #[cfg(not(target_os = "linux"))]
-        let work = real;
-        let directory = Self { held, work };
-        directory.check(path)?;
-        directory.check(&directory.work)?;
-        Ok(directory)
-    }
-
-    fn check(&self, path: &Path) -> io::Result<()> {
-        let held = self.held.metadata()?;
-        if fs::metadata(path)
-            .is_ok_and(|named| (named.dev(), named.ino()) == (held.dev(), held.ino()))
-        {
-            Ok(())
-        } else {
-            Err(changed())
-        }
-    }
 }
 
 pub(super) struct Destination<'a> {
@@ -67,7 +30,7 @@ impl<'a> Destination<'a> {
             match Directory::open(dir) {
                 Ok(anchor) => {
                     if dir == path {
-                        ExportTemp::cleanup(&anchor.work);
+                        ExportTemp::cleanup(anchor.work_path(path)?);
                     }
                     return Ok(Self {
                         path,
@@ -129,9 +92,7 @@ impl<'a> Destination<'a> {
                 .as_ref()
                 .map_err(|reason| io::Error::other(reason.clone()))?
         };
-        directory.check(self.path)?;
-        directory.check(&directory.work)?;
-        Ok(&directory.work)
+        directory.work_path(self.path)
     }
 
     pub(super) fn stage(&self) -> io::Result<ExportTemp> {

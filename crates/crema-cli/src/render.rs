@@ -1,10 +1,12 @@
+mod source;
+
 use std::ffi::OsString;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crema_core::{Asset, EditParams};
-use crema_io::{Copyright, Dpi, ExportFormat, JpegQuality, Tags, export, xmp};
+use crema_io::{Copyright, Dpi, ExportFormat, ExportTarget, JpegQuality, Tags, xmp};
 use crema_library::{Border, BorderWidth, MetadataPolicy, Srgb8, contained, develop_for_export};
 
 /// How `crema render` writes its file, matching the export sheet's fields.
@@ -105,12 +107,16 @@ pub fn parse(rest: &[OsString]) -> Result<(PathBuf, Options), String> {
 /// Render the named file, even for the JPEG half of a pair. Both halves share edits and XMP.
 pub fn run(file: &Path, out: &Path, options: &Options) -> Result<(), String> {
     let format = format_for(out, options.quality)?;
-    crema_io::ensure_destination_free(out).map_err(|e| e.to_string())?;
+    let target = ExportTarget::new(out).map_err(|e| e.to_string())?;
     let started = Instant::now();
-    let asset = crate::tag::asset(file)?;
     let policy = options.metadata.unwrap_or(MetadataPolicy::Strip);
-    let (sidecar, descriptive) = read_source(&asset, policy, options.ignore_edits)
-        .map_err(|e| format!("{}: {e}", file.display()))?;
+    let source = source::Source::open(
+        file,
+        !options.ignore_edits || policy != MetadataPolicy::Strip,
+    )
+    .map_err(|e| format!("{}: {e}", file.display()))?;
+    let (sidecar, descriptive) =
+        read_source(source.asset(), policy).map_err(|e| format!("{}: {e}", file.display()))?;
     let edits = if options.ignore_edits {
         EditParams::default()
     } else {
@@ -147,7 +153,13 @@ pub fn run(file: &Path, out: &Path, options: &Options) -> Result<(), String> {
         kept: kept.as_ref(),
     };
     contained(file, || {
-        export(image, format, &tags, out).map_err(|e| e.to_string())
+        target
+            .write(image, format, &tags, || {
+                source
+                    .check()
+                    .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", file.display())))
+            })
+            .map_err(|e| e.to_string())
     })?;
     let export_time = t.elapsed();
 
@@ -176,12 +188,13 @@ pub fn run(file: &Path, out: &Path, options: &Options) -> Result<(), String> {
 }
 
 fn read_source(
-    asset: &Asset,
+    asset: Option<&Asset>,
     policy: MetadataPolicy,
-    ignore_edits: bool,
 ) -> Result<(xmp::Sidecar, xmp::Descriptive), String> {
+    let Some(asset) = asset else {
+        return Ok(Default::default());
+    };
     match policy {
-        MetadataPolicy::Strip if ignore_edits => Ok(Default::default()),
         MetadataPolicy::Strip => xmp::read(asset)
             .map(|sidecar| (sidecar, Default::default()))
             .map_err(|e| {

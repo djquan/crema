@@ -1045,3 +1045,62 @@ fn a_destination_taken_after_preflight_is_never_overwritten() {
     assert_eq!(std::fs::read(&dest).unwrap(), b"new file");
     assert_eq!(dir.entries(), ["out.tif"]);
 }
+
+#[test]
+fn moving_the_destination_before_a_single_export_leaves_both_folders_empty() {
+    use std::fs;
+    let dir = TempDir::new("single-folder-moved");
+    let chosen = dir.path().join("prints");
+    let moved = dir.path().join("moved");
+    fs::create_dir(&chosen).unwrap();
+    let path = chosen.join("print.tif");
+    let target = crema_io::ExportTarget::new(&path).unwrap();
+    fs::rename(&chosen, &moved).unwrap();
+    fs::create_dir(&chosen).unwrap();
+    let error = target
+        .write(&gradient(), ExportFormat::Tiff16, &Tags::default(), || {
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("destination folder changed"));
+    for folder in [chosen, moved] {
+        assert_eq!(fs::read_dir(folder).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn changing_a_folder_link_after_encoding_does_not_redirect_the_export() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    let dir = TempDir::new("single-folder-link");
+    let selected = dir.path().join("prints");
+    let first = dir.path().join("first");
+    let second = dir.path().join("second");
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&second).unwrap();
+    symlink(&first, &selected).unwrap();
+    let path = selected.join("print.png");
+    let target = crema_io::ExportTarget::new(&path).unwrap();
+    let error = target
+        .write(&gradient(), ExportFormat::Png, &Tags::default(), || {
+            assert_eq!(fs::read_dir(&first)?.count(), 1);
+            assert!(!path.exists());
+            fs::remove_file(&selected)?;
+            symlink(&second, &selected)
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("destination folder changed"));
+    for folder in [first, second] {
+        assert_eq!(fs::read_dir(folder).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn a_trailing_slash_never_turns_a_folder_path_into_a_file() {
+    let dir = TempDir::new("export-slash");
+    for name in ["copy.jpg/", "copy.jpg/."] {
+        let path = dir.path().join(name);
+        assert!(crema_io::ExportTarget::new(&path).is_err());
+    }
+    assert!(dir.entries().is_empty());
+}

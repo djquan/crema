@@ -9,6 +9,7 @@ The original review on November 11, 2026 found paths that could overwrite origin
 | Failure | Resulting behavior | Owning code |
 | --- | --- | --- |
 | CLI render could replace the input or another original | Occupied output paths are refused. Publication never renames over a reservation | [Export I/O](../crates/crema-io/src/export.rs) |
+| A command-line render could use superseded inputs or land in a replacement folder | Before publishing, the CLI rechecks file stamps, photo grouping if the directory changed, and the selected output directory | [Render inputs](../crates/crema-cli/src/render/source.rs), [export target](../crates/crema-io/src/export.rs) |
 | A temporary export could change between encoding and publication | Crema checks the file length and digest before trying output names. It refuses changed data | [Staged exports](../crates/crema-io/src/export_temp.rs) |
 | Predictable temporary symlinks could redirect writes into a photo | Sidecar and export temporaries use exclusive creation and retry collisions | [XMP writer](../crates/crema-io/src/xmp/mod.rs), [batch export](../crates/crema-library/src/export.rs) |
 | A cache symlink could redirect thumbnail replacement into an original RAW | Generic atomic replacement replaces the supplied directory entry. Intentional sidecar links are resolved only by the sidecar writer | [Atomic writer](../crates/crema-io/src/xmp/mod.rs), [real-file regression](../crates/crema-library/tests/thumbs.rs) |

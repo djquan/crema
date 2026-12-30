@@ -217,13 +217,9 @@ impl fmt::Display for Report {
 }
 
 #[cfg(test)]
-#[path = "../../../tests/temp_dir.rs"]
-mod temp_dir;
-
-#[cfg(test)]
 mod tests {
     use super::*;
-    use temp_dir::TempDir;
+    use crate::temp_dir::TempDir;
 
     fn jpeg_with_xmp() -> Vec<u8> {
         let payload = b"http://ns.adobe.com/xap/1.0/\0<x:xmpmeta/>";

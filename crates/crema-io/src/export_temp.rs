@@ -12,6 +12,51 @@ use crate::{FileStamp, open_regular};
 const PREFIX: &str = ".crema-export.";
 const STALE: Duration = Duration::from_secs(10 * 60);
 
+/// A handle to the destination chosen before rendering the first photo.
+pub struct ExportDirectory {
+    held: File,
+    work: PathBuf,
+}
+
+impl ExportDirectory {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let held = crate::open_directory(path)?;
+        let real = fs::canonicalize(path)?;
+        // A descriptor path lets Drop remove a staged file even after a rename.
+        #[cfg(target_os = "linux")]
+        let work = {
+            use std::os::fd::AsRawFd;
+            let fd = PathBuf::from(format!("/proc/self/fd/{}", held.as_raw_fd()));
+            if fd.is_dir() { fd } else { real }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let work = real;
+        let directory = Self { held, work };
+        directory.work_path(path)?;
+        Ok(directory)
+    }
+
+    /// Stage and publish through the held folder while the requested path still names it.
+    pub fn work_path(&self, path: &Path) -> io::Result<&Path> {
+        self.check(path)?;
+        self.check(&self.work)?;
+        Ok(&self.work)
+    }
+
+    pub fn check(&self, path: &Path) -> io::Result<()> {
+        let held = self.held.metadata()?;
+        if fs::metadata(path)
+            .is_ok_and(|named| (named.dev(), named.ino()) == (held.dev(), held.ino()))
+        {
+            Ok(())
+        } else {
+            Err(io::Error::other(
+                "the destination folder changed during export",
+            ))
+        }
+    }
+}
+
 /// A staged export stays locked while waiting for its final name, even across sleep.
 pub struct ExportTemp {
     path: PathBuf,
@@ -67,6 +112,14 @@ impl ExportTemp {
 
     /// Check the encoded bytes once. A long collision search only needs to recheck the stamp.
     pub fn publish_first(&self, names: impl IntoIterator<Item = PathBuf>) -> io::Result<PathBuf> {
+        self.publish_checked(names, || Ok(()))
+    }
+
+    pub(crate) fn publish_checked(
+        &self,
+        names: impl IntoIterator<Item = PathBuf>,
+        check: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<PathBuf> {
         self.file.sync_all()?;
         let stamp = FileStamp::from_metadata(self.file.metadata()?)?;
         let changed = || io::Error::other("the temporary export changed after encoding");
@@ -77,6 +130,7 @@ impl ExportTemp {
         if digest(&self.file, stamp.size)? != encoded {
             return Err(changed());
         }
+        check()?;
         for dest in names {
             match publish_synced(&self.path, &self.file, stamp, Some(encoded), &dest) {
                 Ok(()) => return Ok(dest),

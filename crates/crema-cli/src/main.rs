@@ -4,6 +4,10 @@ mod scan;
 mod tag;
 mod thumbs;
 
+#[cfg(test)]
+#[path = "../../../tests/temp_dir.rs"]
+mod temp_dir;
+
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;

@@ -108,7 +108,7 @@ Linux respects `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, and `XDG_CACHE_HOME`. Only on
 
 ## Command line
 
-The release build also produces `target/release/crema`. The CLI shares the app's decoder and image pipeline. Use a new output path for each render. The CLI refuses to overwrite an existing file.
+The release build also produces `target/release/crema`. The CLI shares the app's decoder and image pipeline. Use a new output path for each render. The CLI refuses to overwrite an existing file. It checks the photo, any sidecars in use, and the destination folder again before publishing. If one changed, review the change and run the command again.
 
 ```bash
 ./target/release/crema scan "$HOME/Pictures"

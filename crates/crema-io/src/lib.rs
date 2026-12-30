@@ -33,10 +33,10 @@ pub use exif::{
     read_exif, read_shot_info,
 };
 pub use export::{
-    Copyright, CopyrightError, Dpi, ExportError, ExportFormat, JpegQuality, KeptMetadata,
-    Rgb16Image, Tags, encode, encode_to, ensure_destination_free, export,
+    Copyright, CopyrightError, Dpi, ExportError, ExportFormat, ExportTarget, JpegQuality,
+    KeptMetadata, Rgb16Image, Tags, encode, encode_to, ensure_destination_free, export,
 };
-pub use export_temp::{ExportTemp, publish_new};
+pub use export_temp::{ExportDirectory, ExportTemp, publish_new};
 pub use image::RgbImage;
 pub use stamp::FileStamp;
 pub use untrusted::{open_directory, open_private, open_regular, read_regular};
