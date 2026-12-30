@@ -31,6 +31,7 @@ Crema opens folders directly on Linux and macOS. It keeps edits in XMP sidecars 
 - Review and retry only failed photos, keeping their original file numbers.
 - Page through export failures and open the finished files in Finder or Files.
 - Choose the destination in a native folder window and check the first output path before starting.
+- Choose JPEG quality from 1 to 100 with `crema render --quality`. The default stays at 90.
 - Omit GPS tags from JPEG, PNG, and TIFF copies while retaining ratings, keywords, and camera details. Crema remembers this choice for the next export.
 
 ### Edit

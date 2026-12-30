@@ -241,7 +241,7 @@ impl Default for ExportDefaults {
     fn default() -> ExportDefaults {
         ExportDefaults {
             format: ExportKind::Jpeg,
-            jpeg_quality: JpegQuality::new(90).expect("90 is a valid quality"),
+            jpeg_quality: JpegQuality::default(),
             long_edge: None,
             bordered: false,
             border: Border::default(),

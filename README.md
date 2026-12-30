@@ -112,12 +112,12 @@ The release build also produces `target/release/crema`. The CLI shares the app's
 
 ```bash
 ./target/release/crema scan "$HOME/Pictures"
-./target/release/crema render "$HOME/Pictures/IMG_0001.DNG" --out preview.jpg --long-edge 1600
+./target/release/crema render "$HOME/Pictures/IMG_0001.DNG" --out preview.jpg --long-edge 1600 --quality 85
 ```
 
 ```text
 crema scan <dir>
-crema render <file> --out <x.jpg|x.png|x.tif> [--long-edge N] [--dpi N]
+crema render <file> --out <x.jpg|x.png|x.tif> [--long-edge N] [--quality N] [--dpi N]
              [--copyright TEXT] [--border PERCENT [--border-color #rrggbb]]
              [--ignore-edits]
 crema rate <file> <0-5>
@@ -126,6 +126,8 @@ crema thumbs <dir> [--cache <dir>]
 crema lookcheck <dir> [--limit N] [--cache <dir>] [--look none|ev,contrast,skew,white]
 crema --version
 ```
+
+For JPEG output, `--quality` accepts a whole number from 1 to 100. The default is 90. Lower values typically produce smaller files. PNG and TIFF do not accept this option.
 
 `rate` and `flag` write sidecars. `render` stops if it cannot apply the saved edits. Use `--ignore-edits` to render without them. Quote hex colors such as `'#ffffff'` in the shell. `lookcheck` compares the default RAW rendering with the camera's embedded preview.
 

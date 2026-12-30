@@ -50,7 +50,7 @@ XAUTHORITY="${XAUTHORITY:-${HOME:-}/.Xauthority}" HOME="$work" \
         export:start wait-export key:Escape
         export:open export:format=tiff export:size=1200 export:border=10
         export:border-color=white export:dpi=240 export:start wait-export key:Escape
-        export:open export:format=jpeg export:size=2048 export:border=0.5
+        export:open export:format=jpeg export:quality=78 export:size=2048 export:border=0.5
         export:border-color=black export:dpi=72 export:start wait-export key:Escape
         export:open export:metadata=keep export:border=none export:size=1024
         export:name={name}-kept export:start wait-export
@@ -85,9 +85,10 @@ echo "$tags" | grep -qE '^DateTimeOriginal' || fail "the kept export lost its ca
 # resolution tags and what they read
 framed() {
     local ext=$1 edge=$2 border=$3 color=$4 dpi=$5 long=$6 native=$7 expected=$8
+    shift 8
     local app="$out/DSC00294-framed.$ext"
     "$cli" render "$photos/DSC00294.ARW" --out "$work/cli-framed.$ext" --long-edge "$edge" \
-        --border "$border" --border-color "$color" --dpi "$dpi" --copyright "$copyright" >/dev/null
+        --border "$border" --border-color "$color" --dpi "$dpi" --copyright "$copyright" "$@" >/dev/null
     cmp "$app" "$work/cli-framed.$ext" ||
         fail "the app's framed $ext differs from crema render's"
     local w h
@@ -107,7 +108,7 @@ framed() {
 }
 framed png 1600 2.5 '#336699' 150 1680 '-PixelsPerUnitX -PixelsPerUnitY -PixelUnits' '5906 5906 1 '
 framed tif 1200 10 '#ffffff' 240 1440 '-IFD0:XResolution -IFD0:ResolutionUnit' '240 2 '
-framed jpg 2048 0.5 '#000000' 72 2068 '-JFIF:XResolution -JFIF:YResolution -JFIF:ResolutionUnit' '72 72 1 '
+framed jpg 2048 0.5 '#000000' 72 2068 '-JFIF:XResolution -JFIF:YResolution -JFIF:ResolutionUnit' '72 72 1 ' --quality 78
 
 kept=$(exiftool -s3 -n -f -Make -Rating -EXIF:Copyright -Rights -XResolution "$out/DSC00294-kept.jpg" |
     tr '\n' '|')

@@ -84,6 +84,12 @@ impl JpegQuality {
     }
 }
 
+impl Default for JpegQuality {
+    fn default() -> Self {
+        Self(90)
+    }
+}
+
 impl TryFrom<u8> for JpegQuality {
     type Error = String;
 

@@ -5,17 +5,14 @@ mod tag;
 mod thumbs;
 
 use std::ffi::OsString;
-use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use crema_core::{Flag, Rating};
-use crema_io::{Copyright, Dpi};
-use crema_library::{Border, BorderWidth, Srgb8};
 
 const USAGE: &str = "usage:
   crema scan <dir>
-  crema render <file> --out <x.jpg|x.png|x.tif> [--long-edge N] [--dpi N]
+  crema render <file> --out <x.jpg|x.png|x.tif> [--long-edge N] [--quality N] [--dpi N]
                [--copyright TEXT] [--border PERCENT [--border-color #rrggbb]]
                [--ignore-edits]
   crema rate <file> <0-5>
@@ -55,63 +52,10 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
         (Some("--version"), []) => Ok(Command::Version),
         (Some("scan"), [dir]) => Ok(Command::Scan(dir.into())),
         (Some("render"), [file, rest @ ..]) => {
-            let mut out = None;
-            let mut options = render::Options::default();
-            let (mut border_width, mut border_color) = (None, None);
-            let mut words = rest.iter();
-            while let Some(flag) = words.next() {
-                if flag == "--ignore-edits" {
-                    options.ignore_edits = true;
-                    continue;
-                }
-                let value = words.next().ok_or_else(|| unexpected(&[flag]))?;
-                let text = value.to_string_lossy();
-                match flag.to_str() {
-                    Some("--out") => out = Some(PathBuf::from(value)),
-                    Some("--long-edge") => {
-                        options.long_edge = Some(text.parse::<NonZeroU32>().map_err(|_| {
-                            format!("--long-edge wants a positive number, not {text}")
-                        })?)
-                    }
-                    Some("--dpi") => {
-                        options.dpi = text.parse().ok().and_then(Dpi::new).ok_or_else(|| {
-                            format!(
-                                "--dpi wants a number from {} to {}, not {text}",
-                                Dpi::MIN,
-                                Dpi::MAX
-                            )
-                        })?
-                    }
-                    Some("--copyright") => {
-                        let text = value.to_str().ok_or("--copyright is not UTF-8 text")?;
-                        options.copyright =
-                            Some(Copyright::new(text).map_err(|e| format!("--copyright: {e}"))?)
-                    }
-                    Some("--border") => {
-                        border_width = Some(BorderWidth::parse_percent(&text).ok_or_else(|| {
-                            format!("--border wants a percent from 0.5 to 10 in tenths, not {text}")
-                        })?)
-                    }
-                    Some("--border-color") => {
-                        border_color =
-                            Some(Srgb8::parse(&text).ok_or_else(|| {
-                                format!("--border-color wants #rrggbb, not {text}")
-                            })?)
-                    }
-                    _ => return Err(unexpected(&[flag, value])),
-                }
-            }
-            options.border = match (border_width, border_color) {
-                (Some(width), color) => Some(Border {
-                    width,
-                    color: color.unwrap_or(Border::default().color),
-                }),
-                (None, Some(_)) => return Err("--border-color needs --border".into()),
-                (None, None) => None,
-            };
+            let (out, options) = render::parse(rest)?;
             Ok(Command::Render {
                 file: file.into(),
-                out: out.ok_or("render needs --out")?,
+                out,
                 options,
             })
         }
@@ -228,6 +172,9 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crema_io::{Copyright, Dpi};
+    use crema_library::{Border, BorderWidth, Srgb8};
+    use std::num::NonZeroU32;
     use std::os::unix::ffi::OsStringExt;
 
     fn args(line: &str) -> Vec<OsString> {
@@ -282,7 +229,7 @@ mod tests {
                     }),
                     dpi: Dpi::new(240).unwrap(),
                     copyright: Some(Copyright::new("© 2026 Dan Quan").unwrap()),
-                    ignore_edits: false,
+                    ..render::Options::default()
                 },
             })
         );

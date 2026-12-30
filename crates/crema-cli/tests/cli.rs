@@ -302,6 +302,69 @@ fn render_of_a_full_size_jpeg_keeps_its_dimensions() {
 }
 
 #[test]
+fn jpeg_quality_changes_the_pixels_and_file_size_and_defaults_to_ninety() {
+    let dir = TempDir::new("render-quality");
+    let input = dir.path().join("texture.png");
+    let texture = image::RgbImage::from_fn(160, 120, |x, y| {
+        let value = ((x * 17 + y * 31 + x * y) % 256) as u8;
+        image::Rgb([value; 3])
+    });
+    texture.save(&input).unwrap();
+    let render = |name: &str, extra: &[&str]| {
+        let file = dir.path().join(name);
+        let mut args = vec!["render", s(&input), "--out", s(&file)];
+        args.extend_from_slice(extra);
+        ok(&args);
+        fs::read(file).unwrap()
+    };
+    let default = render("default.jpg", &[]);
+    assert_eq!(default, render("ninety.JPEG", &["--quality", "90"]));
+    let low = render("low.jpg", &["--quality", "1"]);
+    let high = render("high.jpg", &["--quality", "100"]);
+    let error = |bytes: &[u8]| {
+        let decoded = image::load_from_memory(bytes).unwrap().into_rgb8();
+        assert_eq!(decoded.dimensions(), texture.dimensions());
+        decoded
+            .iter()
+            .zip(texture.iter())
+            .map(|(a, b)| u64::from(a.abs_diff(*b)))
+            .sum::<u64>()
+    };
+    assert!(low.len() < default.len() && default.len() < high.len());
+    assert!(error(&low) > error(&default) && error(&default) > error(&high));
+}
+
+#[test]
+fn an_invalid_or_misplaced_quality_never_writes_an_export() {
+    let dir = TempDir::new("render-bad-quality");
+    let input = dir.path().join("photo.png");
+    image::RgbImage::new(8, 8).save(&input).unwrap();
+    for (ext, extra) in [
+        ("jpg", "--quality"),
+        ("jpg", "--quality 0"),
+        ("jpg", "--quality 101"),
+        ("jpg", "--quality 1.5"),
+        ("jpg", "--quality 75 --quality 89"),
+        ("png", "--quality 90"),
+        ("TIFF", "--quality 1"),
+    ] {
+        let output = dir.path().join(format!("copy.{ext}"));
+        let mut args = vec!["render", s(&input), "--out", s(&output)];
+        args.extend(extra.split_whitespace());
+        let result = crema(&args);
+        assert!(!result.status.success(), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr)
+                .lines()
+                .next()
+                .unwrap()
+                .contains("--quality")
+        );
+        assert_eq!(dir.entries(), ["photo.png"]);
+    }
+}
+
+#[test]
 fn render_rejects_bad_outputs_and_inputs() {
     let dir = TempDir::new("render-bad");
     let jpeg = dir.copy("IMG_4002.JPG");
