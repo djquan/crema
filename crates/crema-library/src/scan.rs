@@ -173,6 +173,18 @@ fn list(dir: &Path, include: impl Fn(&OsStr) -> bool) -> io::Result<(Vec<PathBuf
     Ok((files, subdirs))
 }
 
+// A capital sigma can lowercase differently at the end of a stem and before
+// an extension. Admit both forms here and let group_into_assets decide ownership.
+fn lookup_key(name: &OsStr) -> Vec<u8> {
+    let folded = fold_name(name);
+    if let Ok(text) = std::str::from_utf8(&folded)
+        && text.contains('ς')
+    {
+        return text.replace('ς', "σ").into_bytes();
+    }
+    folded
+}
+
 /// The asset `path` belongs to, found by grouping its directory, so a RAW finds its JPEG and
 /// either half of a pair finds the pair. `None` for a file Crema does not list. The name may
 /// be spelled in another case or Unicode normalization than the directory lists it, as a
@@ -189,18 +201,21 @@ pub fn asset_of(path: &Path) -> io::Result<Option<Asset>> {
         return Err(io::Error::new(io::ErrorKind::NotFound, "no such file"));
     }
     // Only the stem itself, its siblings and their sidecars can affect this group.
-    // Leave non-ASCII names to the full Unicode comparison in group_into_assets.
-    let stem = path.file_stem().unwrap_or_default().as_encoded_bytes();
+    let stem = lookup_key(path.file_stem().unwrap_or_default());
     let (files, _) = list(&dir, |candidate| {
-        let bytes = candidate.as_encoded_bytes();
-        !stem.is_ascii()
-            || !bytes.is_ascii()
-            || bytes
-                .split_at_checked(stem.len())
-                .is_some_and(|(prefix, suffix)| {
-                    prefix.eq_ignore_ascii_case(stem)
-                        && (suffix.is_empty() || suffix.starts_with(b"."))
-                })
+        let folded;
+        let bytes = if candidate.is_ascii() {
+            candidate.as_encoded_bytes()
+        } else {
+            folded = lookup_key(candidate);
+            &folded
+        };
+        bytes
+            .split_at_checked(stem.len())
+            .is_some_and(|(prefix, suffix)| {
+                prefix.eq_ignore_ascii_case(&stem)
+                    && (suffix.is_empty() || suffix.starts_with(b"."))
+            })
     })?;
     let assets = group_into_assets(files);
     let holds = |asset: &Asset, same: &dyn Fn(&Path) -> bool| asset.files().any(|f| same(f.path()));

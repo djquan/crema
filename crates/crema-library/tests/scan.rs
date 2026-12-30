@@ -748,6 +748,18 @@ fn looking_up_one_photo_agrees_with_the_whole_folder_about_its_sidecars() {
         "Café.arw",
         "Cafe\u{301}.jpg",
         "CAFÉ.jpg.XMP",
+        "ΟΣ.ARW",
+        "ος.jpg",
+        "ΟΣ.XMP",
+        "Οσ.png",
+        "Kite.dng",
+        "kite.jpeg",
+        "Kite.XMP",
+        "港.é.nef",
+        "港.e\u{301}.JPG",
+        "港.É.JPG.xmp",
+        "港.é.nef.jpg",
+        "港.é.NEF.XMP",
         "Lake.NEF",
         "LAKE.DNG",
         "lake.xmp",
@@ -764,7 +776,9 @@ fn looking_up_one_photo_agrees_with_the_whole_folder_about_its_sidecars() {
     }
     for asset in crema_library::assets_in(dir.path()).unwrap() {
         for file in asset.files() {
-            let found = crema_library::asset_of(file.path()).unwrap().unwrap();
+            let found = crema_library::asset_of(file.path())
+                .unwrap()
+                .unwrap_or_else(|| panic!("missing {file:?}"));
             assert_eq!(found, asset);
             assert_eq!(found.sidecar_path(), asset.sidecar_path());
             assert_eq!(found.old_sidecar_path(), asset.old_sidecar_path());
